@@ -1,0 +1,10 @@
+[package]
+name = "russet-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform GPU compute backend abstraction (Vulkan / DX12 / Metal via wgpu) for Russet"
+
+[dependencies]
+russet-core = { path = "../russet-core" }
+russet-imaging = { path = "../russet-imaging" }

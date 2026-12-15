@@ -1,0 +1,9 @@
+[package]
+name = "russet-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual local HTTP API protocol definitions (/v1 353 commands + Adobe Photoshop API /v2) for Russet"
+
+[dependencies]
+russet-core = { path = "../russet-core" }

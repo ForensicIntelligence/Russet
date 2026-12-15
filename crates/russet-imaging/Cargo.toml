@@ -1,0 +1,9 @@
+[package]
+name = "russet-imaging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Photoshop 2026 (27.2.0)-calibrated imaging kernels for Russet"
+
+[dependencies]
+russet-core = { path = "../russet-core" }

@@ -1,0 +1,12 @@
+[package]
+name = "russet-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform desktop application entrypoint for Russet (Photato on Rust)"
+
+[dependencies]
+russet-api = { path = "../russet-api" }
+russet-core = { path = "../russet-core" }
+russet-gpu = { path = "../russet-gpu" }
+russet-imaging = { path = "../russet-imaging" }
