@@ -7,3 +7,4 @@ description = "Photoshop 2026 (27.2.0)-calibrated imaging kernels for Russet"
 
 [dependencies]
 russet-core = { path = "../russet-core" }
+rayon = "1.10"

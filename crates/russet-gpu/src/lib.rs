@@ -80,7 +80,10 @@ impl GpuVendor {
             _ if lower.contains("nvidia") => Self::Nvidia,
             _ if lower.contains("amd") || lower.contains("radeon") => Self::Amd,
             _ if lower.contains("intel") || lower.contains("arc") => Self::Intel,
-            _ if lower.contains("llvmpipe") || lower.contains("swiftshader") || lower.contains("warp") => {
+            _ if lower.contains("llvmpipe")
+                || lower.contains("swiftshader")
+                || lower.contains("warp") =>
+            {
                 Self::Software
             }
             other => Self::Other(other),
@@ -251,7 +254,9 @@ impl WgpuBackend {
             vendor,
             backend: Self::map_wgpu_backend(info.backend),
             is_hardware,
-            driver: format!("{} {}", info.driver, info.driver_info).trim().to_string(),
+            driver: format!("{} {}", info.driver, info.driver_info)
+                .trim()
+                .to_string(),
         }
     }
 
@@ -296,8 +301,8 @@ impl WgpuBackend {
             &wgpu::DeviceDescriptor {
                 label: Some("Russet Universal GPU Device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -436,8 +441,7 @@ impl WgpuBackend {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue
-            .write_buffer(&bw_buf, 0, bytemuck::bytes_of(&bw));
+        self.queue.write_buffer(&bw_buf, 0, bytemuck::bytes_of(&bw));
 
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("russet_readback"),
@@ -576,7 +580,7 @@ impl ComputeBackend for WgpuBackend {
                 count,
                 p0: mode as u32,
                 p1: op_work,
-                p2: 0,
+                p2: dst.width(),
             },
             BlackWhiteUniform::zeroed(),
         );
@@ -749,7 +753,12 @@ mod tests {
         let mut cpu_inv = base.clone();
         engine.invert(&mut gpu_inv);
         cpu.invert(&mut cpu_inv);
-        assert_eq!(gpu_inv, cpu_inv, "invert GPU/CPU parity on {:?}", engine.kind());
+        assert_eq!(
+            gpu_inv,
+            cpu_inv,
+            "invert GPU/CPU parity on {:?}",
+            engine.kind()
+        );
 
         // 2. Black & White 6-channel bit-exact GPU vs CPU
         let mut gpu_bw = base.clone();
@@ -757,20 +766,19 @@ mod tests {
         let weights = BlackWhiteWeights::default();
         engine.black_white(&mut gpu_bw, weights);
         cpu.black_white(&mut cpu_bw, weights);
-        assert_eq!(gpu_bw, cpu_bw, "black_white GPU/CPU parity on {:?}", engine.kind());
+        assert_eq!(
+            gpu_bw,
+            cpu_bw,
+            "black_white GPU/CPU parity on {:?}",
+            engine.kind()
+        );
 
-        // 3. Multi-layer Blend Modes (Normal, Multiply, Screen, Overlay, Darken, Lighten)
-        let src = test_pattern(512, 256);
-        for mode in [
-            BlendMode::Normal,
-            BlendMode::Multiply,
-            BlendMode::Screen,
-            BlendMode::Overlay,
-            BlendMode::Darken,
-            BlendMode::Lighten,
-        ] {
-            let mut gpu_b = base.clone();
-            let mut cpu_b = base.clone();
+        // 3. Exhaustive GPU vs CPU bit-exact parity across ALL 27 Photoshop 27.2.0 blend modes!
+        let src = test_pattern(256, 128);
+        let dst_base = test_pattern(256, 128);
+        for mode in BlendMode::ALL {
+            let mut gpu_b = dst_base.clone();
+            let mut cpu_b = dst_base.clone();
             engine.blend(&mut gpu_b, &src, mode, 0.65);
             cpu.blend(&mut cpu_b, &src, mode, 0.65);
             assert_eq!(
@@ -781,5 +789,29 @@ mod tests {
                 engine.kind()
             );
         }
+
+        // 4. Live Adobe Photoshop 27.2.0 exact oracle anchors on hardware GPU
+        let mut ps_bg = Surface::new(2, 1);
+        ps_bg.set_pixel(0, 0, [4, 0, 4, 255]);
+        ps_bg.set_pixel(1, 0, [215, 0, 215, 255]);
+        let mut ps_fg = Surface::new(2, 1);
+        ps_fg.set_pixel(0, 0, [81, 117, 251, 255]);
+        ps_fg.set_pixel(1, 0, [194, 117, 40, 255]);
+
+        let mut sl = ps_bg.clone();
+        engine.blend(&mut sl, &ps_fg, BlendMode::SoftLight, 0.70);
+        assert_eq!(sl.get_pixel(0, 0), [3, 0, 12, 255]);
+
+        let mut col = ps_bg.clone();
+        engine.blend(&mut col, &ps_fg, BlendMode::Color, 0.70);
+        assert_eq!(col.get_pixel(0, 0), [2, 1, 8, 255]);
+
+        let mut lum = ps_bg.clone();
+        engine.blend(&mut lum, &ps_fg, BlendMode::Luminosity, 0.70);
+        assert_eq!(lum.get_pixel(1, 0), [243, 34, 243, 255]);
+
+        let mut hm = ps_bg.clone();
+        engine.blend(&mut hm, &ps_fg, BlendMode::HardMix, 0.70);
+        assert_eq!(hm.get_pixel(0, 0)[2], 1);
     }
 }

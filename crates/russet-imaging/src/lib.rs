@@ -1,14 +1,43 @@
-//! Photoshop 2026 (27.2.0)-calibrated imaging kernels ported from Photato Build 1089.
+//! Photoshop 2026 (27.2.0)-calibrated imaging kernels and multi-depth compositor
+//! ported from Photato Build 1089.
 
+pub mod blend;
+pub mod blend_if;
+pub mod compositor;
+pub mod knockout;
+
+pub use blend::{
+    attenuate_pass_through, blend_channel_u8, blend_integer_channel, blend_integer_pixel,
+    blend_integer_rgb, blend_linear_hdr_pixel, blend_rgba8, blend_rgba8_with_options, clip_int,
+    dissolve_threshold, integer_normal_composite, ps_overlay_channel, ps_set_lum_int,
+    ps_set_sat_int,
+};
+pub use blend_if::{
+    blend_if_factor_continuous, evaluate_blend_if_continuous, evaluate_native_mode_blend_if,
+    integer_blend_if_coverage,
+};
+pub use compositor::composite_document;
+pub use knockout::{composite_knockout_pixel, KnockoutScope};
+pub use russet_core::BlendMode;
+
+use rayon::prelude::*;
 use russet_core::Surface;
 
 /// Photoshop-calibrated RGB8 Invert (`Image > Adjustments > Invert`).
 /// Preserves alpha channel unchanged; bit-for-bit exact against PS 27.2.0.
 pub fn invert_rgba8(surface: &mut Surface) {
-    for px in surface.bytes_mut().chunks_exact_mut(4) {
-        px[0] = 255 - px[0];
-        px[1] = 255 - px[1];
-        px[2] = 255 - px[2];
+    if surface.pixel_count() >= 4_096 {
+        surface.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
+            px[0] = 255 - px[0];
+            px[1] = 255 - px[1];
+            px[2] = 255 - px[2];
+        });
+    } else {
+        for px in surface.bytes_mut().chunks_exact_mut(4) {
+            px[0] = 255 - px[0];
+            px[1] = 255 - px[1];
+            px[2] = 255 - px[2];
+        }
     }
 }
 
@@ -48,7 +77,7 @@ pub fn black_white_6ch_rgba8(surface: &mut Surface, w: BlackWhiteWeights) {
     let wb = w.blue * 0.01;
     let wm = w.magenta * 0.01;
 
-    for px in surface.bytes_mut().chunks_exact_mut(4) {
+    let apply_px = |px: &mut [u8]| {
         let r = px[0] as f32;
         let g = px[1] as f32;
         let b = px[2] as f32;
@@ -72,107 +101,16 @@ pub fn black_white_6ch_rgba8(surface: &mut Surface, w: BlackWhiteWeights) {
         px[0] = out;
         px[1] = out;
         px[2] = out;
-    }
-}
-
-/// Core Photoshop 27.2.0 integer blend modes shared by CPU and GPU compositors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub enum BlendMode {
-    Normal = 0,
-    Multiply = 1,
-    Screen = 2,
-    Overlay = 3,
-    Darken = 4,
-    Lighten = 5,
-}
-
-/// Photoshop 8-bit fixed-point Overlay channel blend (`base`, `top` in `0..=255`).
-#[inline]
-pub fn ps_overlay_channel(base: u8, top: u8) -> u8 {
-    let b = base as u32;
-    let t = top as u32;
-    let res = if b < 128 {
-        (2 * b * t + 127) / 255
-    } else {
-        255 - (2 * (255 - b) * (255 - t) + 127) / 255
     };
-    res.min(255) as u8
-}
 
-#[inline]
-pub fn blend_channel_u8(mode: BlendMode, d: u8, s: u8) -> u8 {
-    let du = d as u32;
-    let su = s as u32;
-    match mode {
-        BlendMode::Normal => s,
-        BlendMode::Multiply => ((du * su + 127) / 255) as u8,
-        BlendMode::Screen => (255 - ((255 - du) * (255 - su) + 127) / 255) as u8,
-        BlendMode::Overlay => ps_overlay_channel(d, s),
-        BlendMode::Darken => d.min(s),
-        BlendMode::Lighten => d.max(s),
-    }
-}
-
-/// Photoshop 27.2.0 integer RGBA8 layer compositing matching Photato Build 1089's
-/// `PhotoshopCalibratedRenderer` bit-for-bit.
-pub fn blend_rgba8(dst: &mut Surface, src: &Surface, mode: BlendMode, opacity: f32) {
-    assert_eq!(dst.width(), src.width(), "blend_rgba8 width mismatch");
-    assert_eq!(dst.height(), src.height(), "blend_rgba8 height mismatch");
-    let op_work = ((opacity.clamp(0.0, 1.0) as f64) * 255.0 + 0.5 + 1e-5).floor() as u32;
-    let op_work = op_work.min(255);
-    if op_work == 0 {
-        return;
-    }
-
-    for (dpx, spx) in dst
-        .bytes_mut()
-        .chunks_exact_mut(4)
-        .zip(src.bytes().chunks_exact(4))
-    {
-        let sa_raw = spx[3] as u32;
-        if sa_raw == 0 {
-            continue;
-        }
-        let sa = (sa_raw * op_work + 127) / 255;
-        if sa == 0 {
-            continue;
-        }
-        let ba = dpx[3] as u32;
-        if ba == 0 {
-            dpx[0] = spx[0];
-            dpx[1] = spx[1];
-            dpx[2] = spx[2];
-            dpx[3] = sa as u8;
-            continue;
-        }
-        let br = blend_channel_u8(mode, dpx[0], spx[0]) as u32;
-        let bg = blend_channel_u8(mode, dpx[1], spx[1]) as u32;
-        let bb = blend_channel_u8(mode, dpx[2], spx[2]) as u32;
-
-        if ba == 255 {
-            let inv_sa = 255 - sa;
-            dpx[0] = ((br * sa + (dpx[0] as u32) * inv_sa + 127) / 255) as u8;
-            dpx[1] = ((bg * sa + (dpx[1] as u32) * inv_sa + 127) / 255) as u8;
-            dpx[2] = ((bb * sa + (dpx[2] as u32) * inv_sa + 127) / 255) as u8;
-            dpx[3] = 255;
-        } else {
-            let oa = sa + ba - (ba * sa + 127) / 255;
-            if oa == 0 {
-                dpx.copy_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let inv_sa = 255 - sa;
-                let ratio = (ba * 255 + oa / 2) / oa;
-                let inv_ratio = 255 - ratio;
-                let mix = |dc: u32, sc: u32, bc: u32| -> u8 {
-                    let c1 = (dc * inv_sa + bc * sa + 127) / 255;
-                    (((sc * inv_ratio + c1 * ratio + 127) / 255).min(255)) as u8
-                };
-                dpx[0] = mix(dpx[0] as u32, spx[0] as u32, br);
-                dpx[1] = mix(dpx[1] as u32, spx[1] as u32, bg);
-                dpx[2] = mix(dpx[2] as u32, spx[2] as u32, bb);
-                dpx[3] = oa as u8;
-            }
+    if surface.pixel_count() >= 4_096 {
+        surface
+            .bytes_mut()
+            .par_chunks_exact_mut(4)
+            .for_each(apply_px);
+    } else {
+        for px in surface.bytes_mut().chunks_exact_mut(4) {
+            apply_px(px);
         }
     }
 }
@@ -180,6 +118,10 @@ pub fn blend_rgba8(dst: &mut Surface, src: &Surface, mode: BlendMode, opacity: f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russet_core::{
+        AdjustmentSpec, BlendIfBand, BlendIfChannel, BlendIfRange, BlendIfSettings,
+        ChannelRestrictions, ColorEncoding, ColorMode, Document, LayerKnockout, Pixel, PixelDepth,
+    };
 
     #[test]
     fn invert_is_involution_and_preserves_alpha() {
@@ -218,13 +160,210 @@ mod tests {
     }
 
     #[test]
+    fn all_27_blend_modes_exact_identities_and_bounds() {
+        // Verify every mode produces bounded 0..=255 (RGB8) and 0..=32768 (RGB16) results without panicking
+        let samples = [(0, 0, 0), (255, 255, 255), (128, 64, 200), (240, 10, 130)];
+        for mode in BlendMode::ALL {
+            for &d in &samples {
+                for &s in &samples {
+                    let out8 = blend_integer_rgb(mode, d, s, 255);
+                    assert!((0..=255).contains(&out8.0));
+                    assert!((0..=255).contains(&out8.1));
+                    assert!((0..=255).contains(&out8.2));
+
+                    let d16 = (d.0 * 128, d.1 * 128, d.2 * 128);
+                    let s16 = (s.0 * 128, s.1 * 128, s.2 * 128);
+                    let out16 = blend_integer_rgb(mode, d16, s16, 32_768);
+                    assert!((0..=32_768).contains(&out16.0));
+                    assert!((0..=32_768).contains(&out16.1));
+                    assert!((0..=32_768).contains(&out16.2));
+                }
+            }
+        }
+        // Known Photoshop 27.2.0 anchor identities
+        assert_eq!(
+            blend_integer_rgb(BlendMode::Multiply, (200, 100, 50), (255, 255, 255), 255),
+            (200, 100, 50)
+        );
+        assert_eq!(
+            blend_integer_rgb(BlendMode::Screen, (200, 100, 50), (0, 0, 0), 255),
+            (200, 100, 50)
+        );
+        assert_eq!(
+            blend_integer_rgb(BlendMode::Difference, (200, 100, 50), (200, 100, 50), 255),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            blend_integer_rgb(BlendMode::Divide, (128, 64, 0), (128, 64, 255), 255),
+            (255, 255, 0)
+        );
+        assert_eq!(
+            blend_integer_rgb(BlendMode::DarkerColor, (200, 200, 200), (50, 100, 150), 255),
+            (50, 100, 150)
+        );
+        assert_eq!(
+            blend_integer_rgb(
+                BlendMode::LighterColor,
+                (200, 200, 200),
+                (50, 100, 150),
+                255
+            ),
+            (200, 200, 200)
+        );
+        // Hue of pure red over mid-gray stays gray (zero backdrop saturation)
+        let hue_gray = blend_integer_rgb(BlendMode::Hue, (128, 128, 128), (255, 0, 0), 255);
+        assert_eq!(hue_gray, (128, 128, 128));
+        // Luminosity of white over any color yields white
+        assert_eq!(
+            blend_integer_rgb(BlendMode::Luminosity, (10, 80, 200), (255, 255, 255), 255),
+            (255, 255, 255)
+        );
+    }
+
+    #[test]
     fn blend_rgba8_matches_ps_integer_formulas() {
         let mut dst = Surface::filled(2, 1, [100, 180, 220, 255]);
         let src = Surface::filled(2, 1, [200, 60, 128, 255]);
         blend_rgba8(&mut dst, &src, BlendMode::Overlay, 0.5);
-        let expected_r = ((ps_overlay_channel(100, 200) as u32 * 128 + 100 * 127 + 127) / 255) as u8;
-        let expected_g = ((ps_overlay_channel(180, 60) as u32 * 128 + 180 * 127 + 127) / 255) as u8;
-        let expected_b = ((ps_overlay_channel(220, 128) as u32 * 128 + 220 * 127 + 127) / 255) as u8;
-        assert_eq!(dst.get_pixel(0, 0), [expected_r, expected_g, expected_b, 255]);
+        let expected_r =
+            ((ps_overlay_channel(100, 200) as i32 * 128 + 100 * 127 + 127) / 255) as u8;
+        let expected_g = ((ps_overlay_channel(180, 60) as i32 * 128 + 180 * 127 + 127) / 255) as u8;
+        let expected_b =
+            ((ps_overlay_channel(220, 128) as i32 * 128 + 220 * 127 + 127) / 255) as u8;
+        assert_eq!(
+            dst.get_pixel(0, 0),
+            [expected_r, expected_g, expected_b, 255]
+        );
+    }
+
+    #[test]
+    fn compositor_handles_groups_clipping_blend_if_knockout_and_channel_restrictions() {
+        let mut doc = Document::new("CompositeTest", 4, 4);
+        // Background: solid blue
+        doc.add_background_layer(Surface::filled(4, 4, [0, 0, 255, 255]));
+
+        // Pass-Through group containing a red mid layer + Deep Knockout layer at 0% Fill
+        let grp = doc.add_group("FX Group", true, None);
+        doc.add_raster_layer(
+            "Red Fill",
+            Surface::filled(4, 4, [255, 0, 0, 255]),
+            Some(grp),
+        );
+        let ko = doc.add_raster_layer("Punch", Surface::filled(4, 4, [0, 255, 0, 255]), Some(grp));
+        {
+            let l = doc.layer_mut(ko).unwrap();
+            l.blending.fill_opacity = 0.0;
+            l.blending.knockout = Some(LayerKnockout::Deep);
+        }
+        let out = composite_document(&doc).unwrap();
+        // Deep knockout at 0% Fill punches straight through Red Fill back to Background blue!
+        assert_eq!(out.get_pixel(1, 1), [0, 0, 255, 255]);
+
+        // Test Blend If hiding dark source pixels + Channel restriction keeping blue
+        let mut doc2 = Document::new("BlendIfTest", 2, 1);
+        doc2.add_background_layer(Surface::filled(2, 1, [100, 100, 100, 255]));
+        let mut top_surf = Surface::new(2, 1);
+        top_surf.set_pixel(0, 0, [20, 20, 20, 255]); // below black_start 100 -> hidden
+        top_surf.set_pixel(1, 0, [220, 220, 220, 255]); // above black_end 100 -> visible
+        let top = doc2.add_raster_layer("Top", top_surf, None);
+        {
+            let mut bif = BlendIfSettings::default();
+            bif.set_band(
+                BlendIfChannel::Gray,
+                BlendIfBand {
+                    this_layer: BlendIfRange::new(100, 100, 255, 255),
+                    underlying_layer: BlendIfRange::FULL,
+                },
+            );
+            let l = doc2.layer_mut(top).unwrap();
+            l.blending.blend_if = Some(bif);
+            l.blending.restricted_channels = ChannelRestrictions {
+                keep_red: false,
+                keep_green: false,
+                keep_blue: true,
+            };
+        }
+        let out2 = composite_document(&doc2).unwrap();
+        assert_eq!(out2.get_pixel(0, 0), [100, 100, 100, 255]); // gated out by Blend If
+        assert_eq!(out2.get_pixel(1, 0), [220, 220, 100, 255]); // B kept at 100 by channel restriction
+
+        // Test Clipping Mask + Adjustment Layer on semi-transparent base
+        let mut doc3 = Document::new("ClipTest", 2, 1);
+        let mut base = Surface::new(2, 1);
+        base.set_pixel(0, 0, [20, 40, 60, 255]);
+        base.set_pixel(1, 0, [0, 0, 0, 0]);
+        doc3.add_raster_layer("Base", base, None);
+        let adj = doc3.add_adjustment_layer("Clipped Invert", AdjustmentSpec::Invert, None);
+        doc3.layer_mut(adj).unwrap().clipped = true;
+        let out3 = composite_document(&doc3).unwrap();
+        assert_eq!(out3.get_pixel(0, 0), [235, 215, 195, 255]);
+        assert_eq!(out3.get_pixel(1, 0), [0, 0, 0, 0]); // transparent pixel untouched!
+
+        // Test linear RGB32F HDR unclamped Linear Dodge (> 1.0 preserved!)
+        let mut hdr = Document::new_with_format(
+            "HDRTest",
+            1,
+            1,
+            ColorMode::Rgb,
+            PixelDepth::F32,
+            ColorEncoding::LinearRgb,
+        );
+        hdr.add_background_layer(Surface::filled_pixel(
+            1,
+            1,
+            PixelDepth::F32,
+            ColorEncoding::LinearRgb,
+            Pixel::new(1.5, 0.5, 0.25, 1.0),
+        ));
+        let glow = hdr.add_raster_layer(
+            "Glow",
+            Surface::filled_pixel(
+                1,
+                1,
+                PixelDepth::F32,
+                ColorEncoding::LinearRgb,
+                Pixel::new(2.0, 1.0, 0.5, 1.0),
+            ),
+            None,
+        );
+        hdr.layer_mut(glow).unwrap().blend_mode = BlendMode::LinearDodge;
+        let hdr_out = composite_document(&hdr).unwrap();
+        let px = hdr_out.get_pixel_f32(0, 0);
+        assert!((px.r - 3.5).abs() < 1e-5);
+        assert!((px.g - 1.5).abs() < 1e-5);
+        assert!((px.b - 0.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn photoshop_27_2_0_live_oracle_blend_anchors_exact() {
+        // Live Adobe Photoshop 27.2.0 captures at 70% opacity (opByte = 179) from Phase2PhotoshopOracleTests
+        let mut bg = Surface::new(2, 1);
+        bg.set_pixel(0, 0, [4, 0, 4, 255]);
+        bg.set_pixel(1, 0, [215, 0, 215, 255]);
+        let mut fg = Surface::new(2, 1);
+        fg.set_pixel(0, 0, [81, 117, 251, 255]);
+        fg.set_pixel(1, 0, [194, 117, 40, 255]);
+
+        let run = |mode: BlendMode| -> Surface {
+            let mut dst = bg.clone();
+            blend_rgba8(&mut dst, &fg, mode, 0.70);
+            dst
+        };
+
+        // Soft Light pixel 0: PS 27.2.0 = (3, 0, 12)
+        let sl = run(BlendMode::SoftLight);
+        assert_eq!(sl.get_pixel(0, 0), [3, 0, 12, 255]);
+
+        // Color pixel 0: PS 27.2.0 = (2, 1, 8)
+        let col = run(BlendMode::Color);
+        assert_eq!(col.get_pixel(0, 0), [2, 1, 8, 255]);
+
+        // Luminosity pixel 1 (tests ClipColor high-range C-truncation): PS 27.2.0 = (243, 34, 243)
+        let lum = run(BlendMode::Luminosity);
+        assert_eq!(lum.get_pixel(1, 0), [243, 34, 243, 255]);
+
+        // Hard Mix pixel 0 (d+s == 255 with s=251 >= 128): PS 27.2.0 = (1, 0, 1)
+        let hm = run(BlendMode::HardMix);
+        assert_eq!(hm.get_pixel(0, 0)[2], 1);
     }
 }

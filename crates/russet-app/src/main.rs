@@ -48,5 +48,8 @@ fn main() {
         native.intel_level_zero_present,
         native.opencl_present
     );
-    println!("Probe pixel (GPU/CPU calibrated): {:?}", probe.get_pixel(0, 0));
+    println!(
+        "Probe pixel (GPU/CPU calibrated): {:?}",
+        probe.get_pixel(0, 0)
+    );
 }

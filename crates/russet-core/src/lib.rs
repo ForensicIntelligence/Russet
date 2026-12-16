@@ -1,145 +1,151 @@
-//! Core document model and RGBA8 pixel surface for Russet (Photato on Rust).
+//! Core document model, multi-depth/tiled `Surface`, all 27 Photoshop blend modes,
+//! `Blend If`, `Knockout`, and RAM-scaled Undo history for Russet (Photato on Rust).
 
-/// Photato/Russet calibration mode matching `X-Photato-Engine-Mode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EngineMode {
-    Photoshop2026Calibrated,
-    Native,
-}
+pub mod blend_options;
+pub mod color;
+pub mod document;
+pub mod history;
+pub mod surface;
 
-/// Straight-alpha RGBA8 pixel surface (row-major, 4 bytes per pixel).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Surface {
-    width: u32,
-    height: u32,
-    data: Vec<u8>,
-}
-
-impl Surface {
-    /// Creates a transparent RGBA8 surface of `width x height` pixels.
-    pub fn new(width: u32, height: u32) -> Self {
-        let len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .expect("surface dimensions overflow");
-        Self {
-            width,
-            height,
-            data: vec![0u8; len],
-        }
-    }
-
-    /// Creates a surface from an existing RGBA8 buffer.
-    pub fn from_rgba8(width: u32, height: u32, data: Vec<u8>) -> Result<Self, &'static str> {
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or("surface dimensions overflow")?;
-        if data.len() != expected {
-            return Err("buffer length does not match width * height * 4");
-        }
-        Ok(Self {
-            width,
-            height,
-            data,
-        })
-    }
-
-    /// Creates a solid-color RGBA8 surface.
-    pub fn filled(width: u32, height: u32, rgba: [u8; 4]) -> Self {
-        let mut s = Self::new(width, height);
-        for px in s.data.chunks_exact_mut(4) {
-            px.copy_from_slice(&rgba);
-        }
-        s
-    }
-
-    #[inline]
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    #[inline]
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    #[inline]
-    pub fn pixel_count(&self) -> usize {
-        (self.width as usize) * (self.height as usize)
-    }
-
-    #[inline]
-    pub fn bytes(&self) -> &[u8] {
-        &self.data
-    }
-
-    #[inline]
-    pub fn bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.data
-    }
-
-    #[inline]
-    pub fn get_pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        assert!(x < self.width && y < self.height, "pixel out of bounds");
-        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        [
-            self.data[idx],
-            self.data[idx + 1],
-            self.data[idx + 2],
-            self.data[idx + 3],
-        ]
-    }
-
-    #[inline]
-    pub fn set_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) {
-        assert!(x < self.width && y < self.height, "pixel out of bounds");
-        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        self.data[idx..idx + 4].copy_from_slice(&rgba);
-    }
-}
-
-/// Photoshop-compatible blend modes (foundation subset expanding to all 27).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlendMode {
-    Normal,
-    Multiply,
-    Screen,
-    Overlay,
-}
-
-/// Minimal raster layer descriptor for Russet's document stack.
-#[derive(Debug, Clone)]
-pub struct Layer {
-    pub name: String,
-    pub visible: bool,
-    pub opacity: f32,
-    pub blend_mode: BlendMode,
-    pub surface: Surface,
-}
-
-impl Layer {
-    pub fn new(name: impl Into<String>, surface: Surface) -> Self {
-        Self {
-            name: name.into(),
-            visible: true,
-            opacity: 1.0,
-            blend_mode: BlendMode::Normal,
-            surface,
-        }
-    }
-}
+pub use blend_options::{
+    BlendIfBand, BlendIfChannel, BlendIfRange, BlendIfSettings, ChannelRestrictions,
+    LayerBlendingOptions, LayerKnockout, MaskProperties,
+};
+pub use color::{
+    linear_to_srgb, ps_normalized_from_working, ps_opacity_working, ps_u16_from_working,
+    ps_working_from_f32, ps_working_from_u16, ps_working_luma_f32, ps_working_luma_f32_exact,
+    ps_working_luma_int, srgb_to_linear, unit, BlendMode, ColorEncoding, ColorMode, EngineMode,
+    Pixel, PixelDepth,
+};
+pub use document::{
+    AdjustmentSpec, AlphaChannel, Artboard, Document, Guide, Layer, LayerContent, LayerId,
+    LayerLocks, SelectionMask,
+};
+pub use history::{
+    recommended_history_byte_limit, HistoryEntry, HistorySnapshot, HistoryStack,
+    HISTORY_SCRATCH_CHUNK_BYTES, MAX_AUTO_HISTORY_BYTES, MIN_AUTO_HISTORY_BYTES,
+};
+pub use surface::{
+    NativeChannelPlanes, PagedSurface, PixelStorage, Surface, TileCoord, MAX_CANVAS_DIMENSION,
+    MAX_DENSE_PIXELS, TILE_SIZE,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn surface_round_trip() {
-        let mut s = Surface::filled(4, 3, [10, 20, 30, 255]);
-        assert_eq!(s.pixel_count(), 12);
-        assert_eq!(s.get_pixel(2, 1), [10, 20, 30, 255]);
-        s.set_pixel(2, 1, [200, 150, 100, 255]);
-        assert_eq!(s.get_pixel(2, 1), [200, 150, 100, 255]);
+    fn surface_round_trip_all_depths() {
+        let mut s8 = Surface::filled(4, 3, [10, 20, 30, 255]);
+        assert_eq!(s8.pixel_count(), 12);
+        assert_eq!(s8.get_pixel(2, 1), [10, 20, 30, 255]);
+        s8.set_pixel(2, 1, [200, 150, 100, 255]);
+        assert_eq!(s8.get_pixel(2, 1), [200, 150, 100, 255]);
+
+        let s16 = s8.converted(PixelDepth::U16, ColorEncoding::SRgb);
+        assert_eq!(s16.depth(), PixelDepth::U16);
+        assert_eq!(s16.get_pixel(2, 1), [200, 150, 100, 255]);
+
+        let s32 = s16.converted(PixelDepth::F32, ColorEncoding::LinearRgb);
+        assert_eq!(s32.depth(), PixelDepth::F32);
+        let back8 = s32.converted(PixelDepth::U8, ColorEncoding::SRgb);
+        assert_eq!(back8.get_pixel(2, 1), [200, 150, 100, 255]);
+    }
+
+    #[test]
+    fn paged_surface_handles_300k_sparse_canvas_with_single_tile() {
+        let mut huge = PagedSurface::new(
+            300_000,
+            300_000,
+            PixelDepth::U8,
+            ColorEncoding::SRgb,
+            Pixel::WHITE,
+        )
+        .unwrap();
+        assert_eq!(huge.resident_tile_count(), 0);
+        assert_eq!(huge.get_pixel_f32(299_999, 299_999), Pixel::WHITE);
+
+        huge.set_pixel_f32(10, 20, Pixel::new(1.0, 0.0, 0.0, 1.0));
+        huge.set_pixel_f32(299_999, 299_999, Pixel::new(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(huge.resident_tile_count(), 2);
+        assert_eq!(huge.get_pixel_f32(10, 20), Pixel::new(1.0, 0.0, 0.0, 1.0));
+        assert_eq!(
+            huge.get_pixel_f32(299_999, 299_999),
+            Pixel::new(0.0, 0.0, 1.0, 1.0)
+        );
+        // Copy-on-write clone shares Arc tiles until mutated
+        let mut cloned = huge.clone();
+        cloned.set_pixel_f32(10, 20, Pixel::BLACK);
+        assert_eq!(huge.get_pixel_f32(10, 20), Pixel::new(1.0, 0.0, 0.0, 1.0));
+        assert_eq!(cloned.get_pixel_f32(10, 20), Pixel::BLACK);
+    }
+
+    #[test]
+    fn blend_mode_27_psd_keys_round_trip() {
+        assert_eq!(BlendMode::ALL.len(), 27);
+        for (idx, mode) in BlendMode::ALL.into_iter().enumerate() {
+            assert_eq!(mode as u32, idx as u32);
+            assert_eq!(BlendMode::from_u32(idx as u32), Some(mode));
+            assert_eq!(BlendMode::from_psd_key(mode.psd_key()), Some(mode));
+        }
+    }
+
+    #[test]
+    fn history_arc_deduplication_and_undo_redo() {
+        let mut doc = Document::new("Test", 64, 64);
+        let bg = doc.add_background_layer(Surface::filled(64, 64, [255, 255, 255, 255]));
+        let mut history = HistoryStack::with_limits("Open", doc.clone(), 50, 256 * 1024);
+        let base_bytes = history.deduplicated_resident_bytes();
+        assert_eq!(base_bytes, 64 * 64 * 4);
+
+        // Mutating only layer metadata shares the exact same Arc<Surface> (0 extra pixel bytes!)
+        doc.layer_mut(bg).unwrap().opacity = 0.5;
+        doc.revision += 1;
+        history.push("Opacity 50%", doc.clone());
+        assert_eq!(history.deduplicated_resident_bytes(), base_bytes);
+        assert_eq!(history.len(), 2);
+
+        // Mutating pixels allocates a new copy-on-write Surface
+        doc.layer_mut(bg)
+            .unwrap()
+            .raster_surface_mut()
+            .unwrap()
+            .set_pixel(0, 0, [0, 0, 0, 255]);
+        doc.revision += 1;
+        history.push("Paint Pixel", doc);
+        assert_eq!(history.deduplicated_resident_bytes(), base_bytes * 2);
+
+        assert_eq!(
+            history
+                .undo()
+                .unwrap()
+                .layer(bg)
+                .unwrap()
+                .raster_surface()
+                .unwrap()
+                .get_pixel(0, 0),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            history
+                .redo()
+                .unwrap()
+                .layer(bg)
+                .unwrap()
+                .raster_surface()
+                .unwrap()
+                .get_pixel(0, 0),
+            [0, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn ps_working_grid_u16_round_trip_bounds() {
+        assert_eq!(ps_working_from_u16(0), 0);
+        assert_eq!(ps_working_from_u16(65_535), 32_768);
+        assert_eq!(ps_u16_from_working(0), 0);
+        assert_eq!(ps_u16_from_working(32_768), 65_535);
+        assert_eq!(ps_working_luma_int(255, 255, 255), 255);
+        assert_eq!(ps_working_luma_int(32_768, 32_768, 32_768), 32_768);
     }
 }
