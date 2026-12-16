@@ -85,6 +85,8 @@ impl GpuVendor {
             _ if lower.contains("nvidia") => Self::Nvidia,
             _ if lower.contains("amd") || lower.contains("radeon") => Self::Amd,
             _ if lower.contains("intel") || lower.contains("arc") => Self::Intel,
+            _ if lower.contains("qualcomm") || lower.contains("adreno") => Self::Qualcomm,
+            _ if lower.contains("mali") || lower.contains("immortalis") => Self::Arm,
             _ if lower.contains("llvmpipe")
                 || lower.contains("swiftshader")
                 || lower.contains("warp") =>
@@ -129,11 +131,13 @@ impl NativeRuntimeSupport {
             rocm_hip_present: any_exists(&[
                 "/opt/rocm/lib/libamdhip64.so",
                 "/usr/lib/x86_64-linux-gnu/libamdhip64.so",
+                "/usr/lib/aarch64-linux-gnu/libamdhip64.so",
                 "/usr/lib64/libamdhip64.so",
                 "C:\\Windows\\System32\\amdhip64.dll",
             ]),
             intel_level_zero_present: any_exists(&[
                 "/usr/lib/x86_64-linux-gnu/libze_loader.so.1",
+                "/usr/lib/aarch64-linux-gnu/libze_loader.so.1",
                 "/usr/lib64/libze_loader.so.1",
                 "/usr/lib/libze_loader.so.1",
                 "C:\\Windows\\System32\\ze_loader.dll",
@@ -145,6 +149,69 @@ impl NativeRuntimeSupport {
                 "/System/Library/Frameworks/OpenCL.framework",
                 "C:\\Windows\\System32\\OpenCL.dll",
             ]),
+        }
+    }
+}
+
+/// Detected host CPU architecture, OS, logical core count, and SIMD instruction sets
+/// across x86_64 and ARM64 on macOS, Windows, and Linux.
+#[derive(Debug, Clone)]
+pub struct CpuPlatformInfo {
+    pub arch: &'static str,
+    pub os: &'static str,
+    pub logical_cores: usize,
+    pub simd_features: String,
+}
+
+impl CpuPlatformInfo {
+    pub fn detect() -> Self {
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let simd_features = Self::detect_simd();
+        Self {
+            arch: std::env::consts::ARCH,
+            os: std::env::consts::OS,
+            logical_cores,
+            simd_features,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "{} / {} ({} logical cores, SIMD: {})",
+            self.arch, self.os, self.logical_cores, self.simd_features
+        )
+    }
+
+    fn detect_simd() -> String {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut feats = Vec::new();
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                feats.push("AVX-512");
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                feats.push("AVX2");
+            }
+            if std::arch::is_x86_feature_detected!("fma") {
+                feats.push("FMA");
+            }
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                feats.push("SSE4.2");
+            }
+            if feats.is_empty() {
+                feats.push("SSE2");
+            }
+            feats.join(" + ")
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            "NEON (ASIMD 128-bit)".to_string()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            "Portable Scalar/Auto-Vectorized".to_string()
         }
     }
 }

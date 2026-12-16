@@ -21,7 +21,7 @@ use russet_core::{
     BlendIfBand, BlendIfChannel, BlendIfRange, BlendMode, ColorEncoding, ColorMode, Document,
     Guide, LayerKnockout, PixelDepth, SelectionMask, Surface,
 };
-use russet_gpu::{ComputeBackend, ComputeEngine};
+use russet_gpu::{ComputeBackend, ComputeEngine, CpuPlatformInfo};
 use russet_imaging::{
     black_and_white_calibrated, box_blur, brightness_contrast, build_levels_lut8, channel_mixer,
     color_balance, curves, dust_and_scratches, emboss, exposure, feather_mask, gradient_map,
@@ -2473,10 +2473,15 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 .show(ctx, |ui| {
                     let adapters = ComputeEngine::enumerate_adapters();
                     let native = ComputeEngine::native_runtime_support();
+                    let cpu = CpuPlatformInfo::detect();
                     ui.strong(format!(
                         "Russet v{}  •  Photato Build 1089 Parity Baseline",
                         env!("CARGO_PKG_VERSION")
                     ));
+                    ui.label(format!("Host CPU: {}", cpu.summary()));
+                    ui.label(
+                        "Supported Targets: macOS (ARM64 + x64), Windows (x64 + ARM64), Linux (x64 + ARM64)",
+                    );
                     ui.label(format!(
                         "Active Compute Backend: {} — {} (Hardware GPU: {})",
                         app.engine.kind().label(),

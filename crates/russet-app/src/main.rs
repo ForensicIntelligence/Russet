@@ -9,12 +9,13 @@ use russet_api::{
     V1_ROUTES,
 };
 use russet_core::Surface;
-use russet_gpu::{BackendPreference, ComputeBackend, ComputeEngine};
+use russet_gpu::{BackendPreference, ComputeBackend, ComputeEngine, CpuPlatformInfo};
 use russet_imaging::{BlackWhiteWeights, BlendMode};
 
 fn print_diagnostics(engine: &ComputeEngine) {
     let adapters = ComputeEngine::enumerate_adapters();
     let native = ComputeEngine::native_runtime_support();
+    let cpu = CpuPlatformInfo::detect();
 
     let mut probe = Surface::filled(4, 4, [255, 128, 64, 255]);
     let overlay = Surface::filled(4, 4, [180, 90, 210, 255]);
@@ -23,6 +24,7 @@ fn print_diagnostics(engine: &ComputeEngine) {
     engine.blend(&mut probe, &overlay, BlendMode::Overlay, 0.5);
 
     println!("Russet — Photato on Rust (v{})", env!("CARGO_PKG_VERSION"));
+    println!("Host CPU platform: {}", cpu.summary());
     println!(
         "Target parity baseline: Photato Build {} (410/415 = 98.8% PS 27.2.0 oracle parity)",
         PHOTATO_REFERENCE_BUILD
