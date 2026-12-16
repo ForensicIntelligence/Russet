@@ -105,8 +105,60 @@ fn main() {
         return;
     }
 
+    // Parse optional desktop CLI flags (`--open <path>`, `--api-port <port>`, `--api-token <tok>`,
+    // `--window-pos X,Y`, `--window-size W,H`, `--no-splash`).
+    let mut cfg = state::LaunchConfig::default();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--open" if i + 1 < args.len() => {
+                cfg.open_paths.push(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--api-port" if i + 1 < args.len() => {
+                cfg.api_port = args[i + 1].parse::<u16>().ok();
+                i += 2;
+            }
+            "--api-token" if i + 1 < args.len() => {
+                cfg.api_token = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--window-pos" if i + 1 < args.len() => {
+                let parts: Vec<f32> = args[i + 1]
+                    .split(',')
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                if parts.len() == 2 {
+                    cfg.window_pos = Some([parts[0], parts[1]]);
+                }
+                i += 2;
+            }
+            "--window-size" if i + 1 < args.len() => {
+                let parts: Vec<f32> = args[i + 1]
+                    .split(',')
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                if parts.len() == 2 {
+                    cfg.window_size = Some([parts[0], parts[1]]);
+                }
+                i += 2;
+            }
+            "--no-splash" => {
+                cfg.no_splash = true;
+                i += 1;
+            }
+            arg if !arg.starts_with('-') && std::path::Path::new(arg).exists() => {
+                cfg.open_paths.push(std::path::PathBuf::from(arg));
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
     // Default: Launch the native pure-Rust desktop GUI (zero Electron, zero WebView!)
-    if let Err(e) = gui::launch_desktop(engine) {
+    if let Err(e) = gui::launch_desktop(engine, cfg) {
         eprintln!("Failed to launch Russet desktop GUI: {e}");
         std::process::exit(1);
     }

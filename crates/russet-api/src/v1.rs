@@ -387,6 +387,7 @@ pub async fn post_command(
     };
 
     let result = execute_v1_command(managed, &effective_req, &state.engine, engine_mode);
+    let ok = result.is_ok();
     let resp = match result {
         Ok(message) => {
             let body = CommandResponse {
@@ -417,6 +418,9 @@ pub async fn post_command(
 
     if let Some((name, steps)) = maybe_save_action {
         state.actions_library.write().await.insert(name, steps);
+    }
+    if ok {
+        state.notify_change(&id);
     }
     resp
 }

@@ -719,10 +719,22 @@ pub enum ActiveDialog {
     About,
 }
 
+/// Optional CLI startup configuration for desktop mode.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchConfig {
+    pub open_paths: Vec<PathBuf>,
+    pub api_port: Option<u16>,
+    pub api_token: Option<String>,
+    pub window_pos: Option<[f32; 2]>,
+    pub window_size: Option<[f32; 2]>,
+    pub no_splash: bool,
+}
+
 /// Live local API server handle when toggled on from the desktop GUI.
 pub struct LiveServerInfo {
     pub url: String,
     pub token: String,
+    pub state: std::sync::Arc<russet_api::ApiState>,
     pub handle: tokio::task::JoinHandle<()>,
 }
 

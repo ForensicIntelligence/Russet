@@ -2,7 +2,8 @@
 //! Undo/Redo history, Actions library, and async Adobe `/v2` job queue.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use russet_ai::{CloudAiClient, DefaultCredentialStore};
@@ -104,6 +105,9 @@ pub struct StoredV2Job {
     pub assets: Vec<V2Asset>,
 }
 
+/// Callback fired whenever an API call mutates a shared document (wakes native desktop GUI).
+pub type ChangeListener = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared application state for the loopback HTTP server.
 pub struct ApiState {
     pub bearer_token: String,
@@ -113,6 +117,9 @@ pub struct ApiState {
     pub jobs: RwLock<HashMap<String, StoredV2Job>>,
     pub credentials: DefaultCredentialStore,
     pub ai_client: CloudAiClient,
+    pub change_epoch: AtomicU64,
+    pub last_changed_doc: Mutex<Option<String>>,
+    pub on_change: Mutex<Option<ChangeListener>>,
 }
 
 impl ApiState {
@@ -127,15 +134,45 @@ impl ApiState {
         bearer_token: impl Into<String>,
         engine: ComputeEngine,
     ) -> Arc<Self> {
+        Self::with_token_and_shared_engine(bearer_token, Arc::new(engine))
+    }
+
+    pub fn with_token_and_shared_engine(
+        bearer_token: impl Into<String>,
+        engine: Arc<ComputeEngine>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             bearer_token: bearer_token.into(),
-            engine: Arc::new(engine),
+            engine,
             documents: RwLock::new(HashMap::new()),
             actions_library: RwLock::new(HashMap::new()),
             jobs: RwLock::new(HashMap::new()),
             credentials: DefaultCredentialStore::new(),
             ai_client: CloudAiClient::new(),
+            change_epoch: AtomicU64::new(0),
+            last_changed_doc: Mutex::new(None),
+            on_change: Mutex::new(None),
         })
+    }
+
+    /// Registers a listener invoked immediately whenever any shared document mutates via HTTP.
+    pub fn set_change_listener(&self, cb: ChangeListener) {
+        if let Ok(mut guard) = self.on_change.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Bumps the change epoch, records `doc_id`, and wakes any attached native GUI listener.
+    pub fn notify_change(&self, doc_id: &str) {
+        if let Ok(mut last) = self.last_changed_doc.lock() {
+            *last = Some(doc_id.to_string());
+        }
+        self.change_epoch.fetch_add(1, Ordering::Release);
+        if let Ok(guard) = self.on_change.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
     }
 
     /// Constant-time bearer token check (guards against timing leaks on loopback).

@@ -142,6 +142,8 @@ pub const IMPLEMENTED_V1_COMMANDS: &[&str] = &[
     // History & Actions
     "undo",
     "redo",
+    "revert",
+    "focus",
     "start_recording_action",
     "stop_recording_action",
     "batch",
@@ -304,6 +306,19 @@ pub fn execute_v1_command(
         }
         return Ok(Some("Nothing to redo".into()));
     }
+    if cmd == "revert" {
+        let next_rev = managed.doc.revision + 1;
+        if let Some(init) = managed.history.jump_to(0) {
+            let mut restored = init.clone();
+            restored.revision = next_rev;
+            managed.doc = restored;
+            return Ok(Some("Reverted document to initial state".into()));
+        }
+        return Ok(Some("Already at initial state".into()));
+    }
+    if cmd == "focus" {
+        return Ok(Some("Focused document tab".into()));
+    }
     if cmd == "start_recording_action" {
         let name = p
             .get("name")
@@ -397,7 +412,11 @@ pub fn execute_single_mutation(
                 .ok_or_else(|| format!("layer {} not found", lid.0))?
                 .clone();
             copy.id = doc.alloc_layer_id();
-            copy.name = format!("{} copy", copy.name);
+            copy.name = p
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("{} copy", copy.name));
             copy.is_background = false;
             let new_id = copy.id;
             doc.layers.push(copy);

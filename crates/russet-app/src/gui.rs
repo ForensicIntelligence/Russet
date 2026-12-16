@@ -11,6 +11,7 @@
 //!   Type, Eyedropper, Hand, Zoom).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,8 +39,8 @@ use crate::menus::show_photoshop_menu_bar;
 use crate::state::{
     create_starter_document, read_clipboard_image, write_clipboard_image, ActionsPanelState,
     ActiveDialog, ActiveTool, AssistantPanelState, BotDockTab, DesktopDoc, FillChoice,
-    LiveServerInfo, MidDockTab, NewDocBackground, SplashState, StudioTheme, TopDockTab,
-    WorkspaceVisibility,
+    LaunchConfig, LiveServerInfo, MidDockTab, NewDocBackground, SplashState, StudioTheme,
+    TopDockTab, WorkspaceVisibility,
 };
 
 pub type FilterClosure = Arc<dyn Fn(&ComputeEngine, &mut Surface) + Send + Sync>;
@@ -76,6 +77,9 @@ pub struct RussetApp {
     clone_source: Option<(f32, f32)>,
     clone_offset: Option<(f32, f32)>,
     last_viewport_size: egui::Vec2,
+    last_api_epoch: u64,
+    pending_auto_fit: bool,
+    egui_ctx: Option<egui::Context>,
 }
 
 fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -239,7 +243,7 @@ fn flood_fill_mask(surf: &Surface, sx: u32, sy: u32, tolerance: u8) -> Vec<bool>
 }
 
 impl RussetApp {
-    pub fn new(engine: ComputeEngine) -> Self {
+    pub fn new(engine: ComputeEngine, cfg: LaunchConfig, ctx: egui::Context) -> Self {
         let engine = Arc::new(engine);
         let status_message = format!(
             "Ready • GPU: {} — {} (22 WGSL Shaders)",
@@ -247,7 +251,17 @@ impl RussetApp {
             engine.device_name()
         );
         let fg_color = [255, 190, 48];
-        let starter = DesktopDoc::new(create_starter_document(), None);
+        let mut tabs = Vec::new();
+        for p in &cfg.open_paths {
+            if let Ok(doc) = open_document(p) {
+                tabs.push(DesktopDoc::new(doc, Some(p.clone())));
+            }
+        }
+        let opened_from_cli = !tabs.is_empty();
+        if tabs.is_empty() {
+            tabs.push(DesktopDoc::new(create_starter_document(), None));
+        }
+        let active_tab = tabs.len() - 1;
         let mut actions = ActionsPanelState {
             current_name: "Custom Action 1".into(),
             ..Default::default()
@@ -287,12 +301,12 @@ impl RussetApp {
                 },
             ],
         ));
-        Self {
+        let mut app = Self {
             engine,
             credentials: DefaultCredentialStore::new(),
             tokio_rt: tokio::runtime::Runtime::new().expect("tokio runtime"),
-            tabs: vec![starter],
-            active_tab: 0,
+            tabs,
+            active_tab,
             tool: ActiveTool::Brush,
             remembered_tools: HashMap::new(),
             vis: WorkspaceVisibility::default(),
@@ -311,7 +325,7 @@ impl RussetApp {
             live_server: None,
             splash: SplashState {
                 shown_at: Instant::now(),
-                visible: true,
+                visible: !cfg.no_splash,
                 texture: None,
             },
             status_message,
@@ -323,7 +337,14 @@ impl RussetApp {
             clone_source: None,
             clone_offset: None,
             last_viewport_size: egui::vec2(1024.0, 720.0),
+            last_api_epoch: 0,
+            pending_auto_fit: opened_from_cli,
+            egui_ctx: Some(ctx),
+        };
+        if let Some(port) = cfg.api_port {
+            app.start_local_api_server_with_token(port, cfg.api_token);
         }
+        app
     }
 
     pub fn active_tab_mut(&mut self) -> Option<&mut DesktopDoc> {
@@ -347,28 +368,76 @@ impl RussetApp {
     }
 
     pub fn start_local_api_server(&mut self, port: u16) {
-        let token = format!("russet_{}", std::process::id());
-        let state = ApiState::with_token_and_engine(token.clone(), ComputeEngine::auto_detect());
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            let doc_clone = tab.doc.clone();
-            let st_c = state.clone();
-            self.tokio_rt.block_on(async move {
-                st_c.documents.write().await.insert(
-                    "desktop-active".into(),
-                    ManagedDocument::new("desktop-active".into(), doc_clone, true),
-                );
-            });
+        self.start_local_api_server_with_token(port, None);
+    }
+
+    pub fn start_local_api_server_with_token(&mut self, port: u16, custom_token: Option<String>) {
+        let token = custom_token.unwrap_or_else(|| format!("russet_{}", std::process::id()));
+        let state = ApiState::with_token_and_shared_engine(token.clone(), self.engine.clone());
+        if let Some(ctx) = self.egui_ctx.clone() {
+            state.set_change_listener(Arc::new(move || {
+                ctx.request_repaint();
+            }));
         }
-        let res = self.tokio_rt.block_on(bind_loopback(port, state));
+        let shared_docs: Vec<(String, russet_core::Document)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.doc.name.clone(), t.doc.clone()))
+            .collect();
+        let st_c = state.clone();
+        self.tokio_rt.block_on(async move {
+            let mut map = st_c.documents.write().await;
+            for (doc_id, doc) in shared_docs {
+                map.insert(doc_id.clone(), ManagedDocument::new(doc_id, doc, true));
+            }
+        });
+        let res = self.tokio_rt.block_on(bind_loopback(port, state.clone()));
         match res {
             Ok((addr, handle)) => {
                 let url = format!("http://{addr}");
                 self.status_message =
                     format!("Local API running at {url} (/studio/v1 & /studio/v2)");
-                self.live_server = Some(LiveServerInfo { url, token, handle });
+                self.live_server = Some(LiveServerInfo {
+                    url,
+                    token,
+                    state,
+                    handle,
+                });
             }
             Err(e) => {
                 self.status_message = format!("Failed to bind local server: {e}");
+            }
+        }
+    }
+
+    /// Pulls live document edits executed via `/v1/documents/{id}/commands` straight onto the GPU viewport.
+    fn sync_from_live_api(&mut self) {
+        let Some(srv) = &self.live_server else {
+            return;
+        };
+        let epoch = srv.state.change_epoch.load(Ordering::Acquire);
+        if epoch == self.last_api_epoch {
+            return;
+        }
+        self.last_api_epoch = epoch;
+        let last_id = srv
+            .state
+            .last_changed_doc
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Ok(docs) = srv.state.documents.try_read() {
+            for (idx, tab) in self.tabs.iter_mut().enumerate() {
+                if let Some(managed) = docs.get(&tab.doc.name) {
+                    if managed.doc.revision != tab.doc.revision {
+                        tab.doc = managed.doc.clone();
+                        tab.history = managed.history.clone();
+                        tab.dirty = true;
+                    }
+                    if last_id.as_deref() == Some(tab.doc.name.as_str()) {
+                        self.active_tab = idx;
+                    }
+                }
             }
         }
     }
@@ -3506,6 +3575,7 @@ impl RussetApp {
 
 impl eframe::App for RussetApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_from_live_api();
         self.handle_shortcuts(ctx);
         show_photoshop_menu_bar(self, ctx);
         self.show_options_bar(ctx);
@@ -3513,6 +3583,17 @@ impl eframe::App for RussetApp {
         self.show_tools_panel(ctx);
         self.show_right_inspector(ctx);
         self.show_canvas_workspace(ctx);
+        if self.pending_auto_fit && self.last_viewport_size.x > 100.0 {
+            let vp = self.last_viewport_size;
+            for tab in &mut self.tabs {
+                let zx = (vp.x - 48.0).max(64.0) / (tab.doc.width.max(1) as f32);
+                let zy = (vp.y - 48.0).max(64.0) / (tab.doc.height.max(1) as f32);
+                tab.zoom = zx.min(zy).clamp(0.05, 8.0);
+                tab.pan = egui::Vec2::ZERO;
+            }
+            self.pending_auto_fit = false;
+            ctx.request_repaint();
+        }
         show_active_dialog(self, ctx);
         show_splash_if_visible(self, ctx);
     }
@@ -3534,12 +3615,17 @@ fn apply_studio_theme(ctx: &egui::Context) {
 }
 
 /// Launches the native pure-Rust desktop application (zero Electron, zero WebView).
-pub fn launch_desktop(engine: ComputeEngine) -> eframe::Result<()> {
+pub fn launch_desktop(engine: ComputeEngine, cfg: LaunchConfig) -> eframe::Result<()> {
+    let size = cfg.window_size.unwrap_or([1480.0, 920.0]);
+    let mut vp = egui::ViewportBuilder::default()
+        .with_title("Russet — Photato on Rust")
+        .with_inner_size(size)
+        .with_min_inner_size([960.0, 620.0]);
+    if let Some(pos) = cfg.window_pos {
+        vp = vp.with_position(pos);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Russet — Photato on Rust")
-            .with_inner_size([1480.0, 920.0])
-            .with_min_inner_size([960.0, 620.0]),
+        viewport: vp,
         ..Default::default()
     };
     eframe::run_native(
@@ -3547,7 +3633,8 @@ pub fn launch_desktop(engine: ComputeEngine) -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             apply_studio_theme(&cc.egui_ctx);
-            Ok(Box::new(RussetApp::new(engine)))
+            let ctx = cc.egui_ctx.clone();
+            Ok(Box::new(RussetApp::new(engine, cfg, ctx)))
         }),
     )
 }
