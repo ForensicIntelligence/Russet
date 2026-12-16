@@ -1,0 +1,26 @@
+[package]
+name = "russet-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BYOK Cloud Generative AI (OpenRouter / OpenUncensored / Custom OpenAI-compatible) & Cross-Platform On-Device AI (Subject/Sky Segmentation, Super-Resolution, Intelligent Helper) for Russet"
+
+[features]
+default = []
+# Enables OS-native secret storage (macOS Keychain / Windows Credential Manager / Linux Secret Service)
+os-keyring = ["dep:keyring"]
+
+[dependencies]
+russet-core = { path = "../russet-core" }
+russet-imaging = { path = "../russet-imaging" }
+russet-io = { path = "../russet-io" }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+keyring = { version = "3", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+axum = { version = "0.8", features = ["json"] }

@@ -3,6 +3,7 @@
 //! - `/v2/*`: Drop-in local Adobe Photoshop API v2 async job server (zero cloud fees)
 //! - `/studio/v1` & `/studio/v2`: Bundled strict-CSP Browser Web Studios served from the Rust binary
 
+pub mod ai_routes;
 pub mod commands;
 pub mod server;
 pub mod state;
@@ -32,6 +33,10 @@ pub const V1_ROUTES: &[&str] = &[
     "GET /v1/actions",
     "POST /v1/actions",
     "POST /v1/batch-process",
+    "GET /v1/ai/providers",
+    "POST /v1/ai/providers/key",
+    "POST /v1/ai/assistant",
+    "POST /v1/documents/{id}/ai",
 ];
 
 /// Drop-in local Adobe Photoshop API v2 routes mirrored from Photato.
@@ -317,7 +322,41 @@ mod tests {
             32
         );
 
-        // 5. Both bundled Browser Web Studios serve 200 OK with strict CSP headers!
+        // 5. AI Providers, Intelligent Assistant & On-Device AI via loopback HTTP
+        let (st, _, body) = http_req(addr, "GET", "/v1/ai/providers", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let prov: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(prov["cloudProviders"].as_array().unwrap().len(), 3);
+
+        let (st, _, body) = http_req(
+            addr,
+            "POST",
+            "/v1/ai/assistant",
+            Some(&token),
+            Some(
+                &json!({ "prompt": "make this warmer and sharper", "applyToDocumentId": doc_id })
+                    .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let asst: Value = serde_json::from_slice(&body).unwrap();
+        assert!(asst["appliedRevision"].as_u64().is_some());
+
+        let (st, _, body) = http_req(
+            addr,
+            "POST",
+            &format!("/v1/documents/{doc_id}/ai"),
+            Some(&token),
+            Some(&json!({ "operation": "super_resolve", "scale": 2 }).to_string()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let sr: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sr["width"], 64);
+        assert_eq!(sr["height"], 48);
+
+        // 6. Both bundled Browser Web Studios serve 200 OK with strict CSP headers!
         for path in ["/", "/studio/v1", "/studio/v2"] {
             let (st, hdrs, body) = http_req(addr, "GET", path, None, None).await;
             assert_eq!(st, 200, "Web studio {path} must return 200");

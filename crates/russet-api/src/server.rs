@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::state::ApiState;
-use crate::{v1, v2, web_studios};
+use crate::{ai_routes, v1, v2, web_studios};
 
 /// Builds the full Axum `Router` for `/v1/*`, `/v2/*`, and `/studio/*`.
 pub fn build_router(state: Arc<ApiState>) -> Router {
@@ -37,6 +37,14 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         )
         .route("/v1/actions", get(v1::list_actions).post(v1::save_action))
         .route("/v1/batch-process", post(v1::batch_process))
+        // BYOK Cloud & On-Device AI Routes
+        .route("/v1/ai/providers", get(ai_routes::get_ai_providers))
+        .route(
+            "/v1/ai/providers/key",
+            post(ai_routes::post_ai_provider_key),
+        )
+        .route("/v1/ai/assistant", post(ai_routes::post_ai_assistant))
+        .route("/v1/documents/{id}/ai", post(ai_routes::post_document_ai))
         // Drop-in Local Adobe Photoshop API /v2 Routes
         .route("/v2/create-composite", post(v2::post_create_composite))
         .route("/v2/execute-actions", post(v2::post_execute_actions))

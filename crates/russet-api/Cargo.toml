@@ -10,6 +10,7 @@ russet-core = { path = "../russet-core" }
 russet-imaging = { path = "../russet-imaging" }
 russet-gpu = { path = "../russet-gpu" }
 russet-io = { path = "../russet-io" }
+russet-ai = { path = "../russet-ai" }
 axum = { version = "0.8", features = ["json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 serde = { version = "1", features = ["derive"] }

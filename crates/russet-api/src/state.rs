@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use russet_ai::{CloudAiClient, DefaultCredentialStore};
 use russet_core::{Document, EngineMode, HistoryStack};
 use russet_gpu::ComputeEngine;
 use serde::{Deserialize, Serialize};
@@ -110,6 +111,8 @@ pub struct ApiState {
     pub documents: RwLock<HashMap<String, ManagedDocument>>,
     pub actions_library: RwLock<HashMap<String, Vec<CommandRequest>>>,
     pub jobs: RwLock<HashMap<String, StoredV2Job>>,
+    pub credentials: DefaultCredentialStore,
+    pub ai_client: CloudAiClient,
 }
 
 impl ApiState {
@@ -130,6 +133,8 @@ impl ApiState {
             documents: RwLock::new(HashMap::new()),
             actions_library: RwLock::new(HashMap::new()),
             jobs: RwLock::new(HashMap::new()),
+            credentials: DefaultCredentialStore::new(),
+            ai_client: CloudAiClient::new(),
         })
     }
 

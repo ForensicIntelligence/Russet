@@ -11,7 +11,6 @@
 //! - `GET  /v2/status/{jobID}`
 //! - `GET  /v2/assets/{jobID}/{idx}`
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -227,100 +226,7 @@ fn package_doc_outputs(
 // ---------------------------------------------------------------------------
 
 fn compute_foreground_mask(surface: &Surface, tolerance: f32) -> Surface {
-    let s8 = if surface.depth() == PixelDepth::U8 {
-        surface.clone()
-    } else {
-        surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
-    };
-    let (w, h) = (s8.width() as usize, s8.height() as usize);
-    let px = s8.bytes();
-    if w == 0 || h == 0 {
-        return Surface::new(0, 0);
-    }
-
-    // Estimate background color from the 4 corners & perimeter median-average
-    let mut br = 0.0f32;
-    let mut bg = 0.0f32;
-    let mut bb = 0.0f32;
-    let mut count = 0.0f32;
-    for x in 0..w {
-        for y in [0usize, h - 1] {
-            let i = (y * w + x) * 4;
-            br += px[i] as f32;
-            bg += px[i + 1] as f32;
-            bb += px[i + 2] as f32;
-            count += 1.0;
-        }
-    }
-    for y in 1..h.saturating_sub(1) {
-        for x in [0usize, w - 1] {
-            let i = (y * w + x) * 4;
-            br += px[i] as f32;
-            bg += px[i + 1] as f32;
-            bb += px[i + 2] as f32;
-            count += 1.0;
-        }
-    }
-    br /= count.max(1.0);
-    bg /= count.max(1.0);
-    bb /= count.max(1.0);
-
-    let dist_sq = |idx: usize| -> f32 {
-        let i = idx * 4;
-        let dr = px[i] as f32 - br;
-        let dg = px[i + 1] as f32 - bg;
-        let db = px[i + 2] as f32 - bb;
-        dr * dr + dg * dg + db * db
-    };
-
-    let thresh_sq = tolerance * tolerance * 3.0;
-    let mut is_bg = vec![false; w * h];
-    let mut queue = VecDeque::new();
-    for x in 0..w {
-        for y in [0usize, h - 1] {
-            let idx = y * w + x;
-            if !is_bg[idx] && dist_sq(idx) <= thresh_sq {
-                is_bg[idx] = true;
-                queue.push_back((x, y));
-            }
-        }
-    }
-    for y in 1..h.saturating_sub(1) {
-        for x in [0usize, w - 1] {
-            let idx = y * w + x;
-            if !is_bg[idx] && dist_sq(idx) <= thresh_sq {
-                is_bg[idx] = true;
-                queue.push_back((x, y));
-            }
-        }
-    }
-
-    while let Some((x, y)) = queue.pop_front() {
-        for (nx, ny) in [
-            (x.wrapping_sub(1), y),
-            (x + 1, y),
-            (x, y.wrapping_sub(1)),
-            (x, y + 1),
-        ] {
-            if nx < w && ny < h {
-                let nidx = ny * w + nx;
-                if !is_bg[nidx] && dist_sq(nidx) <= thresh_sq {
-                    is_bg[nidx] = true;
-                    queue.push_back((nx, ny));
-                }
-            }
-        }
-    }
-
-    let mut mask = vec![0u8; w * h * 4];
-    for i in 0..w * h {
-        let v = if is_bg[i] { 0u8 } else { 255u8 };
-        mask[i * 4] = v;
-        mask[i * 4 + 1] = v;
-        mask[i * 4 + 2] = v;
-        mask[i * 4 + 3] = 255;
-    }
-    Surface::from_rgba8(w as u32, h as u32, mask).unwrap()
+    russet_ai::segment_subject(surface, tolerance, 0.0)
 }
 
 // ---------------------------------------------------------------------------
