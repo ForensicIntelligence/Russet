@@ -3,6 +3,7 @@ mod dialogs;
 mod gui;
 mod icons;
 mod menus;
+mod panels;
 mod state;
 
 use russet_api::{

@@ -17,22 +17,19 @@ use std::time::Instant;
 
 use eframe::egui;
 use russet_ai::{
-    plan_edits_offline, remove_background, segment_subject, CloudImageProvider, CredentialStore,
-    DefaultCredentialStore,
+    remove_background, segment_subject, CloudImageProvider, CredentialStore, DefaultCredentialStore,
 };
-use russet_api::{
-    bind_loopback, commands::execute_single_mutation, ApiState, CommandRequest, ManagedDocument,
-};
+use russet_api::{bind_loopback, ApiState, CommandRequest, ManagedDocument};
 use russet_core::{
-    BlendIfChannel, BlendMode, ColorEncoding, ColorMode, Guide, LayerContent, LayerId, Pixel,
-    PixelDepth, SelectionMask, Surface,
+    BlendIfChannel, BlendMode, ColorEncoding, ColorMode, Guide, LayerContent, Pixel, PixelDepth,
+    SelectionMask, Surface,
 };
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{
-    blend_integer_rgb, build_levels_lut8, composite_document, desaturate, equalize,
-    BlackWhiteWeights, LevelsChannel, StrokePosition,
+    blend_integer_rgb, build_levels_lut8, composite_document, desaturate, equalize, LevelsChannel,
+    StrokePosition,
 };
-use russet_io::{open_document, save_document};
+use russet_io::{open_document, save_document, ColorSwatch};
 
 use crate::dialogs::{show_active_dialog, show_splash_if_visible};
 use crate::icons::{
@@ -40,13 +37,14 @@ use crate::icons::{
     draw_tool_icon, show_fg_bg_swatch_stack, SwatchWidgetAction,
 };
 use crate::menus::show_photoshop_menu_bar;
+use crate::panels::show_photato_right_dock;
 use crate::state::{
     create_starter_document, read_clipboard_image, write_clipboard_image, ActionsPanelState,
-    ActiveDialog, ActiveTool, AssistantPanelState, BotDockTab, BrushOptions, BrushPreset,
-    CropAspectPreset, CropToolOptions, DesktopDoc, FillChoice, GradientStyle, GradientToolOptions,
-    LaunchConfig, LiveServerInfo, MidDockTab, MoveToolOptions, NewDocBackground, RulerState,
-    ScreenMode, SelectionCombineMode, SelectionModifyKind, SelectionToolOptions, ShapeToolOptions,
-    SplashState, StudioTheme, TextAlign, TopDockTab, TypeToolOptions, WorkspaceVisibility,
+    ActiveDialog, ActiveTool, AssistantPanelState, BrushOptions, BrushPreset, CropAspectPreset,
+    CropToolOptions, DesktopDoc, FillChoice, GradientStyle, GradientToolOptions, LaunchConfig,
+    LiveServerInfo, MidDockTab, MoveToolOptions, NewDocBackground, RulerState, ScreenMode,
+    SelectionCombineMode, SelectionModifyKind, SelectionToolOptions, ShapeToolOptions, SplashState,
+    StudioTheme, TextAlign, TopDockTab, TypeToolOptions, WorkspaceVisibility,
 };
 
 pub type FilterClosure = Arc<dyn Fn(&ComputeEngine, &mut Surface) + Send + Sync>;
@@ -64,6 +62,8 @@ pub struct RussetApp {
     pub bg_color: [u8; 3],
     pub color_hsv: (f32, f32, f32),
     pub editing_bg_swatch: bool,
+    pub swatches: Vec<ColorSwatch>,
+    pub cursor_info: Option<(u32, u32, [u8; 4])>,
     pub brush: BrushOptions,
     pub sel_opts: SelectionToolOptions,
     pub grad_opts: GradientToolOptions,
@@ -87,13 +87,13 @@ pub struct RussetApp {
     move_last_canvas: Option<(f32, f32)>,
     clone_source: Option<(f32, f32)>,
     clone_offset: Option<(f32, f32)>,
-    last_viewport_size: egui::Vec2,
+    pub last_viewport_size: egui::Vec2,
     last_api_epoch: u64,
     pending_auto_fit: bool,
     egui_ctx: Option<egui::Context>,
 }
 
-fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
     let r = rgb[0] as f32 / 255.0;
     let g = rgb[1] as f32 / 255.0;
     let b = rgb[2] as f32 / 255.0;
@@ -113,7 +113,7 @@ fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
     (h, s, max)
 }
 
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
     let h6 = (h.rem_euclid(1.0)) * 6.0;
     let c = v * s;
     let x = c * (1.0 - (h6 % 2.0 - 1.0).abs());
@@ -325,6 +325,47 @@ impl RussetApp {
             bg_color: [28, 32, 42],
             color_hsv: rgb_to_hsv(fg_color),
             editing_bg_swatch: false,
+            swatches: [
+                ("White", [255, 255, 255]),
+                ("Light Gray", [220, 220, 220]),
+                ("Mid Gray", [160, 160, 160]),
+                ("Slate", [100, 100, 100]),
+                ("Charcoal", [45, 45, 45]),
+                ("Black", [0, 0, 0]),
+                ("Crimson", [255, 59, 48]),
+                ("Tangerine", [255, 149, 0]),
+                ("Gold", [255, 204, 0]),
+                ("Emerald", [52, 199, 89]),
+                ("Teal", [0, 199, 190]),
+                ("Cyan", [48, 176, 199]),
+                ("Azure", [0, 122, 255]),
+                ("Indigo", [88, 86, 214]),
+                ("Purple", [175, 82, 222]),
+                ("Magenta", [255, 45, 85]),
+                ("Deep Red", [180, 30, 30]),
+                ("Rust", [190, 95, 20]),
+                ("Ochre", [185, 150, 20]),
+                ("Forest", [35, 130, 60]),
+                ("Deep Teal", [20, 125, 125]),
+                ("Cobalt", [25, 85, 165]),
+                ("Royal", [90, 45, 150]),
+                ("Berry", [165, 35, 95]),
+                ("Porcelain", [255, 210, 190]),
+                ("Peach", [240, 185, 145]),
+                ("Sand", [210, 150, 105]),
+                ("Bronze", [165, 105, 70]),
+                ("Umber", [115, 70, 45]),
+                ("Espresso", [65, 40, 25]),
+                ("PS Accent", [76, 153, 240]),
+                ("Warming 85", [236, 138, 0]),
+            ]
+            .into_iter()
+            .map(|(n, rgb)| ColorSwatch {
+                name: n.into(),
+                rgb,
+            })
+            .collect(),
+            cursor_info: None,
             brush: BrushOptions::default(),
             sel_opts: SelectionToolOptions::default(),
             grad_opts: GradientToolOptions::default(),
@@ -2372,870 +2413,6 @@ impl RussetApp {
             });
     }
 
-    fn show_right_inspector(&mut self, ctx: &egui::Context) {
-        if !self.vis.show_right_dock {
-            return;
-        }
-        let frame = egui::Frame::NONE
-            .fill(StudioTheme::PANEL)
-            .inner_margin(egui::Margin::same(6))
-            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
-
-        egui::SidePanel::right("russet_inspector")
-            .resizable(true)
-            .default_width(305.0)
-            .min_width(250.0)
-            .frame(frame)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    // =====================================================
-                    // SECTION 1: Color | Swatches | Histogram | Navigator
-                    // =====================================================
-                    ui.horizontal(|ui| {
-                        for (tab, label) in [
-                            (TopDockTab::Color, "Color"),
-                            (TopDockTab::Swatches, "Swatches"),
-                            (TopDockTab::Histogram, "Histogram"),
-                            (TopDockTab::Navigator, "Navigator"),
-                        ] {
-                            if ui
-                                .selectable_label(self.vis.top_tab == tab, label)
-                                .clicked()
-                            {
-                                self.vis.top_tab = tab;
-                            }
-                        }
-                    });
-                    ui.separator();
-
-                    match self.vis.top_tab {
-                        TopDockTab::Color => self.ui_color_panel(ui),
-                        TopDockTab::Swatches => self.ui_swatches_panel(ui),
-                        TopDockTab::Histogram => self.ui_histogram_panel(ui),
-                        TopDockTab::Navigator => self.ui_navigator_panel(ui),
-                    }
-
-                    ui.add_space(6.0);
-                    ui.separator();
-
-                    // =====================================================
-                    // SECTION 2: Properties | Adjustments | Helper
-                    // =====================================================
-                    ui.horizontal(|ui| {
-                        for (tab, label) in [
-                            (MidDockTab::Properties, "Properties"),
-                            (MidDockTab::Adjustments, "Adjustments"),
-                            (MidDockTab::Helper, "Helper"),
-                        ] {
-                            if ui
-                                .selectable_label(self.vis.mid_tab == tab, label)
-                                .clicked()
-                            {
-                                self.vis.mid_tab = tab;
-                            }
-                        }
-                    });
-                    ui.separator();
-
-                    match self.vis.mid_tab {
-                        MidDockTab::Properties => self.ui_properties_panel(ui),
-                        MidDockTab::Adjustments => self.ui_adjustments_panel(ui),
-                        MidDockTab::Helper => self.ui_helper_panel(ui),
-                    }
-
-                    ui.add_space(6.0);
-                    ui.separator();
-
-                    // =====================================================
-                    // SECTION 3: Layers | Channels | History | Actions
-                    // =====================================================
-                    ui.horizontal(|ui| {
-                        for (tab, label) in [
-                            (BotDockTab::Layers, "Layers"),
-                            (BotDockTab::Channels, "Channels"),
-                            (BotDockTab::History, "History"),
-                            (BotDockTab::Actions, "Actions"),
-                        ] {
-                            if ui
-                                .selectable_label(self.vis.bot_tab == tab, label)
-                                .clicked()
-                            {
-                                self.vis.bot_tab = tab;
-                            }
-                        }
-                    });
-                    ui.separator();
-
-                    match self.vis.bot_tab {
-                        BotDockTab::Layers => self.ui_layers_panel(ui),
-                        BotDockTab::Channels => self.ui_channels_panel(ui),
-                        BotDockTab::History => self.ui_history_panel(ui),
-                        BotDockTab::Actions => self.ui_actions_panel(ui),
-                    }
-                });
-            });
-    }
-
-    fn ui_color_panel(&mut self, ui: &mut egui::Ui) {
-        let (mut h, mut s, mut v) = self.color_hsv;
-        let mut hsv_changed = false;
-        ui.horizontal(|ui| {
-            // 2D Saturation/Brightness Spectrum Box (Photato Color panel parity)
-            let box_size = egui::vec2((ui.available_width() - 32.0).max(120.0), 112.0);
-            let (rect, resp) = ui.allocate_exact_size(box_size, egui::Sense::click_and_drag());
-            let painter = ui.painter_at(rect);
-            let steps = 20;
-            let cw = rect.width() / steps as f32;
-            let ch = rect.height() / steps as f32;
-            for gy in 0..steps {
-                let bv = 1.0 - (gy as f32 + 0.5) / steps as f32;
-                for gx in 0..steps {
-                    let bs = (gx as f32 + 0.5) / steps as f32;
-                    let c = hsv_to_rgb(h, bs, bv);
-                    let cell = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + gx as f32 * cw, rect.top() + gy as f32 * ch),
-                        egui::vec2(cw + 0.6, ch + 0.6),
-                    );
-                    painter.rect_filled(cell, 0.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
-                }
-            }
-            if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
-                let p = resp.interact_pointer_pos().unwrap();
-                s = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                v = (1.0 - (p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-                hsv_changed = true;
-            }
-            let marker = egui::pos2(
-                rect.left() + s * rect.width(),
-                rect.top() + (1.0 - v) * rect.height(),
-            );
-            painter.circle_stroke(marker, 5.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
-            painter.circle_stroke(marker, 6.2, egui::Stroke::new(1.0, egui::Color32::BLACK));
-
-            // Vertical Hue Bar
-            let (hrect, hresp) =
-                ui.allocate_exact_size(egui::vec2(20.0, 112.0), egui::Sense::click_and_drag());
-            let hp = ui.painter_at(hrect);
-            let hsteps = 28;
-            let hh = hrect.height() / hsteps as f32;
-            for i in 0..hsteps {
-                let bh = (i as f32 + 0.5) / hsteps as f32;
-                let c = hsv_to_rgb(bh, 1.0, 1.0);
-                let cell = egui::Rect::from_min_size(
-                    egui::pos2(hrect.left(), hrect.top() + i as f32 * hh),
-                    egui::vec2(hrect.width(), hh + 0.6),
-                );
-                hp.rect_filled(cell, 0.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
-            }
-            if (hresp.clicked() || hresp.dragged()) && hresp.interact_pointer_pos().is_some() {
-                let p = hresp.interact_pointer_pos().unwrap();
-                h = ((p.y - hrect.top()) / hrect.height()).clamp(0.0, 0.999);
-                hsv_changed = true;
-            }
-            let hy = hrect.top() + h * hrect.height();
-            hp.line_segment(
-                [egui::pos2(hrect.left(), hy), egui::pos2(hrect.right(), hy)],
-                egui::Stroke::new(2.0, egui::Color32::WHITE),
-            );
-        });
-        if hsv_changed {
-            self.color_hsv = (h, s, v);
-            self.fg_color = hsv_to_rgb(h, s, v);
-        }
-        ui.horizontal(|ui| {
-            let [r, g, b] = self.fg_color;
-            ui.label(
-                egui::RichText::new(format!("RGB({r}, {g}, {b})  #{r:02X}{g:02X}{b:02X}"))
-                    .size(11.0),
-            );
-        });
-    }
-
-    fn ui_swatches_panel(&mut self, ui: &mut egui::Ui) {
-        const SWATCHES: &[[u8; 3]] = &[
-            [255, 255, 255],
-            [220, 220, 220],
-            [160, 160, 160],
-            [100, 100, 100],
-            [45, 45, 45],
-            [0, 0, 0],
-            [255, 59, 48],
-            [255, 149, 0],
-            [255, 204, 0],
-            [52, 199, 89],
-            [0, 199, 190],
-            [48, 176, 199],
-            [0, 122, 255],
-            [88, 86, 214],
-            [175, 82, 222],
-            [255, 45, 85],
-            [180, 30, 30],
-            [190, 95, 20],
-            [185, 150, 20],
-            [35, 130, 60],
-            [20, 125, 125],
-            [25, 85, 165],
-            [90, 45, 150],
-            [165, 35, 95],
-            [255, 210, 190],
-            [240, 185, 145],
-            [210, 150, 105],
-            [165, 105, 70],
-            [115, 70, 45],
-            [65, 40, 25],
-            [76, 153, 240],
-            [236, 138, 0],
-        ];
-        egui::Grid::new("russet_swatches")
-            .num_columns(8)
-            .spacing(egui::vec2(3.0, 3.0))
-            .show(ui, |ui| {
-                for (i, &rgb) in SWATCHES.iter().enumerate() {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(24.0, 20.0), egui::Sense::click());
-                    ui.painter().rect_filled(
-                        rect,
-                        2.0,
-                        egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-                    );
-                    if resp.clicked() {
-                        self.fg_color = rgb;
-                        self.color_hsv = rgb_to_hsv(rgb);
-                    } else if resp.secondary_clicked() {
-                        self.bg_color = rgb;
-                    }
-                    if (i + 1) % 8 == 0 {
-                        ui.end_row();
-                    }
-                }
-            });
-    }
-
-    fn ui_histogram_panel(&self, ui: &mut egui::Ui) {
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            let (rect, _) = ui
-                .allocate_exact_size(egui::vec2(ui.available_width(), 88.0), egui::Sense::hover());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(28, 28, 32));
-            let (hr, hg, hb) = &tab.histogram;
-            let peak = hr
-                .iter()
-                .chain(hg.iter())
-                .chain(hb.iter())
-                .copied()
-                .max()
-                .unwrap_or(1)
-                .max(1) as f32;
-            let step_x = rect.width() / 256.0;
-            for bin in 0..256usize {
-                let x = rect.left() + bin as f32 * step_x;
-                for (arr, col) in [
-                    (hr, egui::Color32::from_rgba_unmultiplied(235, 75, 75, 145)),
-                    (hg, egui::Color32::from_rgba_unmultiplied(75, 220, 105, 145)),
-                    (hb, egui::Color32::from_rgba_unmultiplied(85, 150, 245, 145)),
-                ] {
-                    let h = (arr[bin] as f32 / peak).sqrt() * (rect.height() - 4.0);
-                    if h > 0.5 {
-                        painter.line_segment(
-                            [
-                                egui::pos2(x, rect.bottom()),
-                                egui::pos2(x, rect.bottom() - h),
-                            ],
-                            egui::Stroke::new(step_x.max(1.0), col),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    fn ui_navigator_panel(&mut self, ui: &mut egui::Ui) {
-        let mut fit_clicked = false;
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            if let Some(tex) = &tab.texture {
-                let aspect = tab.doc.width as f32 / tab.doc.height.max(1) as f32;
-                let h = 84.0;
-                let w = (h * aspect).min(ui.available_width());
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    tex.id(),
-                    egui::vec2(w, h),
-                )));
-            }
-            ui.horizontal(|ui| {
-                let mut pct = tab.zoom * 100.0;
-                if ui
-                    .add(egui::Slider::new(&mut pct, 10.0..=800.0).suffix("%"))
-                    .changed()
-                {
-                    tab.zoom = pct / 100.0;
-                }
-                if ui.small_button("Fit").clicked() {
-                    fit_clicked = true;
-                }
-            });
-        }
-        if fit_clicked {
-            self.fit_active_canvas();
-        }
-    }
-
-    fn ui_properties_panel(&mut self, ui: &mut egui::Ui) {
-        let mut open_fx = false;
-        let mut do_flip_h = false;
-        let mut do_flip_v = false;
-        let mut do_rem_bg = false;
-
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            ui.label(
-                egui::RichText::new(format!(
-                    "Canvas: {} × {} px  @ {:.0} ppi  ({:?}/{:?})",
-                    tab.doc.width, tab.doc.height, tab.doc.dpi, tab.doc.color_mode, tab.doc.depth
-                ))
-                .size(11.0),
-            );
-            if let Some(aid) = tab.doc.active_layer_id {
-                if let Some(layer) = tab.doc.layer_mut(aid) {
-                    let mut changed = false;
-                    ui.horizontal(|ui| {
-                        ui.label("Offset X:");
-                        changed |= ui.add(egui::DragValue::new(&mut layer.offset_x)).changed();
-                        ui.label("Y:");
-                        changed |= ui.add(egui::DragValue::new(&mut layer.offset_y)).changed();
-                    });
-                    if layer.mask.is_some() {
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .checkbox(&mut layer.mask_properties.enabled, "Mask Enabled")
-                                .changed();
-                            if ui.small_button("Invert Mask").clicked() {
-                                if let Some(m) = &mut layer.mask {
-                                    let ms = Arc::make_mut(m);
-                                    for px in ms.bytes_mut().chunks_exact_mut(4) {
-                                        px[0] = 255 - px[0];
-                                        px[1] = 255 - px[1];
-                                        px[2] = 255 - px[2];
-                                    }
-                                    changed = true;
-                                }
-                            }
-                        });
-                    }
-                    if changed {
-                        tab.doc.revision += 1;
-                        tab.dirty = true;
-                    }
-                }
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Flip H").clicked() {
-                    do_flip_h = true;
-                }
-                if ui.small_button("Flip V").clicked() {
-                    do_flip_v = true;
-                }
-                if ui.small_button("fx Style…").clicked() {
-                    open_fx = true;
-                }
-                if ui.small_button("Remove BG").clicked() {
-                    do_rem_bg = true;
-                }
-            });
-        }
-        if do_flip_h {
-            self.flip_document(true);
-        }
-        if do_flip_v {
-            self.flip_document(false);
-        }
-        if open_fx {
-            self.open_layer_style_dialog(false);
-        }
-        if do_rem_bg {
-            if let Some(tab) = self.active_tab_mut() {
-                if let Ok(flat) = composite_document(&tab.doc) {
-                    let cut = remove_background(&flat, 28.0, 1.0);
-                    tab.doc.add_raster_layer("Subject Cutout", cut, None);
-                    tab.commit_state("Remove Background");
-                }
-            }
-        }
-    }
-
-    fn ui_adjustments_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Grid::new("adj_icon_grid")
-            .num_columns(3)
-            .spacing(egui::vec2(4.0, 4.0))
-            .show(ui, |ui| {
-                let items: &[(&str, &str)] = &[
-                    ("☀ Bright/Con", "bc"),
-                    ("▤ Levels", "levels"),
-                    ("∿ Curves", "curves"),
-                    ("± Exposure", "exposure"),
-                    ("◈ Vibrance", "vibrance"),
-                    ("◔ Hue/Sat", "huesat"),
-                    ("⚖ Color Bal", "colorbal"),
-                    ("◐ B & W", "bw"),
-                    ("▣ Photo Filt", "photofilt"),
-                    ("◫ Ch Mixer", "chmix"),
-                    ("◑ Invert", "invert"),
-                    ("▦ Posterize", "posterize"),
-                    ("◩ Threshold", "threshold"),
-                    ("◧ Grad Map", "gradmap"),
-                    ("✦ Sel Color", "selcol"),
-                ];
-                for (i, &(label, key)) in items.iter().enumerate() {
-                    if ui
-                        .add_sized(
-                            [86.0, 22.0],
-                            egui::Button::new(egui::RichText::new(label).size(10.5)),
-                        )
-                        .clicked()
-                    {
-                        match key {
-                            "bc" => {
-                                self.dialog = Some(ActiveDialog::BrightnessContrast {
-                                    brightness: 0,
-                                    contrast: 0,
-                                    legacy: false,
-                                });
-                            }
-                            "levels" => {
-                                self.dialog = Some(ActiveDialog::Levels {
-                                    input_black: 0,
-                                    input_white: 255,
-                                    gamma: 1.0,
-                                    output_black: 0,
-                                    output_white: 255,
-                                });
-                            }
-                            "curves" => {
-                                self.dialog = Some(ActiveDialog::Curves {
-                                    shadow_out: 64,
-                                    mid_out: 128,
-                                    highlight_out: 192,
-                                });
-                            }
-                            "exposure" => {
-                                self.dialog = Some(ActiveDialog::Exposure {
-                                    exposure: 0.0,
-                                    offset: 0.0,
-                                    gamma: 1.0,
-                                });
-                            }
-                            "vibrance" => {
-                                self.dialog = Some(ActiveDialog::Vibrance {
-                                    vibrance: 35.0,
-                                    saturation: 10.0,
-                                });
-                            }
-                            "huesat" => {
-                                self.dialog = Some(ActiveDialog::HueSaturation {
-                                    hue: 0,
-                                    saturation: 0,
-                                    lightness: 0,
-                                    colorize: false,
-                                });
-                            }
-                            "colorbal" => {
-                                self.dialog = Some(ActiveDialog::ColorBalance {
-                                    cyan_red: 0,
-                                    magenta_green: 0,
-                                    yellow_blue: 0,
-                                    preserve_luminosity: true,
-                                });
-                            }
-                            "bw" => {
-                                let d = BlackWhiteWeights::default();
-                                self.dialog = Some(ActiveDialog::BlackWhite {
-                                    red: d.red,
-                                    yellow: d.yellow,
-                                    green: d.green,
-                                    cyan: d.cyan,
-                                    blue: d.blue,
-                                    magenta: d.magenta,
-                                    tint: false,
-                                    tint_rgb: [225, 211, 179],
-                                });
-                            }
-                            "photofilt" => {
-                                self.dialog = Some(ActiveDialog::PhotoFilter {
-                                    rgb: [236, 138, 0],
-                                    density: 25.0,
-                                    preserve_luminosity: true,
-                                });
-                            }
-                            "chmix" => {
-                                self.dialog = Some(ActiveDialog::ChannelMixer {
-                                    rr: 100.0,
-                                    rg: 0.0,
-                                    rb: 0.0,
-                                    gr: 0.0,
-                                    gg: 100.0,
-                                    gb: 0.0,
-                                    br: 0.0,
-                                    bg: 0.0,
-                                    bb: 100.0,
-                                    monochrome: false,
-                                });
-                            }
-                            "invert" => {
-                                self.apply_active_layer_op("Invert", |eng, s| eng.invert(s));
-                            }
-                            "posterize" => {
-                                self.dialog = Some(ActiveDialog::Posterize { levels: 4 });
-                            }
-                            "threshold" => {
-                                self.dialog = Some(ActiveDialog::Threshold { level: 128 });
-                            }
-                            "gradmap" => {
-                                self.dialog = Some(ActiveDialog::GradientMap {
-                                    shadow_rgb: [18, 28, 72],
-                                    highlight_rgb: [250, 215, 135],
-                                    reverse: false,
-                                });
-                            }
-                            "selcol" => {
-                                self.dialog = Some(ActiveDialog::SelectiveColor {
-                                    range: 0,
-                                    cyan: 0,
-                                    magenta: 0,
-                                    yellow: 0,
-                                    black: 0,
-                                    relative: true,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                    if (i + 1) % 3 == 0 {
-                        ui.end_row();
-                    }
-                }
-            });
-    }
-
-    fn ui_helper_panel(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("Describe an edit in plain English (offline GPU planner):")
-                .weak()
-                .size(11.0),
-        );
-        ui.text_edit_singleline(&mut self.assistant.prompt);
-        ui.horizontal(|ui| {
-            if ui.button("Plan").clicked() && !self.assistant.prompt.trim().is_empty() {
-                self.assistant.last_plan = Some(plan_edits_offline(&self.assistant.prompt));
-            }
-            if ui
-                .add(egui::Button::new("Plan & Apply").fill(StudioTheme::ACCENT))
-                .clicked()
-                && !self.assistant.prompt.trim().is_empty()
-            {
-                let plan = plan_edits_offline(&self.assistant.prompt);
-                let t0 = Instant::now();
-                let engine = self.engine.clone();
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    for st in &plan.steps {
-                        let _ = execute_single_mutation(
-                            &mut tab.doc,
-                            &CommandRequest {
-                                command: st.command.clone(),
-                                layer_id: None,
-                                params: st.params.clone(),
-                            },
-                            &engine,
-                        );
-                    }
-                    tab.commit_state(format!("Helper ({} ops)", plan.steps.len()));
-                }
-                self.status_message = format!(
-                    "{} ({:.1} ms)",
-                    plan.summary,
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-                self.assistant.last_plan = Some(plan);
-            }
-        });
-        if let Some(plan) = &self.assistant.last_plan {
-            for step in &plan.steps {
-                ui.label(
-                    egui::RichText::new(format!("• {}: {}", step.command, step.rationale))
-                        .size(11.0)
-                        .color(egui::Color32::from_rgb(175, 225, 195)),
-                );
-            }
-        }
-    }
-
-    fn ui_layers_panel(&mut self, ui: &mut egui::Ui) {
-        let mut open_fx = false;
-        let mut add_mask = false;
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            let active_id = tab
-                .doc
-                .active_layer_id
-                .or_else(|| tab.doc.layers.last().map(|l| l.id));
-            if let Some(aid) = active_id {
-                if let Some(layer) = tab.doc.layer_mut(aid) {
-                    let mut changed = false;
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("layer_blend_mode")
-                            .width(116.0)
-                            .selected_text(format!("{:?}", layer.blend_mode))
-                            .show_ui(ui, |ui| {
-                                for bm in BlendMode::ALL {
-                                    if ui
-                                        .selectable_value(
-                                            &mut layer.blend_mode,
-                                            bm,
-                                            format!("{bm:?}"),
-                                        )
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        let mut op_pct = (layer.opacity * 100.0).round();
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut op_pct)
-                                    .range(0.0..=100.0)
-                                    .prefix("Op:")
-                                    .suffix("%"),
-                            )
-                            .changed()
-                        {
-                            layer.opacity = (op_pct / 100.0).clamp(0.0, 1.0);
-                            changed = true;
-                        }
-                        let mut fill_pct = (layer.blending.fill_opacity * 100.0).round();
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut fill_pct)
-                                    .range(0.0..=100.0)
-                                    .prefix("Fill:")
-                                    .suffix("%"),
-                            )
-                            .changed()
-                        {
-                            layer.blending.fill_opacity = (fill_pct / 100.0).clamp(0.0, 1.0);
-                            changed = true;
-                        }
-                    });
-                    if changed {
-                        tab.doc.revision += 1;
-                        tab.dirty = true;
-                    }
-                }
-            }
-
-            ui.add_space(4.0);
-            let mut toggle_vis: Option<LayerId> = None;
-            let mut select_lid: Option<LayerId> = None;
-            for layer in tab.doc.layers.iter().rev() {
-                let is_active = Some(layer.id) == active_id;
-                ui.horizontal(|ui| {
-                    let eye = if layer.visible { "👁" } else { "·" };
-                    if ui.small_button(eye).clicked() {
-                        toggle_vis = Some(layer.id);
-                    }
-                    let clip = if layer.clipped { "↳ " } else { "" };
-                    let kind = match &layer.content {
-                        LayerContent::Group { .. } => "📁 ",
-                        LayerContent::Adjustment(_) => "◐ ",
-                        LayerContent::SolidFill(_) => "■ ",
-                        _ => "",
-                    };
-                    let mask = if layer.mask.is_some() { " [M]" } else { "" };
-                    let label = format!("{clip}{kind}{}{mask}", layer.name);
-                    if ui.selectable_label(is_active, label).clicked() {
-                        select_lid = Some(layer.id);
-                    }
-                });
-            }
-            if let Some(lid) = toggle_vis {
-                if let Some(l) = tab.doc.layer_mut(lid) {
-                    l.visible = !l.visible;
-                }
-                tab.commit_state("Toggle Visibility");
-            }
-            if let Some(lid) = select_lid {
-                tab.doc.active_layer_id = Some(lid);
-            }
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.small_button("+").on_hover_text("New Layer").clicked() {
-                    let s = Surface::new_with_depth(
-                        tab.doc.width,
-                        tab.doc.height,
-                        tab.doc.depth,
-                        tab.doc.color_encoding,
-                    );
-                    let idx = tab.doc.layers.len() + 1;
-                    tab.doc.add_raster_layer(format!("Layer {idx}"), s, None);
-                    tab.commit_state("New Layer");
-                }
-                if ui.small_button("📁").on_hover_text("New Group").clicked() {
-                    let idx = tab.doc.layers.len() + 1;
-                    tab.doc.add_group(format!("Group {idx}"), true, None);
-                    tab.commit_state("New Group");
-                }
-                if ui
-                    .small_button("◐")
-                    .on_hover_text("Add Layer Mask")
-                    .clicked()
-                {
-                    add_mask = true;
-                }
-                if ui
-                    .small_button("fx")
-                    .on_hover_text("Layer Style & Blending Options")
-                    .clicked()
-                {
-                    open_fx = true;
-                }
-                if ui.small_button("Dup").clicked() {
-                    if let Some(aid) = active_id {
-                        if let Some(mut c) = tab.doc.layer(aid).cloned() {
-                            c.id = tab.doc.alloc_layer_id();
-                            c.name = format!("{} copy", c.name);
-                            c.is_background = false;
-                            let nid = c.id;
-                            tab.doc.layers.push(c);
-                            tab.doc.active_layer_id = Some(nid);
-                            tab.commit_state("Duplicate Layer");
-                        }
-                    }
-                }
-                if ui.small_button("🗑").on_hover_text("Delete Layer").clicked()
-                    && tab.doc.layers.len() > 1
-                {
-                    if let Some(aid) = active_id {
-                        tab.doc.layers.retain(|l| l.id != aid);
-                        tab.doc.active_layer_id = tab.doc.layers.last().map(|l| l.id);
-                        tab.commit_state("Delete Layer");
-                    }
-                }
-            });
-        }
-        if add_mask {
-            self.add_layer_mask(false, false);
-        }
-        if open_fx {
-            self.open_layer_style_dialog(false);
-        }
-    }
-
-    fn ui_channels_panel(&self, ui: &mut egui::Ui) {
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            for ch in ["RGB (Composite)", "Red", "Green", "Blue"] {
-                ui.horizontal(|ui| {
-                    ui.label("👁");
-                    ui.label(ch);
-                });
-            }
-            for alpha in &tab.doc.alpha_channels {
-                ui.horizontal(|ui| {
-                    ui.label("👁");
-                    ui.label(format!("Alpha: {}", alpha.name));
-                });
-            }
-        }
-    }
-
-    fn ui_history_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if ui.small_button("↶ Undo").clicked() {
-                self.undo();
-            }
-            if ui.small_button("↷ Redo").clicked() {
-                self.redo();
-            }
-            if ui.small_button("📷 Snapshot").clicked() {
-                if let Some(tab) = self.active_tab_mut() {
-                    let n = tab.history.snapshots().len() + 1;
-                    tab.history.create_snapshot(format!("Snapshot {n}"));
-                    self.status_message = format!("Saved Snapshot {n}");
-                }
-            }
-        });
-        ui.separator();
-        let mut jump_target = None;
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            let cur = tab.history.cursor();
-            for (idx, entry) in tab.history.entries().iter().enumerate() {
-                let text = if idx > cur {
-                    egui::RichText::new(&entry.label).weak()
-                } else {
-                    egui::RichText::new(&entry.label)
-                };
-                if ui.selectable_label(idx == cur, text).clicked() {
-                    jump_target = Some(idx);
-                }
-            }
-        }
-        if let Some(idx) = jump_target {
-            if let Some(tab) = self.active_tab_mut() {
-                if let Some(doc) = tab.history.jump_to(idx) {
-                    tab.doc = doc.clone();
-                }
-            }
-        }
-    }
-
-    fn ui_actions_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let rec_lbl = if self.actions.recording {
-                "⏹ Stop"
-            } else {
-                "● Record"
-            };
-            if ui.small_button(rec_lbl).clicked() {
-                self.actions.recording = !self.actions.recording;
-                if !self.actions.recording && !self.actions.recorded.is_empty() {
-                    let name = if self.actions.current_name.trim().is_empty() {
-                        format!("Action {}", self.actions.saved.len() + 1)
-                    } else {
-                        self.actions.current_name.clone()
-                    };
-                    let steps = std::mem::take(&mut self.actions.recorded);
-                    self.actions.saved.push((name, steps));
-                }
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.actions.current_name)
-                    .desired_width(140.0)
-                    .hint_text("Action name"),
-            );
-        });
-        ui.separator();
-        let mut play_idx = None;
-        for (i, (name, steps)) in self.actions.saved.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.small_button("▶").clicked() {
-                    play_idx = Some(i);
-                }
-                ui.label(format!("{name} ({} steps)", steps.len()));
-            });
-        }
-        if let Some(idx) = play_idx {
-            let (name, steps) = self.actions.saved[idx].clone();
-            let engine = self.engine.clone();
-            let t0 = Instant::now();
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                for req in &steps {
-                    let _ = execute_single_mutation(&mut tab.doc, req, &engine);
-                }
-                tab.commit_state(format!("Action: {name}"));
-            }
-            self.status_message = format!(
-                "Played Action '{name}' ({:.1} ms)",
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-    }
-
     fn show_canvas_workspace(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(StudioTheme::CANVAS_BG))
@@ -3537,6 +2714,24 @@ impl RussetApp {
                         (p.y - canvas_rect.top()) / zoom,
                     )
                 };
+
+                // Live cursor RGB / CMYK / XY sampling for Info Panel
+                self.cursor_info = resp.hover_pos().and_then(|hp| {
+                    let (cx, cy) = to_canvas(hp);
+                    let tab = self.tabs.get(self.active_tab)?;
+                    let comp = tab.last_composite.as_ref()?;
+                    let ix = cx.floor() as i32;
+                    let iy = cy.floor() as i32;
+                    if ix >= 0
+                        && iy >= 0
+                        && (ix as u32) < comp.width()
+                        && (iy as u32) < comp.height()
+                    {
+                        Some((ix as u32, iy as u32, comp.get_pixel(ix as u32, iy as u32)))
+                    } else {
+                        None
+                    }
+                });
 
                 if space_held || self.tool == ActiveTool::Hand {
                     if resp.dragged() {
@@ -4184,7 +3379,7 @@ impl eframe::App for RussetApp {
         self.show_options_bar(ctx);
         self.show_status_bar(ctx);
         self.show_tools_panel(ctx);
-        self.show_right_inspector(ctx);
+        show_photato_right_dock(self, ctx);
         self.show_canvas_workspace(ctx);
         if self.pending_auto_fit && self.last_viewport_size.x > 100.0 {
             let vp = self.last_viewport_size;

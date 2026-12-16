@@ -732,7 +732,6 @@ pub fn draw_selection_mode_icon(
 }
 
 /// Draws one of Photoshop's 5 Layer Lock icons (0=Transparent, 1=Image, 2=Position, 3=AutoNest, 4=All).
-#[allow(dead_code)]
 pub fn draw_lock_icon(painter: &egui::Painter, rect: Rect, kind: usize, active: bool) {
     let col = if active {
         Color32::from_rgb(76, 153, 240)

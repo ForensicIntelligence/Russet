@@ -6,6 +6,7 @@
 //! - Full dialog state for all calibrated Adjustments, Filters, Distortions, Layer Styles,
 //!   Color Profiles, Guides, Selection Modify, AI Studio, Local API Server, and About/Splash.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -13,7 +14,8 @@ use eframe::egui;
 use russet_ai::{CloudImageProvider, EditPlan};
 use russet_api::CommandRequest;
 use russet_core::{
-    BlendMode, ColorEncoding, ColorMode, Document, HistoryStack, LayerKnockout, PixelDepth, Surface,
+    BlendMode, ColorEncoding, ColorMode, Document, HistoryStack, LayerContent, LayerId,
+    LayerKnockout, PixelDepth, Surface,
 };
 use russet_imaging::{
     composite_document, PolarMode, ResamplingMethod, RippleSize, SphereMode, StrokePosition,
@@ -280,6 +282,8 @@ impl ActiveTool {
 pub enum TopDockTab {
     Color,
     Swatches,
+    Gradients,
+    Patterns,
     Histogram,
     Navigator,
 }
@@ -288,6 +292,7 @@ pub enum TopDockTab {
 pub enum MidDockTab {
     Properties,
     Adjustments,
+    Libraries,
     Helper,
 }
 
@@ -295,8 +300,49 @@ pub enum MidDockTab {
 pub enum BotDockTab {
     Layers,
     Channels,
+    Paths,
     History,
     Actions,
+}
+
+/// Optional collapsed secondary panel drawer toggled from the Photato icon strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondaryDrawer {
+    BrushSettings,
+    Info,
+    Character,
+    LayerComps,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelViewMode {
+    Rgb,
+    Red,
+    Green,
+    Blue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerFilterKind {
+    All,
+    Pixel,
+    Adjustment,
+    Fill,
+    Group,
+}
+
+#[derive(Debug, Clone)]
+pub struct VectorPath {
+    pub name: String,
+    pub points: Vec<(f32, f32)>,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LayerCompEntry {
+    pub name: String,
+    pub visibility: Vec<(LayerId, bool)>,
+    pub offsets: Vec<(LayerId, i32, i32)>,
 }
 
 /// Workspace panel & overlay visibility toggles (matching Photato's `View > Show` & `Window`).
@@ -317,6 +363,10 @@ pub struct WorkspaceVisibility {
     pub top_tab: TopDockTab,
     pub mid_tab: MidDockTab,
     pub bot_tab: BotDockTab,
+    pub secondary_drawer: Option<SecondaryDrawer>,
+    pub adj_non_destructive: bool,
+    pub layer_filter_kind: LayerFilterKind,
+    pub layer_search: String,
 }
 
 impl Default for WorkspaceVisibility {
@@ -337,8 +387,52 @@ impl Default for WorkspaceVisibility {
             top_tab: TopDockTab::Color,
             mid_tab: MidDockTab::Properties,
             bot_tab: BotDockTab::Layers,
+            secondary_drawer: None,
+            adj_non_destructive: true,
+            layer_filter_kind: LayerFilterKind::All,
+            layer_search: String::new(),
         }
     }
+}
+
+/// Downsamples a `Surface` into a `tw × th` RGBA8 thumbnail over Photoshop checkerboard.
+fn render_checker_thumb(
+    surf: &Surface,
+    tw: usize,
+    th: usize,
+    channel_only: Option<usize>,
+) -> egui::ColorImage {
+    let s8 = if surf.depth() == PixelDepth::U8 {
+        surf.clone()
+    } else {
+        surf.converted(PixelDepth::U8, ColorEncoding::SRgb)
+    };
+    let (sw, sh) = (s8.width().max(1), s8.height().max(1));
+    let mut out = vec![0u8; tw * th * 4];
+    for y in 0..th {
+        let sy = ((y as u64 * sh as u64) / th as u64).min(sh as u64 - 1) as u32;
+        for x in 0..tw {
+            let sx = ((x as u64 * sw as u64) / tw as u64).min(sw as u64 - 1) as u32;
+            let px = s8.get_pixel(sx, sy);
+            let chk = if ((x / 4) + (y / 4)) % 2 == 0 {
+                205u8
+            } else {
+                155u8
+            };
+            let (r, g, b, a) = match channel_only {
+                Some(ch) => (px[ch], px[ch], px[ch], 255u8),
+                None => (px[0], px[1], px[2], px[3]),
+            };
+            let af = a as f32 / 255.0;
+            let inv = 1.0 - af;
+            let i = (y * tw + x) * 4;
+            out[i] = (r as f32 * af + chk as f32 * inv).round() as u8;
+            out[i + 1] = (g as f32 * af + chk as f32 * inv).round() as u8;
+            out[i + 2] = (b as f32 * af + chk as f32 * inv).round() as u8;
+            out[i + 3] = 255;
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([tw, th], &out)
 }
 
 /// One open document tab in the Russet desktop workspace.
@@ -351,10 +445,20 @@ pub struct DesktopDoc {
     pub dirty: bool,
     pub texture: Option<egui::TextureHandle>,
     pub texture_revision: u64,
+    pub texture_channel_view: ChannelViewMode,
+    pub channel_view: ChannelViewMode,
+    pub editing_mask: bool,
     pub histogram: ([u32; 256], [u32; 256], [u32; 256]),
     pub last_composite: Option<Surface>,
     pub last_selection: Option<russet_core::SelectionMask>,
     pub crop_rect: Option<[u32; 4]>,
+    pub layer_thumbs: HashMap<LayerId, egui::TextureHandle>,
+    pub mask_thumbs: HashMap<LayerId, egui::TextureHandle>,
+    pub channel_thumbs: Option<[egui::TextureHandle; 4]>,
+    pub thumbs_revision: u64,
+    pub paths: Vec<VectorPath>,
+    pub active_path: Option<usize>,
+    pub layer_comps: Vec<LayerCompEntry>,
 }
 
 impl DesktopDoc {
@@ -369,10 +473,20 @@ impl DesktopDoc {
             dirty: false,
             texture: None,
             texture_revision: 0,
+            texture_channel_view: ChannelViewMode::Rgb,
+            channel_view: ChannelViewMode::Rgb,
+            editing_mask: false,
             histogram: ([0; 256], [0; 256], [0; 256]),
             last_composite: None,
             last_selection: None,
             crop_rect: None,
+            layer_thumbs: HashMap::new(),
+            mask_thumbs: HashMap::new(),
+            channel_thumbs: None,
+            thumbs_revision: u64::MAX,
+            paths: Vec::new(),
+            active_path: None,
+            layer_comps: Vec::new(),
         }
     }
 
@@ -382,9 +496,12 @@ impl DesktopDoc {
         self.history.push(label, self.doc.clone());
     }
 
-    /// Re-composites and uploads the GPU display texture only when `doc.revision` changed.
+    /// Re-composites and uploads the GPU display texture only when `doc.revision` or `channel_view` changed.
     pub fn ensure_texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if self.texture.is_some() && self.texture_revision == self.doc.revision {
+        if self.texture.is_some()
+            && self.texture_revision == self.doc.revision
+            && self.texture_channel_view == self.channel_view
+        {
             return self.texture.as_ref();
         }
         let comp = composite_document(&self.doc).ok()?;
@@ -408,9 +525,29 @@ impl DesktopDoc {
         }
         self.histogram = (hr, hg, hb);
 
+        let display_bytes: std::borrow::Cow<'_, [u8]> = match self.channel_view {
+            ChannelViewMode::Rgb => std::borrow::Cow::Borrowed(s8.bytes()),
+            ChannelViewMode::Red | ChannelViewMode::Green | ChannelViewMode::Blue => {
+                let ch = match self.channel_view {
+                    ChannelViewMode::Red => 0,
+                    ChannelViewMode::Green => 1,
+                    _ => 2,
+                };
+                let mut mono = vec![0u8; s8.bytes().len()];
+                for (src, dst) in s8.bytes().chunks_exact(4).zip(mono.chunks_exact_mut(4)) {
+                    let v = src[ch];
+                    dst[0] = v;
+                    dst[1] = v;
+                    dst[2] = v;
+                    dst[3] = src[3];
+                }
+                std::borrow::Cow::Owned(mono)
+            }
+        };
+
         let color_img = egui::ColorImage::from_rgba_unmultiplied(
             [s8.width() as usize, s8.height() as usize],
-            s8.bytes(),
+            &display_bytes,
         );
         let tex = ctx.load_texture(
             format!("russet_doc_{}", self.doc.name),
@@ -420,7 +557,86 @@ impl DesktopDoc {
         self.last_composite = Some(s8);
         self.texture = Some(tex);
         self.texture_revision = self.doc.revision;
+        self.texture_channel_view = self.channel_view;
         self.texture.as_ref()
+    }
+
+    /// Rebuilds cached `36×24` live layer, mask, and channel thumbnails whenever `doc.revision` changes.
+    pub fn ensure_thumbnails(&mut self, ctx: &egui::Context) {
+        if self.thumbs_revision == self.doc.revision {
+            return;
+        }
+        self.layer_thumbs.clear();
+        self.mask_thumbs.clear();
+        for layer in &self.doc.layers {
+            match &layer.content {
+                LayerContent::Raster(s) => {
+                    let img = render_checker_thumb(s, 36, 24, None);
+                    self.layer_thumbs.insert(
+                        layer.id,
+                        ctx.load_texture(
+                            format!("lthumb_{}_{}", self.doc.name, layer.id.0),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ),
+                    );
+                }
+                LayerContent::SolidFill(px) => {
+                    let rgba = [
+                        (px.r * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (px.g * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (px.b * 255.0).round().clamp(0.0, 255.0) as u8,
+                        255,
+                    ];
+                    let img =
+                        egui::ColorImage::from_rgba_unmultiplied([36, 24], &rgba.repeat(36 * 24));
+                    self.layer_thumbs.insert(
+                        layer.id,
+                        ctx.load_texture(
+                            format!("lthumb_{}_{}", self.doc.name, layer.id.0),
+                            img,
+                            egui::TextureOptions::NEAREST,
+                        ),
+                    );
+                }
+                _ => {}
+            }
+            if let Some(m) = &layer.mask {
+                let mimg = render_checker_thumb(m, 30, 24, Some(0));
+                self.mask_thumbs.insert(
+                    layer.id,
+                    ctx.load_texture(
+                        format!("mthumb_{}_{}", self.doc.name, layer.id.0),
+                        mimg,
+                        egui::TextureOptions::LINEAR,
+                    ),
+                );
+            }
+        }
+        if let Some(comp) = &self.last_composite {
+            let t_rgb = ctx.load_texture(
+                format!("ch_rgb_{}", self.doc.name),
+                render_checker_thumb(comp, 36, 24, None),
+                egui::TextureOptions::LINEAR,
+            );
+            let t_r = ctx.load_texture(
+                format!("ch_r_{}", self.doc.name),
+                render_checker_thumb(comp, 36, 24, Some(0)),
+                egui::TextureOptions::LINEAR,
+            );
+            let t_g = ctx.load_texture(
+                format!("ch_g_{}", self.doc.name),
+                render_checker_thumb(comp, 36, 24, Some(1)),
+                egui::TextureOptions::LINEAR,
+            );
+            let t_b = ctx.load_texture(
+                format!("ch_b_{}", self.doc.name),
+                render_checker_thumb(comp, 36, 24, Some(2)),
+                egui::TextureOptions::LINEAR,
+            );
+            self.channel_thumbs = Some([t_rgb, t_r, t_g, t_b]);
+        }
+        self.thumbs_revision = self.doc.revision;
     }
 }
 

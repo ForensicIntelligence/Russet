@@ -17,8 +17,8 @@ use russet_imaging::{
 
 use crate::gui::RussetApp;
 use crate::state::{
-    ActiveDialog, ActiveTool, BotDockTab, FillChoice, MidDockTab, SelectionModifyKind, StudioTheme,
-    TopDockTab,
+    ActiveDialog, ActiveTool, BotDockTab, FillChoice, MidDockTab, SecondaryDrawer,
+    SelectionModifyKind, StudioTheme, TopDockTab,
 };
 
 pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
@@ -1095,6 +1095,16 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                         app.vis.top_tab = TopDockTab::Swatches;
                         ui.close_menu();
                     }
+                    if ui.button("Gradients").clicked() {
+                        app.vis.show_right_dock = true;
+                        app.vis.top_tab = TopDockTab::Gradients;
+                        ui.close_menu();
+                    }
+                    if ui.button("Patterns").clicked() {
+                        app.vis.show_right_dock = true;
+                        app.vis.top_tab = TopDockTab::Patterns;
+                        ui.close_menu();
+                    }
                     if ui.button("Histogram").clicked() {
                         app.vis.show_right_dock = true;
                         app.vis.top_tab = TopDockTab::Histogram;
@@ -1116,6 +1126,11 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                         app.vis.mid_tab = MidDockTab::Adjustments;
                         ui.close_menu();
                     }
+                    if ui.button("Libraries").clicked() {
+                        app.vis.show_right_dock = true;
+                        app.vis.mid_tab = MidDockTab::Libraries;
+                        ui.close_menu();
+                    }
                     if ui.button("Workflow Guide / Intelligent Helper").clicked() {
                         app.vis.show_right_dock = true;
                         app.vis.mid_tab = MidDockTab::Helper;
@@ -1132,6 +1147,11 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                         app.vis.bot_tab = BotDockTab::Channels;
                         ui.close_menu();
                     }
+                    if ui.button("Paths").clicked() {
+                        app.vis.show_right_dock = true;
+                        app.vis.bot_tab = BotDockTab::Paths;
+                        ui.close_menu();
+                    }
                     if ui.button("History").clicked() {
                         app.vis.show_right_dock = true;
                         app.vis.bot_tab = BotDockTab::History;
@@ -1140,6 +1160,27 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                     if ui.button("Actions").clicked() {
                         app.vis.show_right_dock = true;
                         app.vis.bot_tab = BotDockTab::Actions;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Brush Settings  (F5)").clicked() {
+                        app.vis.show_right_dock = true;
+                        app.vis.secondary_drawer = Some(SecondaryDrawer::BrushSettings);
+                        ui.close_menu();
+                    }
+                    if ui.button("Info  (F8)").clicked() {
+                        app.vis.show_right_dock = true;
+                        app.vis.secondary_drawer = Some(SecondaryDrawer::Info);
+                        ui.close_menu();
+                    }
+                    if ui.button("Character").clicked() {
+                        app.vis.show_right_dock = true;
+                        app.vis.secondary_drawer = Some(SecondaryDrawer::Character);
+                        ui.close_menu();
+                    }
+                    if ui.button("Layer Comps").clicked() {
+                        app.vis.show_right_dock = true;
+                        app.vis.secondary_drawer = Some(SecondaryDrawer::LayerComps);
                         ui.close_menu();
                     }
                     ui.separator();
