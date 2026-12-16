@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "source_repo": "/Users/johnczlonka/Developer/notadobe/Photato-current",
+  "source_remote": "https://github.com/ForensicIntelligence/Photato",
+  "source_branch": "main",
+  "target_repo": "/Users/johnczlonka/Developer/notadobe/Russet",
+  "target_remote": "https://github.com/ForensicIntelligence/Russet",
+  "target_branch": "main",
+  "delivery_mode": "commit_and_push_after_tests",
+  "last_synced_sha": "2854e8674c9fd7ad1ad619d0e409f8a3bc8ea174",
+  "last_synced_subject": "Add Photato -> Russet Swift-to-Rust sync rules, skill, and git hook installer",
+  "module_map": [
+    {
+      "swift_prefix": "PhotoCraftSwift/Sources/PhotoCraftCore/",
+      "rust_crate": "crates/russet-core",
+      "notes": "Document model, tiled Surface storage, layers, masks, history, actions, selections, color/blend math"
+    },
+    {
+      "swift_prefix": "PhotoCraftSwift/Sources/PhotoCraftImaging/MetalComputeEngine.swift",
+      "rust_crate": "crates/russet-gpu",
+      "notes": "Metal MSL shaders -> WGSL wgpu compute pipelines + dispatch"
+    },
+    {
+      "swift_prefix": "PhotoCraftSwift/Sources/PhotoCraftImaging/",
+      "rust_crate": "crates/russet-imaging",
+      "notes": "Photoshop 27.2.0 calibrated CPU imaging kernels, filters, distortions, adjustments, PSD/PSB/TIFF codecs"
+    },
+    {
+      "swift_prefix": "PhotoCraftSwift/Sources/PhotoCraft/Automation",
+      "rust_crate": "crates/russet-api",
+      "notes": "Local HTTP /v1/* automation commands and Adobe /v2/* endpoints"
+    },
+    {
+      "swift_prefix": "PhotoCraftSwift/Sources/PhotoCraft/Adobe",
+      "rust_crate": "crates/russet-api",
+      "notes": "Adobe Photoshop API v2 compatibility schemas and async job execution"
+    },
+    {
+      "swift_prefix": "PhotoCraftSwift/Sources/PhotoCraft/OpenRouter",
+      "rust_crate": "crates/russet-api",
+      "notes": "OpenRouter, OpenUncensored, and custom OpenAI-compatible generative AI client"
+    },
+    {
+      "swift_prefix": "web-studio/",
+      "rust_crate": "crates/russet-api",
+      "notes": "Shared browser Web Studio frontends and local reverse-proxy behavior"
+    },
+    {
+      "swift_prefix": "PhotoCraftSwift/Sources/PhotoCraft/",
+      "rust_crate": "crates/russet-app",
+      "notes": "Desktop UI, tools, menus, dialogs, panels, Workflow Guide"
+    },
+    {
+      "swift_prefix": "PhotoCraftSwift/Tests/",
+      "rust_crate": "tests",
+      "notes": "Mirror new Swift unit/parity assertions as Rust unit tests in the matching crate"
+    }
+  ],
+  "skip_prefixes": [
+    "downloads/",
+    "PhotoCraftSwift/build/",
+    ".agents/",
+    "scripts/install-russet-sync-hooks.sh",
+    ".DS_Store"
+  ],
+  "skip_extensions": [
+    ".zip",
+    ".mp4",
+    ".mov",
+    ".mp3",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".psd",
+    ".psb",
+    ".app"
+  ],
+  "history": [
+    {
+      "photato_sha": "31e4fd3b8635d2477af8b483f27b5fca93e60ea3",
+      "photato_subject": "Build 1088: Live end-to-end performance optimization (double-spill fix, RAM-scaled history, zero-copy post-GPU, 20-shader Metal GPU) \u2014 12-0 sweep over Photoshop 2026",
+      "russet_sha": "e825b75",
+      "status": "baseline",
+      "synced_at": "2026-12-15T17:01:34-07:00",
+      "notes": "Initial baseline watermark when Photato -> Russet sync pipeline was established."
+    },
+    {
+      "photato_sha": "2854e8674c9fd7ad1ad619d0e409f8a3bc8ea174",
+      "photato_subject": "Add Photato -> Russet Swift-to-Rust sync rules, skill, and git hook installer",
+      "russet_sha": "e825b75",
+      "status": "skipped",
+      "synced_at": "2026-12-16T06:16:03-07:00",
+      "notes": "Photato sync rules, skill, and git hook scaffolding only (no Swift code changes)"
+    }
+  ]
+}
