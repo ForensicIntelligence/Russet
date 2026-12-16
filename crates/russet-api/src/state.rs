@@ -1,0 +1,196 @@
+//! Shared loopback HTTP API state: session bearer authentication, document registry,
+//! Undo/Redo history, Actions library, and async Adobe `/v2` job queue.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use russet_core::{Document, EngineMode, HistoryStack};
+use russet_gpu::ComputeEngine;
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+use crate::commands::CommandRequest;
+
+/// Explicit per-document API state (includes RAM-scaled Undo/Redo history and sharing opt-in).
+pub struct ManagedDocument {
+    pub id: String,
+    pub doc: Document,
+    pub history: HistoryStack,
+    /// Security boundary matching Photato: documents must be explicitly shared before API mutation.
+    pub shared: bool,
+    pub recording_action: Option<String>,
+    pub recorded_steps: Vec<CommandRequest>,
+}
+
+impl ManagedDocument {
+    pub fn new(id: String, doc: Document, shared: bool) -> Self {
+        let history = HistoryStack::new("Initial State", doc.clone());
+        Self {
+            id,
+            doc,
+            history,
+            shared,
+            recording_action: None,
+            recorded_steps: Vec::new(),
+        }
+    }
+}
+
+/// Async status values matching Adobe Photoshop API v2 specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum V2JobStatus {
+    NotStarted,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V2OutputDestination {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedded: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V2JobOutput {
+    pub media_type: String,
+    pub destination: V2OutputDestination,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V2JobErrorDetail {
+    pub error_code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V2JobResult {
+    pub outputs: Vec<V2JobOutput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V2JobSnapshot {
+    pub job_id: String,
+    pub created_time: String,
+    pub modified_time: String,
+    pub status: V2JobStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<V2JobResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_details: Option<Vec<V2JobErrorDetail>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct V2Asset {
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+pub struct StoredV2Job {
+    pub snapshot: V2JobSnapshot,
+    pub assets: Vec<V2Asset>,
+}
+
+/// Shared application state for the loopback HTTP server.
+pub struct ApiState {
+    pub bearer_token: String,
+    pub engine: Arc<ComputeEngine>,
+    pub documents: RwLock<HashMap<String, ManagedDocument>>,
+    pub actions_library: RwLock<HashMap<String, Vec<CommandRequest>>>,
+    pub jobs: RwLock<HashMap<String, StoredV2Job>>,
+}
+
+impl ApiState {
+    /// Creates a new loopback `ApiState` with a fresh random UUID v4 session bearer token
+    /// and auto-detected hardware GPU (`Metal` / `Vulkan` / `DX12` / `CPU`).
+    pub fn new_auto() -> Arc<Self> {
+        let token = format!("russet_{}", Uuid::new_v4().simple());
+        Self::with_token_and_engine(token, ComputeEngine::auto_detect())
+    }
+
+    pub fn with_token_and_engine(
+        bearer_token: impl Into<String>,
+        engine: ComputeEngine,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            bearer_token: bearer_token.into(),
+            engine: Arc::new(engine),
+            documents: RwLock::new(HashMap::new()),
+            actions_library: RwLock::new(HashMap::new()),
+            jobs: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Constant-time bearer token check (guards against timing leaks on loopback).
+    pub fn verify_bearer(&self, auth_header: Option<&str>) -> bool {
+        let Some(raw) = auth_header else {
+            return false;
+        };
+        let Some(token) = raw.strip_prefix("Bearer ") else {
+            return false;
+        };
+        let a = token.as_bytes();
+        let b = self.bearer_token.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+}
+
+/// Parses `X-Photato-Engine-Mode` header into `EngineMode`.
+pub fn parse_engine_mode(val: Option<&str>) -> EngineMode {
+    match val.map(|s| s.trim()) {
+        Some("native") => EngineMode::Native,
+        _ => EngineMode::Photoshop2026Calibrated,
+    }
+}
+
+pub fn engine_mode_str(mode: EngineMode) -> &'static str {
+    match mode {
+        EngineMode::Photoshop2026Calibrated => "photoshop2026Calibrated",
+        EngineMode::Native => "native",
+    }
+}
+
+/// Compact ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`) with zero extra crate deps.
+pub fn iso_utc_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + i64::from(m <= 2);
+    format!("{yr:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
+}

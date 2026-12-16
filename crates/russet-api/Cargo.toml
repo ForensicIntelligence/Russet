@@ -3,7 +3,16 @@ name = "russet-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Dual local HTTP API protocol definitions (/v1 353 commands + Adobe Photoshop API /v2) for Russet"
+description = "Authenticated loopback HTTP API server (/v1 interactive commands + local Adobe Photoshop API /v2 + strict-CSP Web Studios) for Russet"
 
 [dependencies]
 russet-core = { path = "../russet-core" }
+russet-imaging = { path = "../russet-imaging" }
+russet-gpu = { path = "../russet-gpu" }
+russet-io = { path = "../russet-io" }
+axum = { version = "0.8", features = ["json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }

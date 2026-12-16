@@ -10,3 +10,4 @@ russet-api = { path = "../russet-api" }
 russet-core = { path = "../russet-core" }
 russet-gpu = { path = "../russet-gpu" }
 russet-imaging = { path = "../russet-imaging" }
+tokio = { version = "1", features = ["rt-multi-thread"] }

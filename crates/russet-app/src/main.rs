@@ -1,6 +1,9 @@
 use std::time::Instant;
 
-use russet_api::{ADOBE_V2_ROUTES, PHOTATO_REFERENCE_BUILD, PHOTATO_V1_TARGET_COMMANDS, V1_ROUTES};
+use russet_api::{
+    bind_loopback, ApiState, ADOBE_V2_ROUTES, PHOTATO_REFERENCE_BUILD, PHOTATO_V1_TARGET_COMMANDS,
+    V1_ROUTES,
+};
 use russet_core::Surface;
 use russet_gpu::{BackendPreference, ComputeBackend, ComputeEngine};
 use russet_imaging::{build_levels_lut8, BlackWhiteWeights, BlendMode, LevelsChannel, SphereMode};
@@ -223,5 +226,26 @@ fn main() {
 
     if args.iter().any(|a| a == "--bench" || a == "--cpu-bench") {
         run_bench(&engine);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--serve") {
+        let port = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(8765);
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async move {
+            let token = format!("russet_{}", std::process::id());
+            let state = ApiState::with_token_and_engine(token, engine);
+            let (bound, handle) = bind_loopback(port, state.clone())
+                .await
+                .expect("bind loopback HTTP server");
+            println!("\nRusset Loopback HTTP Server listening on http://{bound}");
+            println!("  /v1 Web Studio:    http://{bound}/studio/v1");
+            println!("  Adobe /v2 Studio:  http://{bound}/studio/v2");
+            println!("  Session Token:     {}", state.bearer_token);
+            println!("  Press Ctrl-C to stop.");
+            let _ = handle.await;
+        });
     }
 }
