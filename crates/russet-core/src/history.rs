@@ -122,6 +122,21 @@ impl HistoryStack {
     }
 
     #[inline]
+    pub fn entries(&self) -> &[HistoryEntry] {
+        &self.entries
+    }
+
+    /// Jumps directly to any recorded history state by index (Photoshop History panel click).
+    pub fn jump_to(&mut self, index: usize) -> Option<&Document> {
+        if index < self.entries.len() {
+            self.cursor = index;
+            Some(self.current())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub fn max_resident_bytes(&self) -> usize {
         self.max_resident_bytes
     }

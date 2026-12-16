@@ -1,26 +1,44 @@
-//! Photoshop-matched modal dialogs for Russet:
+//! Complete Photoshop 2026 / Photato Build 1089 modal dialogs for Russet:
 //! - Two-pane New Document (with automatic Clipboard size preset)
-//! - Image Size (5 Photoshop resamplers + Constrain Proportions)
-//! - Canvas Size (3x3 Anchor Grid — NEVER unilaterally zooms the canvas!)
-//! - Live GPU Adjustments, Filters & Distortions
-//! - AI Studio (OpenRouter / OpenUncensored / Custom + On-Device AI)
-//! - Local API Server (/v1 + /v2 + Web Studios)
-//! - Artistic Photato Man Splash Screen & Adobe-style About Russet dialog
+//! - Fill, Image Size (5 Photoshop resamplers), Canvas Size (3x3 Anchor Grid — NEVER zooms!)
+//! - All 14 calibrated Adjustments (Levels, Curves, Brightness/Contrast, Exposure, Vibrance,
+//!   Color Balance, Photo Filter, 6-Channel Black & White + Tint, Hue/Saturation, Channel Mixer,
+//!   Selective Color, Gradient Map, Posterize, Threshold)
+//! - All 17 calibrated Filters & Distortions (with Repeat Last Filter `⌃⌘F` recording)
+//! - Layer Style (`lfx2`: Drop Shadow, Inner Shadow, Outer Glow, Color Overlay, Stroke) +
+//!   Blending Options (`Knockout` None/Shallow/Deep + `Blend If` Gray sliders)
+//! - Selection Modify (`Feather`, `Expand`, `Contract`, `Border`), New Guide, Convert to Profile
+//!   (ICC Bradford D50), Rename Layer
+//! - AI Studio (OpenRouter / OpenUncensored / Custom), Local API Server, System Info & GPU
+//!   Compatibility, Artistic Photato Man Splash Screen, and Adobe-style About Russet dialog.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui;
 use russet_ai::{CloudAiClient, CloudImageProvider, CloudProviderConfig, CredentialStore};
-use russet_core::{ColorEncoding, ColorMode, Document, PixelDepth, Surface};
-use russet_gpu::ComputeBackend;
-use russet_imaging::{
-    brightness_contrast, build_levels_lut8, hue_saturation, levels, resize, BlackWhiteWeights,
-    HueSatValues, HueSaturationParams, LevelsChannel, LevelsParams, ResamplingMethod, SphereMode,
+use russet_core::{
+    BlendIfBand, BlendIfChannel, BlendIfRange, BlendMode, ColorEncoding, ColorMode, Document,
+    Guide, LayerKnockout, PixelDepth, SelectionMask, Surface,
 };
+use russet_gpu::{ComputeBackend, ComputeEngine};
+use russet_imaging::{
+    black_and_white_calibrated, box_blur, brightness_contrast, build_levels_lut8, channel_mixer,
+    color_balance, curves, dust_and_scratches, emboss, exposure, feather_mask, gradient_map,
+    hue_saturation, levels, median, polar_coordinates, radial_blur_zoom, render_layer_style,
+    resize, ripple, selective_color, zigzag, BlackWhiteWeights, ColorBalanceParams,
+    ColorBalanceTriplet, ColorOverlayStyle, CurveChannel, CurvePoint, CurvesParams,
+    DropShadowStyle, GradientStop, HueSatValues, HueSaturationParams, InnerShadowStyle,
+    LayerStyleSpec, LevelsChannel, LevelsParams, OuterGlowStyle, PolarMode, ResamplingMethod,
+    RippleSize, SphereMode, StrokePosition, StrokeStyle, ZigZagStyle,
+};
+use russet_io::{build_icc_v2_profile, convert_surface_profile, RenderingIntent, WorkingSpace};
 
 use crate::gui::RussetApp;
-use crate::state::{read_clipboard_image, ActiveDialog, DesktopDoc, NewDocBackground};
+use crate::state::{
+    read_clipboard_image, ActiveDialog, DesktopDoc, FillChoice, NewDocBackground,
+    SelectionModifyKind, StudioTheme,
+};
 
 const SPLASH_JPEG: &[u8] = include_bytes!("../assets/russet_splash.jpg");
 
@@ -70,8 +88,11 @@ pub fn show_splash_if_visible(app: &mut RussetApp, ctx: &egui::Context) {
                 ui.set_width(580.0);
                 if let Some(tid) = tex_id {
                     let resp = ui.add(
-                        egui::Image::new(egui::load::SizedTexture::new(tid, egui::vec2(580.0, 326.0)))
-                            .sense(egui::Sense::click()),
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            tid,
+                            egui::vec2(580.0, 326.0),
+                        ))
+                        .sense(egui::Sense::click()),
                     );
                     if resp.clicked() {
                         app.splash.visible = false;
@@ -114,6 +135,53 @@ pub fn show_splash_if_visible(app: &mut RussetApp, ctx: &egui::Context) {
     }
 }
 
+/// Helper: morphological 1-pass circular dilation (max) or erosion (min) on a selection coverage mask.
+fn morph_selection(mask: &SelectionMask, radius: i32, dilate: bool) -> SelectionMask {
+    let w = mask.width as i32;
+    let h = mask.height as i32;
+    let r = radius.clamp(1, 64);
+    let r2 = r * r;
+    let mut out = vec![0u8; mask.coverage.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = if dilate { 0u8 } else { 255u8 };
+            for dy in -r..=r {
+                let ny = y + dy;
+                if ny < 0 || ny >= h {
+                    if !dilate {
+                        acc = 0;
+                    }
+                    continue;
+                }
+                for dx in -r..=r {
+                    if dx * dx + dy * dy > r2 {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    if nx < 0 || nx >= w {
+                        if !dilate {
+                            acc = 0;
+                        }
+                        continue;
+                    }
+                    let v = mask.coverage[(ny * w + nx) as usize];
+                    if dilate {
+                        acc = acc.max(v);
+                    } else {
+                        acc = acc.min(v);
+                    }
+                }
+            }
+            out[(y * w + x) as usize] = acc;
+        }
+    }
+    SelectionMask {
+        width: mask.width,
+        height: mask.height,
+        coverage: out,
+    }
+}
+
 pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
     let Some(mut dialog) = app.dialog.take() else {
         return;
@@ -139,7 +207,6 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 .default_width(640.0)
                 .show(ctx, |ui| {
                     ui.columns(2, |cols| {
-                        // Left pane: Photoshop-style Presets (Clipboard first!)
                         cols[0].heading("Presets");
                         cols[0].separator();
                         if let Some((cw, ch)) = *clipboard_dims {
@@ -147,7 +214,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 egui::RichText::new(format!("📋 Clipboard  ({cw} × {ch} px)"))
                                     .strong(),
                             )
-                            .fill(egui::Color32::from_rgb(38, 102, 190));
+                            .fill(StudioTheme::ACCENT);
                             if cols[0].add_sized([280.0, 34.0], btn).clicked() {
                                 *width = cw;
                                 *height = ch;
@@ -183,7 +250,6 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             }
                         }
 
-                        // Right pane: Preset Details
                         cols[1].heading("Preset Details");
                         cols[1].separator();
                         cols[1].horizontal(|ui| {
@@ -257,10 +323,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             keep_open = false;
                         }
                         if ui
-                            .add(
-                                egui::Button::new("Create")
-                                    .fill(egui::Color32::from_rgb(38, 128, 235)),
-                            )
+                            .add(egui::Button::new("Create").fill(StudioTheme::ACCENT))
                             .clicked()
                         {
                             let enc = if *depth == PixelDepth::F32 {
@@ -304,6 +367,75 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             }
                             app.open_new_tab(DesktopDoc::new(doc, None));
                             app.status_message = format!("Created {} ({}×{})", name, width, height);
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::Fill {
+            contents,
+            opacity_pct,
+        } => {
+            egui::Window::new("Fill")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Contents:");
+                        egui::ComboBox::from_id_salt("fill_choice")
+                            .selected_text(format!("{contents:?}"))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    contents,
+                                    FillChoice::Foreground,
+                                    "Foreground Color",
+                                );
+                                ui.selectable_value(
+                                    contents,
+                                    FillChoice::Background,
+                                    "Background Color",
+                                );
+                                ui.selectable_value(contents, FillChoice::Black, "Black");
+                                ui.selectable_value(contents, FillChoice::Gray50, "50% Gray");
+                                ui.selectable_value(contents, FillChoice::White, "White");
+                            });
+                    });
+                    ui.add(egui::Slider::new(opacity_pct, 1.0..=100.0).text("Opacity %"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let rgb = match contents {
+                                FillChoice::Foreground => app.fg_color,
+                                FillChoice::Background => app.bg_color,
+                                FillChoice::Black => [0, 0, 0],
+                                FillChoice::Gray50 => [128, 128, 128],
+                                FillChoice::White => [255, 255, 255],
+                            };
+                            let alpha = (*opacity_pct / 100.0).clamp(0.0, 1.0);
+                            app.apply_active_layer_op("Fill", move |_, s| {
+                                if s.depth() == PixelDepth::U8 {
+                                    let inv = 1.0 - alpha;
+                                    for px in s.bytes_mut().chunks_exact_mut(4) {
+                                        px[0] = (rgb[0] as f32 * alpha + px[0] as f32 * inv).round()
+                                            as u8;
+                                        px[1] = (rgb[1] as f32 * alpha + px[1] as f32 * inv).round()
+                                            as u8;
+                                        px[2] = (rgb[2] as f32 * alpha + px[2] as f32 * inv).round()
+                                            as u8;
+                                        px[3] =
+                                            (255.0 * alpha + px[3] as f32 * inv).min(255.0).round()
+                                                as u8;
+                                    }
+                                }
+                            });
                             keep_open = false;
                         }
                     });
@@ -364,7 +496,10 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("OK").clicked() {
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let (nw, nh, m) = (*width, *height, *method);
                             let t0 = Instant::now();
                             if let Some(tab) = app.active_tab_mut() {
@@ -440,7 +575,10 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("OK").clicked() {
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let (nw, nh, ax, ay) = (*width, *height, *anchor_x, *anchor_y);
                             if let Some(tab) = app.active_tab_mut() {
                                 let ow = tab.doc.width as i32;
@@ -520,7 +658,10 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let ch = LevelsChannel {
                                 input_black: *input_black,
                                 input_white: (*input_white).max(input_black.saturating_add(1)),
@@ -548,6 +689,126 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 });
         }
 
+        ActiveDialog::Curves {
+            shadow_out,
+            mid_out,
+            highlight_out,
+        } => {
+            egui::Window::new("Curves")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Linear").clicked() {
+                            *shadow_out = 64;
+                            *mid_out = 128;
+                            *highlight_out = 192;
+                        }
+                        if ui.small_button("S-Curve").clicked() {
+                            *shadow_out = 48;
+                            *mid_out = 128;
+                            *highlight_out = 210;
+                        }
+                        if ui.small_button("Strong Contrast").clicked() {
+                            *shadow_out = 36;
+                            *mid_out = 128;
+                            *highlight_out = 222;
+                        }
+                        if ui.small_button("Lighter").clicked() {
+                            *shadow_out = 84;
+                            *mid_out = 152;
+                            *highlight_out = 212;
+                        }
+                        if ui.small_button("Darker").clicked() {
+                            *shadow_out = 44;
+                            *mid_out = 104;
+                            *highlight_out = 172;
+                        }
+                    });
+                    // Mini visual curve plot
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(220.0, 140.0), egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(32, 32, 36));
+                    let pts = [
+                        (0.0f32, 0.0f32),
+                        (64.0, *shadow_out as f32),
+                        (128.0, *mid_out as f32),
+                        (192.0, *highlight_out as f32),
+                        (255.0, 255.0),
+                    ];
+                    let screen_pts: Vec<egui::Pos2> = pts
+                        .iter()
+                        .map(|(x, y)| {
+                            egui::pos2(
+                                rect.left() + (x / 255.0) * rect.width(),
+                                rect.bottom() - (y / 255.0) * rect.height(),
+                            )
+                        })
+                        .collect();
+                    painter.line_segment(
+                        [rect.left_bottom(), rect.right_top()],
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(75, 75, 82)),
+                    );
+                    painter.add(egui::Shape::line(
+                        screen_pts.clone(),
+                        egui::Stroke::new(2.0, StudioTheme::ACCENT),
+                    ));
+                    for p in &screen_pts[1..4] {
+                        painter.circle_filled(*p, 4.0, egui::Color32::WHITE);
+                    }
+
+                    ui.add(egui::Slider::new(shadow_out, 0..=255).text("Shadows (64 → Out)"));
+                    ui.add(egui::Slider::new(mid_out, 0..=255).text("Midtones (128 → Out)"));
+                    ui.add(
+                        egui::Slider::new(highlight_out, 0..=255).text("Highlights (192 → Out)"),
+                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let (s0, m0, h0) = (*shadow_out, *mid_out, *highlight_out);
+                            let params = CurvesParams {
+                                rgb: CurveChannel {
+                                    points: vec![
+                                        CurvePoint {
+                                            input: 0,
+                                            output: 0,
+                                        },
+                                        CurvePoint {
+                                            input: 64,
+                                            output: s0,
+                                        },
+                                        CurvePoint {
+                                            input: 128,
+                                            output: m0,
+                                        },
+                                        CurvePoint {
+                                            input: 192,
+                                            output: h0,
+                                        },
+                                        CurvePoint {
+                                            input: 255,
+                                            output: 255,
+                                        },
+                                    ],
+                                },
+                                ..Default::default()
+                            };
+                            app.apply_active_layer_op("Curves", move |_, s| {
+                                *s = curves(s, &params);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
         ActiveDialog::BrightnessContrast {
             brightness,
             contrast,
@@ -565,10 +826,44 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("OK").clicked() {
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let (b, c, leg) = (*brightness, *contrast, *legacy);
                             app.apply_active_layer_op("Brightness/Contrast", move |_eng, s| {
                                 *s = brightness_contrast(s, b, c, leg);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::Exposure {
+            exposure: exp,
+            offset,
+            gamma,
+        } => {
+            egui::Window::new("Exposure")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(exp, -10.0..=10.0).text("Exposure (EV)"));
+                    ui.add(egui::Slider::new(offset, -0.5..=0.5).text("Offset"));
+                    ui.add(egui::Slider::new(gamma, 0.01..=9.99).text("Gamma Correction"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let (e, o, g) = (*exp, *offset, *gamma);
+                            app.apply_active_layer_op("Exposure", move |_, s| {
+                                *s = exposure(s, e, o, g);
                             });
                             keep_open = false;
                         }
@@ -591,10 +886,54 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let (v, sat) = (*vibrance as f64, *saturation as f64);
                             app.apply_active_layer_op("Vibrance", move |eng, s| {
                                 eng.vibrance(s, v, sat);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::ColorBalance {
+            cyan_red,
+            magenta_green,
+            yellow_blue,
+            preserve_luminosity,
+        } => {
+            egui::Window::new("Color Balance")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(cyan_red, -100..=100).text("Cyan ↔ Red"));
+                    ui.add(egui::Slider::new(magenta_green, -100..=100).text("Magenta ↔ Green"));
+                    ui.add(egui::Slider::new(yellow_blue, -100..=100).text("Yellow ↔ Blue"));
+                    ui.checkbox(preserve_luminosity, "Preserve Luminosity");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let p = ColorBalanceParams {
+                                midtones: ColorBalanceTriplet {
+                                    cyan_red: *cyan_red,
+                                    magenta_green: *magenta_green,
+                                    yellow_blue: *yellow_blue,
+                                },
+                                preserve_luminosity: *preserve_luminosity,
+                                ..Default::default()
+                            };
+                            app.apply_active_layer_op("Color Balance", move |_, s| {
+                                *s = color_balance(s, p);
                             });
                             keep_open = false;
                         }
@@ -630,7 +969,10 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let (c, d, pres) = (*rgb, *density as f64, *preserve_luminosity);
                             app.apply_active_layer_op("Photo Filter", move |eng, s| {
                                 eng.photo_filter(s, c, d, pres);
@@ -648,6 +990,8 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             cyan,
             blue,
             magenta,
+            tint,
+            tint_rgb,
         } => {
             egui::Window::new("Black & White (6-Channel)")
                 .collapsible(false)
@@ -659,12 +1003,23 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                     ui.add(egui::Slider::new(cyan, -200.0..=300.0).text("Cyans"));
                     ui.add(egui::Slider::new(blue, -200.0..=300.0).text("Blues"));
                     ui.add(egui::Slider::new(magenta, -200.0..=300.0).text("Magentas"));
+                    ui.horizontal(|ui| {
+                        ui.checkbox(tint, "Tint");
+                        if *tint {
+                            ui.color_edit_button_srgb(tint_rgb);
+                        }
+                    });
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let use_tint = *tint;
+                            let trgb = *tint_rgb;
                             let w = BlackWhiteWeights {
                                 red: *red,
                                 yellow: *yellow,
@@ -674,7 +1029,22 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 magenta: *magenta,
                             };
                             app.apply_active_layer_op("Black & White", move |eng, s| {
-                                eng.black_white(s, w);
+                                if use_tint {
+                                    *s = black_and_white_calibrated(
+                                        s,
+                                        [
+                                            w.red.round() as i32,
+                                            w.yellow.round() as i32,
+                                            w.green.round() as i32,
+                                            w.cyan.round() as i32,
+                                            w.blue.round() as i32,
+                                            w.magenta.round() as i32,
+                                        ],
+                                        Some(trgb),
+                                    );
+                                } else {
+                                    eng.black_white(s, w);
+                                }
                             });
                             keep_open = false;
                         }
@@ -701,7 +1071,10 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("OK").clicked() {
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let hs = HueSaturationParams {
                                 master: HueSatValues {
                                     hue: *hue,
@@ -720,6 +1093,228 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 });
         }
 
+        ActiveDialog::ChannelMixer {
+            rr,
+            rg,
+            rb,
+            gr,
+            gg,
+            gb,
+            br,
+            bg,
+            bb,
+            monochrome,
+        } => {
+            egui::Window::new("Channel Mixer")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.checkbox(monochrome, "Monochrome");
+                    ui.strong("Red Output Channel");
+                    ui.add(egui::Slider::new(rr, -200.0..=200.0).text("Red %"));
+                    ui.add(egui::Slider::new(rg, -200.0..=200.0).text("Green %"));
+                    ui.add(egui::Slider::new(rb, -200.0..=200.0).text("Blue %"));
+                    if !*monochrome {
+                        ui.strong("Green Output Channel");
+                        ui.add(egui::Slider::new(gr, -200.0..=200.0).text("Red %"));
+                        ui.add(egui::Slider::new(gg, -200.0..=200.0).text("Green %"));
+                        ui.add(egui::Slider::new(gb, -200.0..=200.0).text("Blue %"));
+                        ui.strong("Blue Output Channel");
+                        ui.add(egui::Slider::new(br, -200.0..=200.0).text("Red %"));
+                        ui.add(egui::Slider::new(bg, -200.0..=200.0).text("Green %"));
+                        ui.add(egui::Slider::new(bb, -200.0..=200.0).text("Blue %"));
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let mat = [
+                                [*rr as f64, *rg as f64, *rb as f64, 0.0],
+                                [*gr as f64, *gg as f64, *gb as f64, 0.0],
+                                [*br as f64, *bg as f64, *bb as f64, 0.0],
+                            ];
+                            let mono = *monochrome;
+                            app.apply_active_layer_op("Channel Mixer", move |_, s| {
+                                *s = channel_mixer(s, mat, mono);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::SelectiveColor {
+            range,
+            cyan,
+            magenta,
+            yellow,
+            black,
+            relative,
+        } => {
+            const RANGES: [&str; 9] = [
+                "Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas", "Whites", "Neutrals",
+                "Blacks",
+            ];
+            egui::Window::new("Selective Color")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Colors:");
+                        egui::ComboBox::from_id_salt("sel_col_range")
+                            .selected_text(RANGES[(*range).min(8)])
+                            .show_ui(ui, |ui| {
+                                for (idx, name) in RANGES.iter().enumerate() {
+                                    ui.selectable_value(range, idx, *name);
+                                }
+                            });
+                    });
+                    ui.add(egui::Slider::new(cyan, -100..=100).text("Cyan %"));
+                    ui.add(egui::Slider::new(magenta, -100..=100).text("Magenta %"));
+                    ui.add(egui::Slider::new(yellow, -100..=100).text("Yellow %"));
+                    ui.add(egui::Slider::new(black, -100..=100).text("Black %"));
+                    ui.checkbox(relative, "Relative (uncheck for Absolute)");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let mut adj = [[0i32; 4]; 9];
+                            adj[(*range).min(8)] = [*cyan, *magenta, *yellow, *black];
+                            let rel = *relative;
+                            app.apply_active_layer_op("Selective Color", move |_, s| {
+                                *s = selective_color(s, adj, rel);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::GradientMap {
+            shadow_rgb,
+            highlight_rgb,
+            reverse,
+        } => {
+            egui::Window::new("Gradient Map")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Shadows:");
+                        ui.color_edit_button_srgb(shadow_rgb);
+                        ui.label("Highlights:");
+                        ui.color_edit_button_srgb(highlight_rgb);
+                    });
+                    ui.checkbox(reverse, "Reverse");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let stops = [
+                                GradientStop {
+                                    location: 0.0,
+                                    rgb: *shadow_rgb,
+                                },
+                                GradientStop {
+                                    location: 1.0,
+                                    rgb: *highlight_rgb,
+                                },
+                            ];
+                            let rev = *reverse;
+                            app.apply_active_layer_op("Gradient Map", move |_, s| {
+                                *s = gradient_map(s, &stops, rev);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::Posterize { levels: lv } => {
+            egui::Window::new("Posterize")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(lv, 2..=255).text("Levels"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let n = (*lv).max(2) as f32;
+                            let mut lut = [0u8; 256];
+                            for (i, out) in lut.iter_mut().enumerate() {
+                                let step = ((i as f32 / 255.0) * (n - 1.0)).round() / (n - 1.0);
+                                *out = (step * 255.0).round().clamp(0.0, 255.0) as u8;
+                            }
+                            app.apply_active_layer_op(
+                                format!("Posterize ({lv})"),
+                                move |eng, s| {
+                                    eng.apply_lut_rgb8(s, &lut, &lut, &lut);
+                                },
+                            );
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::Threshold { level } => {
+            egui::Window::new("Threshold")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(level, 1..=255).text("Threshold Level"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let t = *level;
+                            app.apply_active_layer_op(format!("Threshold ({t})"), move |_, s| {
+                                if s.depth() == PixelDepth::U8 {
+                                    for px in s.bytes_mut().chunks_exact_mut(4) {
+                                        let lum = ((px[0] as u32 * 77
+                                            + px[1] as u32 * 150
+                                            + px[2] as u32 * 29)
+                                            >> 8)
+                                            as u8;
+                                        let v = if lum >= t { 255 } else { 0 };
+                                        px[0] = v;
+                                        px[1] = v;
+                                        px[2] = v;
+                                    }
+                                }
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
         ActiveDialog::GaussianBlur { radius } => {
             egui::Window::new("Gaussian Blur")
                 .collapsible(false)
@@ -731,14 +1326,47 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let r = *radius as f64;
-                            app.apply_active_layer_op(
-                                format!("Gaussian Blur ({r:.1}px)"),
-                                move |eng, s| {
-                                    eng.gaussian_blur(s, r);
-                                },
-                            );
+                            let name = format!("Gaussian Blur ({r:.1}px)");
+                            app.last_filter = Some((
+                                name.clone(),
+                                Arc::new(move |eng, s| eng.gaussian_blur(s, r)),
+                            ));
+                            app.apply_active_layer_op(name, move |eng, s| {
+                                eng.gaussian_blur(s, r);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::BoxBlur { radius } => {
+            egui::Window::new("Box Blur")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(radius, 1..=50).text("Radius (px)"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let r = *radius;
+                            let name = format!("Box Blur ({r}px)");
+                            app.last_filter =
+                                Some((name.clone(), Arc::new(move |_, s| *s = box_blur(s, r))));
+                            app.apply_active_layer_op(name, move |_, s| {
+                                *s = box_blur(s, r);
+                            });
                             keep_open = false;
                         }
                     });
@@ -762,8 +1390,15 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let (a, r, t) = (*amount as f64, *radius as f64, *threshold);
+                            app.last_filter = Some((
+                                "Unsharp Mask".into(),
+                                Arc::new(move |eng, s| eng.unsharp_mask(s, a, r, t)),
+                            ));
                             app.apply_active_layer_op("Unsharp Mask", move |eng, s| {
                                 eng.unsharp_mask(s, a, r, t);
                             });
@@ -784,8 +1419,15 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let r = *radius as f64;
+                            app.last_filter = Some((
+                                "High Pass".into(),
+                                Arc::new(move |eng, s| eng.high_pass(s, r)),
+                            ));
                             app.apply_active_layer_op("High Pass", move |eng, s| {
                                 eng.high_pass(s, r);
                             });
@@ -807,10 +1449,46 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let (a, d) = (*angle as f64, *distance as f64);
+                            app.last_filter = Some((
+                                "Motion Blur".into(),
+                                Arc::new(move |eng, s| eng.motion_blur(s, a, d)),
+                            ));
                             app.apply_active_layer_op("Motion Blur", move |eng, s| {
                                 eng.motion_blur(s, a, d);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::RadialBlur { amount } => {
+            egui::Window::new("Radial Blur (Zoom)")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(amount, 1.0..=100.0).text("Amount"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let a = *amount as f64;
+                            app.last_filter = Some((
+                                "Radial Blur".into(),
+                                Arc::new(move |_, s| *s = radial_blur_zoom(s, a, 0.5, 0.5)),
+                            ));
+                            app.apply_active_layer_op("Radial Blur", move |_, s| {
+                                *s = radial_blur_zoom(s, a, 0.5, 0.5);
                             });
                             keep_open = false;
                         }
@@ -830,10 +1508,74 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let (r, t) = (*radius, *threshold);
+                            app.last_filter = Some((
+                                "Surface Blur".into(),
+                                Arc::new(move |eng, s| eng.surface_blur(s, r, t)),
+                            ));
                             app.apply_active_layer_op("Surface Blur", move |eng, s| {
                                 eng.surface_blur(s, r, t);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::Median { radius } => {
+            egui::Window::new("Noise: Median")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(radius, 1..=12).text("Radius (px)"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let r = *radius;
+                            app.last_filter =
+                                Some(("Median".into(), Arc::new(move |_, s| *s = median(s, r))));
+                            app.apply_active_layer_op("Median", move |_, s| {
+                                *s = median(s, r);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::DustAndScratches { radius, threshold } => {
+            egui::Window::new("Noise: Dust & Scratches")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(radius, 1..=12).text("Radius (px)"));
+                    ui.add(egui::Slider::new(threshold, 0..=255).text("Threshold"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let (r, t) = (*radius, *threshold);
+                            app.last_filter = Some((
+                                "Dust & Scratches".into(),
+                                Arc::new(move |_, s| *s = dust_and_scratches(s, r, t)),
+                            ));
+                            app.apply_active_layer_op("Dust & Scratches", move |_, s| {
+                                *s = dust_and_scratches(s, r, t);
                             });
                             keep_open = false;
                         }
@@ -852,10 +1594,50 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let c = *cell_size;
+                            app.last_filter =
+                                Some(("Mosaic".into(), Arc::new(move |eng, s| eng.mosaic(s, c))));
                             app.apply_active_layer_op("Mosaic", move |eng, s| {
                                 eng.mosaic(s, c);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::Emboss {
+            angle,
+            height,
+            amount,
+        } => {
+            egui::Window::new("Stylize: Emboss")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(angle, -180.0..=180.0).text("Angle (°)"));
+                    ui.add(egui::Slider::new(height, 1..=10).text("Height (px)"));
+                    ui.add(egui::Slider::new(amount, 1..=500).text("Amount %"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let (a, h, am) = (*angle as f64, *height, *amount);
+                            app.last_filter = Some((
+                                "Emboss".into(),
+                                Arc::new(move |_, s| *s = emboss(s, a, h, am)),
+                            ));
+                            app.apply_active_layer_op("Emboss", move |_, s| {
+                                *s = emboss(s, a, h, am);
                             });
                             keep_open = false;
                         }
@@ -874,8 +1656,13 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let a = *angle as f64;
+                            app.last_filter =
+                                Some(("Twirl".into(), Arc::new(move |eng, s| eng.twirl(s, a))));
                             app.apply_active_layer_op("Twirl", move |eng, s| {
                                 eng.twirl(s, a);
                             });
@@ -914,8 +1701,15 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let (a, m) = (*amount as f64, *mode);
+                            app.last_filter = Some((
+                                "Spherize".into(),
+                                Arc::new(move |eng, s| eng.spherize(s, a, m)),
+                            ));
                             app.apply_active_layer_op("Spherize", move |eng, s| {
                                 eng.spherize(s, a, m);
                             });
@@ -936,11 +1730,581 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui.button("Cancel").clicked() {
                             keep_open = false;
                         }
-                        if ui.button("Apply (GPU)").clicked() {
+                        if ui
+                            .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
                             let a = *amount as f64;
+                            app.last_filter =
+                                Some(("Pinch".into(), Arc::new(move |eng, s| eng.pinch(s, a))));
                             app.apply_active_layer_op("Pinch", move |eng, s| {
                                 eng.pinch(s, a);
                             });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::PolarCoordinates { mode } => {
+            egui::Window::new("Distort: Polar Coordinates")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.radio_value(mode, PolarMode::RectangularToPolar, "Rectangular to Polar");
+                    ui.radio_value(mode, PolarMode::PolarToRectangular, "Polar to Rectangular");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let m = *mode;
+                            app.last_filter = Some((
+                                "Polar Coordinates".into(),
+                                Arc::new(move |_, s| *s = polar_coordinates(s, m)),
+                            ));
+                            app.apply_active_layer_op("Polar Coordinates", move |_, s| {
+                                *s = polar_coordinates(s, m);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::ZigZag {
+            amount,
+            ridges,
+            style,
+        } => {
+            egui::Window::new("Distort: ZigZag")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(amount, -100.0..=100.0).text("Amount"));
+                    ui.add(egui::Slider::new(ridges, 1.0..=20.0).text("Ridges"));
+                    ui.horizontal(|ui| {
+                        ui.label("Style:");
+                        egui::ComboBox::from_id_salt("zigzag_style")
+                            .selected_text(format!("{style:?}"))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    style,
+                                    ZigZagStyle::AroundCenter,
+                                    "Around Center",
+                                );
+                                ui.selectable_value(
+                                    style,
+                                    ZigZagStyle::OutFromCenter,
+                                    "Out From Center",
+                                );
+                                ui.selectable_value(
+                                    style,
+                                    ZigZagStyle::PondRipples,
+                                    "Pond Ripples",
+                                );
+                            });
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let (a, r, st) = (*amount as f64, *ridges as f64, *style);
+                            app.last_filter = Some((
+                                "ZigZag".into(),
+                                Arc::new(move |_, s| *s = zigzag(s, a, r, st)),
+                            ));
+                            app.apply_active_layer_op("ZigZag", move |_, s| {
+                                *s = zigzag(s, a, r, st);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::Ripple { amount, size } => {
+            egui::Window::new("Distort: Ripple")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(amount, -999.0..=999.0).text("Amount %"));
+                    ui.horizontal(|ui| {
+                        ui.label("Size:");
+                        egui::ComboBox::from_id_salt("ripple_size")
+                            .selected_text(format!("{size:?}"))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(size, RippleSize::Small, "Small");
+                                ui.selectable_value(size, RippleSize::Medium, "Medium");
+                                ui.selectable_value(size, RippleSize::Large, "Large");
+                            });
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let (a, sz) = (*amount as f64, *size);
+                            app.last_filter = Some((
+                                "Ripple".into(),
+                                Arc::new(move |_, s| *s = ripple(s, a, sz)),
+                            ));
+                            app.apply_active_layer_op("Ripple", move |_, s| {
+                                *s = ripple(s, a, sz);
+                            });
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::LayerStyle {
+            drop_shadow,
+            ds_distance,
+            ds_size,
+            ds_opacity,
+            inner_shadow,
+            outer_glow,
+            og_color,
+            color_overlay,
+            co_color,
+            stroke,
+            stroke_size,
+            stroke_pos,
+            stroke_color,
+            knockout,
+            blend_if_this_black,
+            blend_if_this_white,
+        } => {
+            egui::Window::new("Layer Style & Blending Options (lfx2)")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.strong("Blending Options");
+                    ui.horizontal(|ui| {
+                        ui.label("Knockout:");
+                        egui::ComboBox::from_id_salt("ls_knockout")
+                            .selected_text(match knockout {
+                                None => "None",
+                                Some(LayerKnockout::Shallow) => "Shallow",
+                                Some(LayerKnockout::Deep) => "Deep",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(knockout, None, "None");
+                                ui.selectable_value(
+                                    knockout,
+                                    Some(LayerKnockout::Shallow),
+                                    "Shallow",
+                                );
+                                ui.selectable_value(knockout, Some(LayerKnockout::Deep), "Deep");
+                            });
+                    });
+                    ui.add(
+                        egui::Slider::new(blend_if_this_black, 0..=254)
+                            .text("Blend If Gray (This Layer Black)"),
+                    );
+                    ui.add(
+                        egui::Slider::new(blend_if_this_white, 1..=255)
+                            .text("Blend If Gray (This Layer White)"),
+                    );
+
+                    ui.separator();
+                    ui.checkbox(drop_shadow, "Drop Shadow");
+                    if *drop_shadow {
+                        ui.add(egui::Slider::new(ds_distance, 0.0..=60.0).text("Distance (px)"));
+                        ui.add(egui::Slider::new(ds_size, 0.0..=60.0).text("Size (px)"));
+                        ui.add(egui::Slider::new(ds_opacity, 0.0..=1.0).text("Opacity"));
+                    }
+                    ui.checkbox(inner_shadow, "Inner Shadow");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(outer_glow, "Outer Glow");
+                        if *outer_glow {
+                            ui.color_edit_button_srgb(og_color);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(color_overlay, "Color Overlay");
+                        if *color_overlay {
+                            ui.color_edit_button_srgb(co_color);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(stroke, "Stroke");
+                        if *stroke {
+                            ui.add(egui::DragValue::new(stroke_size).range(1..=40).suffix("px"));
+                            ui.color_edit_button_srgb(stroke_color);
+                            egui::ComboBox::from_id_salt("ls_stroke_pos")
+                                .selected_text(format!("{stroke_pos:?}"))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        stroke_pos,
+                                        StrokePosition::Outside,
+                                        "Outside",
+                                    );
+                                    ui.selectable_value(
+                                        stroke_pos,
+                                        StrokePosition::Inside,
+                                        "Inside",
+                                    );
+                                    ui.selectable_value(
+                                        stroke_pos,
+                                        StrokePosition::Center,
+                                        "Center",
+                                    );
+                                });
+                        }
+                    });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("Apply").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let ko = *knockout;
+                            let bi_b = *blend_if_this_black;
+                            let bi_w = (*blend_if_this_white).max(bi_b.saturating_add(1));
+                            let any_fx = *drop_shadow
+                                || *inner_shadow
+                                || *outer_glow
+                                || *color_overlay
+                                || *stroke;
+                            let spec = LayerStyleSpec {
+                                enabled: any_fx,
+                                drop_shadow: drop_shadow.then_some(DropShadowStyle {
+                                    enabled: true,
+                                    distance: *ds_distance as f64,
+                                    size: *ds_size as f64,
+                                    opacity: *ds_opacity,
+                                    ..Default::default()
+                                }),
+                                inner_shadow: inner_shadow.then_some(InnerShadowStyle {
+                                    enabled: true,
+                                    blend_mode: BlendMode::Multiply,
+                                    color: [0, 0, 0],
+                                    opacity: 0.75,
+                                    angle_degrees: 120.0,
+                                    distance: 5.0,
+                                    choke_percent: 0.0,
+                                    size: 6.0,
+                                }),
+                                outer_glow: outer_glow.then_some(OuterGlowStyle {
+                                    enabled: true,
+                                    blend_mode: BlendMode::Screen,
+                                    color: *og_color,
+                                    opacity: 0.75,
+                                    spread_percent: 0.0,
+                                    size: 10.0,
+                                }),
+                                color_overlay: color_overlay.then_some(ColorOverlayStyle {
+                                    enabled: true,
+                                    blend_mode: BlendMode::Normal,
+                                    color: *co_color,
+                                    opacity: 1.0,
+                                }),
+                                stroke: stroke.then_some(StrokeStyle {
+                                    enabled: true,
+                                    size: *stroke_size,
+                                    position: *stroke_pos,
+                                    blend_mode: BlendMode::Normal,
+                                    opacity: 1.0,
+                                    color: *stroke_color,
+                                }),
+                                ..Default::default()
+                            };
+
+                            if let Some(tab) = app.active_tab_mut() {
+                                if let Some(aid) = tab.doc.active_layer_id {
+                                    if let Some(layer) = tab.doc.layer_mut(aid) {
+                                        layer.blending.knockout = ko;
+                                        if bi_b > 0 || bi_w < 255 {
+                                            let mut bif =
+                                                layer.blending.blend_if.unwrap_or_default();
+                                            bif.set_band(
+                                                BlendIfChannel::Gray,
+                                                BlendIfBand {
+                                                    this_layer: BlendIfRange::new(
+                                                        bi_b, bi_b, bi_w, bi_w,
+                                                    ),
+                                                    underlying_layer: BlendIfRange::FULL,
+                                                },
+                                            );
+                                            layer.blending.blend_if = Some(bif);
+                                        } else {
+                                            layer.blending.blend_if = None;
+                                        }
+                                        if any_fx {
+                                            if let Some(s) = layer.raster_surface_mut() {
+                                                let transparent_bg =
+                                                    Surface::new(s.width(), s.height());
+                                                *s = render_layer_style(s, &transparent_bg, &spec);
+                                            }
+                                        }
+                                    }
+                                    tab.commit_state("Layer Style & Blending Options");
+                                }
+                            }
+                            app.status_message = "Applied Layer Style & Blending Options".into();
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::SelectionModify { kind, radius_px } => {
+            egui::Window::new(format!("Modify Selection: {kind:?}"))
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add(egui::Slider::new(radius_px, 1.0..=64.0).text("Radius (px)"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let r = *radius_px;
+                            let k = *kind;
+                            if let Some(tab) = app.active_tab_mut() {
+                                if let Some(sel) = &tab.doc.selection {
+                                    let updated = match k {
+                                        SelectionModifyKind::Feather => {
+                                            let mut surf = Surface::new(sel.width, sel.height);
+                                            for (idx, &cov) in sel.coverage.iter().enumerate() {
+                                                let p = idx * 4;
+                                                let b = surf.bytes_mut();
+                                                b[p] = cov;
+                                                b[p + 1] = cov;
+                                                b[p + 2] = cov;
+                                                b[p + 3] = 255;
+                                            }
+                                            let blurred = feather_mask(&surf, r as f64);
+                                            SelectionMask {
+                                                width: sel.width,
+                                                height: sel.height,
+                                                coverage: blurred
+                                                    .bytes()
+                                                    .chunks_exact(4)
+                                                    .map(|p| p[0])
+                                                    .collect(),
+                                            }
+                                        }
+                                        SelectionModifyKind::Expand => {
+                                            morph_selection(sel, r.round() as i32, true)
+                                        }
+                                        SelectionModifyKind::Contract => {
+                                            morph_selection(sel, r.round() as i32, false)
+                                        }
+                                        SelectionModifyKind::Border => {
+                                            let half = (r * 0.5).max(1.0).round() as i32;
+                                            let exp = morph_selection(sel, half, true);
+                                            let con = morph_selection(sel, half, false);
+                                            let cov = exp
+                                                .coverage
+                                                .iter()
+                                                .zip(con.coverage.iter())
+                                                .map(|(&e, &c)| e.saturating_sub(c))
+                                                .collect();
+                                            SelectionMask {
+                                                width: sel.width,
+                                                height: sel.height,
+                                                coverage: cov,
+                                            }
+                                        }
+                                    };
+                                    tab.doc.selection = Some(Arc::new(updated));
+                                    app.status_message = format!("Selection {k:?} ({r:.1} px)");
+                                }
+                            }
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::NewGuide {
+            horizontal,
+            position,
+        } => {
+            egui::Window::new("New Guide")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(horizontal, true, "Horizontal");
+                        ui.radio_value(horizontal, false, "Vertical");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Position (px):");
+                        ui.add(egui::DragValue::new(position).range(0.0..=30_000.0));
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let g = if *horizontal {
+                                Guide::Horizontal(*position)
+                            } else {
+                                Guide::Vertical(*position)
+                            };
+                            if let Some(tab) = app.active_tab_mut() {
+                                tab.doc.guides.push(g);
+                                tab.commit_state("New Guide");
+                            }
+                            app.vis.show_guides = true;
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::ConvertProfile {
+            source,
+            target,
+            intent,
+        } => {
+            const SPACES: [WorkingSpace; 5] = [
+                WorkingSpace::SRgb,
+                WorkingSpace::DisplayP3,
+                WorkingSpace::AdobeRgb1998,
+                WorkingSpace::ProPhotoRgb,
+                WorkingSpace::LinearSrgb,
+            ];
+            const INTENTS: [(RenderingIntent, &str); 4] = [
+                (RenderingIntent::Perceptual, "Perceptual"),
+                (
+                    RenderingIntent::RelativeColorimetric,
+                    "Relative Colorimetric",
+                ),
+                (RenderingIntent::Saturation, "Saturation"),
+                (
+                    RenderingIntent::AbsoluteColorimetric,
+                    "Absolute Colorimetric",
+                ),
+            ];
+            egui::Window::new("Convert to Profile (ICC Bradford D50)")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Source Space:");
+                        egui::ComboBox::from_id_salt("icc_src")
+                            .selected_text(SPACES[(*source).min(4)].description())
+                            .show_ui(ui, |ui| {
+                                for (idx, sp) in SPACES.iter().enumerate() {
+                                    ui.selectable_value(source, idx, sp.description());
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Destination Space:");
+                        egui::ComboBox::from_id_salt("icc_dst")
+                            .selected_text(SPACES[(*target).min(4)].description())
+                            .show_ui(ui, |ui| {
+                                for (idx, sp) in SPACES.iter().enumerate() {
+                                    ui.selectable_value(target, idx, sp.description());
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Intent:");
+                        egui::ComboBox::from_id_salt("icc_intent")
+                            .selected_text(INTENTS[(*intent).min(3)].1)
+                            .show_ui(ui, |ui| {
+                                for (idx, (_, label)) in INTENTS.iter().enumerate() {
+                                    ui.selectable_value(intent, idx, *label);
+                                }
+                            });
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("Convert").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let src_sp = SPACES[(*source).min(4)];
+                            let dst_sp = SPACES[(*target).min(4)];
+                            let ri = INTENTS[(*intent).min(3)].0;
+                            if let Some(tab) = app.active_tab_mut() {
+                                for layer in &mut tab.doc.layers {
+                                    if let russet_core::LayerContent::Raster(s) = &mut layer.content
+                                    {
+                                        *s = Arc::new(convert_surface_profile(
+                                            s, src_sp, dst_sp, ri,
+                                        ));
+                                    }
+                                }
+                                tab.doc.icc_profile = Some(Arc::new(build_icc_v2_profile(dst_sp)));
+                                tab.commit_state(format!(
+                                    "Convert Profile → {}",
+                                    dst_sp.description()
+                                ));
+                            }
+                            app.status_message =
+                                format!("Converted & embedded ICC: {}", dst_sp.description());
+                            keep_open = false;
+                        }
+                    });
+                });
+        }
+
+        ActiveDialog::RenameLayer { name } => {
+            egui::Window::new("Rename Layer")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Layer Name:");
+                        ui.text_edit_singleline(name);
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
+                            .clicked()
+                        {
+                            let new_name = name.trim().to_string();
+                            if !new_name.is_empty() {
+                                if let Some(tab) = app.active_tab_mut() {
+                                    if let Some(aid) = tab.doc.active_layer_id {
+                                        if let Some(l) = tab.doc.layer_mut(aid) {
+                                            l.name = new_name;
+                                        }
+                                        tab.commit_state("Rename Layer");
+                                    }
+                                }
+                            }
                             keep_open = false;
                         }
                     });
@@ -959,7 +2323,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             egui::Window::new("BYOK Generative AI Studio (OpenRouter / OpenUncensored / Custom)")
                 .collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .default_width(500.0)
+                .default_width(520.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Provider:");
@@ -996,7 +2360,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         ui.label("Model ID:");
                         ui.text_edit_singleline(model);
                     });
-                    ui.label("Prompt (Generate Image or Selection-Masked Generative Fill):");
+                    ui.label("Prompt (Generate Image, Prompt to Edit, or Selection-Masked Generative Fill):");
                     ui.text_edit_multiline(prompt);
                     ui.add(
                         egui::Slider::new(feather, 0.0..=20.0).text("Selection Mask Feather (px)"),
@@ -1013,7 +2377,10 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             keep_open = false;
                         }
                         if ui
-                            .button("Generative Fill / Edit Active Document")
+                            .add(
+                                egui::Button::new("Generative Fill / Edit Active Document")
+                                    .fill(StudioTheme::ACCENT),
+                            )
                             .clicked()
                         {
                             let cfg = CloudProviderConfig {
@@ -1084,7 +2451,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                         if ui
                             .add(
                                 egui::Button::new("Start Server on 127.0.0.1:8765")
-                                    .fill(egui::Color32::from_rgb(38, 128, 235)),
+                                    .fill(StudioTheme::ACCENT),
                             )
                             .clicked()
                         {
@@ -1093,6 +2460,65 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                     }
                     ui.separator();
                     if ui.button("Close").clicked() {
+                        keep_open = false;
+                    }
+                });
+        }
+
+        ActiveDialog::SystemInfo => {
+            egui::Window::new("System Info & GPU Compatibility")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .default_width(520.0)
+                .show(ctx, |ui| {
+                    let adapters = ComputeEngine::enumerate_adapters();
+                    let native = ComputeEngine::native_runtime_support();
+                    ui.strong(format!(
+                        "Russet v{}  •  Photato Build 1089 Parity Baseline",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                    ui.label(format!(
+                        "Active Compute Backend: {} — {} (Hardware GPU: {})",
+                        app.engine.kind().label(),
+                        app.engine.device_name(),
+                        app.engine.kind().is_gpu()
+                    ));
+                    ui.label("Universal Shaders: 22 WGSL Compute Pipelines (Metal / Vulkan / DirectX 12)");
+                    ui.separator();
+                    ui.strong(format!("Detected GPU Adapters ({}):", adapters.len()));
+                    for a in &adapters {
+                        ui.label(format!(
+                            "  • {}  [{:?} | {} | hw={}]",
+                            a.name,
+                            a.vendor,
+                            a.backend.label(),
+                            a.is_hardware
+                        ));
+                    }
+                    ui.separator();
+                    ui.label(format!(
+                        "Vendor Runtimes: CUDA={} | ROCm/HIP={} | Intel Level Zero={} | OpenCL={}",
+                        native.cuda_driver_present,
+                        native.rocm_hip_present,
+                        native.intel_level_zero_present,
+                        native.opencl_present
+                    ));
+                    if let Some(tab) = app.tabs.get(app.active_tab) {
+                        ui.separator();
+                        ui.label(format!(
+                            "Active Document: {}  ({}×{} px @ {:.0} ppi, {:?}/{:?}, {} layers, {} guides)",
+                            tab.doc.name,
+                            tab.doc.width,
+                            tab.doc.height,
+                            tab.doc.dpi,
+                            tab.doc.color_mode,
+                            tab.doc.depth,
+                            tab.doc.layers.len(),
+                            tab.doc.guides.len()
+                        ));
+                    }
+                    ui.separator();
+                    if ui.button("OK").clicked() {
                         keep_open = false;
                     }
                 });

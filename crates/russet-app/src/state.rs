@@ -1,50 +1,387 @@
-//! Desktop application document state, tools, dialogs, and OS clipboard bridge.
+//! Desktop application state matching Photato Build 1089 / Photoshop 2026 workspace parity:
+//! - All 22 Photoshop tool groups (with right-click flyout sub-tools & single/double-column rail)
+//! - Tabbed right-dock panels (Color/Swatches/Histogram/Navigator, Properties/Adjustments/Helper,
+//!   Layers/Channels/History/Actions)
+//! - Exact StudioTheme measured from Photoshop 2026
+//! - Full dialog state for all calibrated Adjustments, Filters, Distortions, Layer Styles,
+//!   Color Profiles, Guides, Selection Modify, AI Studio, Local API Server, and About/Splash.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
 use russet_ai::{CloudImageProvider, EditPlan};
-use russet_core::{ColorEncoding, ColorMode, Document, HistoryStack, PixelDepth, Surface};
-use russet_imaging::{composite_document, ResamplingMethod, SphereMode};
+use russet_api::CommandRequest;
+use russet_core::{
+    ColorEncoding, ColorMode, Document, HistoryStack, LayerKnockout, PixelDepth, Surface,
+};
+use russet_imaging::{
+    composite_document, PolarMode, ResamplingMethod, RippleSize, SphereMode, StrokePosition,
+    ZigZagStyle,
+};
 
-/// Active tool in Photoshop's vertical toolbar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Exact Photoshop 2026 neutral dark chrome measured in Photato's `WorkspaceView.swift`.
+pub struct StudioTheme;
+
+impl StudioTheme {
+    pub const CHROME: egui::Color32 = egui::Color32::from_rgb(82, 82, 82);
+    pub const PANEL: egui::Color32 = egui::Color32::from_rgb(74, 74, 74);
+    pub const TAB: egui::Color32 = egui::Color32::from_rgb(62, 62, 62);
+    pub const FIELD: egui::Color32 = egui::Color32::from_rgb(64, 64, 64);
+    pub const SELECTED: egui::Color32 = egui::Color32::from_rgb(102, 102, 102);
+    pub const CANVAS_BG: egui::Color32 = egui::Color32::from_rgb(40, 40, 40);
+    pub const LINE: egui::Color32 = egui::Color32::from_rgb(38, 38, 38);
+    pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(76, 153, 240);
+}
+
+/// Complete Photoshop 2026 / Photato Build 1089 tool enum across all 22 tool groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActiveTool {
+    // 1. Move / Artboard
     Move,
+    Artboard,
+    // 2. Marquee
     Marquee,
-    Brush,
-    Eraser,
-    Fill,
+    EllipticalMarquee,
+    RowMarquee,
+    ColumnMarquee,
+    // 3. Lasso
+    Lasso,
+    PolygonLasso,
+    MagneticLasso,
+    // 4. Smart Selection / Wand
+    ObjectSelection,
+    QuickSelection,
+    MagicWand,
+    // 5. Crop / Slice
+    Crop,
+    PerspectiveCrop,
+    Slice,
+    // 6. Frame
+    Frame,
+    // 7. Eyedropper / Measurement
     Eyedropper,
+    ColorSampler,
+    Ruler,
+    Count,
+    // 8. Healing / Retouch
+    SpotHealing,
+    Remove,
+    HealingBrush,
+    Patch,
+    RedEye,
+    // 9. Painting
+    Brush,
+    Pencil,
+    ColorReplacement,
+    MixerBrush,
+    // 10. Clone / Pattern Stamp
+    CloneStamp,
+    PatternStamp,
+    // 11. History Brush
+    HistoryBrush,
+    ArtHistoryBrush,
+    // 12. Erasers
+    Eraser,
+    BackgroundEraser,
+    MagicEraser,
+    // 13. Gradient / Fill
+    Gradient,
+    PaintBucket,
+    // 14. Focus
+    BlurBrush,
+    SharpenBrush,
+    SmudgeBrush,
+    // 15. Toning
+    Dodge,
+    Burn,
+    Sponge,
+    // 16. Pen
+    Pen,
+    FreeformPen,
+    CurvaturePen,
+    // 17. Type
+    HorizontalType,
+    VerticalType,
+    TypeMask,
+    // 18. Path Selection
+    PathSelection,
+    DirectSelection,
+    // 19. Shapes
+    Rectangle,
+    Ellipse,
+    Triangle,
+    Polygon,
+    Star,
+    Line,
+    // 20. Navigation
     Hand,
+    RotateView,
+    // 21. Zoom
     Zoom,
 }
 
 impl ActiveTool {
-    pub fn label(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
-            Self::Move => "Move (V)",
-            Self::Marquee => "Rectangular Marquee (M)",
-            Self::Brush => "Brush (B)",
-            Self::Eraser => "Eraser (E)",
-            Self::Fill => "Paint Bucket (G)",
-            Self::Eyedropper => "Eyedropper (I)",
-            Self::Hand => "Hand (H)",
-            Self::Zoom => "Zoom (Z)",
+            Self::Move => "Move Tool",
+            Self::Artboard => "Artboard Tool",
+            Self::Marquee => "Rectangular Marquee Tool",
+            Self::EllipticalMarquee => "Elliptical Marquee Tool",
+            Self::RowMarquee => "Single Row Marquee Tool",
+            Self::ColumnMarquee => "Single Column Marquee Tool",
+            Self::Lasso => "Lasso Tool",
+            Self::PolygonLasso => "Polygonal Lasso Tool",
+            Self::MagneticLasso => "Magnetic Lasso Tool",
+            Self::ObjectSelection => "Object Selection Tool",
+            Self::QuickSelection => "Quick Selection Tool",
+            Self::MagicWand => "Magic Wand Tool",
+            Self::Crop => "Crop Tool",
+            Self::PerspectiveCrop => "Perspective Crop Tool",
+            Self::Slice => "Slice Tool",
+            Self::Frame => "Frame Tool",
+            Self::Eyedropper => "Eyedropper Tool",
+            Self::ColorSampler => "Color Sampler Tool",
+            Self::Ruler => "Ruler Tool",
+            Self::Count => "Count Tool",
+            Self::SpotHealing => "Spot Healing Brush Tool",
+            Self::Remove => "Remove Tool",
+            Self::HealingBrush => "Healing Brush Tool",
+            Self::Patch => "Patch Tool",
+            Self::RedEye => "Red Eye Tool",
+            Self::Brush => "Brush Tool",
+            Self::Pencil => "Pencil Tool",
+            Self::ColorReplacement => "Color Replacement Tool",
+            Self::MixerBrush => "Mixer Brush Tool",
+            Self::CloneStamp => "Clone Stamp Tool",
+            Self::PatternStamp => "Pattern Stamp Tool",
+            Self::HistoryBrush => "History Brush Tool",
+            Self::ArtHistoryBrush => "Art History Brush Tool",
+            Self::Eraser => "Eraser Tool",
+            Self::BackgroundEraser => "Background Eraser Tool",
+            Self::MagicEraser => "Magic Eraser Tool",
+            Self::Gradient => "Gradient Tool",
+            Self::PaintBucket => "Paint Bucket Tool",
+            Self::BlurBrush => "Blur Tool",
+            Self::SharpenBrush => "Sharpen Tool",
+            Self::SmudgeBrush => "Smudge Tool",
+            Self::Dodge => "Dodge Tool",
+            Self::Burn => "Burn Tool",
+            Self::Sponge => "Sponge Tool",
+            Self::Pen => "Pen Tool",
+            Self::FreeformPen => "Freeform Pen Tool",
+            Self::CurvaturePen => "Curvature Pen Tool",
+            Self::HorizontalType => "Horizontal Type Tool",
+            Self::VerticalType => "Vertical Type Tool",
+            Self::TypeMask => "Type Mask Tool",
+            Self::PathSelection => "Path Selection Tool",
+            Self::DirectSelection => "Direct Selection Tool",
+            Self::Rectangle => "Rectangle Tool",
+            Self::Ellipse => "Ellipse Tool",
+            Self::Triangle => "Triangle Tool",
+            Self::Polygon => "Polygon Tool",
+            Self::Star => "Star Tool",
+            Self::Line => "Line Tool",
+            Self::Hand => "Hand Tool",
+            Self::RotateView => "Rotate View Tool",
+            Self::Zoom => "Zoom Tool",
         }
     }
 
-    pub fn icon(self) -> &'static str {
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Move | Self::Artboard => "V",
+            Self::Marquee | Self::EllipticalMarquee => "M",
+            Self::Lasso | Self::PolygonLasso | Self::MagneticLasso => "L",
+            Self::ObjectSelection | Self::QuickSelection | Self::MagicWand => "W",
+            Self::Crop | Self::PerspectiveCrop | Self::Slice => "C",
+            Self::Frame => "K",
+            Self::Eyedropper | Self::ColorSampler | Self::Ruler | Self::Count => "I",
+            Self::SpotHealing | Self::Remove | Self::HealingBrush | Self::Patch | Self::RedEye => {
+                "J"
+            }
+            Self::Brush | Self::Pencil | Self::ColorReplacement | Self::MixerBrush => "B",
+            Self::CloneStamp | Self::PatternStamp => "S",
+            Self::HistoryBrush | Self::ArtHistoryBrush => "Y",
+            Self::Eraser | Self::BackgroundEraser | Self::MagicEraser => "E",
+            Self::Gradient | Self::PaintBucket => "G",
+            Self::Dodge | Self::Burn | Self::Sponge => "O",
+            Self::Pen | Self::FreeformPen | Self::CurvaturePen => "P",
+            Self::HorizontalType | Self::VerticalType | Self::TypeMask => "T",
+            Self::PathSelection | Self::DirectSelection => "A",
+            Self::Rectangle
+            | Self::Ellipse
+            | Self::Triangle
+            | Self::Polygon
+            | Self::Star
+            | Self::Line => "U",
+            Self::Hand => "H",
+            Self::RotateView => "R",
+            Self::Zoom => "Z",
+            _ => "",
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
         match self {
             Self::Move => "✥",
-            Self::Marquee => "▭",
-            Self::Brush => "✎",
-            Self::Eraser => "⌫",
-            Self::Fill => "▧",
-            Self::Eyedropper => "◎",
+            Self::Artboard => "⊞",
+            Self::Marquee | Self::RowMarquee | Self::ColumnMarquee => "▭",
+            Self::EllipticalMarquee => "◯",
+            Self::Lasso | Self::PolygonLasso | Self::MagneticLasso => "∿",
+            Self::ObjectSelection | Self::QuickSelection | Self::MagicWand => "✦",
+            Self::Crop | Self::PerspectiveCrop => "⌌",
+            Self::Slice => "✂",
+            Self::Frame => "⊠",
+            Self::Eyedropper | Self::ColorSampler => "◎",
+            Self::Ruler => "📏",
+            Self::Count => "#",
+            Self::SpotHealing | Self::Remove | Self::HealingBrush | Self::Patch | Self::RedEye => {
+                "✚"
+            }
+            Self::Brush | Self::ColorReplacement | Self::MixerBrush => "✎",
+            Self::Pencil => "✏",
+            Self::CloneStamp | Self::PatternStamp => "⏚",
+            Self::HistoryBrush | Self::ArtHistoryBrush => "↺",
+            Self::Eraser | Self::BackgroundEraser | Self::MagicEraser => "⌫",
+            Self::Gradient => "◧",
+            Self::PaintBucket => "▧",
+            Self::BlurBrush => "💧",
+            Self::SharpenBrush => "▲",
+            Self::SmudgeBrush => "☞",
+            Self::Dodge => "◐",
+            Self::Burn => "🔥",
+            Self::Sponge => "◌",
+            Self::Pen | Self::FreeformPen | Self::CurvaturePen => "✒",
+            Self::HorizontalType | Self::VerticalType | Self::TypeMask => "T",
+            Self::PathSelection | Self::DirectSelection => "➤",
+            Self::Rectangle => "□",
+            Self::Ellipse => "○",
+            Self::Triangle => "△",
+            Self::Polygon => "⬠",
+            Self::Star => "☆",
+            Self::Line => "╱",
             Self::Hand => "✋",
+            Self::RotateView => "↻",
             Self::Zoom => "🔍",
+        }
+    }
+
+    /// All 21 Photoshop tool groups in canonical Photoshop 2026 / Photato order.
+    pub const GROUPS: &'static [&'static [ActiveTool]] = &[
+        &[Self::Move, Self::Artboard],
+        &[
+            Self::Marquee,
+            Self::EllipticalMarquee,
+            Self::RowMarquee,
+            Self::ColumnMarquee,
+        ],
+        &[Self::Lasso, Self::PolygonLasso, Self::MagneticLasso],
+        &[Self::ObjectSelection, Self::QuickSelection, Self::MagicWand],
+        &[Self::Crop, Self::PerspectiveCrop, Self::Slice],
+        &[Self::Frame],
+        &[
+            Self::Eyedropper,
+            Self::ColorSampler,
+            Self::Ruler,
+            Self::Count,
+        ],
+        &[
+            Self::SpotHealing,
+            Self::Remove,
+            Self::HealingBrush,
+            Self::Patch,
+            Self::RedEye,
+        ],
+        &[
+            Self::Brush,
+            Self::Pencil,
+            Self::ColorReplacement,
+            Self::MixerBrush,
+        ],
+        &[Self::CloneStamp, Self::PatternStamp],
+        &[Self::HistoryBrush, Self::ArtHistoryBrush],
+        &[Self::Eraser, Self::BackgroundEraser, Self::MagicEraser],
+        &[Self::Gradient, Self::PaintBucket],
+        &[Self::BlurBrush, Self::SharpenBrush, Self::SmudgeBrush],
+        &[Self::Dodge, Self::Burn, Self::Sponge],
+        &[Self::Pen, Self::FreeformPen, Self::CurvaturePen],
+        &[Self::HorizontalType, Self::VerticalType, Self::TypeMask],
+        &[Self::PathSelection, Self::DirectSelection],
+        &[
+            Self::Rectangle,
+            Self::Ellipse,
+            Self::Triangle,
+            Self::Polygon,
+            Self::Star,
+            Self::Line,
+        ],
+        &[Self::Hand, Self::RotateView],
+        &[Self::Zoom],
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopDockTab {
+    Color,
+    Swatches,
+    Histogram,
+    Navigator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidDockTab {
+    Properties,
+    Adjustments,
+    Helper,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotDockTab {
+    Layers,
+    Channels,
+    History,
+    Actions,
+}
+
+/// Workspace panel & overlay visibility toggles (matching Photato's `View > Show` & `Window`).
+#[derive(Debug, Clone)]
+pub struct WorkspaceVisibility {
+    pub show_options_bar: bool,
+    pub show_tools_rail: bool,
+    pub double_tool_columns: bool,
+    pub show_right_dock: bool,
+    pub show_contextual_bar: bool,
+    pub show_rulers: bool,
+    pub show_guides: bool,
+    pub lock_guides: bool,
+    pub show_grid: bool,
+    pub show_selection_edges: bool,
+    pub view_flip_horizontal: bool,
+    pub quick_mask_mode: bool,
+    pub top_tab: TopDockTab,
+    pub mid_tab: MidDockTab,
+    pub bot_tab: BotDockTab,
+}
+
+impl Default for WorkspaceVisibility {
+    fn default() -> Self {
+        Self {
+            show_options_bar: true,
+            show_tools_rail: true,
+            double_tool_columns: false,
+            show_right_dock: true,
+            show_contextual_bar: true,
+            show_rulers: false,
+            show_guides: true,
+            lock_guides: false,
+            show_grid: false,
+            show_selection_edges: true,
+            view_flip_horizontal: false,
+            quick_mask_mode: false,
+            top_tab: TopDockTab::Color,
+            mid_tab: MidDockTab::Properties,
+            bot_tab: BotDockTab::Layers,
         }
     }
 }
@@ -61,6 +398,8 @@ pub struct DesktopDoc {
     pub texture_revision: u64,
     pub histogram: ([u32; 256], [u32; 256], [u32; 256]),
     pub last_composite: Option<Surface>,
+    pub last_selection: Option<russet_core::SelectionMask>,
+    pub crop_rect: Option<[u32; 4]>,
 }
 
 impl DesktopDoc {
@@ -77,6 +416,8 @@ impl DesktopDoc {
             texture_revision: 0,
             histogram: ([0; 256], [0; 256], [0; 256]),
             last_composite: None,
+            last_selection: None,
+            crop_rect: None,
         }
     }
 
@@ -98,7 +439,6 @@ impl DesktopDoc {
             comp.converted(PixelDepth::U8, ColorEncoding::SRgb)
         };
 
-        // Recompute RGB histogram (subsampled for huge canvases so it stays < 1ms)
         let (mut hr, mut hg, mut hb) = ([0u32; 256], [0u32; 256], [0u32; 256]);
         let px = s8.bytes();
         let stride = ((s8.pixel_count() / 65_536).max(1)) * 4;
@@ -129,7 +469,6 @@ impl DesktopDoc {
     }
 }
 
-/// Background fill option for New Document dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewDocBackground {
     White,
@@ -138,7 +477,24 @@ pub enum NewDocBackground {
     Custom,
 }
 
-/// Photoshop-style modal dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillChoice {
+    Foreground,
+    Background,
+    Black,
+    Gray50,
+    White,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionModifyKind {
+    Feather,
+    Expand,
+    Contract,
+    Border,
+}
+
+/// Complete Photoshop-matched modal dialogs.
 #[derive(Debug, Clone)]
 pub enum ActiveDialog {
     NewDocument {
@@ -152,6 +508,10 @@ pub enum ActiveDialog {
         clipboard_dims: Option<(u32, u32)>,
         paste_clipboard_on_create: bool,
     },
+    Fill {
+        contents: FillChoice,
+        opacity_pct: f32,
+    },
     ImageSize {
         width: u32,
         height: u32,
@@ -162,7 +522,6 @@ pub enum ActiveDialog {
     CanvasSize {
         width: u32,
         height: u32,
-        /// 3x3 anchor grid: `0..=2` for col (left/center/right) and row (top/mid/bottom).
         anchor_x: usize,
         anchor_y: usize,
     },
@@ -173,14 +532,30 @@ pub enum ActiveDialog {
         output_black: u8,
         output_white: u8,
     },
+    Curves {
+        shadow_out: u8,
+        mid_out: u8,
+        highlight_out: u8,
+    },
     BrightnessContrast {
         brightness: i32,
         contrast: i32,
         legacy: bool,
     },
+    Exposure {
+        exposure: f32,
+        offset: f32,
+        gamma: f32,
+    },
     Vibrance {
         vibrance: f32,
         saturation: f32,
+    },
+    ColorBalance {
+        cyan_red: i32,
+        magenta_green: i32,
+        yellow_blue: i32,
+        preserve_luminosity: bool,
     },
     PhotoFilter {
         rgb: [u8; 3],
@@ -194,6 +569,8 @@ pub enum ActiveDialog {
         cyan: f32,
         blue: f32,
         magenta: f32,
+        tint: bool,
+        tint_rgb: [u8; 3],
     },
     HueSaturation {
         hue: i32,
@@ -201,8 +578,42 @@ pub enum ActiveDialog {
         lightness: i32,
         colorize: bool,
     },
+    ChannelMixer {
+        rr: f32,
+        rg: f32,
+        rb: f32,
+        gr: f32,
+        gg: f32,
+        gb: f32,
+        br: f32,
+        bg: f32,
+        bb: f32,
+        monochrome: bool,
+    },
+    SelectiveColor {
+        range: usize,
+        cyan: i32,
+        magenta: i32,
+        yellow: i32,
+        black: i32,
+        relative: bool,
+    },
+    GradientMap {
+        shadow_rgb: [u8; 3],
+        highlight_rgb: [u8; 3],
+        reverse: bool,
+    },
+    Posterize {
+        levels: u16,
+    },
+    Threshold {
+        level: u8,
+    },
     GaussianBlur {
         radius: f32,
+    },
+    BoxBlur {
+        radius: usize,
     },
     UnsharpMask {
         amount: f32,
@@ -216,12 +627,27 @@ pub enum ActiveDialog {
         angle: f32,
         distance: f32,
     },
+    RadialBlur {
+        amount: f32,
+    },
     SurfaceBlur {
+        radius: usize,
+        threshold: u8,
+    },
+    Median {
+        radius: usize,
+    },
+    DustAndScratches {
         radius: usize,
         threshold: u8,
     },
     Mosaic {
         cell_size: usize,
+    },
+    Emboss {
+        angle: f32,
+        height: i32,
+        amount: i32,
     },
     Twirl {
         angle: f32,
@@ -233,6 +659,52 @@ pub enum ActiveDialog {
     Pinch {
         amount: f32,
     },
+    PolarCoordinates {
+        mode: PolarMode,
+    },
+    ZigZag {
+        amount: f32,
+        ridges: f32,
+        style: ZigZagStyle,
+    },
+    Ripple {
+        amount: f32,
+        size: RippleSize,
+    },
+    LayerStyle {
+        drop_shadow: bool,
+        ds_distance: f32,
+        ds_size: f32,
+        ds_opacity: f32,
+        inner_shadow: bool,
+        outer_glow: bool,
+        og_color: [u8; 3],
+        color_overlay: bool,
+        co_color: [u8; 3],
+        stroke: bool,
+        stroke_size: u32,
+        stroke_pos: StrokePosition,
+        stroke_color: [u8; 3],
+        knockout: Option<LayerKnockout>,
+        blend_if_this_black: u8,
+        blend_if_this_white: u8,
+    },
+    SelectionModify {
+        kind: SelectionModifyKind,
+        radius_px: f32,
+    },
+    NewGuide {
+        horizontal: bool,
+        position: f32,
+    },
+    ConvertProfile {
+        source: usize,
+        target: usize,
+        intent: usize,
+    },
+    RenameLayer {
+        name: String,
+    },
     AiStudio {
         provider: CloudImageProvider,
         base_url: String,
@@ -243,6 +715,7 @@ pub enum ActiveDialog {
         status: String,
     },
     LocalApiServer,
+    SystemInfo,
     About,
 }
 
@@ -253,7 +726,7 @@ pub struct LiveServerInfo {
     pub handle: tokio::task::JoinHandle<()>,
 }
 
-/// Builds a rich colorful studio starter canvas so launching Russet immediately shows crisp GPU rendering.
+/// Starter twilight canvas.
 pub fn create_starter_document() -> Document {
     let (w, h) = (1280u32, 800u32);
     let mut doc = Document::new_with_format(
@@ -266,7 +739,6 @@ pub fn create_starter_document() -> Document {
     );
     doc.dpi = 72.0;
 
-    // Subtle twilight studio gradient background with crisp geometric focal ring
     let mut bytes = vec![0u8; (w * h * 4) as usize];
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.48;
@@ -296,7 +768,6 @@ pub fn create_starter_document() -> Document {
     doc
 }
 
-/// Reads an RGBA8 `Surface` directly from the native OS clipboard (macOS / Windows / Linux).
 pub fn read_clipboard_image() -> Option<Surface> {
     let mut cb = arboard::Clipboard::new().ok()?;
     let img = cb.get_image().ok()?;
@@ -308,7 +779,6 @@ pub fn read_clipboard_image() -> Option<Surface> {
     Surface::from_rgba8(w, h, img.bytes.into_owned()).ok()
 }
 
-/// Writes an RGBA8 `Surface` directly onto the native OS clipboard.
 pub fn write_clipboard_image(surface: &Surface) -> Result<(), String> {
     let s8 = if surface.depth() == PixelDepth::U8 {
         surface.clone()
@@ -324,14 +794,21 @@ pub fn write_clipboard_image(surface: &Surface) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// State for the right-side Intelligent AI Assistant panel.
 #[derive(Default)]
 pub struct AssistantPanelState {
     pub prompt: String,
     pub last_plan: Option<EditPlan>,
 }
 
-/// Splash screen auto-dismiss state.
+/// Actions Recorder state for the Actions panel.
+#[derive(Default)]
+pub struct ActionsPanelState {
+    pub recording: bool,
+    pub current_name: String,
+    pub recorded: Vec<CommandRequest>,
+    pub saved: Vec<(String, Vec<CommandRequest>)>,
+}
+
 pub struct SplashState {
     pub shown_at: Instant,
     pub visible: bool,

@@ -1,6 +1,7 @@
 mod bench;
 mod dialogs;
 mod gui;
+mod menus;
 mod state;
 
 use russet_api::{

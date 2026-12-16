@@ -1,31 +1,48 @@
-//! Native Pure-Rust Photoshop-Style Desktop GUI (`eframe` + `wgpu` Metal/Vulkan/DX12).
-//! Zero Electron, zero WebView — full interactive tools, GPU canvas, Layers (27 blend modes),
-//! Histogram, History, Intelligent AI Helper, native OS file dialogs (`rfd`), and clipboard (`arboard`).
+//! Native Pure-Rust Photoshop 2026 / Photato Build 1089 Desktop GUI (`eframe` + `wgpu`).
+//! Zero Electron, zero WebView — 100% pure Rust with:
+//! - Exact Photato `StudioTheme` dark-neutral chrome
+//! - Complete 12-menu Photoshop menu bar (`menus.rs`)
+//! - All 21 Photoshop tool groups (1/2-column toggle, right-click sub-tool flyouts, FG/BG, Quick Mask)
+//! - Photato 3-section tabbed Right Dock (`Color`/`Swatches`/`Histogram`/`Navigator`,
+//!   `Properties`/`Adjustments`/`Helper`, `Layers`/`Channels`/`History`/`Actions`)
+//! - Interactive GPU canvas with Rulers, Guides, Grid, Quick Mask, Floating Contextual Task Bar,
+//!   and full interactive tools (Move, Marquee, Elliptical Marquee, Magic Wand, Crop, Brush/Pencil,
+//!   Eraser/Magic Eraser, Clone Stamp, Gradient, Paint Bucket, Blur/Sharpen/Dodge/Burn, Shapes,
+//!   Type, Eyedropper, Hand, Zoom).
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui;
 use russet_ai::{
-    plan_edits_offline, remove_background, segment_sky, segment_subject, super_resolve,
-    CloudImageProvider, CredentialStore, DefaultCredentialStore,
+    plan_edits_offline, remove_background, segment_subject, CloudImageProvider, CredentialStore,
+    DefaultCredentialStore,
 };
 use russet_api::{
     bind_loopback, commands::execute_single_mutation, ApiState, CommandRequest, ManagedDocument,
 };
-use russet_core::{BlendMode, LayerContent, LayerId, PixelDepth, SelectionMask, Surface};
+use russet_core::{
+    BlendIfChannel, BlendMode, ColorEncoding, ColorMode, Guide, LayerContent, LayerId, Pixel,
+    PixelDepth, SelectionMask, Surface,
+};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{
-    blur_3x3, composite_document, desaturate, emboss, equalize, find_edges, sharpen_3x3, solarize,
-    BlackWhiteWeights, ResamplingMethod, SphereMode,
+    build_levels_lut8, composite_document, desaturate, equalize, BlackWhiteWeights, LevelsChannel,
+    StrokePosition,
 };
 use russet_io::{open_document, save_document};
 
 use crate::dialogs::{show_active_dialog, show_splash_if_visible};
+use crate::menus::show_photoshop_menu_bar;
 use crate::state::{
-    create_starter_document, read_clipboard_image, write_clipboard_image, ActiveDialog, ActiveTool,
-    AssistantPanelState, DesktopDoc, LiveServerInfo, NewDocBackground, SplashState,
+    create_starter_document, read_clipboard_image, write_clipboard_image, ActionsPanelState,
+    ActiveDialog, ActiveTool, AssistantPanelState, BotDockTab, DesktopDoc, FillChoice,
+    LiveServerInfo, MidDockTab, NewDocBackground, SplashState, StudioTheme, TopDockTab,
+    WorkspaceVisibility,
 };
+
+pub type FilterClosure = Arc<dyn Fn(&ComputeEngine, &mut Surface) + Send + Sync>;
 
 pub struct RussetApp {
     pub engine: Arc<ComputeEngine>,
@@ -34,19 +51,191 @@ pub struct RussetApp {
     pub tabs: Vec<DesktopDoc>,
     pub active_tab: usize,
     pub tool: ActiveTool,
+    pub remembered_tools: HashMap<usize, ActiveTool>,
+    pub vis: WorkspaceVisibility,
     pub fg_color: [u8; 3],
     pub bg_color: [u8; 3],
+    pub color_hsv: (f32, f32, f32),
     pub brush_size: f32,
     pub brush_hardness: f32,
+    pub brush_opacity: f32,
+    pub magic_wand_tolerance: u8,
+    pub type_text: String,
+    pub type_size_pt: f32,
     pub dialog: Option<ActiveDialog>,
     pub assistant: AssistantPanelState,
+    pub actions: ActionsPanelState,
     pub live_server: Option<LiveServerInfo>,
     pub splash: SplashState,
     pub status_message: String,
+    pub last_filter: Option<(String, FilterClosure)>,
     stroke_active: bool,
     last_paint_pos: Option<(f32, f32)>,
-    marquee_start: Option<(f32, f32)>,
+    drag_start: Option<(f32, f32)>,
     move_last_canvas: Option<(f32, f32)>,
+    clone_source: Option<(f32, f32)>,
+    clone_offset: Option<(f32, f32)>,
+    last_viewport_size: egui::Vec2,
+}
+
+fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let r = rgb[0] as f32 / 255.0;
+    let g = rgb[1] as f32 / 255.0;
+    let b = rgb[2] as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta < 1e-6 {
+        0.0
+    } else if (max - r).abs() < 1e-6 {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if (max - g).abs() < 1e-6 {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    };
+    let s = if max < 1e-6 { 0.0 } else { delta / max };
+    (h, s, max)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h6 = (h.rem_euclid(1.0)) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - (h6 % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h6 as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// 5x7 crisp bitmap font for Pure-Rust Type tool rasterization (no external font file required).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        ' ' => [0x00; 7],
+        _ => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
+    }
+}
+
+fn rasterize_text_surface(
+    w: u32,
+    h: u32,
+    x0: i32,
+    y0: i32,
+    text: &str,
+    size_pt: f32,
+    rgb: [u8; 3],
+) -> Surface {
+    let mut surf = Surface::new(w, h);
+    let scale = ((size_pt / 7.0).round() as i32).clamp(1, 24);
+    let mut cursor_x = x0;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5i32 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = cursor_x + rx * scale + sx;
+                            let py = y0 + (ry as i32) * scale + sy;
+                            if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                                surf.set_pixel(px as u32, py as u32, [rgb[0], rgb[1], rgb[2], 255]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cursor_x += 6 * scale;
+    }
+    surf
+}
+
+fn flood_fill_mask(surf: &Surface, sx: u32, sy: u32, tolerance: u8) -> Vec<bool> {
+    let w = surf.width();
+    let h = surf.height();
+    let mut visited = vec![false; (w as usize) * (h as usize)];
+    if sx >= w || sy >= h {
+        return visited;
+    }
+    let seed = surf.get_pixel(sx, sy);
+    let tol = tolerance as i32;
+    let mut q = VecDeque::new();
+    visited[(sy * w + sx) as usize] = true;
+    q.push_back((sx, sy));
+    while let Some((x, y)) = q.pop_front() {
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < w && ny < h {
+                let idx = (ny * w + nx) as usize;
+                if !visited[idx] {
+                    let p = surf.get_pixel(nx, ny);
+                    if (p[0] as i32 - seed[0] as i32).abs() <= tol
+                        && (p[1] as i32 - seed[1] as i32).abs() <= tol
+                        && (p[2] as i32 - seed[2] as i32).abs() <= tol
+                        && (p[3] as i32 - seed[3] as i32).abs() <= tol
+                    {
+                        visited[idx] = true;
+                        q.push_back((nx, ny));
+                    }
+                }
+            }
+        }
+    }
+    visited
 }
 
 impl RussetApp {
@@ -57,7 +246,47 @@ impl RussetApp {
             engine.kind().label(),
             engine.device_name()
         );
+        let fg_color = [255, 190, 48];
         let starter = DesktopDoc::new(create_starter_document(), None);
+        let mut actions = ActionsPanelState {
+            current_name: "Custom Action 1".into(),
+            ..Default::default()
+        };
+        actions.saved.push((
+            "Cinematic Warmth + Sharpen".into(),
+            vec![
+                CommandRequest {
+                    command: "vibrance".into(),
+                    layer_id: None,
+                    params: serde_json::json!({"vibrance": 32.0, "saturation": 8.0}),
+                },
+                CommandRequest {
+                    command: "photo_filter".into(),
+                    layer_id: None,
+                    params: serde_json::json!({"rgb": [236, 138, 0], "density": 18.0, "preserve_luminosity": true}),
+                },
+                CommandRequest {
+                    command: "unsharp_mask".into(),
+                    layer_id: None,
+                    params: serde_json::json!({"amount": 110.0, "radius": 1.6, "threshold": 2}),
+                },
+            ],
+        ));
+        actions.saved.push((
+            "High-Contrast Noir B&W".into(),
+            vec![
+                CommandRequest {
+                    command: "black_white".into(),
+                    layer_id: None,
+                    params: serde_json::json!({"red": 60.0, "yellow": 75.0, "green": 35.0, "cyan": 20.0, "blue": 10.0, "magenta": 65.0}),
+                },
+                CommandRequest {
+                    command: "levels".into(),
+                    layer_id: None,
+                    params: serde_json::json!({"input_black": 12, "input_white": 244, "gamma": 1.05}),
+                },
+            ],
+        ));
         Self {
             engine,
             credentials: DefaultCredentialStore::new(),
@@ -65,12 +294,20 @@ impl RussetApp {
             tabs: vec![starter],
             active_tab: 0,
             tool: ActiveTool::Brush,
-            fg_color: [255, 190, 48],
+            remembered_tools: HashMap::new(),
+            vis: WorkspaceVisibility::default(),
+            fg_color,
             bg_color: [28, 32, 42],
+            color_hsv: rgb_to_hsv(fg_color),
             brush_size: 28.0,
             brush_hardness: 0.75,
+            brush_opacity: 1.0,
+            magic_wand_tolerance: 32,
+            type_text: "RUSSET".into(),
+            type_size_pt: 42.0,
             dialog: None,
             assistant: AssistantPanelState::default(),
+            actions,
             live_server: None,
             splash: SplashState {
                 shown_at: Instant::now(),
@@ -78,10 +315,14 @@ impl RussetApp {
                 texture: None,
             },
             status_message,
+            last_filter: None,
             stroke_active: false,
             last_paint_pos: None,
-            marquee_start: None,
+            drag_start: None,
             move_last_canvas: None,
+            clone_source: None,
+            clone_offset: None,
+            last_viewport_size: egui::vec2(1024.0, 720.0),
         }
     }
 
@@ -94,10 +335,20 @@ impl RussetApp {
         self.active_tab = self.tabs.len() - 1;
     }
 
+    pub fn select_tool(&mut self, tool: ActiveTool) {
+        self.tool = tool;
+        for (gi, group) in ActiveTool::GROUPS.iter().enumerate() {
+            if group.contains(&tool) {
+                self.remembered_tools.insert(gi, tool);
+                break;
+            }
+        }
+        self.status_message = format!("Tool: {} ({})", tool.title(), tool.shortcut());
+    }
+
     pub fn start_local_api_server(&mut self, port: u16) {
         let token = format!("russet_{}", std::process::id());
         let state = ApiState::with_token_and_engine(token.clone(), ComputeEngine::auto_detect());
-        // Share active tab into API state
         if let Some(tab) = self.tabs.get(self.active_tab) {
             let doc_clone = tab.doc.clone();
             let st_c = state.clone();
@@ -190,7 +441,13 @@ impl RussetApp {
         }
     }
 
-    fn open_new_document_dialog(&mut self) {
+    pub fn repeat_last_filter(&mut self) {
+        if let Some((name, f)) = self.last_filter.clone() {
+            self.apply_active_layer_op(format!("Repeat {name}"), move |eng, s| f(eng, s));
+        }
+    }
+
+    pub fn open_new_document_dialog(&mut self) {
         let cb_dims = read_clipboard_image().map(|s| (s.width(), s.height()));
         let (w, h, paste_cb) = match cb_dims {
             Some((cw, ch)) => (cw, ch, true),
@@ -210,7 +467,20 @@ impl RussetApp {
         });
     }
 
-    fn open_file_dialog(&mut self) {
+    pub fn new_from_clipboard(&mut self) {
+        if let Some(cb) = read_clipboard_image() {
+            let (w, h) = (cb.width(), cb.height());
+            let mut doc =
+                russet_core::Document::new(format!("Clipboard-{}", self.tabs.len() + 1), w, h);
+            doc.add_background_layer(cb);
+            self.open_new_tab(DesktopDoc::new(doc, None));
+            self.status_message = format!("Created document from Clipboard ({w}×{h})");
+        } else {
+            self.status_message = "No image found on OS clipboard".into();
+        }
+    }
+
+    pub fn open_file_dialog(&mut self) {
         let picked = rfd::FileDialog::new()
             .add_filter(
                 "Supported Images & Documents",
@@ -237,7 +507,53 @@ impl RussetApp {
         }
     }
 
-    fn save_file_dialog(&mut self, save_as: bool) {
+    pub fn place_embedded_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter(
+                "Images",
+                &[
+                    "png", "jpg", "jpeg", "webp", "tif", "tiff", "psd", "exr", "bmp",
+                ],
+            )
+            .pick_file();
+        if let Some(path) = picked {
+            match open_document(&path) {
+                Ok(src_doc) => {
+                    if let Ok(flat) = composite_document(&src_doc) {
+                        let name = path
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        if let Some(tab) = self.active_tab_mut() {
+                            tab.doc.add_raster_layer(name.clone(), flat, None);
+                            tab.commit_state(format!("Place Embedded: {name}"));
+                            self.status_message = format!("Placed {name} as new layer");
+                        }
+                    }
+                }
+                Err(e) => self.status_message = format!("Place Embedded failed: {e}"),
+            }
+        }
+    }
+
+    pub fn close_active_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            self.tabs.remove(self.active_tab);
+            self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        }
+    }
+
+    pub fn close_other_tabs(&mut self) {
+        if self.tabs.len() > 1 {
+            let keep = self.tabs.remove(self.active_tab);
+            self.tabs.clear();
+            self.tabs.push(keep);
+            self.active_tab = 0;
+        }
+    }
+
+    pub fn save_file_dialog(&mut self, save_as: bool) {
         let existing_path = if save_as {
             None
         } else {
@@ -280,14 +596,95 @@ impl RussetApp {
         }
     }
 
-    fn copy_to_clipboard(&mut self) {
+    pub fn quick_export_png(&mut self) {
+        let default_name = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| format!("{}.png", t.doc.name))
+            .unwrap_or_else(|| "Untitled.png".into());
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("PNG Image", &["png"])
+            .save_file()
+        {
+            if let Some(tab) = self.tabs.get(self.active_tab) {
+                match save_document(&tab.doc, &path) {
+                    Ok(()) => {
+                        self.status_message = format!(
+                            "Quick Exported PNG: {}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                    }
+                    Err(e) => self.status_message = format!("Export failed: {e}"),
+                }
+            }
+        }
+    }
+
+    pub fn open_ai_studio_dialog(&mut self, provider: CloudImageProvider) {
+        let key = self
+            .credentials
+            .get_api_key(provider)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.dialog = Some(ActiveDialog::AiStudio {
+            provider,
+            base_url: provider.default_base_url().to_string(),
+            model: "google/gemini-2.5-flash-image-preview".into(),
+            api_key: key,
+            prompt: String::new(),
+            feather: 2.0,
+            status: String::new(),
+        });
+    }
+
+    pub fn open_layer_style_dialog(&mut self, stroke_default: bool) {
+        let (ko, bi_b, bi_w) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| {
+                let aid = t.doc.active_layer_id?;
+                let l = t.doc.layer(aid)?;
+                let band = l
+                    .blending
+                    .blend_if
+                    .map(|b| b.band(BlendIfChannel::Gray))
+                    .unwrap_or_default();
+                Some((
+                    l.blending.knockout,
+                    band.this_layer.black_start,
+                    band.this_layer.white_end,
+                ))
+            })
+            .unwrap_or((None, 0, 255));
+        self.dialog = Some(ActiveDialog::LayerStyle {
+            drop_shadow: !stroke_default,
+            ds_distance: 8.0,
+            ds_size: 10.0,
+            ds_opacity: 0.75,
+            inner_shadow: false,
+            outer_glow: false,
+            og_color: [255, 220, 120],
+            color_overlay: false,
+            co_color: self.fg_color,
+            stroke: stroke_default,
+            stroke_size: 4,
+            stroke_pos: StrokePosition::Outside,
+            stroke_color: self.fg_color,
+            knockout: ko,
+            blend_if_this_black: bi_b,
+            blend_if_this_white: bi_w,
+        });
+    }
+
+    pub fn copy_to_clipboard(&mut self) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
         let Ok(comp) = composite_document(&tab.doc) else {
             return;
         };
-        // If selection active, crop bounding box of selection so New Document > Clipboard gets exact selection size!
         let to_copy = if let Some(sel) = &tab.doc.selection {
             let mut min_x = sel.width;
             let mut min_y = sel.height;
@@ -334,7 +731,7 @@ impl RussetApp {
         }
     }
 
-    fn paste_from_clipboard(&mut self) {
+    pub fn paste_from_clipboard(&mut self) {
         let Some(surf) = read_clipboard_image() else {
             self.status_message = "No image on OS clipboard".into();
             return;
@@ -347,7 +744,17 @@ impl RussetApp {
         }
     }
 
-    fn undo(&mut self) {
+    pub fn clear_selection_or_layer(&mut self) {
+        self.apply_active_layer_op("Clear", |_, s| {
+            if s.depth() == PixelDepth::U8 {
+                for px in s.bytes_mut().chunks_exact_mut(4) {
+                    px[3] = 0;
+                }
+            }
+        });
+    }
+
+    pub fn undo(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             if let Some(prev) = tab.history.undo() {
                 tab.doc = prev.clone();
@@ -356,7 +763,7 @@ impl RussetApp {
         }
     }
 
-    fn redo(&mut self) {
+    pub fn redo(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             if let Some(next) = tab.history.redo() {
                 tab.doc = next.clone();
@@ -365,7 +772,397 @@ impl RussetApp {
         }
     }
 
-    fn stamp_brush_dab(&mut self, cx: f32, cy: f32, erase: bool) {
+    pub fn rotate_canvas(&mut self, degrees: i32) {
+        if let Some(tab) = self.active_tab_mut() {
+            let (ow, oh) = (tab.doc.width, tab.doc.height);
+            let (nw, nh) = if degrees == 180 { (ow, oh) } else { (oh, ow) };
+            for layer in &mut tab.doc.layers {
+                if let LayerContent::Raster(s) = &mut layer.content {
+                    let (sw, sh) = (s.width(), s.height());
+                    let (rw, rh) = if degrees == 180 { (sw, sh) } else { (sh, sw) };
+                    let mut dst = Surface::new_with_depth(rw, rh, s.depth(), s.color_encoding());
+                    for y in 0..sh {
+                        for x in 0..sw {
+                            let (nx, ny) = match degrees {
+                                90 => (sh - 1 - y, x),
+                                -90 => (y, sw - 1 - x),
+                                _ => (sw - 1 - x, sh - 1 - y),
+                            };
+                            dst.set_pixel_f32(nx, ny, s.get_pixel_f32(x, y));
+                        }
+                    }
+                    *s = Arc::new(dst);
+                }
+            }
+            tab.doc.width = nw;
+            tab.doc.height = nh;
+            tab.doc.selection = None;
+            tab.commit_state(format!("Rotate {degrees}°"));
+            self.status_message = format!("Rotated canvas {degrees}°");
+        }
+    }
+
+    pub fn flip_document(&mut self, horizontal: bool) {
+        if let Some(tab) = self.active_tab_mut() {
+            for layer in &mut tab.doc.layers {
+                if let LayerContent::Raster(s) = &mut layer.content {
+                    let (sw, sh) = (s.width(), s.height());
+                    let mut dst = Surface::new_with_depth(sw, sh, s.depth(), s.color_encoding());
+                    for y in 0..sh {
+                        for x in 0..sw {
+                            let (nx, ny) = if horizontal {
+                                (sw - 1 - x, y)
+                            } else {
+                                (x, sh - 1 - y)
+                            };
+                            dst.set_pixel_f32(nx, ny, s.get_pixel_f32(x, y));
+                        }
+                    }
+                    *s = Arc::new(dst);
+                }
+            }
+            let lbl = if horizontal {
+                "Flip Horizontal"
+            } else {
+                "Flip Vertical"
+            };
+            tab.commit_state(lbl);
+            self.status_message = lbl.into();
+        }
+    }
+
+    pub fn set_document_mode(&mut self, mode: ColorMode) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.doc.color_mode = mode;
+            if mode == ColorMode::Grayscale {
+                for layer in &mut tab.doc.layers {
+                    if let LayerContent::Raster(s) = &mut layer.content {
+                        *s = Arc::new(desaturate(s));
+                    }
+                }
+            }
+            tab.commit_state(format!("Mode → {mode:?}"));
+            self.status_message = format!("Converted document color mode to {mode:?}");
+        }
+    }
+
+    pub fn set_document_depth(&mut self, depth: PixelDepth) {
+        if let Some(tab) = self.active_tab_mut() {
+            let enc = if depth == PixelDepth::F32 {
+                ColorEncoding::LinearRgb
+            } else {
+                ColorEncoding::SRgb
+            };
+            tab.doc.depth = depth;
+            tab.doc.color_encoding = enc;
+            for layer in &mut tab.doc.layers {
+                if let LayerContent::Raster(s) = &mut layer.content {
+                    *s = Arc::new(s.converted(depth, enc));
+                }
+            }
+            tab.commit_state(format!("Depth → {depth:?}"));
+            self.status_message = format!("Converted document bit depth to {depth:?}");
+        }
+    }
+
+    pub fn apply_auto_contrast(&mut self) {
+        self.apply_active_layer_op("Auto Contrast", |eng, s| {
+            if s.depth() == PixelDepth::U8 {
+                let (mut lo, mut hi) = (255u8, 0u8);
+                for px in s.bytes().chunks_exact(4) {
+                    if px[3] > 0 {
+                        let m = px[0].min(px[1]).min(px[2]);
+                        let mx = px[0].max(px[1]).max(px[2]);
+                        lo = lo.min(m);
+                        hi = hi.max(mx);
+                    }
+                }
+                if hi > lo {
+                    let lut = build_levels_lut8(LevelsChannel {
+                        input_black: lo,
+                        input_white: hi,
+                        gamma: 1.0,
+                        output_black: 0,
+                        output_white: 255,
+                    });
+                    eng.apply_lut_rgb8(s, &lut, &lut, &lut);
+                }
+            }
+        });
+    }
+
+    pub fn crop_to_selection_or_rect(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let rect = tab.crop_rect.take().or_else(|| {
+                tab.doc.selection.as_ref().and_then(|sel| {
+                    let (mut x0, mut y0, mut x1, mut y1) = (sel.width, sel.height, 0u32, 0u32);
+                    let mut any = false;
+                    for y in 0..sel.height {
+                        for x in 0..sel.width {
+                            if sel.coverage[(y * sel.width + x) as usize] > 0 {
+                                any = true;
+                                x0 = x0.min(x);
+                                y0 = y0.min(y);
+                                x1 = x1.max(x);
+                                y1 = y1.max(y);
+                            }
+                        }
+                    }
+                    any.then_some([x0, y0, (x1 - x0 + 1).max(1), (y1 - y0 + 1).max(1)])
+                })
+            });
+            let Some([cx, cy, cw, ch]) = rect else {
+                self.status_message =
+                    "Drag with Crop or Marquee tool first to define crop bounds".into();
+                return;
+            };
+            for layer in &mut tab.doc.layers {
+                if let LayerContent::Raster(s) = &mut layer.content {
+                    let mut cropped =
+                        Surface::new_with_depth(cw, ch, s.depth(), s.color_encoding());
+                    for y in 0..ch {
+                        let sy = y as i32 + cy as i32 - layer.offset_y;
+                        if sy < 0 || sy >= s.height() as i32 {
+                            continue;
+                        }
+                        for x in 0..cw {
+                            let sx = x as i32 + cx as i32 - layer.offset_x;
+                            if sx < 0 || sx >= s.width() as i32 {
+                                continue;
+                            }
+                            cropped.set_pixel_f32(x, y, s.get_pixel_f32(sx as u32, sy as u32));
+                        }
+                    }
+                    layer.offset_x = 0;
+                    layer.offset_y = 0;
+                    *s = Arc::new(cropped);
+                }
+            }
+            tab.doc.width = cw;
+            tab.doc.height = ch;
+            tab.doc.selection = None;
+            tab.commit_state(format!("Crop ({cw}×{ch})"));
+            self.status_message = format!("Cropped canvas to {cw}×{ch}");
+        }
+    }
+
+    pub fn duplicate_active_document(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let mut copy = tab.doc.clone();
+            copy.name = format!("{} copy", copy.name);
+            self.open_new_tab(DesktopDoc::new(copy, None));
+            self.status_message = "Duplicated document into new tab".into();
+        }
+    }
+
+    pub fn add_new_raster_layer(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let s = Surface::new_with_depth(
+                tab.doc.width,
+                tab.doc.height,
+                tab.doc.depth,
+                tab.doc.color_encoding,
+            );
+            let idx = tab.doc.layers.len() + 1;
+            tab.doc.add_raster_layer(format!("Layer {idx}"), s, None);
+            tab.commit_state("New Layer");
+        }
+    }
+
+    pub fn duplicate_active_layer(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            if let Some(lid) = tab.doc.active_layer_id {
+                if let Some(mut copy) = tab.doc.layer(lid).cloned() {
+                    copy.id = tab.doc.alloc_layer_id();
+                    copy.name = format!("{} copy", copy.name);
+                    copy.is_background = false;
+                    let nid = copy.id;
+                    tab.doc.layers.push(copy);
+                    tab.doc.active_layer_id = Some(nid);
+                    tab.commit_state("Duplicate Layer");
+                }
+            }
+        }
+    }
+
+    pub fn delete_active_layer(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            if tab.doc.layers.len() > 1 {
+                if let Some(aid) = tab.doc.active_layer_id {
+                    tab.doc.layers.retain(|l| l.id != aid);
+                    tab.doc.active_layer_id = tab.doc.layers.last().map(|l| l.id);
+                    tab.commit_state("Delete Layer");
+                }
+            }
+        }
+    }
+
+    pub fn delete_hidden_or_empty_layers(&mut self, hidden_only: bool) {
+        if let Some(tab) = self.active_tab_mut() {
+            let before = tab.doc.layers.len();
+            if hidden_only {
+                tab.doc.layers.retain(|l| l.visible || l.is_background);
+            } else {
+                tab.doc.layers.retain(|l| {
+                    if l.is_background {
+                        return true;
+                    }
+                    match &l.content {
+                        LayerContent::Raster(s) if s.depth() == PixelDepth::U8 => {
+                            s.bytes().chunks_exact(4).any(|p| p[3] > 0)
+                        }
+                        _ => true,
+                    }
+                });
+            }
+            if tab.doc.layers.is_empty() {
+                return;
+            }
+            let removed = before.saturating_sub(tab.doc.layers.len());
+            tab.doc.active_layer_id = tab.doc.layers.last().map(|l| l.id);
+            tab.commit_state(if hidden_only {
+                "Delete Hidden Layers"
+            } else {
+                "Delete Empty Layers"
+            });
+            self.status_message = format!("Removed {removed} layer(s)");
+        }
+    }
+
+    pub fn flatten_all_masks(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            for layer in &mut tab.doc.layers {
+                if let Some(mask) = layer.mask.take() {
+                    if let Some(surf) = layer.raster_surface_mut() {
+                        if surf.depth() == PixelDepth::U8
+                            && mask.depth() == PixelDepth::U8
+                            && surf.width() == mask.width()
+                            && surf.height() == mask.height()
+                        {
+                            let count = surf.pixel_count();
+                            let mb = mask.bytes();
+                            let sb = surf.bytes_mut();
+                            for i in 0..count {
+                                let p = i * 4;
+                                sb[p + 3] = ((sb[p + 3] as u32 * mb[p] as u32 + 127) / 255) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            tab.commit_state("Flatten All Masks");
+            self.status_message = "Flattened all layer masks".into();
+        }
+    }
+
+    pub fn add_layer_mask(&mut self, hide_all: bool, from_selection: bool) {
+        if let Some(tab) = self.active_tab_mut() {
+            let (w, h) = (tab.doc.width, tab.doc.height);
+            let sel = tab.doc.selection.clone();
+            if let Some(aid) = tab.doc.active_layer_id {
+                let mut mask_surf = if from_selection {
+                    if let Some(s) = sel {
+                        let mut ms = Surface::new(w, h);
+                        let b = ms.bytes_mut();
+                        for (idx, &cov) in s.coverage.iter().enumerate() {
+                            let p = idx * 4;
+                            if p + 3 < b.len() {
+                                b[p] = cov;
+                                b[p + 1] = cov;
+                                b[p + 2] = cov;
+                                b[p + 3] = 255;
+                            }
+                        }
+                        ms
+                    } else {
+                        Surface::filled(w, h, [255, 255, 255, 255])
+                    }
+                } else if hide_all {
+                    Surface::filled(w, h, [0, 0, 0, 255])
+                } else {
+                    Surface::filled(w, h, [255, 255, 255, 255])
+                };
+                let _ = &mut mask_surf;
+                if let Some(l) = tab.doc.layer_mut(aid) {
+                    l.mask = Some(Arc::new(mask_surf));
+                }
+                tab.commit_state("Add Layer Mask");
+            }
+        }
+    }
+
+    pub fn arrange_active_layer(&mut self, delta: i32) {
+        if let Some(tab) = self.active_tab_mut() {
+            let Some(aid) = tab.doc.active_layer_id else {
+                return;
+            };
+            let Some(pos) = tab.doc.layers.iter().position(|l| l.id == aid) else {
+                return;
+            };
+            let len = tab.doc.layers.len();
+            let target = match delta {
+                2 => len - 1,
+                1 => (pos + 1).min(len - 1),
+                -1 => pos.saturating_sub(1),
+                _ => 0,
+            };
+            if target != pos {
+                let item = tab.doc.layers.remove(pos);
+                tab.doc.layers.insert(target, item);
+                tab.commit_state("Arrange Layer");
+            }
+        }
+    }
+
+    pub fn flatten_active_document(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            if let Ok(flat) = composite_document(&tab.doc) {
+                tab.doc.layers.clear();
+                tab.doc.add_background_layer(flat);
+                tab.commit_state("Flatten Image");
+            }
+        }
+    }
+
+    pub fn add_text_layer(&mut self, text: &str, size_pt: f32) {
+        let col = self.fg_color;
+        if let Some(tab) = self.active_tab_mut() {
+            let (w, h) = (tab.doc.width, tab.doc.height);
+            let surf =
+                rasterize_text_surface(w, h, (w / 10) as i32, (h / 2) as i32, text, size_pt, col);
+            tab.doc.add_raster_layer(format!("T: {text}"), surf, None);
+            tab.commit_state("Add Type Layer");
+        }
+    }
+
+    pub fn invert_selection(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            if let Some(sel) = &tab.doc.selection {
+                let inv = SelectionMask {
+                    width: sel.width,
+                    height: sel.height,
+                    coverage: sel.coverage.iter().map(|&c| 255 - c).collect(),
+                };
+                tab.doc.selection = Some(Arc::new(inv));
+            } else {
+                tab.doc.selection =
+                    Some(Arc::new(SelectionMask::full(tab.doc.width, tab.doc.height)));
+            }
+        }
+    }
+
+    pub fn fit_active_canvas(&mut self) {
+        let vp = self.last_viewport_size;
+        if let Some(tab) = self.active_tab_mut() {
+            let zx = (vp.x - 48.0).max(64.0) / (tab.doc.width.max(1) as f32);
+            let zy = (vp.y - 48.0).max(64.0) / (tab.doc.height.max(1) as f32);
+            tab.zoom = zx.min(zy).clamp(0.05, 8.0);
+            tab.pan = egui::Vec2::ZERO;
+        }
+    }
+
+    fn stamp_tool_dab(&mut self, cx: f32, cy: f32) {
+        let tool = self.tool;
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
@@ -389,12 +1186,33 @@ impl RussetApp {
         let rad = (self.brush_size * 0.5).max(1.0);
         let lx = cx - ox;
         let ly = cy - oy;
+        let w = surf.width();
+        let h = surf.height();
         let x0 = ((lx - rad).floor() as i32).max(0) as u32;
         let y0 = ((ly - rad).floor() as i32).max(0) as u32;
-        let x1 = ((lx + rad).ceil() as i32).min(surf.width() as i32 - 1) as u32;
-        let y1 = ((ly + rad).ceil() as i32).min(surf.height() as i32 - 1) as u32;
-        let hard = self.brush_hardness.clamp(0.05, 1.0);
+        let x1 = ((lx + rad).ceil() as i32).min(w as i32 - 1) as u32;
+        let y1 = ((ly + rad).ceil() as i32).min(h as i32 - 1) as u32;
+        let hard = if tool == ActiveTool::Pencil {
+            1.0
+        } else {
+            self.brush_hardness.clamp(0.05, 1.0)
+        };
         let col = self.fg_color;
+        let op = self.brush_opacity.clamp(0.01, 1.0);
+        let clone_off = self.clone_offset;
+
+        // Snapshot patch for neighborhood brushes (Blur/Sharpen/Clone)
+        let snap = if matches!(
+            tool,
+            ActiveTool::BlurBrush
+                | ActiveTool::SharpenBrush
+                | ActiveTool::CloneStamp
+                | ActiveTool::SpotHealing
+        ) {
+            Some(surf.clone())
+        } else {
+            None
+        };
 
         for y in y0..=y1 {
             for x in x0..=x1 {
@@ -404,22 +1222,135 @@ impl RussetApp {
                 if d >= 1.0 {
                     continue;
                 }
-                let alpha = if d <= hard {
+                let falloff = if d <= hard {
                     1.0
                 } else {
                     1.0 - (d - hard) / (1.0 - hard).max(1e-4)
                 };
+                let alpha = (falloff * op).clamp(0.0, 1.0);
                 let cur = surf.get_pixel(x, y);
-                if erase {
-                    let na = ((cur[3] as f32) * (1.0 - alpha)).round() as u8;
-                    surf.set_pixel(x, y, [cur[0], cur[1], cur[2], na]);
-                } else {
-                    let inv = 1.0 - alpha;
-                    let nr = (col[0] as f32 * alpha + cur[0] as f32 * inv).round() as u8;
-                    let ng = (col[1] as f32 * alpha + cur[1] as f32 * inv).round() as u8;
-                    let nb = (col[2] as f32 * alpha + cur[2] as f32 * inv).round() as u8;
-                    let na = (255.0 * alpha + cur[3] as f32 * inv).min(255.0).round() as u8;
-                    surf.set_pixel(x, y, [nr, ng, nb, na]);
+
+                match tool {
+                    ActiveTool::Eraser | ActiveTool::BackgroundEraser => {
+                        let na = ((cur[3] as f32) * (1.0 - alpha)).round() as u8;
+                        surf.set_pixel(x, y, [cur[0], cur[1], cur[2], na]);
+                    }
+                    ActiveTool::Dodge => {
+                        let k = 1.0 + 0.25 * alpha;
+                        surf.set_pixel(
+                            x,
+                            y,
+                            [
+                                (cur[0] as f32 * k).min(255.0) as u8,
+                                (cur[1] as f32 * k).min(255.0) as u8,
+                                (cur[2] as f32 * k).min(255.0) as u8,
+                                cur[3],
+                            ],
+                        );
+                    }
+                    ActiveTool::Burn => {
+                        let k = 1.0 - 0.22 * alpha;
+                        surf.set_pixel(
+                            x,
+                            y,
+                            [
+                                (cur[0] as f32 * k).max(0.0) as u8,
+                                (cur[1] as f32 * k).max(0.0) as u8,
+                                (cur[2] as f32 * k).max(0.0) as u8,
+                                cur[3],
+                            ],
+                        );
+                    }
+                    ActiveTool::Sponge => {
+                        let gray =
+                            cur[0] as f32 * 0.299 + cur[1] as f32 * 0.587 + cur[2] as f32 * 0.114;
+                        let t = 0.2 * alpha;
+                        surf.set_pixel(
+                            x,
+                            y,
+                            [
+                                (cur[0] as f32 * (1.0 - t) + gray * t).round() as u8,
+                                (cur[1] as f32 * (1.0 - t) + gray * t).round() as u8,
+                                (cur[2] as f32 * (1.0 - t) + gray * t).round() as u8,
+                                cur[3],
+                            ],
+                        );
+                    }
+                    ActiveTool::BlurBrush | ActiveTool::SpotHealing => {
+                        if let Some(src) = &snap {
+                            let (mut sr, mut sg, mut sb, mut n) = (0u32, 0u32, 0u32, 0u32);
+                            for oy2 in -1..=1i32 {
+                                for ox2 in -1..=1i32 {
+                                    let nx = (x as i32 + ox2).clamp(0, w as i32 - 1) as u32;
+                                    let ny = (y as i32 + oy2).clamp(0, h as i32 - 1) as u32;
+                                    let p = src.get_pixel(nx, ny);
+                                    sr += p[0] as u32;
+                                    sg += p[1] as u32;
+                                    sb += p[2] as u32;
+                                    n += 1;
+                                }
+                            }
+                            let t = alpha * 0.65;
+                            surf.set_pixel(
+                                x,
+                                y,
+                                [
+                                    ((sr as f32 / n as f32) * t + cur[0] as f32 * (1.0 - t)) as u8,
+                                    ((sg as f32 / n as f32) * t + cur[1] as f32 * (1.0 - t)) as u8,
+                                    ((sb as f32 / n as f32) * t + cur[2] as f32 * (1.0 - t)) as u8,
+                                    cur[3],
+                                ],
+                            );
+                        }
+                    }
+                    ActiveTool::SharpenBrush => {
+                        if let Some(src) = &snap {
+                            let c = src.get_pixel(x, y);
+                            let l = src.get_pixel(x.saturating_sub(1), y);
+                            let r = src.get_pixel((x + 1).min(w - 1), y);
+                            let u = src.get_pixel(x, y.saturating_sub(1));
+                            let d2 = src.get_pixel(x, (y + 1).min(h - 1));
+                            let mut out = cur;
+                            let t = alpha * 0.35;
+                            for ch in 0..3 {
+                                let avg =
+                                    (l[ch] as f32 + r[ch] as f32 + u[ch] as f32 + d2[ch] as f32)
+                                        * 0.25;
+                                let sharp =
+                                    (c[ch] as f32 + (c[ch] as f32 - avg) * 1.5).clamp(0.0, 255.0);
+                                out[ch] = (sharp * t + cur[ch] as f32 * (1.0 - t)).round() as u8;
+                            }
+                            surf.set_pixel(x, y, out);
+                        }
+                    }
+                    ActiveTool::CloneStamp => {
+                        if let (Some(src), Some((off_x, off_y))) = (&snap, clone_off) {
+                            let sx = (x as f32 + off_x).round() as i32;
+                            let sy = (y as f32 + off_y).round() as i32;
+                            if sx >= 0 && sy >= 0 && (sx as u32) < w && (sy as u32) < h {
+                                let sp = src.get_pixel(sx as u32, sy as u32);
+                                let inv = 1.0 - alpha;
+                                surf.set_pixel(
+                                    x,
+                                    y,
+                                    [
+                                        (sp[0] as f32 * alpha + cur[0] as f32 * inv).round() as u8,
+                                        (sp[1] as f32 * alpha + cur[1] as f32 * inv).round() as u8,
+                                        (sp[2] as f32 * alpha + cur[2] as f32 * inv).round() as u8,
+                                        cur[3].max(sp[3]),
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        let inv = 1.0 - alpha;
+                        let nr = (col[0] as f32 * alpha + cur[0] as f32 * inv).round() as u8;
+                        let ng = (col[1] as f32 * alpha + cur[1] as f32 * inv).round() as u8;
+                        let nb = (col[2] as f32 * alpha + cur[2] as f32 * inv).round() as u8;
+                        let na = (255.0 * alpha + cur[3] as f32 * inv).min(255.0).round() as u8;
+                        surf.set_pixel(x, y, [nr, ng, nb, na]);
+                    }
                 }
             }
         }
@@ -432,10 +1363,17 @@ impl RussetApp {
         }
         let cmd = ctx.input(|i| i.modifiers.command);
         let shift = ctx.input(|i| i.modifiers.shift);
+        let ctrl = ctx.input(|i| i.modifiers.ctrl);
         if cmd && ctx.input(|i| i.key_pressed(egui::Key::N)) {
-            self.open_new_document_dialog();
+            if shift {
+                self.add_new_raster_layer();
+            } else {
+                self.open_new_document_dialog();
+            }
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::O)) {
             self.open_file_dialog();
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::W)) {
+            self.close_active_tab();
         } else if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save_file_dialog(true);
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::S)) {
@@ -448,19 +1386,71 @@ impl RussetApp {
             self.copy_to_clipboard();
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::V)) {
             self.paste_from_clipboard();
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::J)) {
+            self.duplicate_active_layer();
+        } else if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::I)) {
+            self.invert_selection();
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::I)) {
             self.apply_active_layer_op("Invert", |eng, s| eng.invert(s));
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::L)) {
+            self.dialog = Some(ActiveDialog::Levels {
+                input_black: 0,
+                input_white: 255,
+                gamma: 1.0,
+                output_black: 0,
+                output_white: 255,
+            });
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::M)) {
+            self.dialog = Some(ActiveDialog::Curves {
+                shadow_out: 64,
+                mid_out: 128,
+                highlight_out: 192,
+            });
+        } else if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::U)) {
+            self.apply_active_layer_op("Desaturate", |_, s| *s = desaturate(s));
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::U)) {
+            self.dialog = Some(ActiveDialog::HueSaturation {
+                hue: 0,
+                saturation: 0,
+                lightness: 0,
+                colorize: false,
+            });
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::B)) {
+            self.dialog = Some(ActiveDialog::ColorBalance {
+                cyan_red: 0,
+                magenta_green: 0,
+                yellow_blue: 0,
+                preserve_luminosity: true,
+            });
+        } else if cmd && ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            self.repeat_last_filter();
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::R)) {
+            self.vis.show_rulers = !self.vis.show_rulers;
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::Semicolon)) {
+            self.vis.show_guides = !self.vis.show_guides;
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::Quote)) {
+            self.vis.show_grid = !self.vis.show_grid;
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::A)) {
             if let Some(tab) = self.active_tab_mut() {
                 tab.doc.selection =
                     Some(Arc::new(SelectionMask::full(tab.doc.width, tab.doc.height)));
                 self.status_message = "Selected All".into();
             }
+        } else if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::D)) {
+            if let Some(tab) = self.active_tab_mut() {
+                if let Some(prev) = tab.last_selection.clone() {
+                    tab.doc.selection = Some(Arc::new(prev));
+                }
+            }
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::D)) {
             if let Some(tab) = self.active_tab_mut() {
-                tab.doc.selection = None;
+                if let Some(sel) = tab.doc.selection.take() {
+                    tab.last_selection = Some((*sel).clone());
+                }
                 self.status_message = "Deselected".into();
             }
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
+            self.fit_active_canvas();
         } else if cmd
             && ctx.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
         {
@@ -478,864 +1468,1268 @@ impl RussetApp {
             }
         } else if !cmd && !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::V)) {
-                self.tool = ActiveTool::Move;
+                self.select_tool(ActiveTool::Move);
             } else if ctx.input(|i| i.key_pressed(egui::Key::M)) {
-                self.tool = ActiveTool::Marquee;
-            } else if ctx.input(|i| i.key_pressed(egui::Key::B)) {
-                self.tool = ActiveTool::Brush;
-            } else if ctx.input(|i| i.key_pressed(egui::Key::E)) {
-                self.tool = ActiveTool::Eraser;
-            } else if ctx.input(|i| i.key_pressed(egui::Key::G)) {
-                self.tool = ActiveTool::Fill;
+                self.select_tool(ActiveTool::Marquee);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+                self.select_tool(ActiveTool::Lasso);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::W)) {
+                self.select_tool(ActiveTool::MagicWand);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+                self.select_tool(ActiveTool::Crop);
             } else if ctx.input(|i| i.key_pressed(egui::Key::I)) {
-                self.tool = ActiveTool::Eyedropper;
+                self.select_tool(ActiveTool::Eyedropper);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::J)) {
+                self.select_tool(ActiveTool::SpotHealing);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::B)) {
+                self.select_tool(ActiveTool::Brush);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+                self.select_tool(ActiveTool::CloneStamp);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::E)) {
+                self.select_tool(ActiveTool::Eraser);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::G)) {
+                self.select_tool(ActiveTool::PaintBucket);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::O)) {
+                self.select_tool(ActiveTool::Dodge);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::T)) {
+                self.select_tool(ActiveTool::HorizontalType);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::U)) {
+                self.select_tool(ActiveTool::Rectangle);
             } else if ctx.input(|i| i.key_pressed(egui::Key::H)) {
-                self.tool = ActiveTool::Hand;
+                self.select_tool(ActiveTool::Hand);
             } else if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-                self.tool = ActiveTool::Zoom;
+                self.select_tool(ActiveTool::Zoom);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Q)) {
+                self.vis.quick_mask_mode = !self.vis.quick_mask_mode;
+            } else if ctx.input(|i| i.key_pressed(egui::Key::D)) {
+                self.fg_color = [0, 0, 0];
+                self.bg_color = [255, 255, 255];
+                self.color_hsv = rgb_to_hsv(self.fg_color);
             } else if ctx.input(|i| i.key_pressed(egui::Key::X)) {
                 std::mem::swap(&mut self.fg_color, &mut self.bg_color);
+                self.color_hsv = rgb_to_hsv(self.fg_color);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
+                self.brush_size = (self.brush_size - 4.0).max(1.0);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
+                self.brush_size = (self.brush_size + 4.0).min(300.0);
             }
         }
     }
 
-    fn show_menu_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("russet_menu_bar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("New...  (⌘N)").clicked() {
-                        self.open_new_document_dialog();
-                        ui.close_menu();
-                    }
-                    if ui.button("Open...  (⌘O)").clicked() {
-                        self.open_file_dialog();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Save  (⌘S)").clicked() {
-                        self.save_file_dialog(false);
-                        ui.close_menu();
-                    }
-                    if ui
-                        .button("Save As / Export (PSD, PSB, PNG, EXR, .photato)...")
-                        .clicked()
-                    {
-                        self.save_file_dialog(true);
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Edit", |ui| {
-                    if ui.button("Undo  (⌘Z)").clicked() {
-                        self.undo();
-                        ui.close_menu();
-                    }
-                    if ui.button("Redo  (⇧⌘Z)").clicked() {
-                        self.redo();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Copy  (⌘C)").clicked() {
-                        self.copy_to_clipboard();
-                        ui.close_menu();
-                    }
-                    if ui.button("Paste  (⌘V)").clicked() {
-                        self.paste_from_clipboard();
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Image", |ui| {
-                    ui.menu_button("Adjustments", |ui| {
-                        if ui.button("Invert  (⌘I)").clicked() {
-                            self.apply_active_layer_op("Invert", |eng, s| eng.invert(s));
-                            ui.close_menu();
-                        }
-                        if ui.button("Black & White...").clicked() {
-                            let d = BlackWhiteWeights::default();
-                            self.dialog = Some(ActiveDialog::BlackWhite {
-                                red: d.red,
-                                yellow: d.yellow,
-                                green: d.green,
-                                cyan: d.cyan,
-                                blue: d.blue,
-                                magenta: d.magenta,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Levels...").clicked() {
-                            self.dialog = Some(ActiveDialog::Levels {
-                                input_black: 0,
-                                input_white: 255,
-                                gamma: 1.0,
-                                output_black: 0,
-                                output_white: 255,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Brightness / Contrast...").clicked() {
-                            self.dialog = Some(ActiveDialog::BrightnessContrast {
-                                brightness: 0,
-                                contrast: 0,
-                                legacy: false,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Vibrance...").clicked() {
-                            self.dialog = Some(ActiveDialog::Vibrance {
-                                vibrance: 35.0,
-                                saturation: 10.0,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Hue / Saturation...").clicked() {
-                            self.dialog = Some(ActiveDialog::HueSaturation {
-                                hue: 0,
-                                saturation: 0,
-                                lightness: 0,
-                                colorize: false,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Photo Filter...").clicked() {
-                            self.dialog = Some(ActiveDialog::PhotoFilter {
-                                rgb: [236, 138, 0],
-                                density: 25.0,
-                                preserve_luminosity: true,
-                            });
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Desaturate").clicked() {
-                            self.apply_active_layer_op("Desaturate", |_, s| *s = desaturate(s));
-                            ui.close_menu();
-                        }
-                        if ui.button("Equalize").clicked() {
-                            self.apply_active_layer_op("Equalize", |_, s| *s = equalize(s));
-                            ui.close_menu();
-                        }
-                    });
-                    ui.separator();
-                    if ui.button("Image Size...").clicked() {
-                        if let Some(tab) = self.tabs.get(self.active_tab) {
-                            let (w, h) = (tab.doc.width, tab.doc.height);
-                            self.dialog = Some(ActiveDialog::ImageSize {
-                                width: w,
-                                height: h,
-                                constrain: true,
-                                aspect: (w as f64) / (h.max(1) as f64),
-                                method: ResamplingMethod::Bicubic,
-                            });
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.button("Canvas Size...").clicked() {
-                        if let Some(tab) = self.tabs.get(self.active_tab) {
-                            self.dialog = Some(ActiveDialog::CanvasSize {
-                                width: tab.doc.width,
-                                height: tab.doc.height,
-                                anchor_x: 1,
-                                anchor_y: 1,
-                            });
-                        }
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Layer", |ui| {
-                    if ui.button("New Raster Layer").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            let s = Surface::new(tab.doc.width, tab.doc.height);
-                            let idx = tab.doc.layers.len() + 1;
-                            tab.doc.add_raster_layer(format!("Layer {idx}"), s, None);
-                            tab.commit_state("New Layer");
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.button("Duplicate Active Layer").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            if let Some(lid) = tab.doc.active_layer_id {
-                                if let Some(mut copy) = tab.doc.layer(lid).cloned() {
-                                    copy.id = tab.doc.alloc_layer_id();
-                                    copy.name = format!("{} copy", copy.name);
-                                    copy.is_background = false;
-                                    let nid = copy.id;
-                                    tab.doc.layers.push(copy);
-                                    tab.doc.active_layer_id = Some(nid);
-                                    tab.commit_state("Duplicate Layer");
-                                }
-                            }
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.button("Flatten Image").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            if let Ok(flat) = composite_document(&tab.doc) {
-                                tab.doc.layers.clear();
-                                tab.doc.add_background_layer(flat);
-                                tab.commit_state("Flatten Image");
-                            }
-                        }
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Select", |ui| {
-                    if ui.button("All  (⌘A)").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.doc.selection =
-                                Some(Arc::new(SelectionMask::full(tab.doc.width, tab.doc.height)));
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.button("Deselect  (⌘D)").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.doc.selection = None;
-                        }
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Select Subject (On-Device AI)").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            if let Ok(flat) = composite_document(&tab.doc) {
-                                let m = segment_subject(&flat, 28.0, 1.0);
-                                let cov: Vec<u8> =
-                                    m.bytes().chunks_exact(4).map(|p| p[0]).collect();
-                                tab.doc.selection = Some(Arc::new(SelectionMask {
-                                    width: m.width(),
-                                    height: m.height(),
-                                    coverage: cov,
-                                }));
-                                self.status_message = "AI Select Subject complete".into();
-                            }
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.button("Select Sky (On-Device AI)").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            if let Ok(flat) = composite_document(&tab.doc) {
-                                let m = segment_sky(&flat);
-                                let cov: Vec<u8> =
-                                    m.bytes().chunks_exact(4).map(|p| p[0]).collect();
-                                tab.doc.selection = Some(Arc::new(SelectionMask {
-                                    width: m.width(),
-                                    height: m.height(),
-                                    coverage: cov,
-                                }));
-                                self.status_message = "AI Select Sky complete".into();
-                            }
-                        }
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Filter", |ui| {
-                    ui.menu_button("Blur", |ui| {
-                        if ui.button("Gaussian Blur...").clicked() {
-                            self.dialog = Some(ActiveDialog::GaussianBlur { radius: 8.0 });
-                            ui.close_menu();
-                        }
-                        if ui.button("Motion Blur...").clicked() {
-                            self.dialog = Some(ActiveDialog::MotionBlur {
-                                angle: 30.0,
-                                distance: 25.0,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Surface Blur...").clicked() {
-                            self.dialog = Some(ActiveDialog::SurfaceBlur {
-                                radius: 6,
-                                threshold: 25,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Blur (3×3)").clicked() {
-                            self.apply_active_layer_op("Blur 3×3", |_, s| *s = blur_3x3(s));
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button("Sharpen", |ui| {
-                        if ui.button("Unsharp Mask...").clicked() {
-                            self.dialog = Some(ActiveDialog::UnsharpMask {
-                                amount: 150.0,
-                                radius: 2.0,
-                                threshold: 0,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Sharpen (3×3)").clicked() {
-                            self.apply_active_layer_op("Sharpen 3×3", |_, s| *s = sharpen_3x3(s));
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button("Distort", |ui| {
-                        if ui.button("Twirl...").clicked() {
-                            self.dialog = Some(ActiveDialog::Twirl { angle: 90.0 });
-                            ui.close_menu();
-                        }
-                        if ui.button("Spherize...").clicked() {
-                            self.dialog = Some(ActiveDialog::Spherize {
-                                amount: 75.0,
-                                mode: SphereMode::Normal,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Pinch...").clicked() {
-                            self.dialog = Some(ActiveDialog::Pinch { amount: 50.0 });
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button("Pixelate", |ui| {
-                        if ui.button("Mosaic...").clicked() {
-                            self.dialog = Some(ActiveDialog::Mosaic { cell_size: 16 });
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button("Stylize", |ui| {
-                        if ui.button("Emboss").clicked() {
-                            self.apply_active_layer_op("Emboss", |_, s| {
-                                *s = emboss(s, 135.0, 3, 100)
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Find Edges").clicked() {
-                            self.apply_active_layer_op("Find Edges", |_, s| *s = find_edges(s));
-                            ui.close_menu();
-                        }
-                        if ui.button("Solarize").clicked() {
-                            self.apply_active_layer_op("Solarize", |_, s| *s = solarize(s));
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button("Other", |ui| {
-                        if ui.button("High Pass...").clicked() {
-                            self.dialog = Some(ActiveDialog::HighPass { radius: 8.0 });
-                            ui.close_menu();
-                        }
-                    });
-                });
-
-                ui.menu_button("AI", |ui| {
-                    if ui
-                        .button("BYOK Cloud Generative Fill / Settings...")
-                        .clicked()
-                    {
-                        let p = CloudImageProvider::OpenRouter;
-                        let key = self
-                            .credentials
-                            .get_api_key(p)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        self.dialog = Some(ActiveDialog::AiStudio {
-                            provider: p,
-                            base_url: p.default_base_url().to_string(),
-                            model: "google/gemini-2.5-flash-image-preview".into(),
-                            api_key: key,
-                            prompt: String::new(),
-                            feather: 2.0,
-                            status: String::new(),
-                        });
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Remove Background (On-Device AI)").clicked() {
-                        let t0 = Instant::now();
-                        if let Some(tab) = self.active_tab_mut() {
-                            if let Ok(flat) = composite_document(&tab.doc) {
-                                let cut = remove_background(&flat, 28.0, 1.0);
-                                tab.doc.add_raster_layer("Subject Cutout", cut, None);
-                                tab.commit_state("AI Remove Background");
-                                self.status_message = format!(
-                                    "Remove Background: {:.1} ms",
-                                    t0.elapsed().as_secs_f64() * 1000.0
-                                );
-                            }
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.button("2× Super-Resolution (On-Device AI)").clicked() {
-                        let t0 = Instant::now();
-                        if let Some(tab) = self.active_tab_mut() {
-                            if let Ok(flat) = composite_document(&tab.doc) {
-                                if let Ok(up) = super_resolve(&flat, 2) {
-                                    tab.doc.width = up.width();
-                                    tab.doc.height = up.height();
-                                    tab.doc.layers.clear();
-                                    tab.doc.add_background_layer(up);
-                                    tab.commit_state("AI 2× Super-Resolution");
-                                    self.status_message = format!(
-                                        "2× Super-Resolution ({}×{}): {:.1} ms",
-                                        tab.doc.width,
-                                        tab.doc.height,
-                                        t0.elapsed().as_secs_f64() * 1000.0
-                                    );
-                                }
-                            }
-                        }
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("View", |ui| {
-                    if ui.button("Zoom In  (⌘+)").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.zoom = (tab.zoom * 1.25).min(32.0);
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.button("Zoom Out  (⌘-)").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.zoom = (tab.zoom / 1.25).max(0.05);
-                        }
-                        ui.close_menu();
-                    }
-                    if ui.button("100% Actual Pixels  (⌘1)").clicked() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.zoom = 1.0;
-                            tab.pan = egui::Vec2::ZERO;
-                        }
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Window", |ui| {
-                    if ui.button("Local HTTP API & Web Studios...").clicked() {
-                        self.dialog = Some(ActiveDialog::LocalApiServer);
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Help", |ui| {
-                    if ui.button("About Russet...").clicked() {
-                        self.dialog = Some(ActiveDialog::About);
-                        ui.close_menu();
-                    }
-                    if ui.button("Show Splash Screen").clicked() {
-                        self.splash.shown_at = Instant::now();
-                        self.splash.visible = true;
-                        ui.close_menu();
-                    }
-                });
-            });
-        });
-    }
-
     fn show_options_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("russet_options_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(self.tool.label());
-                ui.separator();
-                match self.tool {
-                    ActiveTool::Brush | ActiveTool::Eraser => {
-                        ui.add(egui::Slider::new(&mut self.brush_size, 1.0..=300.0).text("Size"));
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_hardness, 0.05..=1.0)
-                                .text("Hardness"),
-                        );
+        if !self.vis.show_options_bar {
+            return;
+        }
+        let frame = egui::Frame::NONE
+            .fill(StudioTheme::CHROME)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+        egui::TopBottomPanel::top("russet_options_bar")
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("⌂")
+                        .on_hover_text("New Document (⌘N)")
+                        .clicked()
+                    {
+                        self.open_new_document_dialog();
                     }
-                    ActiveTool::Marquee => {
-                        ui.label("Drag on canvas to select region • ⌘D to deselect • ⌘C to copy selection");
+                    ui.separator();
+                    ui.strong(format!("{}  {}", self.tool.glyph(), self.tool.title()));
+                    ui.separator();
+
+                    match self.tool {
+                        ActiveTool::Brush
+                        | ActiveTool::Pencil
+                        | ActiveTool::Eraser
+                        | ActiveTool::BackgroundEraser
+                        | ActiveTool::CloneStamp
+                        | ActiveTool::SpotHealing
+                        | ActiveTool::BlurBrush
+                        | ActiveTool::SharpenBrush
+                        | ActiveTool::Dodge
+                        | ActiveTool::Burn
+                        | ActiveTool::Sponge => {
+                            ui.add(
+                                egui::Slider::new(&mut self.brush_size, 1.0..=300.0).text("Size"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.brush_hardness, 0.05..=1.0)
+                                    .text("Hardness"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.brush_opacity, 0.05..=1.0)
+                                    .text("Opacity"),
+                            );
+                            if self.tool == ActiveTool::CloneStamp {
+                                ui.label(egui::RichText::new("Alt+Click sets source").weak());
+                            }
+                        }
+                        ActiveTool::MagicWand
+                        | ActiveTool::PaintBucket
+                        | ActiveTool::MagicEraser => {
+                            ui.add(
+                                egui::Slider::new(&mut self.magic_wand_tolerance, 0..=255)
+                                    .text("Tolerance"),
+                            );
+                        }
+                        ActiveTool::Crop | ActiveTool::PerspectiveCrop => {
+                            ui.label("Drag crop box on canvas:");
+                            if ui
+                                .add(egui::Button::new("✓ Apply Crop").fill(StudioTheme::ACCENT))
+                                .clicked()
+                            {
+                                self.crop_to_selection_or_rect();
+                            }
+                            if ui.button("✕ Cancel").clicked() {
+                                if let Some(tab) = self.active_tab_mut() {
+                                    tab.crop_rect = None;
+                                }
+                            }
+                        }
+                        ActiveTool::HorizontalType | ActiveTool::VerticalType => {
+                            ui.label("Text:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.type_text)
+                                    .desired_width(140.0),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.type_size_pt)
+                                    .range(8.0..=200.0)
+                                    .suffix(" pt"),
+                            );
+                            ui.label(egui::RichText::new("Click canvas to place").weak());
+                        }
+                        ActiveTool::Gradient => {
+                            ui.label(
+                                "Drag on canvas to draw Foreground → Background linear gradient",
+                            );
+                        }
+                        ActiveTool::Rectangle | ActiveTool::Ellipse => {
+                            ui.label("Drag on canvas to create Foreground-filled shape layer");
+                        }
+                        ActiveTool::Marquee | ActiveTool::EllipticalMarquee => {
+                            ui.label(
+                                "Drag to select • ⌘D Deselect • ⇧⌘I Invert • ⌘C Copy selection",
+                            );
+                        }
+                        ActiveTool::Move => {
+                            ui.label("Drag to reposition active layer");
+                        }
+                        ActiveTool::Eyedropper => {
+                            ui.label("Click canvas to sample Foreground color");
+                        }
+                        ActiveTool::Hand => {
+                            ui.label("Drag to pan viewport (or hold Space in any tool)");
+                        }
+                        ActiveTool::Zoom => {
+                            ui.label("Click to zoom in • Alt+Click or Right-Click to zoom out");
+                        }
+                        _ => {
+                            ui.label("Click or drag on canvas");
+                        }
                     }
-                    ActiveTool::Move => {
-                        ui.label("Drag to reposition active layer");
-                    }
-                    ActiveTool::Fill => {
-                        ui.label("Click canvas to fill active layer/selection with Foreground color");
-                    }
-                    ActiveTool::Eyedropper => {
-                        ui.label("Click canvas to sample pixel color");
-                    }
-                    ActiveTool::Hand => {
-                        ui.label("Drag to pan viewport (or hold Space in any tool)");
-                    }
-                    ActiveTool::Zoom => {
-                        ui.label("Click to zoom in • Alt+Click or Right-Click to zoom out");
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("🌐 API & Web Studios").clicked() {
-                        self.dialog = Some(ActiveDialog::LocalApiServer);
-                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("🌐 API").clicked() {
+                            self.dialog = Some(ActiveDialog::LocalApiServer);
+                        }
+                        if ui.small_button("✨ AI").clicked() {
+                            self.open_ai_studio_dialog(CloudImageProvider::OpenRouter);
+                        }
+                        if ui.small_button("⬆ Export").clicked() {
+                            self.save_file_dialog(true);
+                        }
+                        if ui.small_button("💡 Helper").clicked() {
+                            self.vis.show_right_dock = true;
+                            self.vis.mid_tab = MidDockTab::Helper;
+                        }
+                    });
                 });
             });
-        });
     }
 
     fn show_tools_panel(&mut self, ctx: &egui::Context) {
+        if !self.vis.show_tools_rail {
+            return;
+        }
+        let rail_w = if self.vis.double_tool_columns {
+            72.0
+        } else {
+            42.0
+        };
+        let frame = egui::Frame::NONE
+            .fill(StudioTheme::CHROME)
+            .inner_margin(egui::Margin::symmetric(3, 4))
+            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+
         egui::SidePanel::left("russet_tools")
             .resizable(false)
-            .exact_width(50.0)
+            .exact_width(rail_w)
+            .frame(frame)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
-                    for tool in [
-                        ActiveTool::Move,
-                        ActiveTool::Marquee,
-                        ActiveTool::Brush,
-                        ActiveTool::Eraser,
-                        ActiveTool::Fill,
-                        ActiveTool::Eyedropper,
-                        ActiveTool::Hand,
-                        ActiveTool::Zoom,
-                    ] {
-                        let selected = self.tool == tool;
-                        let resp = ui
-                            .add_sized(
-                                [36.0, 32.0],
-                                egui::SelectableLabel::new(
-                                    selected,
-                                    egui::RichText::new(tool.icon()).size(16.0),
-                                ),
-                            )
-                            .on_hover_text(tool.label());
-                        if resp.clicked() {
-                            self.tool = tool;
-                        }
-                    }
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("FG").size(9.5).weak());
-                    ui.color_edit_button_srgb(&mut self.fg_color);
-                    ui.label(egui::RichText::new("BG").size(9.5).weak());
-                    ui.color_edit_button_srgb(&mut self.bg_color);
+                    // 1-col / 2-col Photoshop double-chevron toggle
+                    let toggle_lbl = if self.vis.double_tool_columns {
+                        "«"
+                    } else {
+                        "»"
+                    };
                     if ui
-                        .small_button("⇄")
-                        .on_hover_text("Swap FG/BG (X)")
+                        .small_button(toggle_lbl)
+                        .on_hover_text("Toggle Single / Double Column Tools")
                         .clicked()
                     {
-                        std::mem::swap(&mut self.fg_color, &mut self.bg_color);
+                        self.vis.double_tool_columns = !self.vis.double_tool_columns;
                     }
+                    ui.add_space(2.0);
                 });
+
+                egui::ScrollArea::vertical()
+                    .id_salt("tools_rail_scroll")
+                    .show(ui, |ui| {
+                        let cols = if self.vis.double_tool_columns { 2 } else { 1 };
+                        egui::Grid::new("ps_tool_groups")
+                            .num_columns(cols)
+                            .spacing(egui::vec2(2.0, 2.0))
+                            .show(ui, |ui| {
+                                for (gi, group) in ActiveTool::GROUPS.iter().enumerate() {
+                                    let active_in_group =
+                                        self.remembered_tools.get(&gi).copied().unwrap_or(group[0]);
+                                    let is_selected = group.contains(&self.tool);
+                                    let btn_size = egui::vec2(30.0, 24.0);
+                                    let fill = if is_selected {
+                                        StudioTheme::SELECTED
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(active_in_group.glyph()).size(13.5),
+                                    )
+                                    .fill(fill)
+                                    .frame(is_selected);
+                                    let tip = if group.len() > 1 {
+                                        format!(
+                                            "{} ({}) — Right-click for {} sub-tools",
+                                            active_in_group.title(),
+                                            active_in_group.shortcut(),
+                                            group.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} ({})",
+                                            active_in_group.title(),
+                                            active_in_group.shortcut()
+                                        )
+                                    };
+                                    let resp = ui.add_sized(btn_size, btn).on_hover_text(tip);
+                                    // Tiny corner triangle for multi-tool Photoshop groups
+                                    if group.len() > 1 {
+                                        let br = resp.rect.right_bottom() - egui::vec2(2.0, 2.0);
+                                        ui.painter().add(egui::Shape::convex_polygon(
+                                            vec![
+                                                br,
+                                                br - egui::vec2(4.0, 0.0),
+                                                br - egui::vec2(0.0, 4.0),
+                                            ],
+                                            egui::Color32::from_rgb(190, 190, 195),
+                                            egui::Stroke::NONE,
+                                        ));
+                                    }
+                                    if resp.clicked() {
+                                        self.select_tool(active_in_group);
+                                    }
+                                    if group.len() > 1 {
+                                        resp.context_menu(|ui| {
+                                            for &sub in *group {
+                                                let lbl = format!(
+                                                    "{}  {}  ({})",
+                                                    sub.glyph(),
+                                                    sub.title(),
+                                                    sub.shortcut()
+                                                );
+                                                if ui
+                                                    .selectable_label(self.tool == sub, lbl)
+                                                    .clicked()
+                                                {
+                                                    self.select_tool(sub);
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if (gi + 1) % cols == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.vertical_centered(|ui| {
+                            // FG / BG Swatches + Reset (D) / Swap (X)
+                            let mut fg = self.fg_color;
+                            if ui.color_edit_button_srgb(&mut fg).changed() {
+                                self.fg_color = fg;
+                                self.color_hsv = rgb_to_hsv(fg);
+                            }
+                            ui.color_edit_button_srgb(&mut self.bg_color);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button("D")
+                                    .on_hover_text("Default B&W (D)")
+                                    .clicked()
+                                {
+                                    self.fg_color = [0, 0, 0];
+                                    self.bg_color = [255, 255, 255];
+                                    self.color_hsv = rgb_to_hsv(self.fg_color);
+                                }
+                                if ui
+                                    .small_button("⇄")
+                                    .on_hover_text("Swap FG/BG (X)")
+                                    .clicked()
+                                {
+                                    std::mem::swap(&mut self.fg_color, &mut self.bg_color);
+                                    self.color_hsv = rgb_to_hsv(self.fg_color);
+                                }
+                            });
+                            let qm_btn = egui::SelectableLabel::new(
+                                self.vis.quick_mask_mode,
+                                egui::RichText::new("Q").size(11.0),
+                            );
+                            if ui
+                                .add(qm_btn)
+                                .on_hover_text("Edit in Quick Mask Mode (Q)")
+                                .clicked()
+                            {
+                                self.vis.quick_mask_mode = !self.vis.quick_mask_mode;
+                            }
+                            if ui
+                                .small_button("Fit")
+                                .on_hover_text("Fit on Screen (⌘0)")
+                                .clicked()
+                            {
+                                self.fit_active_canvas();
+                            }
+                        });
+                    });
             });
     }
 
     fn show_right_inspector(&mut self, ctx: &egui::Context) {
+        if !self.vis.show_right_dock {
+            return;
+        }
+        let frame = egui::Frame::NONE
+            .fill(StudioTheme::PANEL)
+            .inner_margin(egui::Margin::same(6))
+            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+
         egui::SidePanel::right("russet_inspector")
             .resizable(true)
-            .default_width(290.0)
-            .min_width(240.0)
+            .default_width(305.0)
+            .min_width(250.0)
+            .frame(frame)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    // 1. Live RGB Histogram
-                    egui::CollapsingHeader::new("Histogram")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            if let Some(tab) = self.tabs.get(self.active_tab) {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 64.0),
-                                    egui::Sense::hover(),
-                                );
-                                let painter = ui.painter_at(rect);
-                                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 19, 23));
-                                let (hr, hg, hb) = &tab.histogram;
-                                let peak = hr
-                                    .iter()
-                                    .chain(hg.iter())
-                                    .chain(hb.iter())
-                                    .copied()
-                                    .max()
-                                    .unwrap_or(1)
-                                    .max(1) as f32;
-                                let step_x = rect.width() / 256.0;
-                                for bin in 0..256usize {
-                                    let x = rect.left() + bin as f32 * step_x;
-                                    for (arr, col) in [
-                                        (
-                                            hr,
-                                            egui::Color32::from_rgba_unmultiplied(230, 70, 70, 140),
-                                        ),
-                                        (
-                                            hg,
-                                            egui::Color32::from_rgba_unmultiplied(
-                                                70, 220, 100, 140,
-                                            ),
-                                        ),
-                                        (
-                                            hb,
-                                            egui::Color32::from_rgba_unmultiplied(
-                                                80, 140, 245, 140,
-                                            ),
-                                        ),
-                                    ] {
-                                        let h =
-                                            (arr[bin] as f32 / peak).sqrt() * (rect.height() - 4.0);
-                                        if h > 0.5 {
-                                            painter.line_segment(
-                                                [
-                                                    egui::pos2(x, rect.bottom()),
-                                                    egui::pos2(x, rect.bottom() - h),
-                                                ],
-                                                egui::Stroke::new(step_x.max(1.0), col),
-                                            );
-                                        }
-                                    }
-                                }
+                    // =====================================================
+                    // SECTION 1: Color | Swatches | Histogram | Navigator
+                    // =====================================================
+                    ui.horizontal(|ui| {
+                        for (tab, label) in [
+                            (TopDockTab::Color, "Color"),
+                            (TopDockTab::Swatches, "Swatches"),
+                            (TopDockTab::Histogram, "Histogram"),
+                            (TopDockTab::Navigator, "Navigator"),
+                        ] {
+                            if ui
+                                .selectable_label(self.vis.top_tab == tab, label)
+                                .clicked()
+                            {
+                                self.vis.top_tab = tab;
                             }
-                        });
-
+                        }
+                    });
                     ui.separator();
 
-                    // 2. Layers Panel (all 27 Photoshop Blend Modes + Opacity/Fill/Mask/Clipping)
-                    egui::CollapsingHeader::new("Layers")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                                let active_id = tab
-                                    .doc
-                                    .active_layer_id
-                                    .or_else(|| tab.doc.layers.last().map(|l| l.id));
-                                if let Some(aid) = active_id {
-                                    if let Some(layer) = tab.doc.layer_mut(aid) {
-                                        let mut changed = false;
-                                        ui.horizontal(|ui| {
-                                            egui::ComboBox::from_id_salt("layer_blend_mode")
-                                                .width(120.0)
-                                                .selected_text(format!("{:?}", layer.blend_mode))
-                                                .show_ui(ui, |ui| {
-                                                    for bm in BlendMode::ALL {
-                                                        if ui
-                                                            .selectable_value(
-                                                                &mut layer.blend_mode,
-                                                                bm,
-                                                                format!("{bm:?}"),
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            changed = true;
-                                                        }
-                                                    }
-                                                });
-                                            let mut op_pct = (layer.opacity * 100.0).round();
-                                            if ui
-                                                .add(
-                                                    egui::DragValue::new(&mut op_pct)
-                                                        .range(0.0..=100.0)
-                                                        .prefix("Op:")
-                                                        .suffix("%"),
-                                                )
-                                                .changed()
-                                            {
-                                                layer.opacity = (op_pct / 100.0).clamp(0.0, 1.0);
-                                                changed = true;
-                                            }
-                                            let mut fill_pct =
-                                                (layer.blending.fill_opacity * 100.0).round();
-                                            if ui
-                                                .add(
-                                                    egui::DragValue::new(&mut fill_pct)
-                                                        .range(0.0..=100.0)
-                                                        .prefix("Fill:")
-                                                        .suffix("%"),
-                                                )
-                                                .changed()
-                                            {
-                                                layer.blending.fill_opacity =
-                                                    (fill_pct / 100.0).clamp(0.0, 1.0);
-                                                changed = true;
-                                            }
-                                        });
-                                        if changed {
-                                            tab.doc.revision += 1;
-                                            tab.dirty = true;
-                                        }
-                                    }
-                                }
+                    match self.vis.top_tab {
+                        TopDockTab::Color => self.ui_color_panel(ui),
+                        TopDockTab::Swatches => self.ui_swatches_panel(ui),
+                        TopDockTab::Histogram => self.ui_histogram_panel(ui),
+                        TopDockTab::Navigator => self.ui_navigator_panel(ui),
+                    }
 
-                                ui.add_space(4.0);
-                                let mut toggle_vis: Option<LayerId> = None;
-                                let mut select_lid: Option<LayerId> = None;
-                                for layer in tab.doc.layers.iter().rev() {
-                                    let is_active = Some(layer.id) == active_id;
-                                    ui.horizontal(|ui| {
-                                        let eye = if layer.visible { "👁" } else { "·" };
-                                        if ui.small_button(eye).clicked() {
-                                            toggle_vis = Some(layer.id);
-                                        }
-                                        let badge = if layer.mask.is_some() { " [M]" } else { "" };
-                                        let label = format!("{}{badge}", layer.name);
-                                        if ui.selectable_label(is_active, label).clicked() {
-                                            select_lid = Some(layer.id);
-                                        }
-                                    });
-                                }
-                                if let Some(lid) = toggle_vis {
-                                    if let Some(l) = tab.doc.layer_mut(lid) {
-                                        l.visible = !l.visible;
-                                    }
-                                    tab.commit_state("Toggle Visibility");
-                                }
-                                if let Some(lid) = select_lid {
-                                    tab.doc.active_layer_id = Some(lid);
-                                }
-
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("+ Layer").clicked() {
-                                        let s = Surface::new(tab.doc.width, tab.doc.height);
-                                        let idx = tab.doc.layers.len() + 1;
-                                        tab.doc.add_raster_layer(format!("Layer {idx}"), s, None);
-                                        tab.commit_state("New Layer");
-                                    }
-                                    if ui.small_button("Dup").clicked() {
-                                        if let Some(aid) = active_id {
-                                            if let Some(mut c) = tab.doc.layer(aid).cloned() {
-                                                c.id = tab.doc.alloc_layer_id();
-                                                c.name = format!("{} copy", c.name);
-                                                c.is_background = false;
-                                                let nid = c.id;
-                                                tab.doc.layers.push(c);
-                                                tab.doc.active_layer_id = Some(nid);
-                                                tab.commit_state("Duplicate Layer");
-                                            }
-                                        }
-                                    }
-                                    if ui.small_button("Delete").clicked()
-                                        && tab.doc.layers.len() > 1
-                                    {
-                                        if let Some(aid) = active_id {
-                                            tab.doc.layers.retain(|l| l.id != aid);
-                                            tab.doc.active_layer_id =
-                                                tab.doc.layers.last().map(|l| l.id);
-                                            tab.commit_state("Delete Layer");
-                                        }
-                                    }
-                                });
-                            }
-                        });
-
+                    ui.add_space(6.0);
                     ui.separator();
 
-                    // 3. Intelligent AI Helper Panel
-                    egui::CollapsingHeader::new("Intelligent Helper")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Describe an edit in plain English (runs offline on GPU):",
-                                )
-                                .weak()
-                                .size(11.0),
-                            );
-                            ui.text_edit_singleline(&mut self.assistant.prompt);
-                            ui.horizontal(|ui| {
-                                if ui.button("Plan").clicked()
-                                    && !self.assistant.prompt.trim().is_empty()
-                                {
-                                    self.assistant.last_plan =
-                                        Some(plan_edits_offline(&self.assistant.prompt));
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new("Plan & Apply")
-                                            .fill(egui::Color32::from_rgb(38, 128, 235)),
-                                    )
-                                    .clicked()
-                                    && !self.assistant.prompt.trim().is_empty()
-                                {
-                                    let plan = plan_edits_offline(&self.assistant.prompt);
-                                    let t0 = Instant::now();
-                                    let engine = self.engine.clone();
-                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                                        for st in &plan.steps {
-                                            let _ = execute_single_mutation(
-                                                &mut tab.doc,
-                                                &CommandRequest {
-                                                    command: st.command.clone(),
-                                                    layer_id: None,
-                                                    params: st.params.clone(),
-                                                },
-                                                &engine,
-                                            );
-                                        }
-                                        tab.commit_state(format!(
-                                            "Assistant ({} ops)",
-                                            plan.steps.len()
-                                        ));
-                                    }
-                                    self.status_message = format!(
-                                        "{} ({:.1} ms)",
-                                        plan.summary,
-                                        t0.elapsed().as_secs_f64() * 1000.0
-                                    );
-                                    self.assistant.last_plan = Some(plan);
-                                }
-                            });
-                            if let Some(plan) = &self.assistant.last_plan {
-                                for step in &plan.steps {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "• {}: {}",
-                                            step.command, step.rationale
-                                        ))
-                                        .size(11.0)
-                                        .color(egui::Color32::from_rgb(165, 215, 185)),
-                                    );
-                                }
+                    // =====================================================
+                    // SECTION 2: Properties | Adjustments | Helper
+                    // =====================================================
+                    ui.horizontal(|ui| {
+                        for (tab, label) in [
+                            (MidDockTab::Properties, "Properties"),
+                            (MidDockTab::Adjustments, "Adjustments"),
+                            (MidDockTab::Helper, "Helper"),
+                        ] {
+                            if ui
+                                .selectable_label(self.vis.mid_tab == tab, label)
+                                .clicked()
+                            {
+                                self.vis.mid_tab = tab;
                             }
-                        });
-
+                        }
+                    });
                     ui.separator();
 
-                    // 4. History Panel
-                    egui::CollapsingHeader::new("History")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("Undo").clicked() {
-                                    self.undo();
-                                }
-                                if ui.button("Redo").clicked() {
-                                    self.redo();
-                                }
-                            });
-                            if let Some(tab) = self.tabs.get(self.active_tab) {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "States: {} (Undo: {}, Redo: {})",
-                                        tab.history.len(),
-                                        tab.history.can_undo(),
-                                        tab.history.can_redo()
-                                    ))
-                                    .weak()
-                                    .size(11.0),
-                                );
+                    match self.vis.mid_tab {
+                        MidDockTab::Properties => self.ui_properties_panel(ui),
+                        MidDockTab::Adjustments => self.ui_adjustments_panel(ui),
+                        MidDockTab::Helper => self.ui_helper_panel(ui),
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+
+                    // =====================================================
+                    // SECTION 3: Layers | Channels | History | Actions
+                    // =====================================================
+                    ui.horizontal(|ui| {
+                        for (tab, label) in [
+                            (BotDockTab::Layers, "Layers"),
+                            (BotDockTab::Channels, "Channels"),
+                            (BotDockTab::History, "History"),
+                            (BotDockTab::Actions, "Actions"),
+                        ] {
+                            if ui
+                                .selectable_label(self.vis.bot_tab == tab, label)
+                                .clicked()
+                            {
+                                self.vis.bot_tab = tab;
                             }
-                        });
+                        }
+                    });
+                    ui.separator();
+
+                    match self.vis.bot_tab {
+                        BotDockTab::Layers => self.ui_layers_panel(ui),
+                        BotDockTab::Channels => self.ui_channels_panel(ui),
+                        BotDockTab::History => self.ui_history_panel(ui),
+                        BotDockTab::Actions => self.ui_actions_panel(ui),
+                    }
                 });
             });
     }
 
-    fn show_canvas_workspace(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(30, 30, 34)))
-            .show(ctx, |ui| {
-                // Document Tabs Bar
-                ui.horizontal(|ui| {
-                    let mut close_idx = None;
-                    for (idx, tab) in self.tabs.iter().enumerate() {
-                        let title = format!(
-                            "{}{} @ {:.0}%",
-                            tab.doc.name,
-                            if tab.dirty { "*" } else { "" },
-                            tab.zoom * 100.0
+    fn ui_color_panel(&mut self, ui: &mut egui::Ui) {
+        let (mut h, mut s, mut v) = self.color_hsv;
+        let mut hsv_changed = false;
+        ui.horizontal(|ui| {
+            // 2D Saturation/Brightness Spectrum Box (Photato Color panel parity)
+            let box_size = egui::vec2((ui.available_width() - 32.0).max(120.0), 112.0);
+            let (rect, resp) = ui.allocate_exact_size(box_size, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            let steps = 20;
+            let cw = rect.width() / steps as f32;
+            let ch = rect.height() / steps as f32;
+            for gy in 0..steps {
+                let bv = 1.0 - (gy as f32 + 0.5) / steps as f32;
+                for gx in 0..steps {
+                    let bs = (gx as f32 + 0.5) / steps as f32;
+                    let c = hsv_to_rgb(h, bs, bv);
+                    let cell = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + gx as f32 * cw, rect.top() + gy as f32 * ch),
+                        egui::vec2(cw + 0.6, ch + 0.6),
+                    );
+                    painter.rect_filled(cell, 0.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
+                }
+            }
+            if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+                let p = resp.interact_pointer_pos().unwrap();
+                s = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                v = (1.0 - (p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                hsv_changed = true;
+            }
+            let marker = egui::pos2(
+                rect.left() + s * rect.width(),
+                rect.top() + (1.0 - v) * rect.height(),
+            );
+            painter.circle_stroke(marker, 5.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
+            painter.circle_stroke(marker, 6.2, egui::Stroke::new(1.0, egui::Color32::BLACK));
+
+            // Vertical Hue Bar
+            let (hrect, hresp) =
+                ui.allocate_exact_size(egui::vec2(20.0, 112.0), egui::Sense::click_and_drag());
+            let hp = ui.painter_at(hrect);
+            let hsteps = 28;
+            let hh = hrect.height() / hsteps as f32;
+            for i in 0..hsteps {
+                let bh = (i as f32 + 0.5) / hsteps as f32;
+                let c = hsv_to_rgb(bh, 1.0, 1.0);
+                let cell = egui::Rect::from_min_size(
+                    egui::pos2(hrect.left(), hrect.top() + i as f32 * hh),
+                    egui::vec2(hrect.width(), hh + 0.6),
+                );
+                hp.rect_filled(cell, 0.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
+            }
+            if (hresp.clicked() || hresp.dragged()) && hresp.interact_pointer_pos().is_some() {
+                let p = hresp.interact_pointer_pos().unwrap();
+                h = ((p.y - hrect.top()) / hrect.height()).clamp(0.0, 0.999);
+                hsv_changed = true;
+            }
+            let hy = hrect.top() + h * hrect.height();
+            hp.line_segment(
+                [egui::pos2(hrect.left(), hy), egui::pos2(hrect.right(), hy)],
+                egui::Stroke::new(2.0, egui::Color32::WHITE),
+            );
+        });
+        if hsv_changed {
+            self.color_hsv = (h, s, v);
+            self.fg_color = hsv_to_rgb(h, s, v);
+        }
+        ui.horizontal(|ui| {
+            let [r, g, b] = self.fg_color;
+            ui.label(
+                egui::RichText::new(format!("RGB({r}, {g}, {b})  #{r:02X}{g:02X}{b:02X}"))
+                    .size(11.0),
+            );
+        });
+    }
+
+    fn ui_swatches_panel(&mut self, ui: &mut egui::Ui) {
+        const SWATCHES: &[[u8; 3]] = &[
+            [255, 255, 255],
+            [220, 220, 220],
+            [160, 160, 160],
+            [100, 100, 100],
+            [45, 45, 45],
+            [0, 0, 0],
+            [255, 59, 48],
+            [255, 149, 0],
+            [255, 204, 0],
+            [52, 199, 89],
+            [0, 199, 190],
+            [48, 176, 199],
+            [0, 122, 255],
+            [88, 86, 214],
+            [175, 82, 222],
+            [255, 45, 85],
+            [180, 30, 30],
+            [190, 95, 20],
+            [185, 150, 20],
+            [35, 130, 60],
+            [20, 125, 125],
+            [25, 85, 165],
+            [90, 45, 150],
+            [165, 35, 95],
+            [255, 210, 190],
+            [240, 185, 145],
+            [210, 150, 105],
+            [165, 105, 70],
+            [115, 70, 45],
+            [65, 40, 25],
+            [76, 153, 240],
+            [236, 138, 0],
+        ];
+        egui::Grid::new("russet_swatches")
+            .num_columns(8)
+            .spacing(egui::vec2(3.0, 3.0))
+            .show(ui, |ui| {
+                for (i, &rgb) in SWATCHES.iter().enumerate() {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 20.0), egui::Sense::click());
+                    ui.painter().rect_filled(
+                        rect,
+                        2.0,
+                        egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                    );
+                    if resp.clicked() {
+                        self.fg_color = rgb;
+                        self.color_hsv = rgb_to_hsv(rgb);
+                    } else if resp.secondary_clicked() {
+                        self.bg_color = rgb;
+                    }
+                    if (i + 1) % 8 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
+    fn ui_histogram_panel(&self, ui: &mut egui::Ui) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let (rect, _) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 88.0), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(28, 28, 32));
+            let (hr, hg, hb) = &tab.histogram;
+            let peak = hr
+                .iter()
+                .chain(hg.iter())
+                .chain(hb.iter())
+                .copied()
+                .max()
+                .unwrap_or(1)
+                .max(1) as f32;
+            let step_x = rect.width() / 256.0;
+            for bin in 0..256usize {
+                let x = rect.left() + bin as f32 * step_x;
+                for (arr, col) in [
+                    (hr, egui::Color32::from_rgba_unmultiplied(235, 75, 75, 145)),
+                    (hg, egui::Color32::from_rgba_unmultiplied(75, 220, 105, 145)),
+                    (hb, egui::Color32::from_rgba_unmultiplied(85, 150, 245, 145)),
+                ] {
+                    let h = (arr[bin] as f32 / peak).sqrt() * (rect.height() - 4.0);
+                    if h > 0.5 {
+                        painter.line_segment(
+                            [
+                                egui::pos2(x, rect.bottom()),
+                                egui::pos2(x, rect.bottom() - h),
+                            ],
+                            egui::Stroke::new(step_x.max(1.0), col),
                         );
-                        if ui.selectable_label(idx == self.active_tab, title).clicked() {
-                            self.active_tab = idx;
-                        }
-                        if self.tabs.len() > 1 && ui.small_button("×").clicked() {
-                            close_idx = Some(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ui_navigator_panel(&mut self, ui: &mut egui::Ui) {
+        let mut fit_clicked = false;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if let Some(tex) = &tab.texture {
+                let aspect = tab.doc.width as f32 / tab.doc.height.max(1) as f32;
+                let h = 84.0;
+                let w = (h * aspect).min(ui.available_width());
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                    tex.id(),
+                    egui::vec2(w, h),
+                )));
+            }
+            ui.horizontal(|ui| {
+                let mut pct = tab.zoom * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut pct, 10.0..=800.0).suffix("%"))
+                    .changed()
+                {
+                    tab.zoom = pct / 100.0;
+                }
+                if ui.small_button("Fit").clicked() {
+                    fit_clicked = true;
+                }
+            });
+        }
+        if fit_clicked {
+            self.fit_active_canvas();
+        }
+    }
+
+    fn ui_properties_panel(&mut self, ui: &mut egui::Ui) {
+        let mut open_fx = false;
+        let mut do_flip_h = false;
+        let mut do_flip_v = false;
+        let mut do_rem_bg = false;
+
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Canvas: {} × {} px  @ {:.0} ppi  ({:?}/{:?})",
+                    tab.doc.width, tab.doc.height, tab.doc.dpi, tab.doc.color_mode, tab.doc.depth
+                ))
+                .size(11.0),
+            );
+            if let Some(aid) = tab.doc.active_layer_id {
+                if let Some(layer) = tab.doc.layer_mut(aid) {
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label("Offset X:");
+                        changed |= ui.add(egui::DragValue::new(&mut layer.offset_x)).changed();
+                        ui.label("Y:");
+                        changed |= ui.add(egui::DragValue::new(&mut layer.offset_y)).changed();
+                    });
+                    if layer.mask.is_some() {
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .checkbox(&mut layer.mask_properties.enabled, "Mask Enabled")
+                                .changed();
+                            if ui.small_button("Invert Mask").clicked() {
+                                if let Some(m) = &mut layer.mask {
+                                    let ms = Arc::make_mut(m);
+                                    for px in ms.bytes_mut().chunks_exact_mut(4) {
+                                        px[0] = 255 - px[0];
+                                        px[1] = 255 - px[1];
+                                        px[2] = 255 - px[2];
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        });
+                    }
+                    if changed {
+                        tab.doc.revision += 1;
+                        tab.dirty = true;
+                    }
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Flip H").clicked() {
+                    do_flip_h = true;
+                }
+                if ui.small_button("Flip V").clicked() {
+                    do_flip_v = true;
+                }
+                if ui.small_button("fx Style…").clicked() {
+                    open_fx = true;
+                }
+                if ui.small_button("Remove BG").clicked() {
+                    do_rem_bg = true;
+                }
+            });
+        }
+        if do_flip_h {
+            self.flip_document(true);
+        }
+        if do_flip_v {
+            self.flip_document(false);
+        }
+        if open_fx {
+            self.open_layer_style_dialog(false);
+        }
+        if do_rem_bg {
+            if let Some(tab) = self.active_tab_mut() {
+                if let Ok(flat) = composite_document(&tab.doc) {
+                    let cut = remove_background(&flat, 28.0, 1.0);
+                    tab.doc.add_raster_layer("Subject Cutout", cut, None);
+                    tab.commit_state("Remove Background");
+                }
+            }
+        }
+    }
+
+    fn ui_adjustments_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("adj_icon_grid")
+            .num_columns(3)
+            .spacing(egui::vec2(4.0, 4.0))
+            .show(ui, |ui| {
+                let items: &[(&str, &str)] = &[
+                    ("☀ Bright/Con", "bc"),
+                    ("▤ Levels", "levels"),
+                    ("∿ Curves", "curves"),
+                    ("± Exposure", "exposure"),
+                    ("◈ Vibrance", "vibrance"),
+                    ("◔ Hue/Sat", "huesat"),
+                    ("⚖ Color Bal", "colorbal"),
+                    ("◐ B & W", "bw"),
+                    ("▣ Photo Filt", "photofilt"),
+                    ("◫ Ch Mixer", "chmix"),
+                    ("◑ Invert", "invert"),
+                    ("▦ Posterize", "posterize"),
+                    ("◩ Threshold", "threshold"),
+                    ("◧ Grad Map", "gradmap"),
+                    ("✦ Sel Color", "selcol"),
+                ];
+                for (i, &(label, key)) in items.iter().enumerate() {
+                    if ui
+                        .add_sized(
+                            [86.0, 22.0],
+                            egui::Button::new(egui::RichText::new(label).size(10.5)),
+                        )
+                        .clicked()
+                    {
+                        match key {
+                            "bc" => {
+                                self.dialog = Some(ActiveDialog::BrightnessContrast {
+                                    brightness: 0,
+                                    contrast: 0,
+                                    legacy: false,
+                                });
+                            }
+                            "levels" => {
+                                self.dialog = Some(ActiveDialog::Levels {
+                                    input_black: 0,
+                                    input_white: 255,
+                                    gamma: 1.0,
+                                    output_black: 0,
+                                    output_white: 255,
+                                });
+                            }
+                            "curves" => {
+                                self.dialog = Some(ActiveDialog::Curves {
+                                    shadow_out: 64,
+                                    mid_out: 128,
+                                    highlight_out: 192,
+                                });
+                            }
+                            "exposure" => {
+                                self.dialog = Some(ActiveDialog::Exposure {
+                                    exposure: 0.0,
+                                    offset: 0.0,
+                                    gamma: 1.0,
+                                });
+                            }
+                            "vibrance" => {
+                                self.dialog = Some(ActiveDialog::Vibrance {
+                                    vibrance: 35.0,
+                                    saturation: 10.0,
+                                });
+                            }
+                            "huesat" => {
+                                self.dialog = Some(ActiveDialog::HueSaturation {
+                                    hue: 0,
+                                    saturation: 0,
+                                    lightness: 0,
+                                    colorize: false,
+                                });
+                            }
+                            "colorbal" => {
+                                self.dialog = Some(ActiveDialog::ColorBalance {
+                                    cyan_red: 0,
+                                    magenta_green: 0,
+                                    yellow_blue: 0,
+                                    preserve_luminosity: true,
+                                });
+                            }
+                            "bw" => {
+                                let d = BlackWhiteWeights::default();
+                                self.dialog = Some(ActiveDialog::BlackWhite {
+                                    red: d.red,
+                                    yellow: d.yellow,
+                                    green: d.green,
+                                    cyan: d.cyan,
+                                    blue: d.blue,
+                                    magenta: d.magenta,
+                                    tint: false,
+                                    tint_rgb: [225, 211, 179],
+                                });
+                            }
+                            "photofilt" => {
+                                self.dialog = Some(ActiveDialog::PhotoFilter {
+                                    rgb: [236, 138, 0],
+                                    density: 25.0,
+                                    preserve_luminosity: true,
+                                });
+                            }
+                            "chmix" => {
+                                self.dialog = Some(ActiveDialog::ChannelMixer {
+                                    rr: 100.0,
+                                    rg: 0.0,
+                                    rb: 0.0,
+                                    gr: 0.0,
+                                    gg: 100.0,
+                                    gb: 0.0,
+                                    br: 0.0,
+                                    bg: 0.0,
+                                    bb: 100.0,
+                                    monochrome: false,
+                                });
+                            }
+                            "invert" => {
+                                self.apply_active_layer_op("Invert", |eng, s| eng.invert(s));
+                            }
+                            "posterize" => {
+                                self.dialog = Some(ActiveDialog::Posterize { levels: 4 });
+                            }
+                            "threshold" => {
+                                self.dialog = Some(ActiveDialog::Threshold { level: 128 });
+                            }
+                            "gradmap" => {
+                                self.dialog = Some(ActiveDialog::GradientMap {
+                                    shadow_rgb: [18, 28, 72],
+                                    highlight_rgb: [250, 215, 135],
+                                    reverse: false,
+                                });
+                            }
+                            "selcol" => {
+                                self.dialog = Some(ActiveDialog::SelectiveColor {
+                                    range: 0,
+                                    cyan: 0,
+                                    magenta: 0,
+                                    yellow: 0,
+                                    black: 0,
+                                    relative: true,
+                                });
+                            }
+                            _ => {}
                         }
                     }
-                    if let Some(ci) = close_idx {
-                        self.tabs.remove(ci);
-                        self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+                    if (i + 1) % 3 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
+    fn ui_helper_panel(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("Describe an edit in plain English (offline GPU planner):")
+                .weak()
+                .size(11.0),
+        );
+        ui.text_edit_singleline(&mut self.assistant.prompt);
+        ui.horizontal(|ui| {
+            if ui.button("Plan").clicked() && !self.assistant.prompt.trim().is_empty() {
+                self.assistant.last_plan = Some(plan_edits_offline(&self.assistant.prompt));
+            }
+            if ui
+                .add(egui::Button::new("Plan & Apply").fill(StudioTheme::ACCENT))
+                .clicked()
+                && !self.assistant.prompt.trim().is_empty()
+            {
+                let plan = plan_edits_offline(&self.assistant.prompt);
+                let t0 = Instant::now();
+                let engine = self.engine.clone();
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    for st in &plan.steps {
+                        let _ = execute_single_mutation(
+                            &mut tab.doc,
+                            &CommandRequest {
+                                command: st.command.clone(),
+                                layer_id: None,
+                                params: st.params.clone(),
+                            },
+                            &engine,
+                        );
+                    }
+                    tab.commit_state(format!("Helper ({} ops)", plan.steps.len()));
+                }
+                self.status_message = format!(
+                    "{} ({:.1} ms)",
+                    plan.summary,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                self.assistant.last_plan = Some(plan);
+            }
+        });
+        if let Some(plan) = &self.assistant.last_plan {
+            for step in &plan.steps {
+                ui.label(
+                    egui::RichText::new(format!("• {}: {}", step.command, step.rationale))
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(175, 225, 195)),
+                );
+            }
+        }
+    }
+
+    fn ui_layers_panel(&mut self, ui: &mut egui::Ui) {
+        let mut open_fx = false;
+        let mut add_mask = false;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let active_id = tab
+                .doc
+                .active_layer_id
+                .or_else(|| tab.doc.layers.last().map(|l| l.id));
+            if let Some(aid) = active_id {
+                if let Some(layer) = tab.doc.layer_mut(aid) {
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("layer_blend_mode")
+                            .width(116.0)
+                            .selected_text(format!("{:?}", layer.blend_mode))
+                            .show_ui(ui, |ui| {
+                                for bm in BlendMode::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut layer.blend_mode,
+                                            bm,
+                                            format!("{bm:?}"),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        let mut op_pct = (layer.opacity * 100.0).round();
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut op_pct)
+                                    .range(0.0..=100.0)
+                                    .prefix("Op:")
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            layer.opacity = (op_pct / 100.0).clamp(0.0, 1.0);
+                            changed = true;
+                        }
+                        let mut fill_pct = (layer.blending.fill_opacity * 100.0).round();
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut fill_pct)
+                                    .range(0.0..=100.0)
+                                    .prefix("Fill:")
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            layer.blending.fill_opacity = (fill_pct / 100.0).clamp(0.0, 1.0);
+                            changed = true;
+                        }
+                    });
+                    if changed {
+                        tab.doc.revision += 1;
+                        tab.dirty = true;
+                    }
+                }
+            }
+
+            ui.add_space(4.0);
+            let mut toggle_vis: Option<LayerId> = None;
+            let mut select_lid: Option<LayerId> = None;
+            for layer in tab.doc.layers.iter().rev() {
+                let is_active = Some(layer.id) == active_id;
+                ui.horizontal(|ui| {
+                    let eye = if layer.visible { "👁" } else { "·" };
+                    if ui.small_button(eye).clicked() {
+                        toggle_vis = Some(layer.id);
+                    }
+                    let clip = if layer.clipped { "↳ " } else { "" };
+                    let kind = match &layer.content {
+                        LayerContent::Group { .. } => "📁 ",
+                        LayerContent::Adjustment(_) => "◐ ",
+                        LayerContent::SolidFill(_) => "■ ",
+                        _ => "",
+                    };
+                    let mask = if layer.mask.is_some() { " [M]" } else { "" };
+                    let label = format!("{clip}{kind}{}{mask}", layer.name);
+                    if ui.selectable_label(is_active, label).clicked() {
+                        select_lid = Some(layer.id);
                     }
                 });
-                ui.separator();
+            }
+            if let Some(lid) = toggle_vis {
+                if let Some(l) = tab.doc.layer_mut(lid) {
+                    l.visible = !l.visible;
+                }
+                tab.commit_state("Toggle Visibility");
+            }
+            if let Some(lid) = select_lid {
+                tab.doc.active_layer_id = Some(lid);
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.small_button("+").on_hover_text("New Layer").clicked() {
+                    let s = Surface::new_with_depth(
+                        tab.doc.width,
+                        tab.doc.height,
+                        tab.doc.depth,
+                        tab.doc.color_encoding,
+                    );
+                    let idx = tab.doc.layers.len() + 1;
+                    tab.doc.add_raster_layer(format!("Layer {idx}"), s, None);
+                    tab.commit_state("New Layer");
+                }
+                if ui.small_button("📁").on_hover_text("New Group").clicked() {
+                    let idx = tab.doc.layers.len() + 1;
+                    tab.doc.add_group(format!("Group {idx}"), true, None);
+                    tab.commit_state("New Group");
+                }
+                if ui
+                    .small_button("◐")
+                    .on_hover_text("Add Layer Mask")
+                    .clicked()
+                {
+                    add_mask = true;
+                }
+                if ui
+                    .small_button("fx")
+                    .on_hover_text("Layer Style & Blending Options")
+                    .clicked()
+                {
+                    open_fx = true;
+                }
+                if ui.small_button("Dup").clicked() {
+                    if let Some(aid) = active_id {
+                        if let Some(mut c) = tab.doc.layer(aid).cloned() {
+                            c.id = tab.doc.alloc_layer_id();
+                            c.name = format!("{} copy", c.name);
+                            c.is_background = false;
+                            let nid = c.id;
+                            tab.doc.layers.push(c);
+                            tab.doc.active_layer_id = Some(nid);
+                            tab.commit_state("Duplicate Layer");
+                        }
+                    }
+                }
+                if ui.small_button("🗑").on_hover_text("Delete Layer").clicked()
+                    && tab.doc.layers.len() > 1
+                {
+                    if let Some(aid) = active_id {
+                        tab.doc.layers.retain(|l| l.id != aid);
+                        tab.doc.active_layer_id = tab.doc.layers.last().map(|l| l.id);
+                        tab.commit_state("Delete Layer");
+                    }
+                }
+            });
+        }
+        if add_mask {
+            self.add_layer_mask(false, false);
+        }
+        if open_fx {
+            self.open_layer_style_dialog(false);
+        }
+    }
+
+    fn ui_channels_panel(&self, ui: &mut egui::Ui) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            for ch in ["RGB (Composite)", "Red", "Green", "Blue"] {
+                ui.horizontal(|ui| {
+                    ui.label("👁");
+                    ui.label(ch);
+                });
+            }
+            for alpha in &tab.doc.alpha_channels {
+                ui.horizontal(|ui| {
+                    ui.label("👁");
+                    ui.label(format!("Alpha: {}", alpha.name));
+                });
+            }
+        }
+    }
+
+    fn ui_history_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.small_button("↶ Undo").clicked() {
+                self.undo();
+            }
+            if ui.small_button("↷ Redo").clicked() {
+                self.redo();
+            }
+            if ui.small_button("📷 Snapshot").clicked() {
+                if let Some(tab) = self.active_tab_mut() {
+                    let n = tab.history.snapshots().len() + 1;
+                    tab.history.create_snapshot(format!("Snapshot {n}"));
+                    self.status_message = format!("Saved Snapshot {n}");
+                }
+            }
+        });
+        ui.separator();
+        let mut jump_target = None;
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let cur = tab.history.cursor();
+            for (idx, entry) in tab.history.entries().iter().enumerate() {
+                let text = if idx > cur {
+                    egui::RichText::new(&entry.label).weak()
+                } else {
+                    egui::RichText::new(&entry.label)
+                };
+                if ui.selectable_label(idx == cur, text).clicked() {
+                    jump_target = Some(idx);
+                }
+            }
+        }
+        if let Some(idx) = jump_target {
+            if let Some(tab) = self.active_tab_mut() {
+                if let Some(doc) = tab.history.jump_to(idx) {
+                    tab.doc = doc.clone();
+                }
+            }
+        }
+    }
+
+    fn ui_actions_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let rec_lbl = if self.actions.recording {
+                "⏹ Stop"
+            } else {
+                "● Record"
+            };
+            if ui.small_button(rec_lbl).clicked() {
+                self.actions.recording = !self.actions.recording;
+                if !self.actions.recording && !self.actions.recorded.is_empty() {
+                    let name = if self.actions.current_name.trim().is_empty() {
+                        format!("Action {}", self.actions.saved.len() + 1)
+                    } else {
+                        self.actions.current_name.clone()
+                    };
+                    let steps = std::mem::take(&mut self.actions.recorded);
+                    self.actions.saved.push((name, steps));
+                }
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.actions.current_name)
+                    .desired_width(140.0)
+                    .hint_text("Action name"),
+            );
+        });
+        ui.separator();
+        let mut play_idx = None;
+        for (i, (name, steps)) in self.actions.saved.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.small_button("▶").clicked() {
+                    play_idx = Some(i);
+                }
+                ui.label(format!("{name} ({} steps)", steps.len()));
+            });
+        }
+        if let Some(idx) = play_idx {
+            let (name, steps) = self.actions.saved[idx].clone();
+            let engine = self.engine.clone();
+            let t0 = Instant::now();
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                for req in &steps {
+                    let _ = execute_single_mutation(&mut tab.doc, req, &engine);
+                }
+                tab.commit_state(format!("Action: {name}"));
+            }
+            self.status_message = format!(
+                "Played Action '{name}' ({:.1} ms)",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+
+    fn show_canvas_workspace(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(StudioTheme::CANVAS_BG))
+            .show(ctx, |ui| {
+                // Document Tabs Bar (Photato format: "Name @ 100% (ActiveLayer, RGB/8) *")
+                egui::Frame::NONE
+                    .fill(StudioTheme::TAB)
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut close_idx = None;
+                            for (idx, tab) in self.tabs.iter().enumerate() {
+                                let layer_name = tab
+                                    .doc
+                                    .active_layer_id
+                                    .and_then(|id| tab.doc.layer(id))
+                                    .map(|l| l.name.as_str())
+                                    .unwrap_or("Layer");
+                                let depth_str = match tab.doc.depth {
+                                    PixelDepth::U8 => "8",
+                                    PixelDepth::U16 => "16",
+                                    PixelDepth::F32 => "32",
+                                };
+                                let title = format!(
+                                    "{} @ {:.0}% ({}, {:?}/{}){}",
+                                    tab.doc.name,
+                                    tab.zoom * 100.0,
+                                    layer_name,
+                                    tab.doc.color_mode,
+                                    depth_str,
+                                    if tab.dirty { " *" } else { "" }
+                                );
+                                if ui.selectable_label(idx == self.active_tab, title).clicked() {
+                                    self.active_tab = idx;
+                                }
+                                if self.tabs.len() > 1 && ui.small_button("×").clicked() {
+                                    close_idx = Some(idx);
+                                }
+                            }
+                            if let Some(ci) = close_idx {
+                                self.tabs.remove(ci);
+                                self.active_tab =
+                                    self.active_tab.min(self.tabs.len().saturating_sub(1));
+                            }
+                        });
+                    });
 
                 let avail = ui.available_rect_before_wrap();
+                self.last_viewport_size = avail.size();
                 let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
 
                 // Scroll-wheel zoom
@@ -1348,7 +2742,7 @@ impl RussetApp {
                 }
 
                 let space_held = ctx.input(|i| i.key_down(egui::Key::Space));
-                let (doc_w, doc_h, zoom, pan, tex_id, has_sel, sel_rect_opt) = {
+                let (doc_w, doc_h, zoom, pan, tex_id, has_sel, sel_rect_opt, guides, crop_rect) = {
                     let Some(tab) = self.tabs.get_mut(self.active_tab) else {
                         return;
                     };
@@ -1377,37 +2771,98 @@ impl RussetApp {
                         tid,
                         tab.doc.selection.is_some(),
                         sel_bb,
+                        tab.doc.guides.clone(),
+                        tab.crop_rect,
                     )
                 };
 
                 let canvas_size = egui::vec2(doc_w * zoom, doc_h * zoom);
                 let canvas_rect = egui::Rect::from_center_size(avail.center() + pan, canvas_size);
 
-                // Draw checkerboard transparency backdrop + GPU texture
                 let painter = ui.painter_at(avail);
                 painter.rect_filled(canvas_rect, 0.0, egui::Color32::from_rgb(204, 204, 204));
                 if let Some(tid) = tex_id {
-                    painter.image(
-                        tid,
-                        canvas_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
+                    let uv = if self.vis.view_flip_horizontal {
+                        egui::Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0))
+                    } else {
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+                    };
+                    painter.image(tid, canvas_rect, uv, egui::Color32::WHITE);
                 }
                 painter.rect_stroke(
                     canvas_rect,
                     0.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(80, 84, 96)),
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 94, 104)),
                     egui::StrokeKind::Outside,
                 );
 
-                // Animated marching ants around active selection
-                if has_sel {
+                // Grid overlay (⌘')
+                if self.vis.show_grid {
+                    let step = 64.0 * zoom;
+                    if step >= 6.0 {
+                        let grid_col = egui::Color32::from_rgba_unmultiplied(180, 180, 190, 75);
+                        let mut x = canvas_rect.left();
+                        while x <= canvas_rect.right() {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, canvas_rect.top()),
+                                    egui::pos2(x, canvas_rect.bottom()),
+                                ],
+                                egui::Stroke::new(1.0, grid_col),
+                            );
+                            x += step;
+                        }
+                        let mut y = canvas_rect.top();
+                        while y <= canvas_rect.bottom() {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(canvas_rect.left(), y),
+                                    egui::pos2(canvas_rect.right(), y),
+                                ],
+                                egui::Stroke::new(1.0, grid_col),
+                            );
+                            y += step;
+                        }
+                    }
+                }
+
+                // Guides overlay (⌘;)
+                if self.vis.show_guides {
+                    let guide_col = egui::Color32::from_rgb(74, 224, 255);
+                    for g in &guides {
+                        match *g {
+                            Guide::Horizontal(py) => {
+                                let sy = canvas_rect.top() + py * zoom;
+                                painter.line_segment(
+                                    [egui::pos2(avail.left(), sy), egui::pos2(avail.right(), sy)],
+                                    egui::Stroke::new(1.0, guide_col),
+                                );
+                            }
+                            Guide::Vertical(px) => {
+                                let sx = canvas_rect.left() + px * zoom;
+                                painter.line_segment(
+                                    [egui::pos2(sx, avail.top()), egui::pos2(sx, avail.bottom())],
+                                    egui::Stroke::new(1.0, guide_col),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Selection overlay & Quick Mask ruby overlay
+                if has_sel && self.vis.show_selection_edges {
                     if let Some((sx0, sy0, sx1, sy1)) = sel_rect_opt {
                         let r = egui::Rect::from_min_max(
                             canvas_rect.min + egui::vec2(sx0 * zoom, sy0 * zoom),
                             canvas_rect.min + egui::vec2(sx1 * zoom, sy1 * zoom),
                         );
+                        if self.vis.quick_mask_mode {
+                            painter.rect_filled(
+                                r,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(235, 35, 35, 90),
+                            );
+                        }
                         painter.rect_stroke(
                             r,
                             0.0,
@@ -1420,6 +2875,61 @@ impl RussetApp {
                             egui::Stroke::new(1.0, egui::Color32::BLACK),
                             egui::StrokeKind::Outside,
                         );
+                    }
+                }
+
+                // Crop rectangle overlay
+                if let Some([cx, cy, cw, ch]) = crop_rect {
+                    let cr = egui::Rect::from_min_size(
+                        canvas_rect.min + egui::vec2(cx as f32 * zoom, cy as f32 * zoom),
+                        egui::vec2(cw as f32 * zoom, ch as f32 * zoom),
+                    );
+                    painter.rect_stroke(
+                        cr,
+                        0.0,
+                        egui::Stroke::new(2.0, StudioTheme::ACCENT),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+
+                // Rulers overlay (⌘R)
+                if self.vis.show_rulers {
+                    let rbg = StudioTheme::TAB;
+                    let rfg = egui::Color32::from_rgb(190, 190, 195);
+                    let top_r =
+                        egui::Rect::from_min_size(avail.min, egui::vec2(avail.width(), 18.0));
+                    let left_r =
+                        egui::Rect::from_min_size(avail.min, egui::vec2(18.0, avail.height()));
+                    painter.rect_filled(top_r, 0.0, rbg);
+                    painter.rect_filled(left_r, 0.0, rbg);
+                    let tick_px = (100.0f32).max((50.0 / zoom).round());
+                    let mut v = 0.0;
+                    while v <= doc_w {
+                        let sx = canvas_rect.left() + v * zoom;
+                        if sx >= avail.left() + 18.0 && sx <= avail.right() {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(sx, avail.top() + 10.0),
+                                    egui::pos2(sx, avail.top() + 18.0),
+                                ],
+                                egui::Stroke::new(1.0, rfg),
+                            );
+                        }
+                        v += tick_px;
+                    }
+                    let mut vy = 0.0;
+                    while vy <= doc_h {
+                        let sy = canvas_rect.top() + vy * zoom;
+                        if sy >= avail.top() + 18.0 && sy <= avail.bottom() {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(avail.left() + 10.0, sy),
+                                    egui::pos2(avail.left() + 18.0, sy),
+                                ],
+                                egui::Stroke::new(1.0, rfg),
+                            );
+                        }
+                        vy += tick_px;
                     }
                 }
 
@@ -1455,7 +2965,7 @@ impl RussetApp {
                                 }
                             }
                         }
-                        ActiveTool::Eyedropper => {
+                        ActiveTool::Eyedropper | ActiveTool::ColorSampler => {
                             if resp.clicked() || resp.dragged() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
                                     let (cx, cy) = to_canvas(pos);
@@ -1470,6 +2980,7 @@ impl RussetApp {
                                             {
                                                 let px = comp.get_pixel(ix as u32, iy as u32);
                                                 self.fg_color = [px[0], px[1], px[2]];
+                                                self.color_hsv = rgb_to_hsv(self.fg_color);
                                                 self.status_message = format!(
                                                     "Sampled RGB({}, {}, {}) at ({ix}, {iy})",
                                                     px[0], px[1], px[2]
@@ -1480,70 +2991,238 @@ impl RussetApp {
                                 }
                             }
                         }
-                        ActiveTool::Fill => {
+                        ActiveTool::MagicWand => {
                             if resp.clicked() {
-                                let col = self.fg_color;
-                                self.apply_active_layer_op("Fill", move |_, s| {
-                                    if s.depth() == PixelDepth::U8 {
-                                        for px in s.bytes_mut().chunks_exact_mut(4) {
-                                            px[0] = col[0];
-                                            px[1] = col[1];
-                                            px[2] = col[2];
-                                            px[3] = 255;
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    let tol = self.magic_wand_tolerance;
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        if let Some(comp) = &tab.last_composite {
+                                            let ix = cx.floor() as i32;
+                                            let iy = cy.floor() as i32;
+                                            if ix >= 0
+                                                && iy >= 0
+                                                && (ix as u32) < comp.width()
+                                                && (iy as u32) < comp.height()
+                                            {
+                                                let mask = flood_fill_mask(
+                                                    comp, ix as u32, iy as u32, tol,
+                                                );
+                                                let cov: Vec<u8> = mask
+                                                    .into_iter()
+                                                    .map(|b| if b { 255 } else { 0 })
+                                                    .collect();
+                                                tab.doc.selection = Some(Arc::new(SelectionMask {
+                                                    width: comp.width(),
+                                                    height: comp.height(),
+                                                    coverage: cov,
+                                                }));
+                                                self.status_message = format!(
+                                                    "Magic Wand selected (tolerance {tol})"
+                                                );
+                                            }
                                         }
                                     }
-                                });
+                                }
                             }
                         }
-                        ActiveTool::Brush | ActiveTool::Eraser => {
-                            let erase = self.tool == ActiveTool::Eraser;
-                            if resp.drag_started() || resp.clicked() {
+                        ActiveTool::PaintBucket | ActiveTool::MagicEraser => {
+                            if resp.clicked() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
                                     let (cx, cy) = to_canvas(pos);
-                                    self.stamp_brush_dab(cx, cy, erase);
-                                    self.stroke_active = true;
-                                    self.last_paint_pos = Some((cx, cy));
-                                }
-                            } else if resp.dragged() {
-                                if let Some(pos) = resp.interact_pointer_pos() {
-                                    let (cx, cy) = to_canvas(pos);
-                                    if let Some((lx, ly)) = self.last_paint_pos {
-                                        let dist = ((cx - lx).powi(2) + (cy - ly).powi(2)).sqrt();
-                                        let step = (self.brush_size * 0.2).max(1.0);
-                                        let n = (dist / step).ceil().max(1.0) as usize;
-                                        for i in 1..=n {
-                                            let t = i as f32 / n as f32;
-                                            self.stamp_brush_dab(
-                                                lx + (cx - lx) * t,
-                                                ly + (cy - ly) * t,
-                                                erase,
-                                            );
-                                        }
-                                    } else {
-                                        self.stamp_brush_dab(cx, cy, erase);
-                                    }
-                                    self.last_paint_pos = Some((cx, cy));
+                                    let col = self.fg_color;
+                                    let tol = self.magic_wand_tolerance;
+                                    let erase = self.tool == ActiveTool::MagicEraser;
+                                    self.apply_active_layer_op(
+                                        if erase {
+                                            "Magic Eraser"
+                                        } else {
+                                            "Paint Bucket"
+                                        },
+                                        move |_, s| {
+                                            if s.depth() == PixelDepth::U8 {
+                                                let ix = cx.floor() as i32;
+                                                let iy = cy.floor() as i32;
+                                                if ix >= 0
+                                                    && iy >= 0
+                                                    && (ix as u32) < s.width()
+                                                    && (iy as u32) < s.height()
+                                                {
+                                                    let mask = flood_fill_mask(
+                                                        s, ix as u32, iy as u32, tol,
+                                                    );
+                                                    let b = s.bytes_mut();
+                                                    for (idx, inside) in
+                                                        mask.into_iter().enumerate()
+                                                    {
+                                                        if inside {
+                                                            let p = idx * 4;
+                                                            if erase {
+                                                                b[p + 3] = 0;
+                                                            } else {
+                                                                b[p] = col[0];
+                                                                b[p + 1] = col[1];
+                                                                b[p + 2] = col[2];
+                                                                b[p + 3] = 255;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
                                 }
                             }
-                            if resp.drag_stopped() || (self.stroke_active && !resp.dragged()) {
-                                self.stroke_active = false;
-                                self.last_paint_pos = None;
-                                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                                    tab.commit_state(if erase {
-                                        "Eraser Stroke"
-                                    } else {
-                                        "Brush Stroke"
+                        }
+                        ActiveTool::Gradient => {
+                            if resp.drag_started() {
+                                self.drag_start = resp.interact_pointer_pos().map(to_canvas);
+                            }
+                            if resp.drag_stopped() {
+                                if let (Some((x0, y0)), Some(pos)) =
+                                    (self.drag_start.take(), resp.interact_pointer_pos())
+                                {
+                                    let (x1, y1) = to_canvas(pos);
+                                    let fg = self.fg_color;
+                                    let bg = self.bg_color;
+                                    self.apply_active_layer_op("Gradient", move |_, s| {
+                                        if s.depth() == PixelDepth::U8 {
+                                            let dx = x1 - x0;
+                                            let dy = y1 - y0;
+                                            let len2 = (dx * dx + dy * dy).max(1.0);
+                                            let (w, h) = (s.width(), s.height());
+                                            for y in 0..h {
+                                                for x in 0..w {
+                                                    let t = (((x as f32 - x0) * dx
+                                                        + (y as f32 - y0) * dy)
+                                                        / len2)
+                                                        .clamp(0.0, 1.0);
+                                                    let r = (fg[0] as f32 * (1.0 - t)
+                                                        + bg[0] as f32 * t)
+                                                        .round()
+                                                        as u8;
+                                                    let g = (fg[1] as f32 * (1.0 - t)
+                                                        + bg[1] as f32 * t)
+                                                        .round()
+                                                        as u8;
+                                                    let b = (fg[2] as f32 * (1.0 - t)
+                                                        + bg[2] as f32 * t)
+                                                        .round()
+                                                        as u8;
+                                                    s.set_pixel(x, y, [r, g, b, 255]);
+                                                }
+                                            }
+                                        }
                                     });
                                 }
                             }
                         }
-                        ActiveTool::Marquee => {
+                        ActiveTool::HorizontalType | ActiveTool::VerticalType => {
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    let text = self.type_text.clone();
+                                    let sz = self.type_size_pt;
+                                    let col = self.fg_color;
+                                    if let Some(tab) = self.active_tab_mut() {
+                                        let surf = rasterize_text_surface(
+                                            tab.doc.width,
+                                            tab.doc.height,
+                                            cx.round() as i32,
+                                            cy.round() as i32,
+                                            &text,
+                                            sz,
+                                            col,
+                                        );
+                                        tab.doc.add_raster_layer(format!("T: {text}"), surf, None);
+                                        tab.commit_state("Type Layer");
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Rectangle | ActiveTool::Ellipse => {
+                            let is_ellipse = self.tool == ActiveTool::Ellipse;
                             if resp.drag_started() {
-                                self.marquee_start = resp.interact_pointer_pos().map(to_canvas);
+                                self.drag_start = resp.interact_pointer_pos().map(to_canvas);
+                            }
+                            if resp.drag_stopped() {
+                                if let (Some((x0, y0)), Some(pos)) =
+                                    (self.drag_start.take(), resp.interact_pointer_pos())
+                                {
+                                    let (x1, y1) = to_canvas(pos);
+                                    let col = self.fg_color;
+                                    if let Some(tab) = self.active_tab_mut() {
+                                        let (w, h) = (tab.doc.width, tab.doc.height);
+                                        let mut surf = Surface::new(w, h);
+                                        let rx0 = x0.min(x1).max(0.0) as u32;
+                                        let ry0 = y0.min(y1).max(0.0) as u32;
+                                        let rx1 = (x0.max(x1) as u32).min(w);
+                                        let ry1 = (y0.max(y1) as u32).min(h);
+                                        let cx = (rx0 + rx1) as f32 * 0.5;
+                                        let cy = (ry0 + ry1) as f32 * 0.5;
+                                        let radx = ((rx1 - rx0) as f32 * 0.5).max(1.0);
+                                        let rady = ((ry1 - ry0) as f32 * 0.5).max(1.0);
+                                        for y in ry0..ry1 {
+                                            for x in rx0..rx1 {
+                                                let ok = if is_ellipse {
+                                                    let dx = (x as f32 + 0.5 - cx) / radx;
+                                                    let dy = (y as f32 + 0.5 - cy) / rady;
+                                                    dx * dx + dy * dy <= 1.0
+                                                } else {
+                                                    true
+                                                };
+                                                if ok {
+                                                    surf.set_pixel(
+                                                        x,
+                                                        y,
+                                                        [col[0], col[1], col[2], 255],
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        let name = if is_ellipse {
+                                            "Ellipse 1"
+                                        } else {
+                                            "Rectangle 1"
+                                        };
+                                        tab.doc.add_raster_layer(name, surf, None);
+                                        tab.commit_state(format!("Draw {name}"));
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Crop | ActiveTool::PerspectiveCrop => {
+                            if resp.drag_started() {
+                                self.drag_start = resp.interact_pointer_pos().map(to_canvas);
                             }
                             if resp.dragged() || resp.drag_stopped() {
                                 if let (Some((x0, y0)), Some(pos)) =
-                                    (self.marquee_start, resp.interact_pointer_pos())
+                                    (self.drag_start, resp.interact_pointer_pos())
+                                {
+                                    let (x1, y1) = to_canvas(pos);
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        let rx = x0.min(x1).max(0.0) as u32;
+                                        let ry = y0.min(y1).max(0.0) as u32;
+                                        let rw = ((x0 - x1).abs().max(1.0) as u32)
+                                            .min(tab.doc.width.saturating_sub(rx));
+                                        let rh = ((y0 - y1).abs().max(1.0) as u32)
+                                            .min(tab.doc.height.saturating_sub(ry));
+                                        tab.crop_rect = Some([rx, ry, rw.max(1), rh.max(1)]);
+                                    }
+                                }
+                            }
+                            if resp.drag_stopped() {
+                                self.drag_start = None;
+                            }
+                        }
+                        ActiveTool::Marquee | ActiveTool::EllipticalMarquee => {
+                            let is_ell = self.tool == ActiveTool::EllipticalMarquee;
+                            if resp.drag_started() {
+                                self.drag_start = resp.interact_pointer_pos().map(to_canvas);
+                            }
+                            if resp.dragged() || resp.drag_stopped() {
+                                if let (Some((x0, y0)), Some(pos)) =
+                                    (self.drag_start, resp.interact_pointer_pos())
                                 {
                                     let (x1, y1) = to_canvas(pos);
                                     let rx = x0.min(x1).max(0.0) as u32;
@@ -1551,19 +3230,43 @@ impl RussetApp {
                                     let rw = (x0 - x1).abs().max(1.0) as u32;
                                     let rh = (y0 - y1).abs().max(1.0) as u32;
                                     if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                                        tab.doc.selection = Some(Arc::new(SelectionMask::rect(
-                                            tab.doc.width,
-                                            tab.doc.height,
-                                            rx,
-                                            ry,
-                                            rw,
-                                            rh,
-                                        )));
+                                        let mask = if is_ell {
+                                            let (dw, dh) = (tab.doc.width, tab.doc.height);
+                                            let mut cov = vec![0u8; (dw as usize) * (dh as usize)];
+                                            let cx = rx as f32 + rw as f32 * 0.5;
+                                            let cy = ry as f32 + rh as f32 * 0.5;
+                                            let ax = (rw as f32 * 0.5).max(1.0);
+                                            let ay = (rh as f32 * 0.5).max(1.0);
+                                            for y in ry..(ry + rh).min(dh) {
+                                                for x in rx..(rx + rw).min(dw) {
+                                                    let dx = (x as f32 + 0.5 - cx) / ax;
+                                                    let dy = (y as f32 + 0.5 - cy) / ay;
+                                                    if dx * dx + dy * dy <= 1.0 {
+                                                        cov[(y * dw + x) as usize] = 255;
+                                                    }
+                                                }
+                                            }
+                                            SelectionMask {
+                                                width: dw,
+                                                height: dh,
+                                                coverage: cov,
+                                            }
+                                        } else {
+                                            SelectionMask::rect(
+                                                tab.doc.width,
+                                                tab.doc.height,
+                                                rx,
+                                                ry,
+                                                rw,
+                                                rh,
+                                            )
+                                        };
+                                        tab.doc.selection = Some(Arc::new(mask));
                                     }
                                 }
                             }
                             if resp.drag_stopped() {
-                                self.marquee_start = None;
+                                self.drag_start = None;
                             }
                         }
                         ActiveTool::Move => {
@@ -1590,48 +3293,221 @@ impl RussetApp {
                                         self.move_last_canvas = Some((cx, cy));
                                     }
                                 }
-                            } else if resp.drag_stopped() {
-                                self.move_last_canvas = None;
+                            }
+                            if resp.drag_stopped() {
                                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                                     tab.commit_state("Move Layer");
                                 }
+                                self.move_last_canvas = None;
                             }
                         }
-                        ActiveTool::Hand => {}
+                        ActiveTool::Brush
+                        | ActiveTool::Pencil
+                        | ActiveTool::Eraser
+                        | ActiveTool::BackgroundEraser
+                        | ActiveTool::CloneStamp
+                        | ActiveTool::SpotHealing
+                        | ActiveTool::BlurBrush
+                        | ActiveTool::SharpenBrush
+                        | ActiveTool::Dodge
+                        | ActiveTool::Burn
+                        | ActiveTool::Sponge => {
+                            let alt = ctx.input(|i| i.modifiers.alt);
+                            if self.tool == ActiveTool::CloneStamp && alt && resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    self.clone_source = Some((cx, cy));
+                                    self.status_message =
+                                        format!("Clone Stamp source set at ({cx:.0}, {cy:.0})");
+                                }
+                            } else {
+                                if resp.drag_started() || resp.clicked() {
+                                    if let Some(pos) = resp.interact_pointer_pos() {
+                                        let (cx, cy) = to_canvas(pos);
+                                        if self.tool == ActiveTool::CloneStamp {
+                                            if let Some((sx, sy)) = self.clone_source {
+                                                self.clone_offset = Some((sx - cx, sy - cy));
+                                            }
+                                        }
+                                        self.stamp_tool_dab(cx, cy);
+                                        self.stroke_active = true;
+                                        self.last_paint_pos = Some((cx, cy));
+                                    }
+                                } else if resp.dragged() {
+                                    if let Some(pos) = resp.interact_pointer_pos() {
+                                        let (cx, cy) = to_canvas(pos);
+                                        if let Some((lx, ly)) = self.last_paint_pos {
+                                            let dist =
+                                                ((cx - lx).powi(2) + (cy - ly).powi(2)).sqrt();
+                                            let step = (self.brush_size * 0.2).max(1.0);
+                                            let n = (dist / step).ceil().max(1.0) as usize;
+                                            for i in 1..=n {
+                                                let t = i as f32 / n as f32;
+                                                self.stamp_tool_dab(
+                                                    lx + (cx - lx) * t,
+                                                    ly + (cy - ly) * t,
+                                                );
+                                            }
+                                        } else {
+                                            self.stamp_tool_dab(cx, cy);
+                                        }
+                                        self.last_paint_pos = Some((cx, cy));
+                                    }
+                                }
+                                if resp.drag_stopped() || (self.stroke_active && !resp.dragged()) {
+                                    self.stroke_active = false;
+                                    self.last_paint_pos = None;
+                                    let lbl = format!("{} Stroke", self.tool.title());
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        tab.commit_state(lbl);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
+                }
+
+                // Floating Photoshop Contextual Task Bar pinned at bottom-center of canvas
+                if self.vis.show_contextual_bar {
+                    egui::Area::new(egui::Id::new("russet_contextual_bar"))
+                        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(-110.0, -34.0))
+                        .order(egui::Order::Middle)
+                        .show(ctx, |ui| {
+                            egui::Frame::window(ui.style())
+                                .fill(StudioTheme::CHROME)
+                                .stroke(egui::Stroke::new(1.0, StudioTheme::LINE))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if crop_rect.is_some() {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("✓ Apply Crop")
+                                                        .fill(StudioTheme::ACCENT),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.crop_to_selection_or_rect();
+                                            }
+                                            if ui.button("Cancel").clicked() {
+                                                if let Some(tab) = self.active_tab_mut() {
+                                                    tab.crop_rect = None;
+                                                }
+                                            }
+                                        } else if has_sel {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("✨ Generative Fill")
+                                                        .fill(StudioTheme::ACCENT),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.open_ai_studio_dialog(
+                                                    CloudImageProvider::OpenRouter,
+                                                );
+                                            }
+                                            if ui.button("Fill…").clicked() {
+                                                self.dialog = Some(ActiveDialog::Fill {
+                                                    contents: FillChoice::Foreground,
+                                                    opacity_pct: 100.0,
+                                                });
+                                            }
+                                            if ui.button("Add Mask").clicked() {
+                                                self.add_layer_mask(false, true);
+                                            }
+                                            if ui.button("Inverse").clicked() {
+                                                self.invert_selection();
+                                            }
+                                            if ui.button("Deselect").clicked() {
+                                                if let Some(tab) = self.active_tab_mut() {
+                                                    if let Some(sel) = tab.doc.selection.take() {
+                                                        tab.last_selection = Some((*sel).clone());
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            if ui.button("Select Subject").clicked() {
+                                                if let Some(tab) = self.active_tab_mut() {
+                                                    if let Ok(flat) = composite_document(&tab.doc) {
+                                                        let m = segment_subject(&flat, 28.0, 1.0);
+                                                        let cov: Vec<u8> = m
+                                                            .bytes()
+                                                            .chunks_exact(4)
+                                                            .map(|p| p[0])
+                                                            .collect();
+                                                        tab.doc.selection =
+                                                            Some(Arc::new(SelectionMask {
+                                                                width: m.width(),
+                                                                height: m.height(),
+                                                                coverage: cov,
+                                                            }));
+                                                    }
+                                                }
+                                            }
+                                            if ui.button("Remove Background").clicked() {
+                                                if let Some(tab) = self.active_tab_mut() {
+                                                    if let Ok(flat) = composite_document(&tab.doc) {
+                                                        let cut =
+                                                            remove_background(&flat, 28.0, 1.0);
+                                                        tab.doc.add_raster_layer(
+                                                            "Subject Cutout",
+                                                            cut,
+                                                            None,
+                                                        );
+                                                        tab.commit_state("Remove Background");
+                                                    }
+                                                }
+                                            }
+                                            if ui.button("✨ Generate Image").clicked() {
+                                                self.open_ai_studio_dialog(
+                                                    CloudImageProvider::OpenRouter,
+                                                );
+                                            }
+                                        }
+                                    });
+                                });
+                        });
                 }
             });
     }
 
     fn show_status_bar(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("russet_status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(tab) = self.tabs.get(self.active_tab) {
-                    ui.strong(format!("{:.0}%", tab.zoom * 100.0));
-                    ui.separator();
-                    ui.label(format!(
-                        "{} × {} px  ({:.0} ppi)  {:?}/{:?}",
-                        tab.doc.width,
-                        tab.doc.height,
-                        tab.doc.dpi,
-                        tab.doc.color_mode,
-                        tab.doc.depth
-                    ));
-                    ui.separator();
-                }
-                ui.label(
-                    egui::RichText::new(&self.status_message)
-                        .color(egui::Color32::from_rgb(160, 210, 255)),
-                );
+        let frame = egui::Frame::NONE
+            .fill(StudioTheme::CHROME)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+        egui::TopBottomPanel::bottom("russet_status_bar")
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tab) = self.tabs.get(self.active_tab) {
+                        ui.strong(format!("{:.0}%", tab.zoom * 100.0));
+                        ui.separator();
+                        ui.label(format!(
+                            "Doc: {} × {} px ({:.0} ppi)  {:?}/{:?}",
+                            tab.doc.width,
+                            tab.doc.height,
+                            tab.doc.dpi,
+                            tab.doc.color_mode,
+                            tab.doc.depth
+                        ));
+                        ui.separator();
+                    }
+                    ui.label(
+                        egui::RichText::new(&self.status_message)
+                            .color(egui::Color32::from_rgb(200, 224, 255)),
+                    );
+                });
             });
-        });
     }
 }
 
 impl eframe::App for RussetApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_shortcuts(ctx);
-        self.show_menu_bar(ctx);
+        show_photoshop_menu_bar(self, ctx);
         self.show_options_bar(ctx);
         self.show_status_bar(ctx);
         self.show_tools_panel(ctx);
@@ -1642,13 +3518,18 @@ impl eframe::App for RussetApp {
     }
 }
 
-/// Applies Photoshop 2026 Spectrum Dark styling to `egui`.
-fn apply_spectrum_dark_theme(ctx: &egui::Context) {
+/// Applies exact Photato Build 1089 / Photoshop 2026 StudioTheme neutral dark chrome to `egui`.
+fn apply_studio_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = egui::Color32::from_rgb(38, 38, 42);
-    visuals.panel_fill = egui::Color32::from_rgb(44, 44, 48);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(24, 24, 28);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(38, 128, 235);
+    visuals.window_fill = StudioTheme::PANEL;
+    visuals.panel_fill = StudioTheme::CHROME;
+    visuals.extreme_bg_color = StudioTheme::FIELD;
+    visuals.faint_bg_color = StudioTheme::TAB;
+    visuals.selection.bg_fill = StudioTheme::ACCENT;
+    visuals.widgets.noninteractive.bg_fill = StudioTheme::PANEL;
+    visuals.widgets.inactive.bg_fill = StudioTheme::FIELD;
+    visuals.widgets.hovered.bg_fill = StudioTheme::SELECTED;
+    visuals.widgets.active.bg_fill = StudioTheme::ACCENT;
     ctx.set_visuals(visuals);
 }
 
@@ -1657,7 +3538,7 @@ pub fn launch_desktop(engine: ComputeEngine) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Russet — Photato on Rust")
-            .with_inner_size([1440.0, 900.0])
+            .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
@@ -1665,11 +3546,13 @@ pub fn launch_desktop(engine: ComputeEngine) -> eframe::Result<()> {
         "Russet — Photato on Rust",
         options,
         Box::new(move |cc| {
-            apply_spectrum_dark_theme(&cc.egui_ctx);
+            apply_studio_theme(&cc.egui_ctx);
             Ok(Box::new(RussetApp::new(engine)))
         }),
     )
 }
 
 #[allow(dead_code)]
-fn _layer_content_guard(_: &LayerContent) {}
+fn _unused_guard(_: (&Pixel, fn(&Surface) -> Surface)) {
+    let _ = equalize;
+}
