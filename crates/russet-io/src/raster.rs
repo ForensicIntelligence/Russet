@@ -1,0 +1,712 @@
+//! Standard, HDR, and Print Raster Codecs:
+//! - PNG (8-bit & 16-bit lossless + `iCCP` ICC profile + `pHYs` DPI metadata)
+//! - JPEG (configurable quality 1..=100)
+//! - TIFF (8-bit, 16-bit, and 32-bit float RGB, Grayscale, and CMYK)
+//! - WebP (lossless & standard decoding/encoding)
+//! - OpenEXR (`.exr` 32-bit float RGBA linear HDR preserving `< 0.0` and `> 1.0` values!)
+//! - BMP & GIF
+//! - PDF 1.4 single-page Flate-compressed raster export at exact document DPI.
+
+use std::io::{Cursor, Write};
+use std::path::Path;
+
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use russet_core::{
+    ColorEncoding, ColorMode, NativeChannelPlanes, Pixel, PixelDepth, PixelStorage, Surface,
+};
+
+use crate::error::{IoError, IoResult};
+
+/// Recognized raster & document file formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Tiff,
+    WebP,
+    OpenExr,
+    Bmp,
+    Gif,
+    Pdf,
+    Psd,
+    Psb,
+    Photato,
+}
+
+impl ImageFormat {
+    /// Detects format from magic bytes first, falling back to file extension.
+    pub fn detect(bytes: &[u8], path: Option<&Path>) -> Option<Self> {
+        if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+            return Some(Self::Png);
+        }
+        if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            return Some(Self::Jpeg);
+        }
+        if bytes.len() >= 6 && &bytes[0..4] == b"8BPS" {
+            let ver = u16::from_be_bytes([bytes[4], bytes[5]]);
+            return Some(if ver == 2 { Self::Psb } else { Self::Psd });
+        }
+        if bytes.len() >= 4 && ((&bytes[0..4] == b"II*\0") || (&bytes[0..4] == b"MM\0*")) {
+            return Some(Self::Tiff);
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return Some(Self::WebP);
+        }
+        if bytes.len() >= 4 && bytes[0..4] == [0x76, 0x2F, 0x31, 0x01] {
+            return Some(Self::OpenExr);
+        }
+        if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+            return Some(Self::Bmp);
+        }
+        if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+            return Some(Self::Gif);
+        }
+        if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
+            return Some(Self::Photato);
+        }
+        path.and_then(Self::from_path)
+    }
+
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" | "jpe" => Some(Self::Jpeg),
+            "tif" | "tiff" => Some(Self::Tiff),
+            "webp" => Some(Self::WebP),
+            "exr" => Some(Self::OpenExr),
+            "bmp" => Some(Self::Bmp),
+            "gif" => Some(Self::Gif),
+            "pdf" => Some(Self::Pdf),
+            "psd" => Some(Self::Psd),
+            "psb" => Some(Self::Psb),
+            "photato" | "russet" => Some(Self::Photato),
+            _ => None,
+        }
+    }
+}
+
+/// Decoded raster surface plus optional DPI and embedded ICC profile.
+#[derive(Debug, Clone)]
+pub struct DecodedRaster {
+    pub surface: Surface,
+    pub dpi: f32,
+    pub icc_profile: Option<Vec<u8>>,
+}
+
+/// Options for raster export.
+#[derive(Debug, Clone)]
+pub struct RasterEncodeOptions {
+    pub jpeg_quality: u8,
+    pub dpi: f32,
+    pub icc_profile: Option<Vec<u8>>,
+}
+
+impl Default for RasterEncodeOptions {
+    fn default() -> Self {
+        Self {
+            jpeg_quality: 92,
+            dpi: 72.0,
+            icc_profile: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PNG (8-bit & 16-bit lossless + iCCP ICC Profile + pHYs DPI)
+// ---------------------------------------------------------------------------
+
+pub fn decode_png(bytes: &[u8]) -> IoResult<DecodedRaster> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| IoError::InvalidFormat(format!("PNG decode failed: {e}")))?;
+    let info = reader.info();
+    let dpi = info
+        .pixel_dims
+        .filter(|d| d.unit == png::Unit::Meter && d.xppu > 0)
+        .map(|d| (d.xppu as f32) * 0.0254)
+        .unwrap_or(72.0);
+    let icc_profile = info.icc_profile.as_ref().map(|c| c.to_vec());
+
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let frame = reader
+        .next_frame(&mut buf)
+        .map_err(|e| IoError::CorruptData(format!("PNG frame decode failed: {e}")))?;
+    let data = &buf[..frame.buffer_size()];
+    let (w, h) = (frame.width, frame.height);
+    let px_count = (w as usize) * (h as usize);
+
+    let surface = match frame.bit_depth {
+        png::BitDepth::Sixteen => {
+            let mut out = vec![0u16; px_count * 4];
+            let read_u16 = |slice: &[u8], idx: usize| -> u16 {
+                u16::from_be_bytes([slice[idx * 2], slice[idx * 2 + 1]])
+            };
+            match frame.color_type {
+                png::ColorType::Rgba => {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = read_u16(data, i);
+                    }
+                }
+                png::ColorType::Rgb => {
+                    for p in 0..px_count {
+                        out[p * 4] = read_u16(data, p * 3);
+                        out[p * 4 + 1] = read_u16(data, p * 3 + 1);
+                        out[p * 4 + 2] = read_u16(data, p * 3 + 2);
+                        out[p * 4 + 3] = 65_535;
+                    }
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    for p in 0..px_count {
+                        let g = read_u16(data, p * 2);
+                        let a = read_u16(data, p * 2 + 1);
+                        out[p * 4] = g;
+                        out[p * 4 + 1] = g;
+                        out[p * 4 + 2] = g;
+                        out[p * 4 + 3] = a;
+                    }
+                }
+                png::ColorType::Grayscale => {
+                    for p in 0..px_count {
+                        let g = read_u16(data, p);
+                        out[p * 4] = g;
+                        out[p * 4 + 1] = g;
+                        out[p * 4 + 2] = g;
+                        out[p * 4 + 3] = 65_535;
+                    }
+                }
+                _ => {
+                    return Err(IoError::Unsupported(format!(
+                        "unsupported 16-bit PNG color type {:?}",
+                        frame.color_type
+                    )))
+                }
+            }
+            Surface::from_rgba16(w, h, out).map_err(|e| IoError::InvalidFormat(e.into()))?
+        }
+        _ => {
+            let mut out = vec![0u8; px_count * 4];
+            match frame.color_type {
+                png::ColorType::Rgba => out.copy_from_slice(data),
+                png::ColorType::Rgb => {
+                    for p in 0..px_count {
+                        out[p * 4] = data[p * 3];
+                        out[p * 4 + 1] = data[p * 3 + 1];
+                        out[p * 4 + 2] = data[p * 3 + 2];
+                        out[p * 4 + 3] = 255;
+                    }
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    for p in 0..px_count {
+                        let g = data[p * 2];
+                        let a = data[p * 2 + 1];
+                        out[p * 4] = g;
+                        out[p * 4 + 1] = g;
+                        out[p * 4 + 2] = g;
+                        out[p * 4 + 3] = a;
+                    }
+                }
+                png::ColorType::Grayscale => {
+                    for p in 0..px_count {
+                        let g = data[p];
+                        out[p * 4] = g;
+                        out[p * 4 + 1] = g;
+                        out[p * 4 + 2] = g;
+                        out[p * 4 + 3] = 255;
+                    }
+                }
+                _ => {
+                    return Err(IoError::Unsupported(format!(
+                        "unsupported PNG color type {:?}",
+                        frame.color_type
+                    )))
+                }
+            }
+            Surface::from_rgba8(w, h, out).map_err(|e| IoError::InvalidFormat(e.into()))?
+        }
+    };
+
+    Ok(DecodedRaster {
+        surface,
+        dpi,
+        icc_profile,
+    })
+}
+
+pub fn encode_png(surface: &Surface, opts: &RasterEncodeOptions) -> IoResult<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, surface.width(), surface.height());
+        encoder.set_color(png::ColorType::Rgba);
+        let ppm = (opts.dpi.max(1.0) / 0.0254).round() as u32;
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: ppm,
+            yppu: ppm,
+            unit: png::Unit::Meter,
+        }));
+        let write_iccp = |writer: &mut png::Writer<&mut Vec<u8>>| -> IoResult<()> {
+            if let Some(icc) = &opts.icc_profile {
+                let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+                z.write_all(icc)?;
+                let compressed = z.finish()?;
+                let mut chunk = Vec::with_capacity(14 + compressed.len());
+                chunk.extend_from_slice(b"ICC Profile\0");
+                chunk.push(0); // deflate compression method
+                chunk.extend_from_slice(&compressed);
+                writer
+                    .write_chunk(png::chunk::iCCP, &chunk)
+                    .map_err(|e| IoError::InvalidFormat(format!("PNG iCCP write failed: {e}")))?;
+            }
+            Ok(())
+        };
+
+        match surface.storage() {
+            PixelStorage::Rgba16(buf) => {
+                encoder.set_depth(png::BitDepth::Sixteen);
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| IoError::InvalidFormat(format!("PNG header write failed: {e}")))?;
+                write_iccp(&mut writer)?;
+                let mut be = Vec::with_capacity(buf.len() * 2);
+                for &v in buf {
+                    be.extend_from_slice(&v.to_be_bytes());
+                }
+                writer
+                    .write_image_data(&be)
+                    .map_err(|e| IoError::InvalidFormat(format!("PNG16 write failed: {e}")))?;
+            }
+            PixelStorage::Rgba8(buf) => {
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| IoError::InvalidFormat(format!("PNG header write failed: {e}")))?;
+                write_iccp(&mut writer)?;
+                writer
+                    .write_image_data(buf)
+                    .map_err(|e| IoError::InvalidFormat(format!("PNG8 write failed: {e}")))?;
+            }
+            PixelStorage::Rgba32F(_) => {
+                // Export 32-bit HDR surface as lossless 16-bit sRGB PNG
+                let s16 = surface.converted(PixelDepth::U16, ColorEncoding::SRgb);
+                return encode_png(&s16, opts);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// TIFF (8-bit, 16-bit, and 32-bit float across RGB, Grayscale, and CMYK)
+// ---------------------------------------------------------------------------
+
+pub fn decode_tiff(bytes: &[u8]) -> IoResult<DecodedRaster> {
+    let mut dec = tiff::decoder::Decoder::new(Cursor::new(bytes))
+        .map_err(|e| IoError::InvalidFormat(format!("TIFF decode init failed: {e}")))?;
+    let (w, h) = dec
+        .dimensions()
+        .map_err(|e| IoError::InvalidFormat(format!("TIFF dimensions error: {e}")))?;
+    let color_type = dec
+        .colortype()
+        .map_err(|e| IoError::InvalidFormat(format!("TIFF colortype error: {e}")))?;
+    let img = dec
+        .read_image()
+        .map_err(|e| IoError::CorruptData(format!("TIFF pixel read failed: {e}")))?;
+    let px_count = (w as usize) * (h as usize);
+
+    let surface = match (color_type, img) {
+        (tiff::ColorType::RGBA(8), tiff::decoder::DecodingResult::U8(v)) => {
+            Surface::from_rgba8(w, h, v).map_err(|e| IoError::InvalidFormat(e.into()))?
+        }
+        (tiff::ColorType::RGB(8), tiff::decoder::DecodingResult::U8(v)) => {
+            let mut out = vec![255u8; px_count * 4];
+            for p in 0..px_count {
+                out[p * 4] = v[p * 3];
+                out[p * 4 + 1] = v[p * 3 + 1];
+                out[p * 4 + 2] = v[p * 3 + 2];
+            }
+            Surface::from_rgba8(w, h, out).map_err(|e| IoError::InvalidFormat(e.into()))?
+        }
+        (tiff::ColorType::Gray(8), tiff::decoder::DecodingResult::U8(v)) => {
+            let mut out = vec![255u8; px_count * 4];
+            let mut planes = Vec::with_capacity(px_count);
+            for p in 0..px_count {
+                let g = v[p];
+                out[p * 4] = g;
+                out[p * 4 + 1] = g;
+                out[p * 4 + 2] = g;
+                planes.push(g as f32 / 255.0);
+            }
+            let mut s =
+                Surface::from_rgba8(w, h, out).map_err(|e| IoError::InvalidFormat(e.into()))?;
+            let _ = s.set_native_planes(NativeChannelPlanes {
+                mode: ColorMode::Grayscale,
+                channels: 1,
+                data: planes,
+            });
+            s
+        }
+        (tiff::ColorType::CMYK(8), tiff::decoder::DecodingResult::U8(v)) => {
+            let mut out = vec![255u8; px_count * 4];
+            let mut planes = Vec::with_capacity(px_count * 4);
+            for p in 0..px_count {
+                let c = v[p * 4] as f32 / 255.0;
+                let m = v[p * 4 + 1] as f32 / 255.0;
+                let y = v[p * 4 + 2] as f32 / 255.0;
+                let k = v[p * 4 + 3] as f32 / 255.0;
+                planes.extend_from_slice(&[c, m, y, k]);
+                out[p * 4] = (((1.0 - c) * (1.0 - k)) * 255.0 + 0.5) as u8;
+                out[p * 4 + 1] = (((1.0 - m) * (1.0 - k)) * 255.0 + 0.5) as u8;
+                out[p * 4 + 2] = (((1.0 - y) * (1.0 - k)) * 255.0 + 0.5) as u8;
+            }
+            let mut s =
+                Surface::from_rgba8(w, h, out).map_err(|e| IoError::InvalidFormat(e.into()))?;
+            let _ = s.set_native_planes(NativeChannelPlanes {
+                mode: ColorMode::Cmyk,
+                channels: 4,
+                data: planes,
+            });
+            s
+        }
+        (tiff::ColorType::RGBA(16), tiff::decoder::DecodingResult::U16(v)) => {
+            Surface::from_rgba16(w, h, v).map_err(|e| IoError::InvalidFormat(e.into()))?
+        }
+        (tiff::ColorType::RGB(16), tiff::decoder::DecodingResult::U16(v)) => {
+            let mut out = vec![65_535u16; px_count * 4];
+            for p in 0..px_count {
+                out[p * 4] = v[p * 3];
+                out[p * 4 + 1] = v[p * 3 + 1];
+                out[p * 4 + 2] = v[p * 3 + 2];
+            }
+            Surface::from_rgba16(w, h, out).map_err(|e| IoError::InvalidFormat(e.into()))?
+        }
+        (tiff::ColorType::RGBA(32), tiff::decoder::DecodingResult::F32(v)) => {
+            Surface::from_rgba32f(w, h, v, ColorEncoding::LinearRgb)
+                .map_err(|e| IoError::InvalidFormat(e.into()))?
+        }
+        (tiff::ColorType::RGB(32), tiff::decoder::DecodingResult::F32(v)) => {
+            let mut out = vec![1.0f32; px_count * 4];
+            for p in 0..px_count {
+                out[p * 4] = v[p * 3];
+                out[p * 4 + 1] = v[p * 3 + 1];
+                out[p * 4 + 2] = v[p * 3 + 2];
+            }
+            Surface::from_rgba32f(w, h, out, ColorEncoding::LinearRgb)
+                .map_err(|e| IoError::InvalidFormat(e.into()))?
+        }
+        _ => {
+            // Fallback via `image` crate for exotic TIFF variants
+            let dyn_img = image::load_from_memory_with_format(bytes, image::ImageFormat::Tiff)
+                .map_err(|e| IoError::InvalidFormat(format!("TIFF fallback decode failed: {e}")))?;
+            let rgba = dyn_img.to_rgba8();
+            Surface::from_rgba8(rgba.width(), rgba.height(), rgba.into_raw())
+                .map_err(|e| IoError::InvalidFormat(e.into()))?
+        }
+    };
+
+    Ok(DecodedRaster {
+        surface,
+        dpi: 72.0,
+        icc_profile: None,
+    })
+}
+
+pub fn encode_tiff(surface: &Surface) -> IoResult<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut enc = tiff::encoder::TiffEncoder::new(&mut buf)
+        .map_err(|e| IoError::InvalidFormat(format!("TIFF encoder init failed: {e}")))?;
+    let (w, h) = (surface.width(), surface.height());
+
+    if let Some(planes) = surface.native_planes() {
+        if planes.mode == ColorMode::Cmyk && surface.depth() == PixelDepth::U8 {
+            let data: Vec<u8> = planes
+                .data
+                .iter()
+                .map(|&v| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8)
+                .collect();
+            enc.write_image::<tiff::encoder::colortype::CMYK8>(w, h, &data)
+                .map_err(|e| IoError::InvalidFormat(format!("TIFF CMYK8 write failed: {e}")))?;
+            return Ok(buf.into_inner());
+        }
+        if planes.mode == ColorMode::Grayscale && surface.depth() == PixelDepth::U8 {
+            let data: Vec<u8> = planes
+                .data
+                .iter()
+                .map(|&v| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8)
+                .collect();
+            enc.write_image::<tiff::encoder::colortype::Gray8>(w, h, &data)
+                .map_err(|e| IoError::InvalidFormat(format!("TIFF Gray8 write failed: {e}")))?;
+            return Ok(buf.into_inner());
+        }
+    }
+
+    match surface.storage() {
+        PixelStorage::Rgba8(v) => enc
+            .write_image::<tiff::encoder::colortype::RGBA8>(w, h, v)
+            .map_err(|e| IoError::InvalidFormat(format!("TIFF RGBA8 write failed: {e}")))?,
+        PixelStorage::Rgba16(v) => enc
+            .write_image::<tiff::encoder::colortype::RGBA16>(w, h, v)
+            .map_err(|e| IoError::InvalidFormat(format!("TIFF RGBA16 write failed: {e}")))?,
+        PixelStorage::Rgba32F(v) => enc
+            .write_image::<tiff::encoder::colortype::RGBA32Float>(w, h, v)
+            .map_err(|e| IoError::InvalidFormat(format!("TIFF RGBA32F write failed: {e}")))?,
+    }
+    Ok(buf.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// OpenEXR (32-bit Linear Float HDR preserving negative & > 1.0 highlights!)
+// ---------------------------------------------------------------------------
+
+pub fn decode_exr(bytes: &[u8]) -> IoResult<DecodedRaster> {
+    use exr::prelude::*;
+    let img = read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .rgba_channels(
+            |resolution, _| {
+                let w = resolution.width();
+                let h = resolution.height();
+                (w, h, vec![0.0f32; w * h * 4])
+            },
+            |(w, _, pixels): &mut (usize, usize, Vec<f32>),
+             pos: Vec2<usize>,
+             (r, g, b, a): (f32, f32, f32, f32)| {
+                let idx = (pos.y() * *w + pos.x()) * 4;
+                pixels[idx] = r;
+                pixels[idx + 1] = g;
+                pixels[idx + 2] = b;
+                pixels[idx + 3] = a;
+            },
+        )
+        .first_valid_layer()
+        .all_attributes()
+        .from_buffered(Cursor::new(bytes))
+        .map_err(|e| IoError::InvalidFormat(format!("OpenEXR decode failed: {e}")))?;
+
+    let (w, h, pixels) = img.layer_data.channel_data.pixels;
+    let surface = Surface::from_rgba32f(w as u32, h as u32, pixels, ColorEncoding::LinearRgb)
+        .map_err(|e| IoError::InvalidFormat(e.into()))?;
+    Ok(DecodedRaster {
+        surface,
+        dpi: 72.0,
+        icc_profile: None,
+    })
+}
+
+pub fn encode_exr(surface: &Surface) -> IoResult<Vec<u8>> {
+    use exr::prelude::*;
+    let hdr = if surface.depth() == PixelDepth::F32 {
+        surface.clone()
+    } else {
+        surface.converted(PixelDepth::F32, ColorEncoding::LinearRgb)
+    };
+    let (w, h) = (hdr.width() as usize, hdr.height() as usize);
+    let data = match hdr.storage() {
+        PixelStorage::Rgba32F(v) => v,
+        _ => unreachable!(),
+    };
+    let layer = Layer::new(
+        (w, h),
+        LayerAttributes::named("RGBA"),
+        Encoding::FAST_LOSSLESS,
+        SpecificChannels::rgba(|pos: Vec2<usize>| {
+            let idx = (pos.y() * w + pos.x()) * 4;
+            (data[idx], data[idx + 1], data[idx + 2], data[idx + 3])
+        }),
+    );
+    let image = Image::from_layer(layer);
+    let mut out = Cursor::new(Vec::new());
+    image
+        .write()
+        .to_buffered(&mut out)
+        .map_err(|e| IoError::InvalidFormat(format!("OpenEXR encode failed: {e}")))?;
+    Ok(out.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// JPEG / WebP / BMP / GIF via pure-Rust `image` crate
+// ---------------------------------------------------------------------------
+
+pub fn decode_standard(bytes: &[u8], fmt: ImageFormat) -> IoResult<DecodedRaster> {
+    let img_fmt = match fmt {
+        ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ImageFormat::WebP => image::ImageFormat::WebP,
+        ImageFormat::Bmp => image::ImageFormat::Bmp,
+        ImageFormat::Gif => image::ImageFormat::Gif,
+        ImageFormat::Png => return decode_png(bytes),
+        ImageFormat::Tiff => return decode_tiff(bytes),
+        ImageFormat::OpenExr => return decode_exr(bytes),
+        other => {
+            return Err(IoError::Unsupported(format!(
+                "format {other:?} is not a flat raster format"
+            )))
+        }
+    };
+    let dyn_img = image::load_from_memory_with_format(bytes, img_fmt)
+        .map_err(|e| IoError::InvalidFormat(format!("{fmt:?} decode failed: {e}")))?;
+    let rgba = dyn_img.to_rgba8();
+    let surface = Surface::from_rgba8(rgba.width(), rgba.height(), rgba.into_raw())
+        .map_err(|e| IoError::InvalidFormat(e.into()))?;
+    Ok(DecodedRaster {
+        surface,
+        dpi: 72.0,
+        icc_profile: None,
+    })
+}
+
+pub fn encode_jpeg(surface: &Surface, quality: u8) -> IoResult<Vec<u8>> {
+    let s8 = if surface.depth() == PixelDepth::U8 {
+        surface.clone()
+    } else {
+        surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+    };
+    let mut rgb = Vec::with_capacity(s8.pixel_count() * 3);
+    for px in s8.bytes().chunks_exact(4) {
+        // Composite straight alpha over white for JPEG (matching Photoshop Save As JPEG)
+        let a = px[3] as u32;
+        let inv = 255 - a;
+        rgb.push(((px[0] as u32 * a + 255 * inv + 127) / 255) as u8);
+        rgb.push(((px[1] as u32 * a + 255 * inv + 127) / 255) as u8);
+        rgb.push(((px[2] as u32 * a + 255 * inv + 127) / 255) as u8);
+    }
+    let mut out = Vec::new();
+    let mut enc =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+    enc.encode(
+        &rgb,
+        s8.width(),
+        s8.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| IoError::InvalidFormat(format!("JPEG encode failed: {e}")))?;
+    Ok(out)
+}
+
+pub fn encode_webp(surface: &Surface) -> IoResult<Vec<u8>> {
+    let s8 = if surface.depth() == PixelDepth::U8 {
+        surface.clone()
+    } else {
+        surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+    };
+    let mut out = Vec::new();
+    let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+    enc.encode(
+        s8.bytes(),
+        s8.width(),
+        s8.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|e| IoError::InvalidFormat(format!("WebP encode failed: {e}")))?;
+    Ok(out)
+}
+
+/// Exports a single-page PDF 1.4 document with Flate-compressed RGB8 image at exact DPI dimensions.
+pub fn encode_pdf(surface: &Surface, dpi: f32) -> IoResult<Vec<u8>> {
+    let s8 = if surface.depth() == PixelDepth::U8 {
+        surface.clone()
+    } else {
+        surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+    };
+    let w = s8.width();
+    let h = s8.height();
+    let mut rgb = Vec::with_capacity(s8.pixel_count() * 3);
+    for px in s8.bytes().chunks_exact(4) {
+        let a = px[3] as u32;
+        let inv = 255 - a;
+        rgb.push(((px[0] as u32 * a + 255 * inv + 127) / 255) as u8);
+        rgb.push(((px[1] as u32 * a + 255 * inv + 127) / 255) as u8);
+        rgb.push(((px[2] as u32 * a + 255 * inv + 127) / 255) as u8);
+    }
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+    z.write_all(&rgb)?;
+    let compressed = z.finish()?;
+
+    let pt_w = (w as f64) * 72.0 / (dpi.max(1.0) as f64);
+    let pt_h = (h as f64) * 72.0 / (dpi.max(1.0) as f64);
+    let content = format!("q {pt_w:.4} 0 0 {pt_h:.4} 0 0 cm /Im0 Do Q\n");
+
+    let mut pdf = Vec::new();
+    let mut offsets = [0usize; 6];
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    offsets[2] = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+    offsets[3] = pdf.len();
+    let page_obj = format!(
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pt_w:.4} {pt_h:.4}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+    );
+    pdf.extend_from_slice(page_obj.as_bytes());
+
+    offsets[4] = pdf.len();
+    let img_hdr = format!(
+        "4 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+        compressed.len()
+    );
+    pdf.extend_from_slice(img_hdr.as_bytes());
+    pdf.extend_from_slice(&compressed);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    offsets[5] = pdf.len();
+    let cont_obj = format!(
+        "5 0 obj\n<< /Length {} >>\nstream\n{content}endstream\nendobj\n",
+        content.len()
+    );
+    pdf.extend_from_slice(cont_obj.as_bytes());
+
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for &off in &offsets[1..6] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes(),
+    );
+    Ok(pdf)
+}
+
+/// Unified flat raster encoder supporting PNG, JPEG, TIFF, WebP, OpenEXR, BMP, and PDF.
+pub fn encode_raster(
+    surface: &Surface,
+    fmt: ImageFormat,
+    opts: &RasterEncodeOptions,
+) -> IoResult<Vec<u8>> {
+    match fmt {
+        ImageFormat::Png => encode_png(surface, opts),
+        ImageFormat::Jpeg => encode_jpeg(surface, opts.jpeg_quality),
+        ImageFormat::Tiff => encode_tiff(surface),
+        ImageFormat::WebP => encode_webp(surface),
+        ImageFormat::OpenExr => encode_exr(surface),
+        ImageFormat::Pdf => encode_pdf(surface, opts.dpi),
+        ImageFormat::Bmp => {
+            let s8 = if surface.depth() == PixelDepth::U8 {
+                surface.clone()
+            } else {
+                surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+            };
+            let mut out = Vec::new();
+            let mut enc = image::codecs::bmp::BmpEncoder::new(&mut out);
+            enc.encode(
+                s8.bytes(),
+                s8.width(),
+                s8.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| IoError::InvalidFormat(format!("BMP encode failed: {e}")))?;
+            Ok(out)
+        }
+        other => Err(IoError::Unsupported(format!(
+            "cannot encode flat raster as {other:?}"
+        ))),
+    }
+}
+
+/// Helper to convert single `Pixel` RGB8 to `Surface` if needed.
+#[allow(dead_code)]
+fn _pixel_unused_guard(_p: Pixel) {}

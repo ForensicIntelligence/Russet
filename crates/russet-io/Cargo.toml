@@ -1,0 +1,19 @@
+[package]
+name = "russet-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "File format interchange & ICC color management for Russet (PSD/PSB, .photato/.russet, PNG, JPEG, TIFF, WebP, OpenEXR, PDF, ACO/ASE/GRD presets)"
+
+[dependencies]
+russet-core = { path = "../russet-core" }
+russet-imaging = { path = "../russet-imaging" }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+png = "0.17"
+tiff = "0.9"
+exr = "1.73"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "webp", "bmp", "gif"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

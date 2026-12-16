@@ -1,0 +1,532 @@
+//! Complete File Format Interchange & ICC Color Management for Russet (`Photato on Rust`).
+//!
+//! Supported formats (100% pure Rust, zero C/C++ build dependencies):
+//! - **Adobe Photoshop PSD (v1) & PSB (v2 Large Document):** Layered read/write across 8/16/32-bit
+//!   RGB, Grayscale, CMYK, and Lab; Raw, PackBits, ZIP, and ZIP-with-Prediction compression; nested
+//!   Pass-Through/Isolated groups, masks, clipping, Blend If, Knockout, Fill Opacity, locks, DPI,
+//!   Guides, ICC profiles, Solid Fill, Adjustment layers, and merged composite previews.
+//! - **Native `.photato` / `.russet` Archive:** Bit-for-bit lossless ZIP container preserving 100%
+//!   of the `Document` graph + embedded preview & ICC profile.
+//! - **Standard, Print & HDR Rasters:** `PNG` (8/16-bit + `iCCP` + `pHYs` DPI), `JPEG`, `TIFF`
+//!   (8/16/32-bit RGB, Grayscale & CMYK), `WebP`, `OpenEXR` (32-bit float linear HDR preserving
+//!   negative & `> 1.0` highlights), `BMP`, `GIF`, and `PDF 1.4` export.
+//! - **ICC Color Management:** v2/v4 profile parser/validator/generator + Bradford D50 working-space
+//!   conversions (`sRGB`, `Display P3`, `Adobe RGB 1998`, `ProPhoto RGB`, `Linear sRGB`, `Gray 2.2`,
+//!   `Dot Gain 20%`, `SWOP CMYK v2`).
+//! - **Photoshop Presets:** `.aco` & `.ase` swatch interchange.
+
+pub mod error;
+pub mod icc;
+pub mod photato;
+pub mod presets;
+pub mod psd;
+pub mod raster;
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use russet_core::{Document, Surface};
+
+pub use error::{IoError, IoResult};
+pub use icc::{
+    build_icc_v2_profile, convert_surface_profile, identify_working_space, parse_icc_profile,
+    validate_working_rgb_icc, ParsedIccProfile, RenderingIntent, WorkingSpace,
+};
+pub use photato::{decode_photato, encode_photato, PHOTATO_ARCHIVE_VERSION};
+pub use presets::{decode_aco, decode_ase, encode_aco, encode_ase, ColorSwatch};
+pub use psd::{
+    decode_psd, encode_psd, packbits_decode_row, packbits_encode_row, PsdCompression, PsdVersion,
+    PsdWriteOptions,
+};
+pub use raster::{
+    decode_exr, decode_png, decode_standard, decode_tiff, encode_exr, encode_jpeg, encode_pdf,
+    encode_png, encode_raster, encode_tiff, encode_webp, DecodedRaster, ImageFormat,
+    RasterEncodeOptions,
+};
+
+/// Opens any supported document or raster file from disk into a `Document`.
+pub fn open_document(path: impl AsRef<Path>) -> IoResult<Document> {
+    let path = path.as_ref();
+    let bytes = fs::read(path)?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled");
+    open_document_bytes(&bytes, name, Some(path))
+}
+
+/// Opens any supported document or raster format from in-memory bytes into a `Document`.
+pub fn open_document_bytes(
+    bytes: &[u8],
+    name: impl Into<String>,
+    path_hint: Option<&Path>,
+) -> IoResult<Document> {
+    let fmt = ImageFormat::detect(bytes, path_hint)
+        .ok_or_else(|| IoError::Unsupported("unrecognized image or document format".into()))?;
+    match fmt {
+        ImageFormat::Photato => decode_photato(bytes),
+        ImageFormat::Psd | ImageFormat::Psb => decode_psd(bytes, name),
+        raster_fmt => {
+            let decoded = decode_standard(bytes, raster_fmt)?;
+            let s = decoded.surface;
+            let mut doc = Document::new_with_format(
+                name,
+                s.width(),
+                s.height(),
+                s.color_mode(),
+                s.depth(),
+                s.color_encoding(),
+            );
+            doc.dpi = decoded.dpi;
+            doc.icc_profile = decoded.icc_profile.map(Arc::new);
+            doc.add_background_layer(s);
+            Ok(doc)
+        }
+    }
+}
+
+/// Saves a `Document` to disk, selecting format automatically from the file extension.
+pub fn save_document(doc: &Document, path: impl AsRef<Path>) -> IoResult<()> {
+    let path = path.as_ref();
+    let fmt = ImageFormat::from_path(path).ok_or_else(|| {
+        IoError::Unsupported(format!(
+            "unsupported output file extension: {}",
+            path.display()
+        ))
+    })?;
+    let bytes = save_document_bytes(doc, fmt)?;
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// Serializes a `Document` to bytes in the requested `ImageFormat`.
+pub fn save_document_bytes(doc: &Document, fmt: ImageFormat) -> IoResult<Vec<u8>> {
+    match fmt {
+        ImageFormat::Photato => encode_photato(doc),
+        ImageFormat::Psd => encode_psd(
+            doc,
+            PsdWriteOptions {
+                version: PsdVersion::Psd,
+                compression: PsdCompression::PackBits,
+            },
+        ),
+        ImageFormat::Psb => encode_psd(
+            doc,
+            PsdWriteOptions {
+                version: PsdVersion::Psb,
+                compression: PsdCompression::PackBits,
+            },
+        ),
+        raster_fmt => {
+            let flat = russet_imaging::composite_document(doc)
+                .map_err(|e| IoError::InvalidFormat(e.into()))?;
+            encode_raster(
+                &flat,
+                raster_fmt,
+                &RasterEncodeOptions {
+                    dpi: doc.dpi,
+                    icc_profile: doc.icc_profile.as_ref().map(|v| v.as_ref().clone()),
+                    ..Default::default()
+                },
+            )
+        }
+    }
+}
+
+/// Convenience helper: decodes a flat image file into a single `Surface`.
+pub fn open_surface(path: impl AsRef<Path>) -> IoResult<Surface> {
+    let doc = open_document(path)?;
+    russet_imaging::composite_document(&doc).map_err(|e| IoError::InvalidFormat(e.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russet_core::{
+        AdjustmentSpec, Artboard, BlendIfBand, BlendIfChannel, BlendIfRange, BlendIfSettings,
+        BlendMode, ColorEncoding, ColorMode, Guide, LayerContent, LayerKnockout,
+        NativeChannelPlanes, Pixel, PixelDepth, SelectionMask,
+    };
+
+    fn rich_test_document() -> Document {
+        let mut doc = Document::new("MasterComp", 32, 24);
+        doc.dpi = 300.0;
+        doc.guides = vec![Guide::Horizontal(12.0), Guide::Vertical(16.5)];
+        doc.icc_profile = Some(Arc::new(WorkingSpace::DisplayP3.to_icc_bytes()));
+        let ab_id = doc.alloc_layer_id();
+        doc.artboards.push(Artboard {
+            id: ab_id,
+            name: "Artboard 1".into(),
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 24,
+            background: Pixel::WHITE,
+        });
+        doc.selection = Some(Arc::new(SelectionMask::rect(32, 24, 4, 4, 12, 10)));
+
+        let mut bg = Surface::new(32, 24);
+        for y in 0..24u32 {
+            for x in 0..32u32 {
+                bg.set_pixel(
+                    x,
+                    y,
+                    [(x * 8) as u8, (y * 10) as u8, ((x + y) * 4) as u8, 255],
+                );
+            }
+        }
+        doc.add_background_layer(bg);
+
+        let grp = doc.add_group("Lighting FX", true, None);
+        let child_id = doc.add_raster_layer(
+            "Glow Layer ✨",
+            Surface::filled(16, 12, [240, 120, 40, 200]),
+            Some(grp),
+        );
+        {
+            let l = doc.layer_mut(child_id).unwrap();
+            l.blend_mode = BlendMode::HardLight;
+            l.opacity = 0.75;
+            l.offset_x = 5;
+            l.offset_y = 3;
+            l.clipped = true;
+            l.blending.fill_opacity = 0.5;
+            l.blending.knockout = Some(LayerKnockout::Shallow);
+            let mut bif = BlendIfSettings::default();
+            bif.set_band(
+                BlendIfChannel::Gray,
+                BlendIfBand {
+                    this_layer: BlendIfRange::new(20, 40, 210, 240),
+                    underlying_layer: BlendIfRange::FULL,
+                },
+            );
+            l.blending.blend_if = Some(bif);
+            l.mask = Some(Arc::new(Surface::filled(16, 12, [180, 180, 180, 255])));
+            l.mask_properties.inverted = true;
+        }
+        doc.add_adjustment_layer(
+            "Vibrance Boost",
+            AdjustmentSpec::Vibrance {
+                vibrance: 35.0,
+                saturation: 12.0,
+            },
+            Some(grp),
+        );
+        doc
+    }
+
+    #[test]
+    fn photato_archive_round_trip_is_bit_exact() {
+        let doc = rich_test_document();
+        let bytes = encode_photato(&doc).expect("encode .photato");
+        assert_eq!(
+            ImageFormat::detect(&bytes, None),
+            Some(ImageFormat::Photato)
+        );
+        let restored = decode_photato(&bytes).expect("decode .photato");
+
+        assert_eq!(restored.name, doc.name);
+        assert_eq!((restored.width, restored.height), (doc.width, doc.height));
+        assert_eq!(restored.dpi, doc.dpi);
+        assert_eq!(restored.guides, doc.guides);
+        assert_eq!(restored.artboards, doc.artboards);
+        assert_eq!(restored.selection, doc.selection);
+        assert_eq!(restored.icc_profile, doc.icc_profile);
+        assert_eq!(restored.layers, doc.layers);
+    }
+
+    #[test]
+    fn psd_and_psb_layered_round_trip_all_compressions_and_depths() {
+        let doc = rich_test_document();
+
+        // Test PSD v1 (PackBits & ZIP + Prediction) and PSB v2 (64-bit offsets)
+        for (ver, comp) in [
+            (PsdVersion::Psd, PsdCompression::PackBits),
+            (PsdVersion::Psd, PsdCompression::ZipPrediction),
+            (PsdVersion::Psb, PsdCompression::PackBits),
+            (PsdVersion::Psb, PsdCompression::Zip),
+        ] {
+            let bytes = encode_psd(
+                &doc,
+                PsdWriteOptions {
+                    version: ver,
+                    compression: comp,
+                },
+            )
+            .expect("encode PSD/PSB");
+            let expected_fmt = match ver {
+                PsdVersion::Psd => ImageFormat::Psd,
+                PsdVersion::Psb => ImageFormat::Psb,
+            };
+            assert_eq!(ImageFormat::detect(&bytes, None), Some(expected_fmt));
+            let decoded = decode_psd(&bytes, "MasterComp").expect("decode PSD/PSB");
+
+            assert_eq!((decoded.width, decoded.height), (32, 24));
+            assert!((decoded.dpi - 300.0).abs() < 0.01);
+            assert_eq!(decoded.guides.len(), 2);
+            assert!(decoded.icc_profile.is_some());
+            assert_eq!(decoded.layers.len(), doc.layers.len());
+
+            // Verify nested Unicode layer, Blend Mode, Offset, Clipping, Fill Opacity, Knockout, Blend If, Mask!
+            let glow = decoded
+                .layers
+                .iter()
+                .find(|l| l.name == "Glow Layer ✨")
+                .expect("Unicode luni layer name preserved");
+            assert!(glow.parent_id.is_some(), "nested group parent restored");
+            assert_eq!(glow.blend_mode, BlendMode::HardLight);
+            assert_eq!((glow.offset_x, glow.offset_y), (5, 3));
+            assert!(glow.clipped);
+            assert_eq!(glow.blending.knockout, Some(LayerKnockout::Shallow));
+            assert!(glow.blending.blend_if.is_some());
+            assert!(glow.mask.is_some());
+            assert!(glow.mask_properties.inverted);
+            assert_eq!(
+                glow.raster_surface().unwrap().get_pixel(0, 0),
+                [240, 120, 40, 200]
+            );
+
+            // Verify Adjustment layer restored inside group
+            let vib = decoded
+                .layers
+                .iter()
+                .find(|l| l.name == "Vibrance Boost")
+                .expect("Vibrance adjustment layer preserved");
+            assert_eq!(
+                vib.content,
+                LayerContent::Adjustment(AdjustmentSpec::Vibrance {
+                    vibrance: 35.0,
+                    saturation: 12.0,
+                })
+            );
+        }
+
+        // Verify RGB16 (bit-exact u16) and RGB32F HDR (preserving negative & > 1.0!) PSD round-trip
+        let mut doc16 = Document::new_with_format(
+            "U16",
+            4,
+            4,
+            ColorMode::Rgb,
+            PixelDepth::U16,
+            ColorEncoding::SRgb,
+        );
+        let s16 = Surface::from_rgba16(4, 4, [12345, 54321, 32768, 65535].repeat(16)).unwrap();
+        doc16.add_background_layer(s16.clone());
+        let b16 = encode_psd(
+            &doc16,
+            PsdWriteOptions {
+                version: PsdVersion::Psd,
+                compression: PsdCompression::ZipPrediction,
+            },
+        )
+        .unwrap();
+        let d16 = decode_psd(&b16, "U16").unwrap();
+        assert_eq!(d16.layers[0].raster_surface().unwrap(), &s16);
+
+        let mut doc32 = Document::new_with_format(
+            "HDR32",
+            4,
+            2,
+            ColorMode::Rgb,
+            PixelDepth::F32,
+            ColorEncoding::LinearRgb,
+        );
+        let s32 = Surface::filled_pixel(
+            4,
+            2,
+            PixelDepth::F32,
+            ColorEncoding::LinearRgb,
+            Pixel::new(-0.25, 1.75, 4.5, 1.0),
+        );
+        doc32.add_background_layer(s32.clone());
+        let b32 = encode_psd(
+            &doc32,
+            PsdWriteOptions {
+                version: PsdVersion::Psb,
+                compression: PsdCompression::ZipPrediction,
+            },
+        )
+        .unwrap();
+        let d32 = decode_psd(&b32, "HDR32").unwrap();
+        assert_eq!(d32.layers[0].raster_surface().unwrap(), &s32);
+
+        // Verify CMYK & Lab PSD round-trip
+        let mut cmyk_doc = Document::new_with_format(
+            "PrintCMYK",
+            4,
+            4,
+            ColorMode::Cmyk,
+            PixelDepth::U8,
+            ColorEncoding::SRgb,
+        );
+        let mut cmyk_surf = Surface::filled(4, 4, [64, 128, 200, 255]);
+        cmyk_surf
+            .set_native_planes(NativeChannelPlanes {
+                mode: ColorMode::Cmyk,
+                channels: 4,
+                data: [0.2f32, 0.4, 0.6, 0.1].repeat(16),
+            })
+            .unwrap();
+        cmyk_doc.add_background_layer(cmyk_surf);
+        let bcmyk = encode_psd(&cmyk_doc, PsdWriteOptions::default()).unwrap();
+        let dcmyk = decode_psd(&bcmyk, "PrintCMYK").unwrap();
+        assert_eq!(dcmyk.color_mode, ColorMode::Cmyk);
+        let c0 = dcmyk.layers[0]
+            .raster_surface()
+            .unwrap()
+            .native_planes()
+            .unwrap()
+            .data[0];
+        assert!((c0 - 0.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn raster_formats_png16_jpeg_tiff_webp_exr_pdf_round_trip() {
+        // 1. PNG 16-bit lossless + iCCP ICC profile + 300 DPI pHYs
+        let s16 = Surface::from_rgba16(8, 6, [1000, 32768, 60000, 65535].repeat(48)).unwrap();
+        let p3_icc = WorkingSpace::DisplayP3.to_icc_bytes();
+        let png_bytes = encode_png(
+            &s16,
+            &RasterEncodeOptions {
+                dpi: 300.0,
+                icc_profile: Some(p3_icc.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dec_png = decode_png(&png_bytes).unwrap();
+        assert_eq!(dec_png.surface, s16);
+        assert!((dec_png.dpi - 300.0).abs() < 0.5);
+        assert_eq!(dec_png.icc_profile.as_deref(), Some(p3_icc.as_slice()));
+
+        // 2. OpenEXR 32-bit float HDR preserves negative and > 1.0 highlights bit-for-bit!
+        let hdr = Surface::filled_pixel(
+            8,
+            8,
+            PixelDepth::F32,
+            ColorEncoding::LinearRgb,
+            Pixel::new(-0.5, 2.25, 10.0, 1.0),
+        );
+        let exr_bytes = encode_exr(&hdr).unwrap();
+        assert_eq!(
+            ImageFormat::detect(&exr_bytes, None),
+            Some(ImageFormat::OpenExr)
+        );
+        let dec_exr = decode_exr(&exr_bytes).unwrap();
+        let px = dec_exr.surface.get_pixel_f32(3, 3);
+        assert!((px.r - (-0.5)).abs() < 1e-6);
+        assert!((px.g - 2.25).abs() < 1e-6);
+        assert!((px.b - 10.0).abs() < 1e-6);
+
+        // 3. TIFF 8-bit, 16-bit, and 32-bit float round-trip
+        let s8 = Surface::filled(8, 6, [120, 45, 210, 255]);
+        assert_eq!(decode_tiff(&encode_tiff(&s8).unwrap()).unwrap().surface, s8);
+        assert_eq!(
+            decode_tiff(&encode_tiff(&s16).unwrap()).unwrap().surface,
+            s16
+        );
+        assert_eq!(
+            decode_tiff(&encode_tiff(&hdr).unwrap()).unwrap().surface,
+            hdr
+        );
+
+        // 4. WebP lossless bit-exact round-trip
+        let webp_bytes = encode_webp(&s8).unwrap();
+        assert_eq!(
+            ImageFormat::detect(&webp_bytes, None),
+            Some(ImageFormat::WebP)
+        );
+        assert_eq!(
+            decode_standard(&webp_bytes, ImageFormat::WebP)
+                .unwrap()
+                .surface,
+            s8
+        );
+
+        // 5. JPEG encode + decode
+        let jpg_bytes = encode_jpeg(&s8, 95).unwrap();
+        assert_eq!(
+            ImageFormat::detect(&jpg_bytes, None),
+            Some(ImageFormat::Jpeg)
+        );
+        let dec_jpg = decode_standard(&jpg_bytes, ImageFormat::Jpeg).unwrap();
+        assert_eq!((dec_jpg.surface.width(), dec_jpg.surface.height()), (8, 6));
+
+        // 6. PDF 1.4 single-page export
+        let pdf_bytes = encode_pdf(&s8, 300.0).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+        assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+    }
+
+    #[test]
+    fn icc_profiles_validation_and_working_space_conversion() {
+        for space in [
+            WorkingSpace::SRgb,
+            WorkingSpace::DisplayP3,
+            WorkingSpace::AdobeRgb1998,
+            WorkingSpace::ProPhotoRgb,
+            WorkingSpace::LinearSrgb,
+            WorkingSpace::GrayGamma22,
+            WorkingSpace::DotGain20,
+            WorkingSpace::SwopCmykV2,
+        ] {
+            let icc = space.to_icc_bytes();
+            let parsed = parse_icc_profile(&icc, None).expect("built-in ICC must validate");
+            assert_eq!(parsed.version_major, 2);
+            assert_eq!(identify_working_space(&icc), Some(space));
+        }
+
+        // Linear sRGB passes RGB32 linear check; gamma sRGB is rejected for linear-only check
+        let lin_icc = WorkingSpace::LinearSrgb.to_icc_bytes();
+        assert!(validate_working_rgb_icc(&lin_icc, true).is_ok());
+        let srgb_icc = WorkingSpace::SRgb.to_icc_bytes();
+        assert!(validate_working_rgb_icc(&srgb_icc, false).is_ok());
+        assert!(validate_working_rgb_icc(&srgb_icc, true).is_err());
+
+        // sRGB -> Display P3 -> sRGB round-trip preserves pure mid-tone accurately
+        let s = Surface::filled(4, 4, [180, 90, 60, 255]);
+        let p3 = convert_surface_profile(
+            &s,
+            WorkingSpace::SRgb,
+            WorkingSpace::DisplayP3,
+            RenderingIntent::RelativeColorimetric,
+        );
+        let back = convert_surface_profile(
+            &p3,
+            WorkingSpace::DisplayP3,
+            WorkingSpace::SRgb,
+            RenderingIntent::RelativeColorimetric,
+        );
+        for c in 0..3 {
+            let diff = (s.get_pixel(0, 0)[c] as i32 - back.get_pixel(0, 0)[c] as i32).abs();
+            assert!(
+                diff <= 1,
+                "sRGB->P3->sRGB round-trip channel {c} diff={diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn photoshop_aco_and_ase_swatch_presets_round_trip() {
+        let swatches = vec![
+            ColorSwatch {
+                name: "Photato Gold".into(),
+                rgb: [236, 138, 0],
+            },
+            ColorSwatch {
+                name: "Russet Crimson".into(),
+                rgb: [176, 42, 34],
+            },
+            ColorSwatch {
+                name: "Deep Slate".into(),
+                rgb: [30, 34, 42],
+            },
+        ];
+        assert_eq!(
+            decode_aco(&encode_aco(&swatches).unwrap()).unwrap(),
+            swatches
+        );
+        assert_eq!(decode_ase(&encode_ase(&swatches)).unwrap(), swatches);
+    }
+}

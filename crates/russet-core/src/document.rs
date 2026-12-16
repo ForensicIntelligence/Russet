@@ -269,6 +269,8 @@ pub struct Document {
     pub guides: Vec<Guide>,
     pub selection: Option<Arc<SelectionMask>>,
     pub alpha_channels: Vec<AlphaChannel>,
+    /// Optional embedded ICC color profile bytes (v2/v4, validated by `russet-io`).
+    pub icc_profile: Option<Arc<Vec<u8>>>,
 }
 
 impl Document {
@@ -310,7 +312,16 @@ impl Document {
             guides: Vec::new(),
             selection: None,
             alpha_channels: Vec::new(),
+            icc_profile: None,
         }
+    }
+
+    /// Synchronizes internal `next_layer_id` above all existing layer and artboard IDs
+    /// (called after deserializing a document from PSD/PSB or `.photato`).
+    pub fn sync_next_layer_id(&mut self) {
+        let max_layer = self.layers.iter().map(|l| l.id.0).max().unwrap_or(0);
+        let max_artboard = self.artboards.iter().map(|a| a.id.0).max().unwrap_or(0);
+        self.next_layer_id = max_layer.max(max_artboard).saturating_add(1).max(1);
     }
 
     /// Allocates a fresh unique `LayerId`.
