@@ -21,8 +21,8 @@ use russet_ai::{
 };
 use russet_api::{bind_loopback, ApiState, CommandRequest, ManagedDocument};
 use russet_core::{
-    BlendIfChannel, BlendMode, ColorEncoding, ColorMode, Guide, LayerContent, Pixel, PixelDepth,
-    SelectionMask, Surface,
+    BlendIfChannel, BlendMode, ColorEncoding, ColorMode, Guide, LayerContent, LayerId, Pixel,
+    PixelDepth, SelectionMask, Surface,
 };
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{
@@ -37,15 +37,17 @@ use crate::icons::{
     draw_tool_icon, show_fg_bg_swatch_stack, SwatchWidgetAction,
 };
 use crate::menus::show_photoshop_menu_bar;
-use crate::panels::show_photato_right_dock;
+use crate::panels::{rasterize_polygon_mask, show_photato_right_dock};
 use crate::state::{
     create_starter_document, read_clipboard_image, write_clipboard_image, ActionsPanelState,
     ActiveDialog, ActiveTool, AssistantPanelState, BrushOptions, BrushPreset, CropAspectPreset,
-    CropToolOptions, DesktopDoc, FillChoice, GradientStyle, GradientToolOptions, LaunchConfig,
-    LiveServerInfo, MidDockTab, MoveToolOptions, NewDocBackground, RulerState, ScreenMode,
-    SelectionCombineMode, SelectionModifyKind, SelectionToolOptions, ShapeToolOptions, SplashState,
-    StudioTheme, TextAlign, TopDockTab, TypeToolOptions, WorkspaceVisibility,
+    CropToolOptions, DesktopDoc, FillChoice, FreeTransformState, GradientStyle,
+    GradientToolOptions, LaunchConfig, LiveServerInfo, MidDockTab, MoveToolOptions,
+    NewDocBackground, RulerState, ScreenMode, SelectionCombineMode, SelectionModifyKind,
+    SelectionToolOptions, ShapeToolOptions, SplashState, StudioTheme, TextAlign, TopDockTab,
+    TypeToolOptions, VectorPath, WorkspaceVisibility,
 };
+use crate::typography::rasterize_truetype_text;
 
 pub type FilterClosure = Arc<dyn Fn(&ComputeEngine, &mut Surface) + Send + Sync>;
 
@@ -75,6 +77,11 @@ pub struct RussetApp {
     pub screen_mode: ScreenMode,
     pub show_brush_tip_popup: bool,
     pub dialog: Option<ActiveDialog>,
+    pub dialog_preview_enabled: bool,
+    pub dialog_preview_backup: Option<(usize, LayerId, Surface)>,
+    pub free_transform: Option<FreeTransformState>,
+    pub lasso_points: Vec<(f32, f32)>,
+    smudge_carry: Option<[f32; 3]>,
     pub assistant: AssistantPanelState,
     pub actions: ActionsPanelState,
     pub live_server: Option<LiveServerInfo>,
@@ -377,6 +384,11 @@ impl RussetApp {
             screen_mode: ScreenMode::Standard,
             show_brush_tip_popup: false,
             dialog: None,
+            dialog_preview_enabled: true,
+            dialog_preview_backup: None,
+            free_transform: None,
+            lasso_points: Vec::new(),
+            smudge_carry: None,
             assistant: AssistantPanelState::default(),
             actions,
             live_server: None,
@@ -503,6 +515,7 @@ impl RussetApp {
     where
         F: FnOnce(&ComputeEngine, &mut Surface),
     {
+        self.cancel_dialog_preview();
         let label_str = label.into();
         let engine = self.engine.clone();
         let t0 = Instant::now();
@@ -570,6 +583,265 @@ impl RussetApp {
     pub fn repeat_last_filter(&mut self) {
         if let Some((name, f)) = self.last_filter.clone() {
             self.apply_active_layer_op(format!("Repeat {name}"), move |eng, s| f(eng, s));
+        }
+    }
+
+    /// Live non-destructive canvas preview for Adjustment / Filter / Distortion dialogs.
+    pub fn preview_active_layer_op<F>(&mut self, f: F)
+    where
+        F: FnOnce(&ComputeEngine, &mut Surface),
+    {
+        if !self.dialog_preview_enabled {
+            self.cancel_dialog_preview();
+            return;
+        }
+        let tab_idx = self.active_tab;
+        let engine = self.engine.clone();
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let Some(lid) = tab
+            .doc
+            .active_layer_id
+            .or_else(|| tab.doc.layers.last().map(|l| l.id))
+        else {
+            return;
+        };
+
+        // Snapshot original layer surface once per dialog session
+        let need_backup = match &self.dialog_preview_backup {
+            Some((bi, blid, _)) => *bi != tab_idx || *blid != lid,
+            None => true,
+        };
+        if need_backup {
+            if let Some(orig) = tab.doc.layer(lid).and_then(|l| l.raster_surface()).cloned() {
+                self.dialog_preview_backup = Some((tab_idx, lid, orig));
+            } else {
+                return;
+            }
+        }
+
+        let Some((_, _, orig)) = self.dialog_preview_backup.as_ref() else {
+            return;
+        };
+        let mut work = orig.clone();
+        let sel = tab.doc.selection.clone();
+        f(&engine, &mut work);
+        if let Some(mask) = sel {
+            if orig.depth() == PixelDepth::U8
+                && work.depth() == PixelDepth::U8
+                && orig.width() == mask.width
+                && orig.height() == mask.height
+            {
+                let ob = orig.bytes();
+                let nb = work.bytes_mut();
+                for (idx, &cov) in mask.coverage.iter().enumerate() {
+                    if cov == 255 {
+                        continue;
+                    }
+                    let p = idx * 4;
+                    if cov == 0 {
+                        nb[p..p + 4].copy_from_slice(&ob[p..p + 4]);
+                    } else {
+                        let c = cov as u32;
+                        let inv = 255 - c;
+                        for ch in 0..4 {
+                            nb[p + ch] = ((nb[p + ch] as u32 * c + ob[p + ch] as u32 * inv + 127)
+                                / 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(layer) = tab.doc.layer_mut(lid) {
+            if let LayerContent::Raster(s) = &mut layer.content {
+                *s = Arc::new(work);
+            }
+        }
+        tab.doc.revision += 1;
+    }
+
+    /// Restores the pre-preview layer surface when canceling a dialog or unchecking Preview.
+    pub fn cancel_dialog_preview(&mut self) {
+        if let Some((tab_idx, lid, orig)) = self.dialog_preview_backup.take() {
+            if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                if let Some(layer) = tab.doc.layer_mut(lid) {
+                    if let LayerContent::Raster(s) = &mut layer.content {
+                        *s = Arc::new(orig);
+                    }
+                }
+                tab.doc.revision += 1;
+            }
+        }
+    }
+
+    /// Begins interactive Free Transform (`⌘T`) on the active raster layer.
+    pub fn start_free_transform(&mut self) {
+        if self.free_transform.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(lid) = tab
+            .doc
+            .active_layer_id
+            .or_else(|| tab.doc.layers.last().map(|l| l.id))
+        else {
+            return;
+        };
+        let Some(layer) = tab.doc.layer(lid) else {
+            return;
+        };
+        if layer.locks.lock_all || layer.locks.lock_image_pixels || layer.locks.lock_position {
+            self.status_message = "Active layer is locked — unlock before Free Transform".into();
+            return;
+        }
+        let Some(orig) = layer.raster_surface().cloned() else {
+            self.status_message = "Select a raster layer for Free Transform".into();
+            return;
+        };
+        self.free_transform = Some(FreeTransformState {
+            layer_id: lid,
+            orig_surface: orig,
+            orig_offset_x: layer.offset_x,
+            orig_offset_y: layer.offset_y,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            angle_deg: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+        });
+        self.status_message =
+            "Free Transform active — adjust W/H/Angle/XY or drag, Enter to commit, Esc to cancel"
+                .into();
+    }
+
+    /// Live bilinear-resamples the Free Transform preview onto the active layer.
+    pub fn update_free_transform_preview(&mut self) {
+        let Some(ft) = self.free_transform.as_ref() else {
+            return;
+        };
+        let sx = ft.scale_x.clamp(0.05, 8.0);
+        let sy = ft.scale_y.clamp(0.05, 8.0);
+        let rad = ft.angle_deg.to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        let src = &ft.orig_surface;
+        let (sw, sh) = (src.width(), src.height());
+        let scx = sw as f32 * 0.5;
+        let scy = sh as f32 * 0.5;
+
+        // Compute rotated/scaled bounding box
+        let corners = [
+            (-scx * sx, -scy * sy),
+            (scx * sx, -scy * sy),
+            (scx * sx, scy * sy),
+            (-scx * sx, scy * sy),
+        ];
+        let mut max_rx = 1.0f32;
+        let mut max_ry = 1.0f32;
+        for (cx, cy) in corners {
+            let rx = (cx * cos_a - cy * sin_a).abs();
+            let ry = (cx * sin_a + cy * cos_a).abs();
+            max_rx = max_rx.max(rx);
+            max_ry = max_ry.max(ry);
+        }
+        let dw = ((max_rx * 2.0).ceil() as u32).clamp(1, 8192);
+        let dh = ((max_ry * 2.0).ceil() as u32).clamp(1, 8192);
+        let dcx = dw as f32 * 0.5;
+        let dcy = dh as f32 * 0.5;
+
+        let mut dst = Surface::new(dw, dh);
+        let src8 = if src.depth() == PixelDepth::U8 {
+            src.clone()
+        } else {
+            src.converted(PixelDepth::U8, ColorEncoding::SRgb)
+        };
+        let sbytes = src8.bytes();
+        let dbytes = dst.bytes_mut();
+        let sw_i = sw as i32;
+        let sh_i = sh as i32;
+
+        for y in 0..dh {
+            let ry = y as f32 + 0.5 - dcy;
+            for x in 0..dw {
+                let rx = x as f32 + 0.5 - dcx;
+                // Inverse rotation + inverse scale
+                let ux = (rx * cos_a + ry * sin_a) / sx + scx - 0.5;
+                let uy = (-rx * sin_a + ry * cos_a) / sy + scy - 0.5;
+                let ix = ux.floor() as i32;
+                let iy = uy.floor() as i32;
+                if ix < -1 || iy < -1 || ix >= sw_i || iy >= sh_i {
+                    continue;
+                }
+                let fx = ux - ix as f32;
+                let fy = uy - iy as f32;
+                let sample = |px: i32, py: i32| -> [f32; 4] {
+                    if px < 0 || py < 0 || px >= sw_i || py >= sh_i {
+                        return [0.0; 4];
+                    }
+                    let idx = ((py as u32 * sw + px as u32) * 4) as usize;
+                    [
+                        sbytes[idx] as f32,
+                        sbytes[idx + 1] as f32,
+                        sbytes[idx + 2] as f32,
+                        sbytes[idx + 3] as f32,
+                    ]
+                };
+                let c00 = sample(ix, iy);
+                let c10 = sample(ix + 1, iy);
+                let c01 = sample(ix, iy + 1);
+                let c11 = sample(ix + 1, iy + 1);
+                let out_i = ((y * dw + x) * 4) as usize;
+                for ch in 0..4 {
+                    let top = c00[ch] * (1.0 - fx) + c10[ch] * fx;
+                    let bot = c01[ch] * (1.0 - fx) + c11[ch] * fx;
+                    dbytes[out_i + ch] =
+                        (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+
+        let new_ox = ft.orig_offset_x + ft.dx.round() as i32 + (scx - dcx).round() as i32;
+        let new_oy = ft.orig_offset_y + ft.dy.round() as i32 + (scy - dcy).round() as i32;
+        let lid = ft.layer_id;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if let Some(layer) = tab.doc.layer_mut(lid) {
+                if let LayerContent::Raster(s) = &mut layer.content {
+                    *s = Arc::new(dst);
+                }
+                layer.offset_x = new_ox;
+                layer.offset_y = new_oy;
+            }
+            tab.doc.revision += 1;
+        }
+    }
+
+    pub fn commit_free_transform(&mut self) {
+        if self.free_transform.is_none() {
+            return;
+        }
+        self.update_free_transform_preview();
+        self.free_transform = None;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.commit_state("Free Transform");
+        }
+        self.status_message = "Committed Free Transform".into();
+    }
+
+    pub fn cancel_free_transform(&mut self) {
+        if let Some(ft) = self.free_transform.take() {
+            if let Some(tab) = self.active_tab_mut() {
+                if let Some(layer) = tab.doc.layer_mut(ft.layer_id) {
+                    if let LayerContent::Raster(s) = &mut layer.content {
+                        *s = Arc::new(ft.orig_surface);
+                    }
+                    layer.offset_x = ft.orig_offset_x;
+                    layer.offset_y = ft.orig_offset_y;
+                }
+                tab.doc.revision += 1;
+            }
+            self.status_message = "Canceled Free Transform".into();
         }
     }
 
@@ -1252,10 +1524,32 @@ impl RussetApp {
 
     pub fn add_text_layer(&mut self, text: &str, size_pt: f32) {
         let col = self.fg_color;
+        let family = self.type_opts.font_family.clone();
+        let align = self.type_opts.align;
         if let Some(tab) = self.active_tab_mut() {
             let (w, h) = (tab.doc.width, tab.doc.height);
-            let surf =
-                rasterize_text_surface(w, h, (w / 10) as i32, (h / 2) as i32, text, size_pt, col);
+            let mut surf = rasterize_truetype_text(
+                w,
+                h,
+                (w / 10) as i32,
+                (h / 2) as i32,
+                text,
+                &family,
+                size_pt,
+                align,
+                col,
+            );
+            if !surf.bytes().chunks_exact(4).any(|p| p[3] > 0) {
+                surf = rasterize_text_surface(
+                    w,
+                    h,
+                    (w / 10) as i32,
+                    (h / 2) as i32,
+                    text,
+                    size_pt,
+                    col,
+                );
+            }
             tab.doc.add_raster_layer(format!("T: {text}"), surf, None);
             tab.commit_state("Add Type Layer");
         }
@@ -1380,6 +1674,18 @@ impl RussetApp {
             return;
         };
         let sel = tab.doc.selection.clone();
+        let editing_mask = tab.editing_mask;
+        let history_src = if matches!(tool, ActiveTool::HistoryBrush | ActiveTool::ArtHistoryBrush)
+        {
+            tab.history.entries().first().and_then(|e| {
+                e.document
+                    .layer(lid)
+                    .and_then(|l| l.raster_surface())
+                    .cloned()
+            })
+        } else {
+            None
+        };
         let Some(layer) = tab.doc.layer_mut(lid) else {
             return;
         };
@@ -1387,9 +1693,21 @@ impl RussetApp {
             self.status_message = "Layer pixels are locked".into();
             return;
         }
-        let lock_trans = layer.locks.lock_transparent_pixels;
-        let (ox, oy) = (layer.offset_x as f32, layer.offset_y as f32);
-        let Some(surf) = layer.raster_surface_mut() else {
+        let lock_trans = !editing_mask && layer.locks.lock_transparent_pixels;
+        let (ox, oy) = if editing_mask {
+            (0.0, 0.0)
+        } else {
+            (layer.offset_x as f32, layer.offset_y as f32)
+        };
+        let surf: &mut Surface = if editing_mask {
+            if let Some(m) = layer.mask.as_mut() {
+                Arc::make_mut(m)
+            } else {
+                return;
+            }
+        } else if let Some(s) = layer.raster_surface_mut() {
+            s
+        } else {
             return;
         };
         if surf.depth() != PixelDepth::U8 {
@@ -1409,18 +1727,54 @@ impl RussetApp {
         } else {
             self.brush.hardness.clamp(0.05, 1.0)
         };
-        let col = self.fg_color;
+        let col = if editing_mask {
+            let g = if matches!(tool, ActiveTool::Eraser | ActiveTool::BackgroundEraser) {
+                0u8
+            } else {
+                ((self.fg_color[0] as f32 * 0.299
+                    + self.fg_color[1] as f32 * 0.587
+                    + self.fg_color[2] as f32 * 0.114)
+                    .round()
+                    .clamp(0.0, 255.0)) as u8
+            };
+            [g, g, g]
+        } else {
+            self.fg_color
+        };
         let op = (self.brush.opacity * self.brush.flow).clamp(0.01, 1.0);
-        let blend_mode = self.brush.blend_mode;
+        let blend_mode = if editing_mask {
+            BlendMode::Normal
+        } else {
+            self.brush.blend_mode
+        };
         let clone_off = self.clone_offset;
 
-        // Snapshot patch for neighborhood brushes (Blur/Sharpen/Clone)
+        // Smudge brush color pickup & carry
+        if tool == ActiveTool::SmudgeBrush {
+            let sx = lx.round().clamp(0.0, (w.saturating_sub(1)) as f32) as u32;
+            let sy = ly.round().clamp(0.0, (h.saturating_sub(1)) as f32) as u32;
+            let sp = surf.get_pixel(sx, sy);
+            let cur_rgb = [sp[0] as f32, sp[1] as f32, sp[2] as f32];
+            self.smudge_carry = Some(match self.smudge_carry {
+                Some(prev) => [
+                    prev[0] * 0.65 + cur_rgb[0] * 0.35,
+                    prev[1] * 0.65 + cur_rgb[1] * 0.35,
+                    prev[2] * 0.65 + cur_rgb[2] * 0.35,
+                ],
+                None => cur_rgb,
+            });
+        }
+        let smudge_rgb = self.smudge_carry;
+
+        // Snapshot patch for neighborhood brushes (Blur/Sharpen/Clone/Heal)
         let snap = if matches!(
             tool,
             ActiveTool::BlurBrush
                 | ActiveTool::SharpenBrush
                 | ActiveTool::CloneStamp
                 | ActiveTool::SpotHealing
+                | ActiveTool::Remove
+                | ActiveTool::HealingBrush
         ) {
             Some(surf.clone())
         } else {
@@ -1457,6 +1811,13 @@ impl RussetApp {
                 }
                 let cur = surf.get_pixel(x, y);
                 if lock_trans && cur[3] == 0 {
+                    continue;
+                }
+
+                if editing_mask {
+                    let inv = 1.0 - alpha;
+                    let v = (col[0] as f32 * alpha + cur[0] as f32 * inv).round() as u8;
+                    surf.set_pixel(x, y, [v, v, v, 255]);
                     continue;
                 }
 
@@ -1508,7 +1869,82 @@ impl RussetApp {
                             ],
                         );
                     }
-                    ActiveTool::BlurBrush | ActiveTool::SpotHealing => {
+                    ActiveTool::SmudgeBrush => {
+                        if let Some(sc) = smudge_rgb {
+                            let t = (alpha * 0.55).clamp(0.0, 1.0);
+                            let inv = 1.0 - t;
+                            surf.set_pixel(
+                                x,
+                                y,
+                                [
+                                    (sc[0] * t + cur[0] as f32 * inv).round() as u8,
+                                    (sc[1] * t + cur[1] as f32 * inv).round() as u8,
+                                    (sc[2] * t + cur[2] as f32 * inv).round() as u8,
+                                    cur[3],
+                                ],
+                            );
+                        }
+                    }
+                    ActiveTool::RedEye => {
+                        let r = cur[0] as i32;
+                        let g = cur[1] as i32;
+                        let b = cur[2] as i32;
+                        if r > g + 25 && r > b + 25 {
+                            let neutral = ((g + b) as f32 * 0.42).clamp(0.0, 255.0);
+                            let t = alpha.clamp(0.0, 1.0);
+                            surf.set_pixel(
+                                x,
+                                y,
+                                [
+                                    (neutral * t + cur[0] as f32 * (1.0 - t)).round() as u8,
+                                    (neutral * t + cur[1] as f32 * (1.0 - t)).round() as u8,
+                                    (neutral * t + cur[2] as f32 * (1.0 - t)).round() as u8,
+                                    cur[3],
+                                ],
+                            );
+                        }
+                    }
+                    ActiveTool::HistoryBrush | ActiveTool::ArtHistoryBrush => {
+                        if let Some(hsrc) = &history_src {
+                            if x < hsrc.width() && y < hsrc.height() {
+                                let hp = hsrc.get_pixel(x, y);
+                                let inv = 1.0 - alpha;
+                                surf.set_pixel(
+                                    x,
+                                    y,
+                                    [
+                                        (hp[0] as f32 * alpha + cur[0] as f32 * inv).round() as u8,
+                                        (hp[1] as f32 * alpha + cur[1] as f32 * inv).round() as u8,
+                                        (hp[2] as f32 * alpha + cur[2] as f32 * inv).round() as u8,
+                                        (hp[3] as f32 * alpha + cur[3] as f32 * inv).round() as u8,
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                    ActiveTool::ColorReplacement => {
+                        let (nr, ng, nb) = blend_integer_rgb(
+                            BlendMode::Color,
+                            (cur[0] as i32, cur[1] as i32, cur[2] as i32),
+                            (col[0] as i32, col[1] as i32, col[2] as i32),
+                            255,
+                        );
+                        let inv = 1.0 - alpha;
+                        surf.set_pixel(
+                            x,
+                            y,
+                            [
+                                (nr as f32 * alpha + cur[0] as f32 * inv).round() as u8,
+                                (ng as f32 * alpha + cur[1] as f32 * inv).round() as u8,
+                                (nb as f32 * alpha + cur[2] as f32 * inv).round() as u8,
+                                cur[3],
+                            ],
+                        );
+                    }
+                    ActiveTool::BlurBrush
+                    | ActiveTool::SpotHealing
+                    | ActiveTool::Remove
+                    | ActiveTool::HealingBrush => {
                         if let Some(src) = &snap {
                             let (mut sr, mut sg, mut sb, mut n) = (0u32, 0u32, 0u32, 0u32);
                             for oy2 in -1..=1i32 {
@@ -1639,6 +2075,41 @@ impl RussetApp {
             self.paste_from_clipboard();
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::J)) {
             self.duplicate_active_layer();
+        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::T)) {
+            self.start_free_transform();
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if self.free_transform.is_some() {
+                self.commit_free_transform();
+            } else if self
+                .tabs
+                .get(self.active_tab)
+                .and_then(|t| t.crop_rect)
+                .is_some()
+            {
+                self.crop_to_selection_or_rect();
+            } else if self.lasso_points.len() >= 3 {
+                let pts = std::mem::take(&mut self.lasso_points);
+                if let Some((w, h)) = self
+                    .tabs
+                    .get(self.active_tab)
+                    .map(|t| (t.doc.width, t.doc.height))
+                {
+                    let mask = rasterize_polygon_mask(w, h, &pts);
+                    self.combine_selection(mask);
+                    self.status_message = "Closed Polygon Lasso selection".into();
+                }
+            }
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.free_transform.is_some() {
+                self.cancel_free_transform();
+            } else if !self.lasso_points.is_empty() {
+                self.lasso_points.clear();
+                self.status_message = "Canceled Lasso path".into();
+            } else if let Some(tab) = self.active_tab_mut() {
+                if tab.crop_rect.take().is_some() {
+                    self.status_message = "Canceled Crop".into();
+                }
+            }
         } else if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::I)) {
             self.invert_selection();
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::I)) {
@@ -1799,6 +2270,73 @@ impl RussetApp {
                     draw_tool_icon(ui.painter(), trect, self.tool, true);
                     ui.separator();
 
+                    if self.free_transform.is_some() {
+                        let mut changed = false;
+                        let mut do_commit = false;
+                        let mut do_cancel = false;
+                        if let Some(ft) = &mut self.free_transform {
+                            ui.strong("Free Transform:");
+                            let mut wpct = (ft.scale_x * 100.0).round();
+                            ui.label("W:");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut wpct)
+                                        .range(5.0..=800.0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                ft.scale_x = (wpct / 100.0).clamp(0.05, 8.0);
+                                changed = true;
+                            }
+                            let mut hpct = (ft.scale_y * 100.0).round();
+                            ui.label("H:");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut hpct)
+                                        .range(5.0..=800.0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                ft.scale_y = (hpct / 100.0).clamp(0.05, 8.0);
+                                changed = true;
+                            }
+                            ui.label("∠:");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut ft.angle_deg)
+                                        .range(-180.0..=180.0)
+                                        .suffix("°"),
+                                )
+                                .changed();
+                            ui.label("X:");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut ft.dx).suffix(" px"))
+                                .changed();
+                            ui.label("Y:");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut ft.dy).suffix(" px"))
+                                .changed();
+                            if ui
+                                .add(egui::Button::new("✓ Commit").fill(StudioTheme::ACCENT))
+                                .clicked()
+                            {
+                                do_commit = true;
+                            }
+                            if ui.button("✕ Cancel").clicked() {
+                                do_cancel = true;
+                            }
+                        }
+                        if changed {
+                            self.update_free_transform_preview();
+                        }
+                        if do_commit {
+                            self.commit_free_transform();
+                        } else if do_cancel {
+                            self.cancel_free_transform();
+                        }
+                    } else {
                     match self.tool {
                         ActiveTool::Brush
                         | ActiveTool::Pencil
@@ -2223,6 +2761,7 @@ impl RussetApp {
                             ui.label(self.tool.title());
                         }
                     }
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("API").on_hover_text("Local /v1 & /v2 Automation API").clicked() {
@@ -2474,11 +3013,24 @@ impl RussetApp {
                 }
 
                 let space_held = ctx.input(|i| i.key_down(egui::Key::Space));
-                let (doc_w, doc_h, zoom, pan, tex_id, has_sel, sel_rect_opt, guides, crop_rect) = {
+                let (
+                    doc_w,
+                    doc_h,
+                    zoom,
+                    pan,
+                    tex_id,
+                    has_sel,
+                    sel_rect_opt,
+                    sel_contour,
+                    guides,
+                    crop_rect,
+                    active_path_view,
+                ) = {
                     let Some(tab) = self.tabs.get_mut(self.active_tab) else {
                         return;
                     };
                     let tid = tab.ensure_texture(ctx).map(|t| t.id());
+                    tab.ensure_selection_contour();
                     let sel_bb = tab.doc.selection.as_ref().and_then(|sel| {
                         let (mut x0, mut y0, mut x1, mut y1) = (sel.width, sel.height, 0u32, 0u32);
                         let mut any = false;
@@ -2495,6 +3047,10 @@ impl RussetApp {
                         }
                         any.then_some((x0 as f32, y0 as f32, (x1 + 1) as f32, (y1 + 1) as f32))
                     });
+                    let apath = tab
+                        .active_path
+                        .and_then(|pi| tab.paths.get(pi))
+                        .map(|p| (p.points.clone(), p.closed));
                     (
                         tab.doc.width as f32,
                         tab.doc.height as f32,
@@ -2503,8 +3059,10 @@ impl RussetApp {
                         tid,
                         tab.doc.selection.is_some(),
                         sel_bb,
+                        tab.selection_contour.clone(),
                         tab.doc.guides.clone(),
                         tab.crop_rect,
+                        apath,
                     )
                 };
 
@@ -2581,7 +3139,7 @@ impl RussetApp {
                     }
                 }
 
-                // Selection overlay & Quick Mask ruby overlay
+                // Arbitrary-contour animated marching ants & Quick Mask ruby overlay
                 if has_sel && self.vis.show_selection_edges {
                     if let Some((sx0, sy0, sx1, sy1)) = sel_rect_opt {
                         let r = egui::Rect::from_min_max(
@@ -2595,33 +3153,228 @@ impl RussetApp {
                                 egui::Color32::from_rgba_unmultiplied(235, 35, 35, 90),
                             );
                         }
-                        painter.rect_stroke(
-                            r,
-                            0.0,
+                    }
+                    if !sel_contour.is_empty() {
+                        let phase = ((ctx.input(|i| i.time) * 6.0) as usize) % 2;
+                        ctx.request_repaint_after(std::time::Duration::from_millis(140));
+                        for (idx, &((x0, y0), (x1, y1))) in sel_contour.iter().enumerate() {
+                            let p0 = canvas_rect.min + egui::vec2(x0 * zoom, y0 * zoom);
+                            let p1 = canvas_rect.min + egui::vec2(x1 * zoom, y1 * zoom);
+                            let col = if ((idx / 2) + phase).is_multiple_of(2) {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::BLACK
+                            };
+                            painter.line_segment([p0, p1], egui::Stroke::new(1.25, col));
+                        }
+                    }
+                }
+
+                // Live Lasso rubber-band polyline
+                if !self.lasso_points.is_empty() {
+                    let screen_pts: Vec<egui::Pos2> = self
+                        .lasso_points
+                        .iter()
+                        .map(|&(x, y)| canvas_rect.min + egui::vec2(x * zoom, y * zoom))
+                        .collect();
+                    for w_seg in screen_pts.windows(2) {
+                        painter.line_segment(
+                            [w_seg[0], w_seg[1]],
                             egui::Stroke::new(1.5, egui::Color32::WHITE),
-                            egui::StrokeKind::Outside,
                         );
-                        painter.rect_stroke(
-                            r.shrink(1.0),
-                            0.0,
-                            egui::Stroke::new(1.0, egui::Color32::BLACK),
-                            egui::StrokeKind::Outside,
+                    }
+                    if let (Some(&last), Some(hp)) = (screen_pts.last(), resp.hover_pos()) {
+                        painter.line_segment(
+                            [last, hp],
+                            egui::Stroke::new(1.2, StudioTheme::ACCENT),
                         );
                     }
                 }
 
-                // Crop rectangle overlay
+                // Active Vector Path overlay + anchor handles
+                if let Some((pts, closed)) = &active_path_view {
+                    if !pts.is_empty() {
+                        let sp: Vec<egui::Pos2> = pts
+                            .iter()
+                            .map(|&(x, y)| canvas_rect.min + egui::vec2(x * zoom, y * zoom))
+                            .collect();
+                        for seg in sp.windows(2) {
+                            painter.line_segment(
+                                [seg[0], seg[1]],
+                                egui::Stroke::new(1.5, StudioTheme::ACCENT),
+                            );
+                        }
+                        if *closed && sp.len() >= 3 {
+                            painter.line_segment(
+                                [*sp.last().unwrap(), sp[0]],
+                                egui::Stroke::new(1.5, StudioTheme::ACCENT),
+                            );
+                        }
+                        for &pt in &sp {
+                            let hr = egui::Rect::from_center_size(pt, egui::vec2(6.0, 6.0));
+                            painter.rect_filled(hr, 0.0, egui::Color32::WHITE);
+                            painter.rect_stroke(
+                                hr,
+                                0.0,
+                                egui::Stroke::new(1.0, StudioTheme::ACCENT),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                    }
+                }
+
+                // Live Shape drag preview overlay
+                if matches!(
+                    self.tool,
+                    ActiveTool::Rectangle
+                        | ActiveTool::Ellipse
+                        | ActiveTool::Triangle
+                        | ActiveTool::Polygon
+                        | ActiveTool::Star
+                        | ActiveTool::Line
+                ) {
+                    if let (Some((x0, y0)), Some(hp)) = (self.drag_start, resp.hover_pos()) {
+                        let p0 = canvas_rect.min + egui::vec2(x0 * zoom, y0 * zoom);
+                        let p1 = hp;
+                        let r = egui::Rect::from_two_pos(p0, p1);
+                        if self.tool == ActiveTool::Line {
+                            painter.line_segment([p0, p1], egui::Stroke::new(1.5, StudioTheme::ACCENT));
+                        } else {
+                            painter.rect_stroke(
+                                r,
+                                0.0,
+                                egui::Stroke::new(1.25, StudioTheme::ACCENT),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                    }
+                }
+
+                // Full Photoshop Crop overlay (dimmed exterior + Rule-of-Thirds grid + corner brackets)
                 if let Some([cx, cy, cw, ch]) = crop_rect {
                     let cr = egui::Rect::from_min_size(
                         canvas_rect.min + egui::vec2(cx as f32 * zoom, cy as f32 * zoom),
                         egui::vec2(cw as f32 * zoom, ch as f32 * zoom),
                     );
+                    let dim = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 145);
+                    // Top, bottom, left, right dimmed regions
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            canvas_rect.min,
+                            egui::pos2(canvas_rect.right(), cr.top().max(canvas_rect.top())),
+                        ),
+                        0.0,
+                        dim,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(canvas_rect.left(), cr.bottom().min(canvas_rect.bottom())),
+                            canvas_rect.max,
+                        ),
+                        0.0,
+                        dim,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(canvas_rect.left(), cr.top()),
+                            egui::pos2(cr.left().max(canvas_rect.left()), cr.bottom()),
+                        ),
+                        0.0,
+                        dim,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(cr.right().min(canvas_rect.right()), cr.top()),
+                            egui::pos2(canvas_rect.right(), cr.bottom()),
+                        ),
+                        0.0,
+                        dim,
+                    );
+                    // Rule of Thirds grid lines
+                    let third_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 110);
+                    for i in 1..=2 {
+                        let f = i as f32 / 3.0;
+                        let gx = cr.left() + cr.width() * f;
+                        let gy = cr.top() + cr.height() * f;
+                        painter.line_segment(
+                            [egui::pos2(gx, cr.top()), egui::pos2(gx, cr.bottom())],
+                            egui::Stroke::new(1.0, third_col),
+                        );
+                        painter.line_segment(
+                            [egui::pos2(cr.left(), gy), egui::pos2(cr.right(), gy)],
+                            egui::Stroke::new(1.0, third_col),
+                        );
+                    }
                     painter.rect_stroke(
                         cr,
                         0.0,
-                        egui::Stroke::new(2.0, StudioTheme::ACCENT),
+                        egui::Stroke::new(1.5, egui::Color32::WHITE),
                         egui::StrokeKind::Outside,
                     );
+                    // Thick white corner brackets
+                    let bl = 12.0f32.min(cr.width() * 0.25).min(cr.height() * 0.25);
+                    let bst = egui::Stroke::new(3.0, egui::Color32::WHITE);
+                    for (corner, sx, sy) in [
+                        (cr.left_top(), 1.0, 1.0),
+                        (cr.right_top(), -1.0, 1.0),
+                        (cr.left_bottom(), 1.0, -1.0),
+                        (cr.right_bottom(), -1.0, -1.0),
+                    ] {
+                        painter.line_segment([corner, corner + egui::vec2(sx * bl, 0.0)], bst);
+                        painter.line_segment([corner, corner + egui::vec2(0.0, sy * bl)], bst);
+                    }
+                }
+
+                // Free Transform (⌘T) 8-handle bounding box overlay
+                if let Some(ft) = &self.free_transform {
+                    let sw = ft.orig_surface.width() as f32 * ft.scale_x;
+                    let sh = ft.orig_surface.height() as f32 * ft.scale_y;
+                    let center_x = ft.orig_offset_x as f32
+                        + ft.orig_surface.width() as f32 * 0.5
+                        + ft.dx;
+                    let center_y = ft.orig_offset_y as f32
+                        + ft.orig_surface.height() as f32 * 0.5
+                        + ft.dy;
+                    let (sa, ca) = ft.angle_deg.to_radians().sin_cos();
+                    let xform = |lx: f32, ly: f32| -> egui::Pos2 {
+                        let rx = lx * ca - ly * sa + center_x;
+                        let ry = lx * sa + ly * ca + center_y;
+                        canvas_rect.min + egui::vec2(rx * zoom, ry * zoom)
+                    };
+                    let hw = sw * 0.5;
+                    let hh = sh * 0.5;
+                    let c_tl = xform(-hw, -hh);
+                    let c_tr = xform(hw, -hh);
+                    let c_br = xform(hw, hh);
+                    let c_bl = xform(-hw, hh);
+                    let st = egui::Stroke::new(1.5, StudioTheme::ACCENT);
+                    painter.line_segment([c_tl, c_tr], st);
+                    painter.line_segment([c_tr, c_br], st);
+                    painter.line_segment([c_br, c_bl], st);
+                    painter.line_segment([c_bl, c_tl], st);
+                    // 8 transform handles (corners + edge midpoints)
+                    for pt in [
+                        c_tl,
+                        c_tr,
+                        c_br,
+                        c_bl,
+                        xform(0.0, -hh),
+                        xform(0.0, hh),
+                        xform(-hw, 0.0),
+                        xform(hw, 0.0),
+                    ] {
+                        let hr = egui::Rect::from_center_size(pt, egui::vec2(7.0, 7.0));
+                        painter.rect_filled(hr, 0.0, egui::Color32::WHITE);
+                        painter.rect_stroke(
+                            hr,
+                            0.0,
+                            egui::Stroke::new(1.2, StudioTheme::ACCENT),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    // Pivot crosshair
+                    let ctr = xform(0.0, 0.0);
+                    painter.circle_stroke(ctr, 4.0, st);
                 }
 
                 // Rulers overlay (⌘R)
@@ -2679,12 +3432,21 @@ impl RussetApp {
                     self.tool,
                     ActiveTool::Brush
                         | ActiveTool::Pencil
+                        | ActiveTool::ColorReplacement
+                        | ActiveTool::MixerBrush
                         | ActiveTool::Eraser
                         | ActiveTool::BackgroundEraser
                         | ActiveTool::CloneStamp
+                        | ActiveTool::PatternStamp
+                        | ActiveTool::HistoryBrush
+                        | ActiveTool::ArtHistoryBrush
                         | ActiveTool::SpotHealing
+                        | ActiveTool::Remove
+                        | ActiveTool::HealingBrush
+                        | ActiveTool::RedEye
                         | ActiveTool::BlurBrush
                         | ActiveTool::SharpenBrush
+                        | ActiveTool::SmudgeBrush
                         | ActiveTool::Dodge
                         | ActiveTool::Burn
                         | ActiveTool::Sponge
@@ -2738,6 +3500,23 @@ impl RussetApp {
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             tab.pan += resp.drag_delta();
                         }
+                    }
+                } else if self.free_transform.is_some() {
+                    if resp.dragged() {
+                        let d = resp.drag_delta() / zoom.max(0.05);
+                        if let Some(ft) = &mut self.free_transform {
+                            if ctx.input(|i| i.modifiers.alt) {
+                                ft.angle_deg = (ft.angle_deg + d.x * 0.5).clamp(-180.0, 180.0);
+                            } else if ctx.input(|i| i.modifiers.shift) {
+                                let sf = (1.0 + d.x * 0.004).clamp(0.2, 4.0);
+                                ft.scale_x = (ft.scale_x * sf).clamp(0.05, 8.0);
+                                ft.scale_y = (ft.scale_y * sf).clamp(0.05, 8.0);
+                            } else {
+                                ft.dx += d.x;
+                                ft.dy += d.y;
+                            }
+                        }
+                        self.update_free_transform_preview();
                     }
                 } else {
                     match self.tool {
@@ -2974,26 +3753,46 @@ impl RussetApp {
                                 if let Some(pos) = resp.interact_pointer_pos() {
                                     let (cx, cy) = to_canvas(pos);
                                     let text = self.type_opts.text.clone();
+                                    let family = self.type_opts.font_family.clone();
+                                    let align = self.type_opts.align;
                                     let sz = self.type_opts.size_pt;
                                     let col = self.fg_color;
                                     if let Some(tab) = self.active_tab_mut() {
-                                        let surf = rasterize_text_surface(
+                                        let mut surf = rasterize_truetype_text(
                                             tab.doc.width,
                                             tab.doc.height,
                                             cx.round() as i32,
                                             cy.round() as i32,
                                             &text,
+                                            &family,
                                             sz,
+                                            align,
                                             col,
                                         );
+                                        if !surf.bytes().chunks_exact(4).any(|p| p[3] > 0) {
+                                            surf = rasterize_text_surface(
+                                                tab.doc.width,
+                                                tab.doc.height,
+                                                cx.round() as i32,
+                                                cy.round() as i32,
+                                                &text,
+                                                sz,
+                                                col,
+                                            );
+                                        }
                                         tab.doc.add_raster_layer(format!("T: {text}"), surf, None);
                                         tab.commit_state("Type Layer");
                                     }
                                 }
                             }
                         }
-                        ActiveTool::Rectangle | ActiveTool::Ellipse => {
-                            let is_ellipse = self.tool == ActiveTool::Ellipse;
+                        ActiveTool::Rectangle
+                        | ActiveTool::Ellipse
+                        | ActiveTool::Triangle
+                        | ActiveTool::Polygon
+                        | ActiveTool::Star
+                        | ActiveTool::Line => {
+                            let shape_tool = self.tool;
                             if resp.drag_started() {
                                 self.drag_start = resp.interact_pointer_pos().map(to_canvas);
                             }
@@ -3002,43 +3801,383 @@ impl RussetApp {
                                     (self.drag_start.take(), resp.interact_pointer_pos())
                                 {
                                     let (x1, y1) = to_canvas(pos);
-                                    let col = self.fg_color;
+                                    let fill_col = self.fg_color;
+                                    let sopts = self.shape_opts.clone();
                                     if let Some(tab) = self.active_tab_mut() {
                                         let (w, h) = (tab.doc.width, tab.doc.height);
                                         let mut surf = Surface::new(w, h);
-                                        let rx0 = x0.min(x1).max(0.0) as u32;
-                                        let ry0 = y0.min(y1).max(0.0) as u32;
-                                        let rx1 = (x0.max(x1) as u32).min(w);
-                                        let ry1 = (y0.max(y1) as u32).min(h);
-                                        let cx = (rx0 + rx1) as f32 * 0.5;
-                                        let cy = (ry0 + ry1) as f32 * 0.5;
-                                        let radx = ((rx1 - rx0) as f32 * 0.5).max(1.0);
-                                        let rady = ((ry1 - ry0) as f32 * 0.5).max(1.0);
-                                        for y in ry0..ry1 {
-                                            for x in rx0..rx1 {
-                                                let ok = if is_ellipse {
-                                                    let dx = (x as f32 + 0.5 - cx) / radx;
-                                                    let dy = (y as f32 + 0.5 - cy) / rady;
-                                                    dx * dx + dy * dy <= 1.0
-                                                } else {
-                                                    true
-                                                };
-                                                if ok {
-                                                    surf.set_pixel(
-                                                        x,
-                                                        y,
-                                                        [col[0], col[1], col[2], 255],
-                                                    );
+                                        let rx0 = x0.min(x1).max(0.0);
+                                        let ry0 = y0.min(y1).max(0.0);
+                                        let rx1 = x0.max(x1).min(w as f32);
+                                        let ry1 = y0.max(y1).min(h as f32);
+                                        let cx = (rx0 + rx1) * 0.5;
+                                        let cy = (ry0 + ry1) * 0.5;
+                                        let radx = ((rx1 - rx0) * 0.5).max(1.0);
+                                        let rady = ((ry1 - ry0) * 0.5).max(1.0);
+                                        let sw = sopts.stroke_width.max(1.0);
+                                        let scol = sopts.stroke_color;
+
+                                        let draw_poly =
+                                            |surf: &mut Surface, pts: &[(f32, f32)]| {
+                                                if sopts.fill_enabled {
+                                                    let mask = rasterize_polygon_mask(w, h, pts);
+                                                    for y in 0..h {
+                                                        for x in 0..w {
+                                                            if mask.coverage[(y * w + x) as usize]
+                                                                > 0
+                                                            {
+                                                                surf.set_pixel(
+                                                                    x,
+                                                                    y,
+                                                                    [
+                                                                        fill_col[0],
+                                                                        fill_col[1],
+                                                                        fill_col[2],
+                                                                        255,
+                                                                    ],
+                                                                );
+                                                            }
+                                                        }
+                                                    }
                                                 }
+                                                if sopts.stroke_enabled && pts.len() >= 2 {
+                                                    let n = pts.len();
+                                                    let r2 = (sw * 0.5).max(0.75);
+                                                    for i in 0..n {
+                                                        let (ax, ay) = pts[i];
+                                                        let (bx, by) = pts[(i + 1) % n];
+                                                        let dist = ((bx - ax).powi(2)
+                                                            + (by - ay).powi(2))
+                                                        .sqrt()
+                                                        .max(1.0);
+                                                        let steps = (dist * 1.5).ceil() as usize;
+                                                        for s in 0..=steps {
+                                                            let t = s as f32 / steps as f32;
+                                                            let px = ax + (bx - ax) * t;
+                                                            let py = ay + (by - ay) * t;
+                                                            let bx0 = ((px - r2).floor() as i32)
+                                                                .max(0)
+                                                                as u32;
+                                                            let by0 = ((py - r2).floor() as i32)
+                                                                .max(0)
+                                                                as u32;
+                                                            let bx1 = ((px + r2).ceil() as i32)
+                                                                .min(w as i32 - 1)
+                                                                as u32;
+                                                            let by1 = ((py + r2).ceil() as i32)
+                                                                .min(h as i32 - 1)
+                                                                as u32;
+                                                            for yy in by0..=by1 {
+                                                                for xx in bx0..=bx1 {
+                                                                    let d = ((xx as f32 + 0.5 - px)
+                                                                        .powi(2)
+                                                                        + (yy as f32 + 0.5 - py)
+                                                                            .powi(2))
+                                                                    .sqrt();
+                                                                    if d <= r2 {
+                                                                        surf.set_pixel(
+                                                                            xx,
+                                                                            yy,
+                                                                            [
+                                                                                scol[0], scol[1],
+                                                                                scol[2], 255,
+                                                                            ],
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            };
+
+                                        let name = match shape_tool {
+                                            ActiveTool::Rectangle => {
+                                                let pts = [
+                                                    (rx0, ry0),
+                                                    (rx1, ry0),
+                                                    (rx1, ry1),
+                                                    (rx0, ry1),
+                                                ];
+                                                draw_poly(&mut surf, &pts);
+                                                "Rectangle"
                                             }
-                                        }
-                                        let name = if is_ellipse {
-                                            "Ellipse 1"
-                                        } else {
-                                            "Rectangle 1"
+                                            ActiveTool::Ellipse => {
+                                                let mut pts = Vec::with_capacity(64);
+                                                for i in 0..64 {
+                                                    let a = (i as f32 / 64.0)
+                                                        * std::f32::consts::TAU;
+                                                    pts.push((
+                                                        cx + a.cos() * radx,
+                                                        cy + a.sin() * rady,
+                                                    ));
+                                                }
+                                                draw_poly(&mut surf, &pts);
+                                                "Ellipse"
+                                            }
+                                            ActiveTool::Triangle => {
+                                                let pts = [(cx, ry0), (rx1, ry1), (rx0, ry1)];
+                                                draw_poly(&mut surf, &pts);
+                                                "Triangle"
+                                            }
+                                            ActiveTool::Polygon => {
+                                                let sides = sopts.polygon_sides.clamp(3, 16);
+                                                let mut pts = Vec::with_capacity(sides);
+                                                for i in 0..sides {
+                                                    let a = -std::f32::consts::FRAC_PI_2
+                                                        + (i as f32 / sides as f32)
+                                                            * std::f32::consts::TAU;
+                                                    pts.push((
+                                                        cx + a.cos() * radx,
+                                                        cy + a.sin() * rady,
+                                                    ));
+                                                }
+                                                draw_poly(&mut surf, &pts);
+                                                "Polygon"
+                                            }
+                                            ActiveTool::Star => {
+                                                let spikes = sopts.polygon_sides.clamp(3, 16);
+                                                let mut pts = Vec::with_capacity(spikes * 2);
+                                                for i in 0..(spikes * 2) {
+                                                    let a = -std::f32::consts::FRAC_PI_2
+                                                        + (i as f32 / (spikes * 2) as f32)
+                                                            * std::f32::consts::TAU;
+                                                    let mul = if i % 2 == 0 { 1.0 } else { 0.42 };
+                                                    pts.push((
+                                                        cx + a.cos() * radx * mul,
+                                                        cy + a.sin() * rady * mul,
+                                                    ));
+                                                }
+                                                draw_poly(&mut surf, &pts);
+                                                "Star"
+                                            }
+                                            _ => {
+                                                // Line tool
+                                                let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2))
+                                                    .sqrt()
+                                                    .max(1.0);
+                                                let steps = (dist * 1.5).ceil() as usize;
+                                                let r2 = (sw * 0.5).max(1.0);
+                                                let lcol = if sopts.stroke_enabled {
+                                                    scol
+                                                } else {
+                                                    fill_col
+                                                };
+                                                for s in 0..=steps {
+                                                    let t = s as f32 / steps as f32;
+                                                    let px = x0 + (x1 - x0) * t;
+                                                    let py = y0 + (y1 - y0) * t;
+                                                    let bx0 =
+                                                        ((px - r2).floor() as i32).max(0) as u32;
+                                                    let by0 =
+                                                        ((py - r2).floor() as i32).max(0) as u32;
+                                                    let bx1 = ((px + r2).ceil() as i32)
+                                                        .min(w as i32 - 1)
+                                                        as u32;
+                                                    let by1 = ((py + r2).ceil() as i32)
+                                                        .min(h as i32 - 1)
+                                                        as u32;
+                                                    for yy in by0..=by1 {
+                                                        for xx in bx0..=bx1 {
+                                                            if ((xx as f32 + 0.5 - px).powi(2)
+                                                                + (yy as f32 + 0.5 - py).powi(2))
+                                                            .sqrt()
+                                                                <= r2
+                                                            {
+                                                                surf.set_pixel(
+                                                                    xx,
+                                                                    yy,
+                                                                    [lcol[0], lcol[1], lcol[2], 255],
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                "Line"
+                                            }
                                         };
                                         tab.doc.add_raster_layer(name, surf, None);
                                         tab.commit_state(format!("Draw {name}"));
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Pen | ActiveTool::CurvaturePen | ActiveTool::FreeformPen => {
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let pt = to_canvas(pos);
+                                    if let Some(tab) = self.active_tab_mut() {
+                                        if tab.active_path.is_none() || tab.paths.is_empty() {
+                                            let idx = tab.paths.len();
+                                            tab.paths.push(VectorPath {
+                                                name: format!("Work Path {}", idx + 1),
+                                                points: Vec::new(),
+                                                closed: false,
+                                            });
+                                            tab.active_path = Some(idx);
+                                        }
+                                        if let Some(pi) = tab.active_path {
+                                            if let Some(vp) = tab.paths.get_mut(pi) {
+                                                vp.points.push(pt);
+                                                self.status_message = format!(
+                                                    "Pen anchor added ({} pts) — Right-click to close path",
+                                                    vp.points.len()
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if resp.secondary_clicked() {
+                                if let Some(tab) = self.active_tab_mut() {
+                                    if let Some(pi) = tab.active_path {
+                                        if let Some(vp) = tab.paths.get_mut(pi) {
+                                            vp.closed = !vp.closed;
+                                            self.status_message = if vp.closed {
+                                                "Closed vector path — use Paths panel to Fill or Make Selection".into()
+                                            } else {
+                                                "Opened vector path".into()
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Lasso | ActiveTool::MagneticLasso => {
+                            if resp.drag_started() {
+                                self.lasso_points.clear();
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    self.lasso_points.push(to_canvas(pos));
+                                }
+                            } else if resp.dragged() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let pt = to_canvas(pos);
+                                    let add = self
+                                        .lasso_points
+                                        .last()
+                                        .map(|&(lx, ly)| (pt.0 - lx).hypot(pt.1 - ly) >= 3.0)
+                                        .unwrap_or(true);
+                                    if add {
+                                        self.lasso_points.push(pt);
+                                    }
+                                }
+                            }
+                            if resp.drag_stopped() {
+                                let pts = std::mem::take(&mut self.lasso_points);
+                                if pts.len() >= 3 {
+                                    if let Some((w, h)) = self
+                                        .tabs
+                                        .get(self.active_tab)
+                                        .map(|t| (t.doc.width, t.doc.height))
+                                    {
+                                        let mask = rasterize_polygon_mask(w, h, &pts);
+                                        self.combine_selection(mask);
+                                        self.status_message = format!(
+                                            "Lasso selection created ({} vertices)",
+                                            pts.len()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::PolygonLasso => {
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    self.lasso_points.push(to_canvas(pos));
+                                    self.status_message = format!(
+                                        "Polygon Lasso: {} pts — Enter or Right-click to close",
+                                        self.lasso_points.len()
+                                    );
+                                }
+                            } else if resp.secondary_clicked() || resp.double_clicked() {
+                                let pts = std::mem::take(&mut self.lasso_points);
+                                if pts.len() >= 3 {
+                                    if let Some((w, h)) = self
+                                        .tabs
+                                        .get(self.active_tab)
+                                        .map(|t| (t.doc.width, t.doc.height))
+                                    {
+                                        let mask = rasterize_polygon_mask(w, h, &pts);
+                                        self.combine_selection(mask);
+                                        self.status_message = "Closed Polygon Lasso selection".into();
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::RowMarquee | ActiveTool::ColumnMarquee => {
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    let is_row = self.tool == ActiveTool::RowMarquee;
+                                    let mask_opt = self.tabs.get(self.active_tab).map(|tab| {
+                                        let (dw, dh) = (tab.doc.width, tab.doc.height);
+                                        if is_row {
+                                            let y = (cy.floor() as i32)
+                                                .clamp(0, dh.saturating_sub(1) as i32)
+                                                as u32;
+                                            SelectionMask::rect(dw, dh, 0, y, dw, 1)
+                                        } else {
+                                            let x = (cx.floor() as i32)
+                                                .clamp(0, dw.saturating_sub(1) as i32)
+                                                as u32;
+                                            SelectionMask::rect(dw, dh, x, 0, 1, dh)
+                                        }
+                                    });
+                                    if let Some(m) = mask_opt {
+                                        self.combine_selection(m);
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::ObjectSelection | ActiveTool::QuickSelection => {
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    let is_obj = self.tool == ActiveTool::ObjectSelection;
+                                    let tol = self.sel_opts.tolerance.max(24);
+                                    let new_mask = self.tabs.get(self.active_tab).and_then(|tab| {
+                                        let comp = tab.last_composite.as_ref()?;
+                                        if is_obj {
+                                            let m = segment_subject(comp, 28.0, 1.0);
+                                            let cov: Vec<u8> = m
+                                                .bytes()
+                                                .chunks_exact(4)
+                                                .map(|p| p[0])
+                                                .collect();
+                                            Some(SelectionMask {
+                                                width: m.width(),
+                                                height: m.height(),
+                                                coverage: cov,
+                                            })
+                                        } else {
+                                            let ix = cx.floor() as i32;
+                                            let iy = cy.floor() as i32;
+                                            if ix >= 0
+                                                && iy >= 0
+                                                && (ix as u32) < comp.width()
+                                                && (iy as u32) < comp.height()
+                                            {
+                                                let mask = flood_fill_mask(
+                                                    comp,
+                                                    ix as u32,
+                                                    iy as u32,
+                                                    tol,
+                                                );
+                                                Some(SelectionMask {
+                                                    width: comp.width(),
+                                                    height: comp.height(),
+                                                    coverage: mask
+                                                        .into_iter()
+                                                        .map(|b| if b { 255 } else { 0 })
+                                                        .collect(),
+                                                })
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                    });
+                                    if let Some(m) = new_mask {
+                                        self.combine_selection(m);
+                                        self.status_message = format!("{} applied", self.tool.title());
                                     }
                                 }
                             }
@@ -3169,12 +4308,21 @@ impl RussetApp {
                         }
                         ActiveTool::Brush
                         | ActiveTool::Pencil
+                        | ActiveTool::ColorReplacement
+                        | ActiveTool::MixerBrush
                         | ActiveTool::Eraser
                         | ActiveTool::BackgroundEraser
                         | ActiveTool::CloneStamp
+                        | ActiveTool::PatternStamp
+                        | ActiveTool::HistoryBrush
+                        | ActiveTool::ArtHistoryBrush
                         | ActiveTool::SpotHealing
+                        | ActiveTool::Remove
+                        | ActiveTool::HealingBrush
+                        | ActiveTool::RedEye
                         | ActiveTool::BlurBrush
                         | ActiveTool::SharpenBrush
+                        | ActiveTool::SmudgeBrush
                         | ActiveTool::Dodge
                         | ActiveTool::Burn
                         | ActiveTool::Sponge => {
@@ -3224,6 +4372,7 @@ impl RussetApp {
                                 if resp.drag_stopped() || (self.stroke_active && !resp.dragged()) {
                                     self.stroke_active = false;
                                     self.last_paint_pos = None;
+                                    self.smudge_carry = None;
                                     let lbl = format!("{} Stroke", self.tool.title());
                                     if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                                         tab.commit_state(lbl);

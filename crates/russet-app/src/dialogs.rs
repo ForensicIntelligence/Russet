@@ -182,11 +182,350 @@ fn morph_selection(mask: &SelectionMask, radius: i32, dilate: bool) -> Selection
     }
 }
 
+type PreviewOp = Box<dyn FnOnce(&ComputeEngine, &mut Surface)>;
+
+/// Builds a real-time GPU/CPU preview closure for all 31 previewable Adjustment, Filter, and Distortion dialogs.
+fn build_dialog_preview_op(dialog: &ActiveDialog) -> Option<PreviewOp> {
+    match dialog {
+        ActiveDialog::Levels {
+            input_black,
+            input_white,
+            gamma,
+            output_black,
+            output_white,
+        } => {
+            let ch = LevelsChannel {
+                input_black: *input_black,
+                input_white: (*input_white).max(input_black.saturating_add(1)),
+                gamma: *gamma,
+                output_black: *output_black,
+                output_white: *output_white,
+            };
+            Some(Box::new(move |eng, s| {
+                if s.depth() == PixelDepth::U8 {
+                    let lut = build_levels_lut8(ch);
+                    eng.apply_lut_rgb8(s, &lut, &lut, &lut);
+                } else {
+                    *s = levels(
+                        s,
+                        LevelsParams {
+                            rgb: ch,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }))
+        }
+        ActiveDialog::Curves {
+            shadow_out,
+            mid_out,
+            highlight_out,
+        } => {
+            let (s0, m0, h0) = (*shadow_out, *mid_out, *highlight_out);
+            let params = CurvesParams {
+                rgb: CurveChannel {
+                    points: vec![
+                        CurvePoint {
+                            input: 0,
+                            output: 0,
+                        },
+                        CurvePoint {
+                            input: 64,
+                            output: s0,
+                        },
+                        CurvePoint {
+                            input: 128,
+                            output: m0,
+                        },
+                        CurvePoint {
+                            input: 192,
+                            output: h0,
+                        },
+                        CurvePoint {
+                            input: 255,
+                            output: 255,
+                        },
+                    ],
+                },
+                ..Default::default()
+            };
+            Some(Box::new(move |_, s| *s = curves(s, &params)))
+        }
+        ActiveDialog::BrightnessContrast {
+            brightness,
+            contrast,
+            legacy,
+        } => {
+            let (b, c, leg) = (*brightness, *contrast, *legacy);
+            Some(Box::new(move |_, s| *s = brightness_contrast(s, b, c, leg)))
+        }
+        ActiveDialog::Exposure {
+            exposure: exp,
+            offset,
+            gamma,
+        } => {
+            let (e, o, g) = (*exp, *offset, *gamma);
+            Some(Box::new(move |_, s| *s = exposure(s, e, o, g)))
+        }
+        ActiveDialog::Vibrance {
+            vibrance,
+            saturation,
+        } => {
+            let (v, sat) = (*vibrance as f64, *saturation as f64);
+            Some(Box::new(move |eng, s| eng.vibrance(s, v, sat)))
+        }
+        ActiveDialog::ColorBalance {
+            cyan_red,
+            magenta_green,
+            yellow_blue,
+            preserve_luminosity,
+        } => {
+            let p = ColorBalanceParams {
+                midtones: ColorBalanceTriplet {
+                    cyan_red: *cyan_red,
+                    magenta_green: *magenta_green,
+                    yellow_blue: *yellow_blue,
+                },
+                preserve_luminosity: *preserve_luminosity,
+                ..Default::default()
+            };
+            Some(Box::new(move |_, s| *s = color_balance(s, p)))
+        }
+        ActiveDialog::PhotoFilter {
+            rgb,
+            density,
+            preserve_luminosity,
+        } => {
+            let (c, d, pres) = (*rgb, *density as f64, *preserve_luminosity);
+            Some(Box::new(move |eng, s| eng.photo_filter(s, c, d, pres)))
+        }
+        ActiveDialog::BlackWhite {
+            red,
+            yellow,
+            green,
+            cyan,
+            blue,
+            magenta,
+            tint,
+            tint_rgb,
+        } => {
+            let use_tint = *tint;
+            let trgb = *tint_rgb;
+            let w = BlackWhiteWeights {
+                red: *red,
+                yellow: *yellow,
+                green: *green,
+                cyan: *cyan,
+                blue: *blue,
+                magenta: *magenta,
+            };
+            Some(Box::new(move |eng, s| {
+                if use_tint {
+                    *s = black_and_white_calibrated(
+                        s,
+                        [
+                            w.red.round() as i32,
+                            w.yellow.round() as i32,
+                            w.green.round() as i32,
+                            w.cyan.round() as i32,
+                            w.blue.round() as i32,
+                            w.magenta.round() as i32,
+                        ],
+                        Some(trgb),
+                    );
+                } else {
+                    eng.black_white(s, w);
+                }
+            }))
+        }
+        ActiveDialog::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+            colorize,
+        } => {
+            let hs = HueSaturationParams {
+                master: HueSatValues {
+                    hue: *hue,
+                    saturation: *saturation,
+                    lightness: *lightness,
+                },
+                colorize: *colorize,
+                ..Default::default()
+            };
+            Some(Box::new(move |_, s| *s = hue_saturation(s, &hs)))
+        }
+        ActiveDialog::ChannelMixer {
+            rr,
+            rg,
+            rb,
+            gr,
+            gg,
+            gb,
+            br,
+            bg,
+            bb,
+            monochrome,
+        } => {
+            let mat = [
+                [*rr as f64, *rg as f64, *rb as f64, 0.0],
+                [*gr as f64, *gg as f64, *gb as f64, 0.0],
+                [*br as f64, *bg as f64, *bb as f64, 0.0],
+            ];
+            let mono = *monochrome;
+            Some(Box::new(move |_, s| *s = channel_mixer(s, mat, mono)))
+        }
+        ActiveDialog::SelectiveColor {
+            range,
+            cyan,
+            magenta,
+            yellow,
+            black,
+            relative,
+        } => {
+            let mut adj = [[0i32; 4]; 9];
+            adj[(*range).min(8)] = [*cyan, *magenta, *yellow, *black];
+            let rel = *relative;
+            Some(Box::new(move |_, s| *s = selective_color(s, adj, rel)))
+        }
+        ActiveDialog::GradientMap {
+            shadow_rgb,
+            highlight_rgb,
+            reverse,
+        } => {
+            let stops = [
+                GradientStop {
+                    location: 0.0,
+                    rgb: *shadow_rgb,
+                },
+                GradientStop {
+                    location: 1.0,
+                    rgb: *highlight_rgb,
+                },
+            ];
+            let rev = *reverse;
+            Some(Box::new(move |_, s| *s = gradient_map(s, &stops, rev)))
+        }
+        ActiveDialog::Posterize { levels: lv } => {
+            let n = (*lv).max(2) as f32;
+            let mut lut = [0u8; 256];
+            for (i, out) in lut.iter_mut().enumerate() {
+                let step = ((i as f32 / 255.0) * (n - 1.0)).round() / (n - 1.0);
+                *out = (step * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            Some(Box::new(move |eng, s| {
+                eng.apply_lut_rgb8(s, &lut, &lut, &lut)
+            }))
+        }
+        ActiveDialog::Threshold { level } => {
+            let t = *level;
+            Some(Box::new(move |_, s| {
+                if s.depth() == PixelDepth::U8 {
+                    for px in s.bytes_mut().chunks_exact_mut(4) {
+                        let lum = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29)
+                            >> 8) as u8;
+                        let v = if lum >= t { 255 } else { 0 };
+                        px[0] = v;
+                        px[1] = v;
+                        px[2] = v;
+                    }
+                }
+            }))
+        }
+        ActiveDialog::GaussianBlur { radius } => {
+            let r = *radius as f64;
+            Some(Box::new(move |eng, s| eng.gaussian_blur(s, r)))
+        }
+        ActiveDialog::BoxBlur { radius } => {
+            let r = *radius;
+            Some(Box::new(move |_, s| *s = box_blur(s, r)))
+        }
+        ActiveDialog::UnsharpMask {
+            amount,
+            radius,
+            threshold,
+        } => {
+            let (a, r, t) = (*amount as f64, *radius as f64, *threshold);
+            Some(Box::new(move |eng, s| eng.unsharp_mask(s, a, r, t)))
+        }
+        ActiveDialog::HighPass { radius } => {
+            let r = *radius as f64;
+            Some(Box::new(move |eng, s| eng.high_pass(s, r)))
+        }
+        ActiveDialog::MotionBlur { angle, distance } => {
+            let (a, d) = (*angle as f64, *distance as f64);
+            Some(Box::new(move |eng, s| eng.motion_blur(s, a, d)))
+        }
+        ActiveDialog::RadialBlur { amount } => {
+            let a = *amount as f64;
+            Some(Box::new(move |_, s| *s = radial_blur_zoom(s, a, 0.5, 0.5)))
+        }
+        ActiveDialog::SurfaceBlur { radius, threshold } => {
+            let (r, t) = (*radius, *threshold);
+            Some(Box::new(move |eng, s| eng.surface_blur(s, r, t)))
+        }
+        ActiveDialog::Median { radius } => {
+            let r = *radius;
+            Some(Box::new(move |_, s| *s = median(s, r)))
+        }
+        ActiveDialog::DustAndScratches { radius, threshold } => {
+            let (r, t) = (*radius, *threshold);
+            Some(Box::new(move |_, s| *s = dust_and_scratches(s, r, t)))
+        }
+        ActiveDialog::Mosaic { cell_size } => {
+            let c = *cell_size;
+            Some(Box::new(move |eng, s| eng.mosaic(s, c)))
+        }
+        ActiveDialog::Emboss {
+            angle,
+            height,
+            amount,
+        } => {
+            let (a, h, am) = (*angle as f64, *height, *amount);
+            Some(Box::new(move |_, s| *s = emboss(s, a, h, am)))
+        }
+        ActiveDialog::Twirl { angle } => {
+            let a = *angle as f64;
+            Some(Box::new(move |eng, s| eng.twirl(s, a)))
+        }
+        ActiveDialog::Spherize { amount, mode } => {
+            let (a, m) = (*amount as f64, *mode);
+            Some(Box::new(move |eng, s| eng.spherize(s, a, m)))
+        }
+        ActiveDialog::Pinch { amount } => {
+            let a = *amount as f64;
+            Some(Box::new(move |eng, s| eng.pinch(s, a)))
+        }
+        ActiveDialog::PolarCoordinates { mode } => {
+            let m = *mode;
+            Some(Box::new(move |_, s| *s = polar_coordinates(s, m)))
+        }
+        ActiveDialog::ZigZag {
+            amount,
+            ridges,
+            style,
+        } => {
+            let (a, r, st) = (*amount as f64, *ridges as f64, *style);
+            Some(Box::new(move |_, s| *s = zigzag(s, a, r, st)))
+        }
+        ActiveDialog::Ripple { amount, size } => {
+            let (a, sz) = (*amount as f64, *size);
+            Some(Box::new(move |_, s| *s = ripple(s, a, sz)))
+        }
+        _ => None,
+    }
+}
+
 pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
     let Some(mut dialog) = app.dialog.take() else {
         return;
     };
     let mut keep_open = true;
+    let before_sig = format!("{dialog:?}");
+    let prev_preview_enabled = app.dialog_preview_enabled;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        keep_open = false;
+    }
 
     match &mut dialog {
         ActiveDialog::NewDocument {
@@ -2569,6 +2908,42 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
     }
 
     if keep_open {
+        let is_previewable = build_dialog_preview_op(&dialog).is_some();
+        if is_previewable {
+            // Live Canvas Preview toggle pill (Photoshop Preview checkbox parity)
+            egui::Area::new(egui::Id::new("russet_live_preview_pill"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(-110.0, 62.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::window(ui.style())
+                        .fill(StudioTheme::CHROME)
+                        .stroke(egui::Stroke::new(1.0, StudioTheme::ACCENT))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.checkbox(
+                                &mut app.dialog_preview_enabled,
+                                egui::RichText::new("Live Canvas Preview").strong(),
+                            );
+                        });
+                });
+            let after_sig = format!("{dialog:?}");
+            let needs_update = app.dialog_preview_backup.is_none()
+                || after_sig != before_sig
+                || app.dialog_preview_enabled != prev_preview_enabled;
+            if needs_update {
+                if app.dialog_preview_enabled {
+                    if let Some(op) = build_dialog_preview_op(&dialog) {
+                        app.preview_active_layer_op(op);
+                    }
+                } else {
+                    app.cancel_dialog_preview();
+                }
+            }
+        }
         app.dialog = Some(dialog);
+    } else {
+        // Restore original surface if canceled (no-op if OK already committed & cleared backup)
+        app.cancel_dialog_preview();
     }
 }

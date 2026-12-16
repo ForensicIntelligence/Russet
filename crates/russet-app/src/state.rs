@@ -459,6 +459,22 @@ pub struct DesktopDoc {
     pub paths: Vec<VectorPath>,
     pub active_path: Option<usize>,
     pub layer_comps: Vec<LayerCompEntry>,
+    pub selection_contour_ptr: usize,
+    pub selection_contour: Vec<((f32, f32), (f32, f32))>,
+}
+
+/// Interactive Free Transform (`⌘T`) state for scaling, rotating, and translating the active layer.
+#[derive(Debug, Clone)]
+pub struct FreeTransformState {
+    pub layer_id: LayerId,
+    pub orig_surface: Surface,
+    pub orig_offset_x: i32,
+    pub orig_offset_y: i32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub angle_deg: f32,
+    pub dx: f32,
+    pub dy: f32,
 }
 
 impl DesktopDoc {
@@ -487,6 +503,56 @@ impl DesktopDoc {
             paths: Vec::new(),
             active_path: None,
             layer_comps: Vec::new(),
+            selection_contour_ptr: 0,
+            selection_contour: Vec::new(),
+        }
+    }
+
+    /// Rebuilds the cached boundary segments for arbitrary-shape marching ants when selection changes.
+    pub fn ensure_selection_contour(&mut self) {
+        let ptr = self
+            .doc
+            .selection
+            .as_ref()
+            .map(|a| std::sync::Arc::as_ptr(a) as usize)
+            .unwrap_or(0);
+        if ptr == self.selection_contour_ptr {
+            return;
+        }
+        self.selection_contour_ptr = ptr;
+        self.selection_contour.clear();
+        let Some(sel) = &self.doc.selection else {
+            return;
+        };
+        let (w, h) = (sel.width as usize, sel.height as usize);
+        let step = ((w.max(h)) / 600).max(1);
+        let at = |x: usize, y: usize| -> bool { sel.coverage[y * w + x] >= 128 };
+        let mut y = 0usize;
+        while y < h {
+            let mut x = 0usize;
+            while x < w {
+                if at(x, y) {
+                    let xf = x as f32;
+                    let yf = y as f32;
+                    let sf = step as f32;
+                    if y < step || !at(x, y - step) {
+                        self.selection_contour.push(((xf, yf), (xf + sf, yf)));
+                    }
+                    if y + step >= h || !at(x, y + step) {
+                        self.selection_contour
+                            .push(((xf, yf + sf), (xf + sf, yf + sf)));
+                    }
+                    if x < step || !at(x - step, y) {
+                        self.selection_contour.push(((xf, yf), (xf, yf + sf)));
+                    }
+                    if x + step >= w || !at(x + step, y) {
+                        self.selection_contour
+                            .push(((xf + sf, yf), (xf + sf, yf + sf)));
+                    }
+                }
+                x += step;
+            }
+            y += step;
         }
     }
 

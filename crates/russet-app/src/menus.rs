@@ -201,6 +201,10 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                         ui.close_menu();
                     }
                     ui.separator();
+                    if ui.button("Free Transform  (⌘T)").clicked() {
+                        app.start_free_transform();
+                        ui.close_menu();
+                    }
                     ui.menu_button("Transform", |ui| {
                         if ui.button("Rotate 180°").clicked() {
                             app.rotate_canvas(180);

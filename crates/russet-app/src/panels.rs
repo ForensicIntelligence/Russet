@@ -781,6 +781,7 @@ fn ui_properties_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
     let mut do_flip_h = false;
     let mut do_flip_v = false;
     let mut do_rot_cw = false;
+    let mut do_free_xform = false;
     let mut do_sel_subj = false;
     let mut do_rem_bg = false;
     let mut do_sel_sky = false;
@@ -934,6 +935,13 @@ fn ui_properties_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                     if ui.small_button("Rot 90°").clicked() {
                         do_rot_cw = true;
                     }
+                    if ui
+                        .small_button("⌘T")
+                        .on_hover_text("Free Transform (⌘T)")
+                        .clicked()
+                    {
+                        do_free_xform = true;
+                    }
                     if ui.small_button("fx Style…").clicked() {
                         open_fx = true;
                     }
@@ -1030,6 +1038,9 @@ fn ui_properties_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
     }
     if do_rot_cw {
         app.rotate_canvas(90);
+    }
+    if do_free_xform {
+        app.start_free_transform();
     }
     if open_fx {
         app.open_layer_style_dialog(false);

@@ -5,6 +5,7 @@ mod icons;
 mod menus;
 mod panels;
 mod state;
+mod typography;
 
 use russet_api::{
     bind_loopback, ApiState, ADOBE_V2_ROUTES, PHOTATO_REFERENCE_BUILD, PHOTATO_V1_TARGET_COMMANDS,
