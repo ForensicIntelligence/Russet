@@ -2418,7 +2418,7 @@ impl RussetApp {
                         | ActiveTool::Sponge => {
                             // Brush Tip Preview + Size Dropdown Popover (Photato parity!)
                             let tip_resp = ui
-                                .button(format!("● {:.0} ▾", self.brush.size))
+                                .button(format!("Brush {:.0}px v", self.brush.size))
                                 .on_hover_text("Brush Tip Size, Hardness & Presets ([ / ])");
                             if tip_resp.clicked() {
                                 self.show_brush_tip_popup = !self.show_brush_tip_popup;
@@ -3000,7 +3000,7 @@ impl RussetApp {
                             }
                             // Screen Mode cycle button (F)
                             if ui
-                                .small_button("▭")
+                                .small_button("[F]")
                                 .on_hover_text(format!("{} (F)", self.screen_mode.label()))
                                 .clicked()
                             {
@@ -4474,7 +4474,7 @@ impl RussetApp {
                                         } else if has_sel {
                                             if ui
                                                 .add(
-                                                    egui::Button::new("✨ Generative Fill")
+                                                    egui::Button::new("Generative Fill")
                                                         .fill(StudioTheme::ACCENT),
                                                 )
                                                 .clicked()
@@ -4535,7 +4535,7 @@ impl RussetApp {
                                                     }
                                                 }
                                             }
-                                            if ui.button("✨ Generate Image").clicked() {
+                                            if ui.button("Generate Image").clicked() {
                                                 self.open_ai_studio_dialog(
                                                     CloudImageProvider::OpenRouter,
                                                 );
