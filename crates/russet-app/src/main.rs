@@ -1,5 +1,6 @@
 mod bench;
 mod dialogs;
+mod global_menu;
 mod gui;
 mod icons;
 mod menus;
@@ -151,6 +152,22 @@ fn main() {
             }
             "--no-splash" => {
                 cfg.no_splash = true;
+                i += 1;
+            }
+            "--global-menu" => {
+                cfg.global_menu = Some(true);
+                i += 1;
+            }
+            "--no-global-menu" => {
+                cfg.global_menu = Some(false);
+                i += 1;
+            }
+            "--in-app-menu" => {
+                cfg.in_app_menu = Some(true);
+                i += 1;
+            }
+            "--no-in-app-menu" => {
+                cfg.in_app_menu = Some(false);
                 i += 1;
             }
             arg if !arg.starts_with('-') && std::path::Path::new(arg).exists() => {

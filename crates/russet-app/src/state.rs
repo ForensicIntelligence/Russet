@@ -348,6 +348,8 @@ pub struct LayerCompEntry {
 /// Workspace panel & overlay visibility toggles (matching Photato's `View > Show` & `Window`).
 #[derive(Debug, Clone)]
 pub struct WorkspaceVisibility {
+    pub show_global_menu: bool,
+    pub show_in_app_menu: bool,
     pub show_options_bar: bool,
     pub show_tools_rail: bool,
     pub double_tool_columns: bool,
@@ -371,7 +373,10 @@ pub struct WorkspaceVisibility {
 
 impl Default for WorkspaceVisibility {
     fn default() -> Self {
+        let native_global = cfg!(any(target_os = "macos", target_os = "windows"));
         Self {
+            show_global_menu: native_global,
+            show_in_app_menu: !native_global,
             show_options_bar: true,
             show_tools_rail: true,
             double_tool_columns: false,
@@ -391,6 +396,98 @@ impl Default for WorkspaceVisibility {
             adj_non_destructive: true,
             layer_filter_kind: LayerFilterKind::All,
             layer_search: String::new(),
+        }
+    }
+}
+
+impl WorkspaceVisibility {
+    /// Toggles the top OS / Global menu bar.
+    /// Strict invariant: at least one menu bar (`Global` or `In-App`) MUST remain active.
+    pub fn set_global_menu(&mut self, enabled: bool) -> bool {
+        if !enabled && !self.show_in_app_menu {
+            return false;
+        }
+        self.show_global_menu = enabled;
+        true
+    }
+
+    /// Toggles the in-application menu bar.
+    /// Strict invariant: at least one menu bar (`Global` or `In-App`) MUST remain active.
+    pub fn set_in_app_menu(&mut self, enabled: bool) -> bool {
+        if !enabled && !self.show_global_menu {
+            return false;
+        }
+        self.show_in_app_menu = enabled;
+        true
+    }
+
+    /// Guarantees the invariant (`show_global_menu || show_in_app_menu`) after deserializing prefs or flags.
+    pub fn enforce_menu_invariant(&mut self) {
+        if !self.show_global_menu && !self.show_in_app_menu {
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                self.show_global_menu = true;
+            } else {
+                self.show_in_app_menu = true;
+            }
+        }
+    }
+}
+
+/// Persisted menu bar preferences across launches (cross-platform: macOS / Windows / Linux).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct MenuBarPrefs {
+    pub show_global_menu: bool,
+    pub show_in_app_menu: bool,
+}
+
+impl MenuBarPrefs {
+    fn prefs_path() -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var_os("HOME").map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Russet")
+                    .join("ui_prefs.json")
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("APPDATA")
+                .map(|a| PathBuf::from(a).join("Russet").join("ui_prefs.json"))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+                .map(|b| b.join("russet").join("ui_prefs.json"))
+        }
+    }
+
+    pub fn load() -> Option<Self> {
+        let p = Self::prefs_path()?;
+        let data = std::fs::read_to_string(p).ok()?;
+        let mut prefs: Self = serde_json::from_str(&data).ok()?;
+        if !prefs.show_global_menu && !prefs.show_in_app_menu {
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                prefs.show_global_menu = true;
+            } else {
+                prefs.show_in_app_menu = true;
+            }
+        }
+        Some(prefs)
+    }
+
+    pub fn save(self) {
+        if let Some(p) = Self::prefs_path() {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&self) {
+                let _ = std::fs::write(p, json);
+            }
         }
     }
 }
@@ -1042,6 +1139,8 @@ pub struct LaunchConfig {
     pub window_pos: Option<[f32; 2]>,
     pub window_size: Option<[f32; 2]>,
     pub no_splash: bool,
+    pub global_menu: Option<bool>,
+    pub in_app_menu: Option<bool>,
 }
 
 /// Live local API server handle when toggled on from the desktop GUI.

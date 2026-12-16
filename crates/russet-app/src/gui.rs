@@ -32,6 +32,7 @@ use russet_imaging::{
 use russet_io::{open_document, save_document, ColorSwatch};
 
 use crate::dialogs::{show_active_dialog, show_splash_if_visible};
+use crate::global_menu::{execute_menu_command, GlobalMenuController};
 use crate::icons::{
     draw_align_icon, draw_home_icon, draw_quick_mask_icon, draw_selection_mode_icon,
     draw_tool_icon, show_fg_bg_swatch_stack, SwatchWidgetAction,
@@ -42,7 +43,7 @@ use crate::state::{
     create_starter_document, read_clipboard_image, write_clipboard_image, ActionsPanelState,
     ActiveDialog, ActiveTool, AssistantPanelState, BrushOptions, BrushPreset, CropAspectPreset,
     CropToolOptions, DesktopDoc, FillChoice, FreeTransformState, GradientStyle,
-    GradientToolOptions, LaunchConfig, LiveServerInfo, MidDockTab, MoveToolOptions,
+    GradientToolOptions, LaunchConfig, LiveServerInfo, MenuBarPrefs, MidDockTab, MoveToolOptions,
     NewDocBackground, RulerState, ScreenMode, SelectionCombineMode, SelectionModifyKind,
     SelectionToolOptions, ShapeToolOptions, SplashState, StudioTheme, TextAlign, TopDockTab,
     TypeToolOptions, VectorPath, WorkspaceVisibility,
@@ -98,6 +99,7 @@ pub struct RussetApp {
     last_api_epoch: u64,
     pending_auto_fit: bool,
     egui_ctx: Option<egui::Context>,
+    global_menu: GlobalMenuController,
 }
 
 pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -261,7 +263,30 @@ fn flood_fill_mask(surf: &Surface, sx: u32, sy: u32, tolerance: u8) -> Vec<bool>
 }
 
 impl RussetApp {
-    pub fn new(engine: ComputeEngine, cfg: LaunchConfig, ctx: egui::Context) -> Self {
+    pub fn new(
+        engine: ComputeEngine,
+        cfg: LaunchConfig,
+        ctx: egui::Context,
+        native_hwnd: Option<isize>,
+    ) -> Self {
+        let mut vis = WorkspaceVisibility::default();
+        if let Some(prefs) = MenuBarPrefs::load() {
+            vis.show_global_menu = prefs.show_global_menu;
+            vis.show_in_app_menu = prefs.show_in_app_menu;
+        }
+        if let Some(g) = cfg.global_menu {
+            vis.show_global_menu = g;
+        }
+        if let Some(ia) = cfg.in_app_menu {
+            vis.show_in_app_menu = ia;
+        }
+        vis.enforce_menu_invariant();
+        let global_menu = GlobalMenuController::new(
+            ctx.clone(),
+            vis.show_global_menu,
+            vis.show_in_app_menu,
+            native_hwnd,
+        );
         let engine = Arc::new(engine);
         let status_message = format!(
             "Ready • GPU: {} — {} (22 WGSL Shaders)",
@@ -327,7 +352,7 @@ impl RussetApp {
             active_tab,
             tool: ActiveTool::Brush,
             remembered_tools: HashMap::new(),
-            vis: WorkspaceVisibility::default(),
+            vis,
             fg_color,
             bg_color: [28, 32, 42],
             color_hsv: rgb_to_hsv(fg_color),
@@ -409,6 +434,7 @@ impl RussetApp {
             last_api_epoch: 0,
             pending_auto_fit: opened_from_cli,
             egui_ctx: Some(ctx),
+            global_menu,
         };
         if let Some(port) = cfg.api_port {
             app.start_local_api_server_with_token(port, cfg.api_token);
@@ -418,6 +444,47 @@ impl RussetApp {
 
     pub fn active_tab_mut(&mut self) -> Option<&mut DesktopDoc> {
         self.tabs.get_mut(self.active_tab)
+    }
+
+    pub fn sync_menu_bars(&mut self) {
+        self.vis.enforce_menu_invariant();
+        self.global_menu
+            .apply_visibility(self.vis.show_global_menu, self.vis.show_in_app_menu);
+        MenuBarPrefs {
+            show_global_menu: self.vis.show_global_menu,
+            show_in_app_menu: self.vis.show_in_app_menu,
+        }
+        .save();
+    }
+
+    pub fn set_global_menu_visible(&mut self, enabled: bool) {
+        if self.vis.set_global_menu(enabled) {
+            self.sync_menu_bars();
+            self.status_message = match (self.vis.show_global_menu, self.vis.show_in_app_menu) {
+                (true, true) => "Menu Bars: Global + In-App both active".into(),
+                (true, false) => "Menu Bars: Global Menu Bar active".into(),
+                _ => "Menu Bars: In-App Menu Bar active (Global hidden)".into(),
+            };
+        } else {
+            self.sync_menu_bars();
+            self.status_message =
+                "At least one menu bar (Global or In-App) must remain active".into();
+        }
+    }
+
+    pub fn set_in_app_menu_visible(&mut self, enabled: bool) {
+        if self.vis.set_in_app_menu(enabled) {
+            self.sync_menu_bars();
+            self.status_message = match (self.vis.show_global_menu, self.vis.show_in_app_menu) {
+                (true, true) => "Menu Bars: Global + In-App both active".into(),
+                (false, true) => "Menu Bars: In-App Menu Bar active".into(),
+                _ => "Menu Bars: Global Menu Bar active (In-App hidden)".into(),
+            };
+        } else {
+            self.sync_menu_bars();
+            self.status_message =
+                "At least one menu bar (Global or In-App) must remain active".into();
+        }
     }
 
     pub fn open_new_tab(&mut self, doc: DesktopDoc) {
@@ -4581,6 +4648,9 @@ impl RussetApp {
 
 impl eframe::App for RussetApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for cmd_id in self.global_menu.drain_events() {
+            execute_menu_command(self, ctx, &cmd_id);
+        }
         self.sync_from_live_api();
         self.handle_shortcuts(ctx);
         show_photoshop_menu_bar(self, ctx);
@@ -4640,7 +4710,17 @@ pub fn launch_desktop(engine: ComputeEngine, cfg: LaunchConfig) -> eframe::Resul
         Box::new(move |cc| {
             apply_studio_theme(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
-            Ok(Box::new(RussetApp::new(engine, cfg, ctx)))
+            #[cfg(target_os = "windows")]
+            let native_hwnd = {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                cc.window_handle().ok().and_then(|wh| match wh.as_raw() {
+                    RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                    _ => None,
+                })
+            };
+            #[cfg(not(target_os = "windows"))]
+            let native_hwnd = None;
+            Ok(Box::new(RussetApp::new(engine, cfg, ctx, native_hwnd)))
         }),
     )
 }
