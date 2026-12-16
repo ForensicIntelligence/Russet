@@ -38,7 +38,7 @@ Review the Swift diff carefully. If a diff was truncated, read the full changed 
 ### 3. Port Idiomatically to Rust
 Map each changed Swift area to its target Rust crate in `/Users/johnczlonka/Developer/notadobe/Russet`:
 - `PhotoCraftCore/` → `crates/russet-core/` (document model, surfaces, tiled backing, layers, masks, history, actions, selections, color/blend math)
-- `PhotoCraftImaging/MetalComputeEngine.swift` → `crates/russet-gpu/` (WGSL `wgpu` shaders + compute dispatch)
+- `PhotoCraftImaging/MetalComputeEngine.swift` → `crates/russet-gpu/` (`src/shaders.wgsl` universal Metal/Vulkan/DX12/OpenGL WGSL compute shaders + `src/lib.rs` compute pipelines, 2D workgroup dispatch, and optional vendor-native CUDA/ROCm/Intel Level Zero/OpenCL hooks)
 - `PhotoCraftImaging/` → `crates/russet-imaging/` (Photoshop 27.2.0-calibrated CPU kernels, filters, adjustments, codecs)
 - `PhotoCraft/Automation*`, `Adobe*`, `OpenRouter*`, `web-studio/` → `crates/russet-api/`
 - `PhotoCraft/` (UI, tools, menus, dialogs, Workflow Guide) → `crates/russet-app/`
@@ -47,7 +47,7 @@ Map each changed Swift area to its target Rust crate in `/Users/johnczlonka/Deve
 Porting standards:
 1. **Preserve exact Photoshop 27.2.0 mathematical calibration** — integer rounding rules, color-space matrices (ACE `XYZ_D50`, sRGB, Lab), blend formulas, boundary clamping, and edge cases must match the Swift implementation bit-for-bit where applicable.
 2. **Write idiomatic, safe Rust** — zero `unwrap()` on untrusted input, clean error types, zero clippy warnings.
-3. **Add/update Rust unit tests** covering every newly ported behavior, bug fix, or filter kernel.
+3. **Add/update Rust unit tests** covering every newly ported behavior, bug fix, or filter kernel. Every GPU shader ported to `crates/russet-gpu/src/shaders.wgsl` MUST include a GPU-vs-CPU parity unit test (`ComputeEngine::auto_detect()` vs `CpuBackend`) verifying bit-exact (`MAXERR == 0`) or calibrated accuracy, and must keep `--no-default-features` CPU fallback compiling cleanly for headless CI.
 4. **Skip non-code commits cleanly** — if a Photato commit only touches macOS release zips (`downloads/`), showcase videos, or `.agents/` metadata with zero portable code changes, do NOT fabricate empty Rust changes; instead mark it `--status skipped` with a clear note in `SYNC_STATE.json`.
 
 ### 4. Verify Before Committing (Hard Gate)

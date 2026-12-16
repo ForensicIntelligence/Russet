@@ -3,8 +3,20 @@ name = "russet-gpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cross-platform GPU compute backend abstraction (Vulkan / DX12 / Metal via wgpu) for Russet"
+description = "Universal cross-vendor GPU compute engine for Russet (Metal / Vulkan / DirectX 12 / OpenGL via wgpu + optional CUDA / ROCm / Intel Level Zero / OpenCL backends)"
+
+[features]
+default = ["wgpu-backend"]
+wgpu-backend = ["dep:wgpu", "dep:pollster"]
+# Optional vendor-native compute backend hooks (enable on systems with vendor SDKs)
+cuda = []
+rocm = []
+intel-level-zero = []
+opencl = []
 
 [dependencies]
 russet-core = { path = "../russet-core" }
 russet-imaging = { path = "../russet-imaging" }
+bytemuck = { version = "1.21", features = ["derive"] }
+wgpu = { version = "24.0", optional = true }
+pollster = { version = "0.4", optional = true }

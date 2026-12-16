@@ -15,7 +15,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run workspace tests
+        with:
+          components: clippy
+      - name: Run clippy (strict)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace tests (auto GPU / CPU fallback)
         run: cargo test --workspace
+      - name: Run CPU-only headless tests
+        run: cargo test -p russet-gpu --no-default-features
       - name: Verify russet-app binary
         run: cargo run -p russet-app -- --info

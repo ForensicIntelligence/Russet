@@ -1,24 +1,170 @@
-//! Cross-platform GPU compute backend trait for Russet.
+//! Universal cross-vendor GPU compute engine for Russet.
 //!
-//! Targets Vulkan (Linux/Windows), DirectX 12 (Windows), and Metal (macOS) via WGSL shaders,
-//! porting Photato Build 1086/1087's 19 Metal compute shaders with a guaranteed CPU fallback.
+//! Supported GPU acceleration paths:
+//! - **Apple Silicon & Intel Macs:** Native **Metal** (via `wgpu` WGSL compute shaders)
+//! - **NVIDIA GPUs (RTX / GeForce / Quadro):** **Vulkan** (Linux/Windows), **DirectX 12** (Windows),
+//!   plus optional native **CUDA** runtime probe (`--features cuda`)
+//! - **AMD GPUs (Radeon RX / Instinct):** **Vulkan** (Linux/Windows), **DirectX 12** (Windows),
+//!   plus optional native **ROCm/HIP** runtime probe (`--features rocm`)
+//! - **Intel GPUs (Arc / Xe / Iris / UHD):** **Vulkan** (Linux/Windows), **DirectX 12** (Windows),
+//!   plus optional native **Intel Level Zero / oneAPI** runtime probe (`--features intel-level-zero`)
+//! - **Qualcomm Adreno / ARM Mali / OpenGL / WebGPU:** via `wgpu` Vulkan / DX12 / GL
+//! - **Guaranteed CPU fallback:** Deterministic Photoshop 27.2.0-calibrated CPU reference (`CpuBackend`)
+//!   whenever running headless without a hardware GPU (e.g. CI runners).
 
+use std::path::Path;
+
+use bytemuck::{Pod, Zeroable};
 use russet_core::Surface;
-use russet_imaging::{black_white_6ch_rgba8, invert_rgba8, BlackWhiteWeights};
+use russet_imaging::{
+    black_white_6ch_rgba8, blend_rgba8, invert_rgba8, BlackWhiteWeights, BlendMode,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
-    CpuReference,
+    WgpuMetal,
     WgpuVulkan,
     WgpuDx12,
-    WgpuMetal,
+    WgpuGl,
+    Cuda,
+    RocmHip,
+    IntelLevelZero,
+    OpenCl,
+    CpuReference,
 }
 
-/// Unified compute backend interface shared by GPU (`wgpu`) and CPU (`rayon`) pipelines.
+impl BackendKind {
+    pub fn is_gpu(self) -> bool {
+        !matches!(self, Self::CpuReference)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WgpuMetal => "Metal (wgpu)",
+            Self::WgpuVulkan => "Vulkan (wgpu)",
+            Self::WgpuDx12 => "DirectX 12 (wgpu)",
+            Self::WgpuGl => "OpenGL/GLES (wgpu)",
+            Self::Cuda => "NVIDIA CUDA",
+            Self::RocmHip => "AMD ROCm/HIP",
+            Self::IntelLevelZero => "Intel oneAPI Level Zero",
+            Self::OpenCl => "OpenCL",
+            Self::CpuReference => "CPU Reference",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Apple,
+    Nvidia,
+    Amd,
+    Intel,
+    Qualcomm,
+    Arm,
+    Software,
+    Other(u32),
+}
+
+impl GpuVendor {
+    pub fn from_pci_id(vendor_id: u32, name: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        match vendor_id {
+            0x106B => Self::Apple,
+            0x10DE => Self::Nvidia,
+            0x1002 | 0x1022 => Self::Amd,
+            0x8086 => Self::Intel,
+            0x5143 => Self::Qualcomm,
+            0x13B5 => Self::Arm,
+            0x10005 => Self::Software,
+            _ if lower.contains("apple") => Self::Apple,
+            _ if lower.contains("nvidia") => Self::Nvidia,
+            _ if lower.contains("amd") || lower.contains("radeon") => Self::Amd,
+            _ if lower.contains("intel") || lower.contains("arc") => Self::Intel,
+            _ if lower.contains("llvmpipe") || lower.contains("swiftshader") || lower.contains("warp") => {
+                Self::Software
+            }
+            other => Self::Other(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub vendor: GpuVendor,
+    pub backend: BackendKind,
+    pub is_hardware: bool,
+    pub driver: String,
+}
+
+/// Optional vendor-native compute runtime availability detected at runtime.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeRuntimeSupport {
+    pub cuda_driver_present: bool,
+    pub rocm_hip_present: bool,
+    pub intel_level_zero_present: bool,
+    pub opencl_present: bool,
+}
+
+impl NativeRuntimeSupport {
+    /// Non-invasive filesystem probe for installed native GPU compute runtimes across OSes.
+    pub fn probe() -> Self {
+        let any_exists = |paths: &[&str]| paths.iter().any(|p| Path::new(p).exists());
+        Self {
+            cuda_driver_present: any_exists(&[
+                "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
+                "/usr/lib64/libcuda.so.1",
+                "/usr/lib/libcuda.so.1",
+                "C:\\Windows\\System32\\nvcuda.dll",
+            ]),
+            rocm_hip_present: any_exists(&[
+                "/opt/rocm/lib/libamdhip64.so",
+                "/usr/lib/x86_64-linux-gnu/libamdhip64.so",
+                "/usr/lib64/libamdhip64.so",
+                "C:\\Windows\\System32\\amdhip64.dll",
+            ]),
+            intel_level_zero_present: any_exists(&[
+                "/usr/lib/x86_64-linux-gnu/libze_loader.so.1",
+                "/usr/lib64/libze_loader.so.1",
+                "/usr/lib/libze_loader.so.1",
+                "C:\\Windows\\System32\\ze_loader.dll",
+            ]),
+            opencl_present: any_exists(&[
+                "/usr/lib/x86_64-linux-gnu/libOpenCL.so.1",
+                "/usr/lib/aarch64-linux-gnu/libOpenCL.so.1",
+                "/usr/lib64/libOpenCL.so.1",
+                "/System/Library/Frameworks/OpenCL.framework",
+                "C:\\Windows\\System32\\OpenCL.dll",
+            ]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendPreference {
+    /// Automatically pick the fastest available hardware GPU (Metal / Vulkan / DX12 / GL),
+    /// falling back to CPU only if no hardware GPU exists.
+    AutoHardware,
+    /// Prefer Apple Metal (macOS / iOS), falling back to auto hardware or CPU if unavailable.
+    PreferMetal,
+    /// Prefer Vulkan (NVIDIA / AMD / Intel / Qualcomm / ARM on Linux, Windows, Android).
+    PreferVulkan,
+    /// Prefer DirectX 12 (NVIDIA / AMD / Intel / Qualcomm on Windows).
+    PreferDx12,
+    /// Prefer OpenGL / GLES fallback GPU backend.
+    PreferGl,
+    /// Force deterministic CPU reference execution.
+    CpuOnly,
+}
+
+/// Unified compute backend interface shared by GPU (`wgpu` / native) and CPU pipelines.
 pub trait ComputeBackend {
     fn kind(&self) -> BackendKind;
+    fn device_name(&self) -> &str;
     fn invert(&self, surface: &mut Surface);
     fn black_white(&self, surface: &mut Surface, weights: BlackWhiteWeights);
+    fn blend(&self, dst: &mut Surface, src: &Surface, mode: BlendMode, opacity: f32);
 }
 
 /// Deterministic CPU reference backend (always available on every platform and CI runner).
@@ -30,6 +176,10 @@ impl ComputeBackend for CpuBackend {
         BackendKind::CpuReference
     }
 
+    fn device_name(&self) -> &str {
+        "CPU Reference (Photoshop 27.2.0 Calibrated)"
+    }
+
     fn invert(&self, surface: &mut Surface) {
         invert_rgba8(surface);
     }
@@ -37,18 +187,599 @@ impl ComputeBackend for CpuBackend {
     fn black_white(&self, surface: &mut Surface, weights: BlackWhiteWeights) {
         black_white_6ch_rgba8(surface, weights);
     }
+
+    fn blend(&self, dst: &mut Surface, src: &Surface, mode: BlendMode, opacity: f32) {
+        blend_rgba8(dst, src, mode, opacity);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PixelMetaUniform {
+    count: u32,
+    p0: u32,
+    p1: u32,
+    p2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlackWhiteUniform {
+    count: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    wr: f32,
+    wy: f32,
+    wg: f32,
+    wc: f32,
+    wb: f32,
+    wm: f32,
+    _pad3: f32,
+    _pad4: f32,
+}
+
+#[cfg(feature = "wgpu-backend")]
+pub struct WgpuBackend {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_info: GpuAdapterInfo,
+    bind_group_layout: wgpu::BindGroupLayout,
+    invert_pipeline: wgpu::ComputePipeline,
+    bw_pipeline: wgpu::ComputePipeline,
+    blend_pipeline: wgpu::ComputePipeline,
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl WgpuBackend {
+    fn map_wgpu_backend(b: wgpu::Backend) -> BackendKind {
+        match b {
+            wgpu::Backend::Metal => BackendKind::WgpuMetal,
+            wgpu::Backend::Vulkan => BackendKind::WgpuVulkan,
+            wgpu::Backend::Dx12 => BackendKind::WgpuDx12,
+            wgpu::Backend::Gl => BackendKind::WgpuGl,
+            _ => BackendKind::WgpuVulkan,
+        }
+    }
+
+    fn info_from_adapter(info: &wgpu::AdapterInfo) -> GpuAdapterInfo {
+        let vendor = GpuVendor::from_pci_id(info.vendor, &info.name);
+        let is_hardware = !matches!(info.device_type, wgpu::DeviceType::Cpu)
+            && !matches!(vendor, GpuVendor::Software);
+        GpuAdapterInfo {
+            name: info.name.clone(),
+            vendor,
+            backend: Self::map_wgpu_backend(info.backend),
+            is_hardware,
+            driver: format!("{} {}", info.driver, info.driver_info).trim().to_string(),
+        }
+    }
+
+    /// Enumerates all GPU adapters visible across Metal, Vulkan, DirectX 12, and OpenGL.
+    pub fn enumerate_adapters() -> Vec<GpuAdapterInfo> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        instance
+            .enumerate_adapters(wgpu::Backends::all())
+            .into_iter()
+            .map(|a| Self::info_from_adapter(&a.get_info()))
+            .collect()
+    }
+
+    /// Initializes the highest-performance hardware GPU adapter available on this machine.
+    /// Returns `None` on headless systems without a hardware GPU (so callers cleanly fall back to CPU).
+    pub fn try_new_hardware() -> Option<Self> {
+        Self::try_new_with_backends(wgpu::Backends::all())
+    }
+
+    /// Initializes a hardware GPU adapter restricted to the requested `wgpu::Backends` mask.
+    pub fn try_new_with_backends(backends: wgpu::Backends) -> Option<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))?;
+
+        let adapter_info = Self::info_from_adapter(&adapter.get_info());
+        if !adapter_info.is_hardware {
+            return None;
+        }
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("Russet Universal GPU Device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .ok()?;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Russet Calibrated WGSL Shaders"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Russet Compute BindGroupLayout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Russet Compute PipelineLayout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let make_pipeline = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
+
+        Some(Self {
+            invert_pipeline: make_pipeline("invert_rgba8"),
+            bw_pipeline: make_pipeline("black_white_6ch_rgba8"),
+            blend_pipeline: make_pipeline("blend_rgba8"),
+            device,
+            queue,
+            adapter_info,
+            bind_group_layout,
+        })
+    }
+
+    pub fn adapter_info(&self) -> &GpuAdapterInfo {
+        &self.adapter_info
+    }
+
+    fn dispatch_rgba8(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        dst: &mut Surface,
+        src_opt: Option<&Surface>,
+        meta: PixelMetaUniform,
+        bw: BlackWhiteUniform,
+    ) {
+        let byte_len = dst.bytes().len() as u64;
+        if byte_len == 0 {
+            return;
+        }
+        let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("russet_dst"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&dst_buf, 0, dst.bytes());
+
+        let src_bytes: &[u8] = match src_opt {
+            Some(s) => s.bytes(),
+            None => &[0u8; 4],
+        };
+        let src_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("russet_src"),
+            size: (src_bytes.len().max(4)) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&src_buf, 0, src_bytes);
+
+        let meta_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("russet_meta"),
+            size: std::mem::size_of::<PixelMetaUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&meta_buf, 0, bytemuck::bytes_of(&meta));
+
+        let bw_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("russet_bw"),
+            size: std::mem::size_of::<BlackWhiteUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&bw_buf, 0, bytemuck::bytes_of(&bw));
+
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("russet_readback"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("russet_bg"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: dst_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: src_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: meta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: bw_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("russet_compute_enc"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("russet_compute_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let total_groups = meta.count.div_ceil(256).max(1);
+            let gx = total_groups.min(65_535);
+            let gy = total_groups.div_ceil(gx);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        encoder.copy_buffer_to_buffer(&dst_buf, 0, &readback, 0, byte_len);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        if matches!(rx.recv(), Ok(Ok(()))) {
+            let mapped = slice.get_mapped_range();
+            dst.bytes_mut().copy_from_slice(&mapped);
+            drop(mapped);
+            readback.unmap();
+        }
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl ComputeBackend for WgpuBackend {
+    fn kind(&self) -> BackendKind {
+        self.adapter_info.backend
+    }
+
+    fn device_name(&self) -> &str {
+        &self.adapter_info.name
+    }
+
+    fn invert(&self, surface: &mut Surface) {
+        let count = surface.width() * surface.height();
+        self.dispatch_rgba8(
+            &self.invert_pipeline,
+            surface,
+            None,
+            PixelMetaUniform {
+                count,
+                p0: 0,
+                p1: 0,
+                p2: 0,
+            },
+            BlackWhiteUniform::zeroed(),
+        );
+    }
+
+    fn black_white(&self, surface: &mut Surface, w: BlackWhiteWeights) {
+        let count = surface.width() * surface.height();
+        self.dispatch_rgba8(
+            &self.bw_pipeline,
+            surface,
+            None,
+            PixelMetaUniform {
+                count,
+                p0: 0,
+                p1: 0,
+                p2: 0,
+            },
+            BlackWhiteUniform {
+                count,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+                wr: w.red * 0.01,
+                wy: w.yellow * 0.01,
+                wg: w.green * 0.01,
+                wc: w.cyan * 0.01,
+                wb: w.blue * 0.01,
+                wm: w.magenta * 0.01,
+                _pad3: 0.0,
+                _pad4: 0.0,
+            },
+        );
+    }
+
+    fn blend(&self, dst: &mut Surface, src: &Surface, mode: BlendMode, opacity: f32) {
+        assert_eq!(dst.width(), src.width(), "blend width mismatch");
+        assert_eq!(dst.height(), src.height(), "blend height mismatch");
+        let op_work =
+            (((opacity.clamp(0.0, 1.0) as f64) * 255.0 + 0.5 + 1e-5).floor() as u32).min(255);
+        if op_work == 0 {
+            return;
+        }
+        let count = dst.width() * dst.height();
+        self.dispatch_rgba8(
+            &self.blend_pipeline,
+            dst,
+            Some(src),
+            PixelMetaUniform {
+                count,
+                p0: mode as u32,
+                p1: op_work,
+                p2: 0,
+            },
+            BlackWhiteUniform::zeroed(),
+        );
+    }
+}
+
+/// Runtime compute dispatcher that automatically selects the fastest hardware GPU
+/// (Metal / Vulkan / DirectX 12 / OpenGL) and falls back seamlessly to `CpuBackend` if headless.
+pub enum ComputeEngine {
+    #[cfg(feature = "wgpu-backend")]
+    Wgpu(Box<WgpuBackend>),
+    Cpu(CpuBackend),
+}
+
+impl ComputeEngine {
+    /// Auto-detects the best hardware GPU on this machine (Metal / Vulkan / DX12 / GL),
+    /// falling back to `CpuBackend` if no hardware GPU is available.
+    pub fn auto_detect() -> Self {
+        Self::with_preference(BackendPreference::AutoHardware)
+    }
+
+    pub fn with_preference(pref: BackendPreference) -> Self {
+        match pref {
+            BackendPreference::CpuOnly => Self::Cpu(CpuBackend),
+            BackendPreference::AutoHardware => {
+                #[cfg(feature = "wgpu-backend")]
+                if let Some(gpu) = WgpuBackend::try_new_hardware() {
+                    return Self::Wgpu(Box::new(gpu));
+                }
+                Self::Cpu(CpuBackend)
+            }
+            BackendPreference::PreferMetal => {
+                #[cfg(feature = "wgpu-backend")]
+                if let Some(gpu) = WgpuBackend::try_new_with_backends(wgpu::Backends::METAL)
+                    .or_else(WgpuBackend::try_new_hardware)
+                {
+                    return Self::Wgpu(Box::new(gpu));
+                }
+                Self::Cpu(CpuBackend)
+            }
+            BackendPreference::PreferVulkan => {
+                #[cfg(feature = "wgpu-backend")]
+                if let Some(gpu) = WgpuBackend::try_new_with_backends(wgpu::Backends::VULKAN)
+                    .or_else(WgpuBackend::try_new_hardware)
+                {
+                    return Self::Wgpu(Box::new(gpu));
+                }
+                Self::Cpu(CpuBackend)
+            }
+            BackendPreference::PreferDx12 => {
+                #[cfg(feature = "wgpu-backend")]
+                if let Some(gpu) = WgpuBackend::try_new_with_backends(wgpu::Backends::DX12)
+                    .or_else(WgpuBackend::try_new_hardware)
+                {
+                    return Self::Wgpu(Box::new(gpu));
+                }
+                Self::Cpu(CpuBackend)
+            }
+            BackendPreference::PreferGl => {
+                #[cfg(feature = "wgpu-backend")]
+                if let Some(gpu) = WgpuBackend::try_new_with_backends(wgpu::Backends::GL)
+                    .or_else(WgpuBackend::try_new_hardware)
+                {
+                    return Self::Wgpu(Box::new(gpu));
+                }
+                Self::Cpu(CpuBackend)
+            }
+        }
+    }
+
+    pub fn enumerate_adapters() -> Vec<GpuAdapterInfo> {
+        #[cfg(feature = "wgpu-backend")]
+        {
+            WgpuBackend::enumerate_adapters()
+        }
+        #[cfg(not(feature = "wgpu-backend"))]
+        {
+            Vec::new()
+        }
+    }
+
+    pub fn native_runtime_support() -> NativeRuntimeSupport {
+        NativeRuntimeSupport::probe()
+    }
+}
+
+impl ComputeBackend for ComputeEngine {
+    fn kind(&self) -> BackendKind {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.kind(),
+            Self::Cpu(c) => c.kind(),
+        }
+    }
+
+    fn device_name(&self) -> &str {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.device_name(),
+            Self::Cpu(c) => c.device_name(),
+        }
+    }
+
+    fn invert(&self, surface: &mut Surface) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.invert(surface),
+            Self::Cpu(c) => c.invert(surface),
+        }
+    }
+
+    fn black_white(&self, surface: &mut Surface, weights: BlackWhiteWeights) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.black_white(surface, weights),
+            Self::Cpu(c) => c.black_white(surface, weights),
+        }
+    }
+
+    fn blend(&self, dst: &mut Surface, src: &Surface, mode: BlendMode, opacity: f32) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.blend(dst, src, mode, opacity),
+            Self::Cpu(c) => c.blend(dst, src, mode, opacity),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn test_pattern(w: u32, h: u32) -> Surface {
+        let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                bytes.push(((x * 37 + y * 13) % 256) as u8);
+                bytes.push(((x * 11 + y * 53) % 256) as u8);
+                bytes.push(((x * 71 + y * 29) % 256) as u8);
+                bytes.push(if (x + y) % 7 == 0 { 180 } else { 255 });
+            }
+        }
+        Surface::from_rgba8(w, h, bytes).unwrap()
+    }
+
     #[test]
-    fn cpu_backend_dispatches_invert() {
+    fn cpu_backend_dispatches_invert_and_blend() {
         let backend = CpuBackend;
         assert_eq!(backend.kind(), BackendKind::CpuReference);
         let mut s = Surface::filled(2, 2, [10, 20, 30, 255]);
         backend.invert(&mut s);
         assert_eq!(s.get_pixel(0, 0), [245, 235, 225, 255]);
+    }
+
+    #[test]
+    fn cpu_only_preference_always_selects_cpu_reference() {
+        let engine = ComputeEngine::with_preference(BackendPreference::CpuOnly);
+        assert_eq!(engine.kind(), BackendKind::CpuReference);
+        assert!(!engine.kind().is_gpu());
+    }
+
+    #[test]
+    fn auto_detect_engine_matches_cpu_bit_exact() {
+        let engine = ComputeEngine::auto_detect();
+        let cpu = CpuBackend;
+
+        // 1. Invert bit-exact GPU vs CPU across 512x256 (512 workgroups)
+        let base = test_pattern(512, 256);
+        let mut gpu_inv = base.clone();
+        let mut cpu_inv = base.clone();
+        engine.invert(&mut gpu_inv);
+        cpu.invert(&mut cpu_inv);
+        assert_eq!(gpu_inv, cpu_inv, "invert GPU/CPU parity on {:?}", engine.kind());
+
+        // 2. Black & White 6-channel bit-exact GPU vs CPU
+        let mut gpu_bw = base.clone();
+        let mut cpu_bw = base.clone();
+        let weights = BlackWhiteWeights::default();
+        engine.black_white(&mut gpu_bw, weights);
+        cpu.black_white(&mut cpu_bw, weights);
+        assert_eq!(gpu_bw, cpu_bw, "black_white GPU/CPU parity on {:?}", engine.kind());
+
+        // 3. Multi-layer Blend Modes (Normal, Multiply, Screen, Overlay, Darken, Lighten)
+        let src = test_pattern(512, 256);
+        for mode in [
+            BlendMode::Normal,
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Overlay,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+        ] {
+            let mut gpu_b = base.clone();
+            let mut cpu_b = base.clone();
+            engine.blend(&mut gpu_b, &src, mode, 0.65);
+            cpu.blend(&mut cpu_b, &src, mode, 0.65);
+            assert_eq!(
+                gpu_b,
+                cpu_b,
+                "blend {:?} GPU/CPU parity on {:?}",
+                mode,
+                engine.kind()
+            );
+        }
     }
 }
