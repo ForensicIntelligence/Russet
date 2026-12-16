@@ -1,11 +1,25 @@
 //! Photoshop 2026 (27.2.0)-calibrated imaging kernels and multi-depth compositor
 //! ported from Photato Build 1089.
 
+pub mod adjustments;
 pub mod blend;
 pub mod blend_if;
 pub mod compositor;
+pub mod distort;
+pub mod filters;
 pub mod knockout;
+pub mod layer_styles;
+pub mod resample;
 
+pub use adjustments::{
+    apply_lut_rgb16, apply_lut_rgb8, black_and_white_calibrated, brightness_contrast,
+    build_brightness_contrast_lut4097, build_curve_lut4097, build_curve_lut8, build_levels_lut4097,
+    build_levels_lut8, channel_mixer, color_balance, curves, desaturate, equalize,
+    evaluate_brightness_contrast, exposure, gradient_map, hue_saturation, levels, photo_filter,
+    selective_color, vibrance, ColorBalanceParams, ColorBalanceTriplet, CurveChannel, CurvePoint,
+    CurvesParams, GradientStop, HueSatRange, HueSatValues, HueSaturationParams, LevelsChannel,
+    LevelsParams,
+};
 pub use blend::{
     attenuate_pass_through, blend_channel_u8, blend_integer_channel, blend_integer_pixel,
     blend_integer_rgb, blend_linear_hdr_pixel, blend_rgba8, blend_rgba8_with_options, clip_int,
@@ -17,7 +31,21 @@ pub use blend_if::{
     integer_blend_if_coverage,
 };
 pub use compositor::composite_document;
+pub use distort::{
+    pinch, polar_coordinates, ps_distort_radius_q, radial_blur_zoom, render_distort, ripple,
+    spherize, twirl, zigzag, DistortEdge, PolarMode, RippleSize, SphereMode, ZigZagStyle,
+};
+pub use filters::{
+    blur_3x3, box_blur, dust_and_scratches, emboss, feather_box_widths, feather_mask, find_edges,
+    gaussian_blur, gaussian_box_widths, gaussian_half_kernel, high_pass, median, mosaic,
+    motion_blur, sharpen_3x3, sharpen_more_3x3, solarize, surface_blur, unsharp_mask,
+};
 pub use knockout::{composite_knockout_pixel, KnockoutScope};
+pub use layer_styles::{
+    chamfer_256, render_layer_style, ColorOverlayStyle, DropShadowStyle, InnerShadowStyle,
+    LayerStyleSpec, OuterGlowStyle, StrokePosition, StrokeStyle,
+};
+pub use resample::{resize, ResamplingMethod};
 pub use russet_core::BlendMode;
 
 use rayon::prelude::*;
@@ -365,5 +393,301 @@ mod tests {
         // Hard Mix pixel 0 (d+s == 255 with s=251 >= 128): PS 27.2.0 = (1, 0, 1)
         let hm = run(BlendMode::HardMix);
         assert_eq!(hm.get_pixel(0, 0)[2], 1);
+    }
+
+    #[test]
+    fn photoshop_27_2_0_brightness_contrast_exact_oracle() {
+        // Exact PS 27.2.0 captures from Phase2PhotoshopOracleTests L104-158:
+        // Balance x=2,3 so mean luminance == 127 (Photoshop Legacy Contrast pivot)
+        let mut s = Surface::new(4, 1);
+        s.set_pixel(0, 0, [16, 32, 64, 255]);
+        s.set_pixel(1, 0, [127, 128, 160, 255]);
+        s.set_pixel(2, 0, [255, 255, 255, 255]);
+        s.set_pixel(3, 0, [91, 91, 91, 255]);
+
+        // Legacy B=+40, C=+35 -> PS 27.2.0 exact: (18, 43, 92) and (188, 190, 239)
+        let leg = brightness_contrast(&s, 40, 35, true);
+        assert_eq!(leg.get_pixel(0, 0), [18, 43, 92, 255]);
+        assert_eq!(leg.get_pixel(1, 0), [188, 190, 239, 255]);
+
+        // Modern C=+100 -> PS 27.2.0 exact: 32->14, 64->40, 128->128
+        let mod_c = brightness_contrast(&s, 0, 100, false);
+        assert_eq!(mod_c.get_pixel(0, 0)[1], 14);
+        assert_eq!(mod_c.get_pixel(0, 0)[2], 40);
+        assert_eq!(mod_c.get_pixel(1, 0)[1], 128);
+
+        // Modern B=+40, C=+35 -> PS 27.2.0 exact: 16->16, 64->75, 128->170, 192->230, 224->246, 255->255
+        let mut s2 = Surface::new(2, 1);
+        s2.set_pixel(0, 0, [16, 64, 128, 255]);
+        s2.set_pixel(1, 0, [192, 224, 255, 255]);
+        let mod_bc = brightness_contrast(&s2, 40, 35, false);
+        assert_eq!(mod_bc.get_pixel(0, 0), [16, 75, 170, 255]);
+        assert_eq!(mod_bc.get_pixel(1, 0), [230, 246, 255, 255]);
+
+        // 16-bit Legacy LUT4097 endpoints
+        let lut16 = build_brightness_contrast_lut4097(40, 35, true, 127);
+        assert_eq!(lut16[0], 0);
+        assert_eq!(lut16[4096], 32_768);
+    }
+
+    #[test]
+    fn photoshop_27_2_0_adjustments_and_exposure_hdr_parity() {
+        // Gaussian box width schedules verified bit-exact against PS 27.2.0
+        assert_eq!(gaussian_box_widths(3.0), vec![5, 5, 5, 5, 3]);
+        assert_eq!(gaussian_box_widths(4.0), vec![7, 7, 7, 5, 5]);
+        assert_eq!(gaussian_box_widths(6.0), vec![9, 9, 9, 9, 9, 5, 3]);
+        assert_eq!(gaussian_box_widths(8.0), vec![13, 13, 13, 11, 11, 5]);
+        assert_eq!(feather_box_widths(3.0), vec![7, 5, 5, 3]);
+
+        // Signed HDR RGB32F Exposure preserves negative values
+        let hdr = Surface::filled_pixel(
+            2,
+            2,
+            PixelDepth::F32,
+            ColorEncoding::LinearRgb,
+            Pixel::new(-0.5, 0.25, 2.0, 1.0),
+        );
+        let exp_out = exposure(&hdr, 1.0, 0.0, 1.0);
+        let p = exp_out.get_pixel_f32(0, 0);
+        assert!((p.r - (-1.0)).abs() < 1e-5);
+        assert!((p.g - 0.5).abs() < 1e-5);
+        assert!((p.b - 4.0).abs() < 1e-5);
+
+        // Desaturate exact (max + min) >> 1
+        let rgb = Surface::filled(2, 2, [200, 100, 50, 255]);
+        assert_eq!(desaturate(&rgb).get_pixel(0, 0), [125, 125, 125, 255]);
+
+        // Photo Filter Warming 85 (236, 138, 0) at 25% density preserves alpha & warms neutrals
+        let gray = Surface::filled(4, 4, [128, 128, 128, 255]);
+        let warm = photo_filter(&gray, [236, 138, 0], 25.0, true);
+        let wp = warm.get_pixel(0, 0);
+        assert!(wp[0] > wp[2], "Warming 85 should shift R > B, got {:?}", wp);
+        assert_eq!(wp[3], 255);
+
+        // Vibrance +40 / Saturation +20 increases chroma while preserving gray
+        let mut vib_in = Surface::new(2, 1);
+        vib_in.set_pixel(0, 0, [128, 128, 128, 255]);
+        vib_in.set_pixel(1, 0, [80, 130, 180, 255]);
+        let vib_out = vibrance(&vib_in, 40.0, 20.0);
+        assert_eq!(vib_out.get_pixel(0, 0), [128, 128, 128, 255]);
+        let vp = vib_out.get_pixel(1, 0);
+        assert!(
+            vp[2] - vp[0] > 100,
+            "Vibrance should boost blue-red chroma, got {:?}",
+            vp
+        );
+
+        // Levels, Curves, Color Balance, Hue/Sat, Channel Mixer, Selective Color, Gradient Map, Equalize smoke
+        let grad = {
+            let mut s = Surface::new(16, 16);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    s.set_pixel(
+                        x,
+                        y,
+                        [(x * 16) as u8, (y * 16) as u8, ((x + y) * 8) as u8, 255],
+                    );
+                }
+            }
+            s
+        };
+        let lv = levels(
+            &grad,
+            LevelsParams {
+                rgb: LevelsChannel {
+                    input_black: 10,
+                    input_white: 245,
+                    gamma: 1.25,
+                    output_black: 0,
+                    output_white: 255,
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(lv.width(), 16);
+        let cv = curves(
+            &grad,
+            &CurvesParams {
+                rgb: CurveChannel {
+                    points: vec![
+                        CurvePoint {
+                            input: 0,
+                            output: 0,
+                        },
+                        CurvePoint {
+                            input: 64,
+                            output: 48,
+                        },
+                        CurvePoint {
+                            input: 192,
+                            output: 208,
+                        },
+                        CurvePoint {
+                            input: 255,
+                            output: 255,
+                        },
+                    ],
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(cv.get_pixel(0, 0), [0, 0, 0, 255]);
+        let cb = color_balance(
+            &grad,
+            ColorBalanceParams {
+                midtones: ColorBalanceTriplet {
+                    cyan_red: 25,
+                    magenta_green: 0,
+                    yellow_blue: -15,
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(cb.width(), 16);
+        let hs = hue_saturation(
+            &grad,
+            &HueSaturationParams {
+                master: HueSatValues {
+                    hue: 30,
+                    saturation: 20,
+                    lightness: 5,
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(hs.width(), 16);
+        let cm = channel_mixer(
+            &grad,
+            [
+                [100.0, 0.0, 0.0, 0.0],
+                [0.0, 100.0, 0.0, 0.0],
+                [0.0, 0.0, 100.0, 0.0],
+            ],
+            false,
+        );
+        assert_eq!(cm, grad);
+        let mut sc_adj = [[0i32; 4]; 9];
+        sc_adj[0] = [-20, 10, 15, 0];
+        assert_eq!(selective_color(&grad, sc_adj, true).width(), 16);
+        let gm = gradient_map(
+            &grad,
+            &[
+                GradientStop {
+                    location: 0.0,
+                    rgb: [0, 0, 128],
+                },
+                GradientStop {
+                    location: 1.0,
+                    rgb: [255, 220, 100],
+                },
+            ],
+            false,
+        );
+        assert_eq!(gm.get_pixel(0, 0), [0, 0, 128, 255]);
+        assert_eq!(equalize(&grad).width(), 16);
+    }
+
+    #[test]
+    fn calibrated_filters_distortions_resampling_and_layer_styles_suite() {
+        let mut img = Surface::filled(32, 32, [40, 80, 160, 255]);
+        for y in 10..22u32 {
+            for x in 10..22u32 {
+                img.set_pixel(x, y, [220, 120, 50, 255]);
+            }
+        }
+
+        // Filters
+        assert_eq!(gaussian_blur(&img, 1.5).width(), 32);
+        assert_eq!(gaussian_blur(&img, 4.0).width(), 32);
+        assert_eq!(feather_mask(&img, 3.0).width(), 32);
+        assert_eq!(box_blur(&img, 2).width(), 32);
+        assert_eq!(unsharp_mask(&img, 150.0, 1.5, 0).width(), 32);
+        assert_eq!(high_pass(&img, 4.0).get_pixel(0, 0), [128, 128, 128, 255]);
+        assert_eq!(motion_blur(&img, 30.0, 8.0).width(), 32);
+        assert_eq!(motion_blur(&img, 90.0, 8.0).width(), 32);
+        assert_eq!(surface_blur(&img, 3, 25).width(), 32);
+        let mos = mosaic(&img, 8);
+        assert_eq!(mos.get_pixel(0, 0), mos.get_pixel(7, 7));
+        assert_eq!(blur_3x3(&img).width(), 32);
+        assert_eq!(sharpen_3x3(&img).width(), 32);
+        assert_eq!(sharpen_more_3x3(&img).width(), 32);
+        assert_eq!(median(&img, 1).width(), 32);
+        assert_eq!(dust_and_scratches(&img, 1, 10).width(), 32);
+        assert_eq!(
+            emboss(&img, 135.0, 3, 100).get_pixel(0, 0),
+            [128, 128, 128, 255]
+        );
+        assert_eq!(find_edges(&img).get_pixel(0, 0), [255, 255, 255, 255]);
+        assert_eq!(
+            solarize(&Surface::filled(1, 1, [200, 100, 128, 255])).get_pixel(0, 0),
+            [55, 100, 127, 255]
+        );
+
+        // Distortions
+        assert_eq!(pinch(&img, 50.0).width(), 32);
+        assert_eq!(twirl(&img, 90.0).width(), 32);
+        assert_eq!(spherize(&img, 75.0, SphereMode::HorizontalOnly).width(), 32);
+        assert_eq!(spherize(&img, 50.0, SphereMode::Normal).width(), 32);
+        assert_eq!(
+            polar_coordinates(&img, PolarMode::RectangularToPolar).width(),
+            32
+        );
+        assert_eq!(
+            zigzag(&img, 30.0, 5.0, ZigZagStyle::PondRipples).width(),
+            32
+        );
+        assert_eq!(ripple(&img, 100.0, RippleSize::Medium).width(), 32);
+        assert_eq!(radial_blur_zoom(&img, 20.0, 0.5, 0.5).width(), 32);
+
+        // Resampling (all 5 Photoshop kernels, RGB8 & RGB16)
+        for method in [
+            ResamplingMethod::Nearest,
+            ResamplingMethod::Bilinear,
+            ResamplingMethod::Bicubic,
+            ResamplingMethod::BicubicSharper,
+            ResamplingMethod::BicubicSmoother,
+        ] {
+            let down = resize(&img, 16, 16, method).unwrap();
+            assert_eq!((down.width(), down.height()), (16, 16));
+            let up = resize(&down, 48, 48, method).unwrap();
+            assert_eq!((up.width(), up.height()), (48, 48));
+        }
+
+        // Layer Styles (Drop Shadow + Outer Glow + Stroke on centered square over white BG)
+        let bg = Surface::filled(32, 32, [255, 255, 255, 255]);
+        let mut fg = Surface::new(32, 32);
+        for y in 10..22u32 {
+            for x in 10..22u32 {
+                fg.set_pixel(x, y, [220, 40, 40, 255]);
+            }
+        }
+        let styled = render_layer_style(
+            &fg,
+            &bg,
+            &LayerStyleSpec {
+                drop_shadow: Some(DropShadowStyle {
+                    enabled: true,
+                    distance: 4.0,
+                    size: 5.0,
+                    ..Default::default()
+                }),
+                stroke: Some(StrokeStyle {
+                    enabled: true,
+                    size: 2,
+                    position: StrokePosition::Outside,
+                    blend_mode: BlendMode::Normal,
+                    opacity: 1.0,
+                    color: [0, 0, 0],
+                }),
+                ..Default::default()
+            },
+        );
+        // Inside square stays red, stroke pixel right outside turns black, shadow darkens lower-right BG
+        assert_eq!(styled.get_pixel(15, 15), [220, 40, 40, 255]);
+        assert_eq!(styled.get_pixel(9, 15), [0, 0, 0, 255]);
+        assert!(
+            styled.get_pixel(24, 24)[0] < 255,
+            "Drop shadow should darken lower-right backdrop"
+        );
     }
 }

@@ -101,7 +101,48 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                 }
             }
         }
-        _ => {}
+        AdjustmentSpec::BrightnessContrast {
+            brightness,
+            contrast,
+            legacy,
+        } => {
+            return crate::adjustments::brightness_contrast(
+                source,
+                brightness.round() as i32,
+                contrast.round() as i32,
+                *legacy,
+            );
+        }
+        AdjustmentSpec::Exposure {
+            exposure,
+            offset,
+            gamma,
+        } => {
+            return crate::adjustments::exposure(source, *exposure, *offset, *gamma);
+        }
+        AdjustmentSpec::Vibrance {
+            vibrance,
+            saturation,
+        } => {
+            return crate::adjustments::vibrance(source, *vibrance as f64, *saturation as f64);
+        }
+        AdjustmentSpec::PhotoFilter {
+            rgb,
+            density,
+            preserve_luminosity,
+        } => {
+            let rgb8 = [
+                (unit(rgb[0]) * 255.0).round() as u8,
+                (unit(rgb[1]) * 255.0).round() as u8,
+                (unit(rgb[2]) * 255.0).round() as u8,
+            ];
+            return crate::adjustments::photo_filter(
+                source,
+                rgb8,
+                *density as f64,
+                *preserve_luminosity,
+            );
+        }
     }
     out
 }
