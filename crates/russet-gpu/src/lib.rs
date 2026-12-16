@@ -12,12 +12,17 @@
 //! - **Guaranteed CPU fallback:** Deterministic Photoshop 27.2.0-calibrated CPU reference (`CpuBackend`)
 //!   whenever running headless without a hardware GPU (e.g. CI runners).
 
+#[cfg(feature = "wgpu-backend")]
+mod filters_gpu;
+
 use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
 use russet_core::Surface;
 use russet_imaging::{
-    black_white_6ch_rgba8, blend_rgba8, invert_rgba8, BlackWhiteWeights, BlendMode,
+    apply_lut_rgb8, black_white_6ch_rgba8, blend_rgba8, gaussian_blur, high_pass, invert_rgba8,
+    mosaic, motion_blur, photo_filter, pinch, spherize, surface_blur, twirl, unsharp_mask,
+    vibrance, BlackWhiteWeights, BlendMode, SphereMode,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +173,30 @@ pub trait ComputeBackend {
     fn invert(&self, surface: &mut Surface);
     fn black_white(&self, surface: &mut Surface, weights: BlackWhiteWeights);
     fn blend(&self, dst: &mut Surface, src: &Surface, mode: BlendMode, opacity: f32);
+    fn apply_lut_rgb8(
+        &self,
+        surface: &mut Surface,
+        r_lut: &[u8; 256],
+        g_lut: &[u8; 256],
+        b_lut: &[u8; 256],
+    );
+    fn vibrance(&self, surface: &mut Surface, vibrance_val: f64, saturation_val: f64);
+    fn photo_filter(
+        &self,
+        surface: &mut Surface,
+        filter_rgb8: [u8; 3],
+        density: f64,
+        preserve_luminosity: bool,
+    );
+    fn gaussian_blur(&self, surface: &mut Surface, radius: f64);
+    fn unsharp_mask(&self, surface: &mut Surface, amount_percent: f64, radius: f64, threshold: u8);
+    fn high_pass(&self, surface: &mut Surface, radius: f64);
+    fn motion_blur(&self, surface: &mut Surface, angle: f64, distance: f64);
+    fn surface_blur(&self, surface: &mut Surface, radius: usize, threshold: u8);
+    fn mosaic(&self, surface: &mut Surface, cell_size: usize);
+    fn twirl(&self, surface: &mut Surface, angle: f64);
+    fn spherize(&self, surface: &mut Surface, amount: f64, mode: SphereMode);
+    fn pinch(&self, surface: &mut Surface, amount: f64);
 }
 
 /// Deterministic CPU reference backend (always available on every platform and CI runner).
@@ -193,6 +222,66 @@ impl ComputeBackend for CpuBackend {
 
     fn blend(&self, dst: &mut Surface, src: &Surface, mode: BlendMode, opacity: f32) {
         blend_rgba8(dst, src, mode, opacity);
+    }
+
+    fn apply_lut_rgb8(
+        &self,
+        surface: &mut Surface,
+        r_lut: &[u8; 256],
+        g_lut: &[u8; 256],
+        b_lut: &[u8; 256],
+    ) {
+        *surface = apply_lut_rgb8(surface, r_lut, g_lut, b_lut);
+    }
+
+    fn vibrance(&self, surface: &mut Surface, vibrance_val: f64, saturation_val: f64) {
+        *surface = vibrance(surface, vibrance_val, saturation_val);
+    }
+
+    fn photo_filter(
+        &self,
+        surface: &mut Surface,
+        filter_rgb8: [u8; 3],
+        density: f64,
+        preserve_luminosity: bool,
+    ) {
+        *surface = photo_filter(surface, filter_rgb8, density, preserve_luminosity);
+    }
+
+    fn gaussian_blur(&self, surface: &mut Surface, radius: f64) {
+        *surface = gaussian_blur(surface, radius);
+    }
+
+    fn unsharp_mask(&self, surface: &mut Surface, amount_percent: f64, radius: f64, threshold: u8) {
+        *surface = unsharp_mask(surface, amount_percent, radius, threshold as i32);
+    }
+
+    fn high_pass(&self, surface: &mut Surface, radius: f64) {
+        *surface = high_pass(surface, radius);
+    }
+
+    fn motion_blur(&self, surface: &mut Surface, angle: f64, distance: f64) {
+        *surface = motion_blur(surface, angle, distance);
+    }
+
+    fn surface_blur(&self, surface: &mut Surface, radius: usize, threshold: u8) {
+        *surface = surface_blur(surface, radius, threshold);
+    }
+
+    fn mosaic(&self, surface: &mut Surface, cell_size: usize) {
+        *surface = mosaic(surface, cell_size);
+    }
+
+    fn twirl(&self, surface: &mut Surface, angle: f64) {
+        *surface = twirl(surface, angle);
+    }
+
+    fn spherize(&self, surface: &mut Surface, amount: f64, mode: SphereMode) {
+        *surface = spherize(surface, amount, mode);
+    }
+
+    fn pinch(&self, surface: &mut Surface, amount: f64) {
+        *surface = pinch(surface, amount);
     }
 }
 
@@ -231,6 +320,7 @@ pub struct WgpuBackend {
     invert_pipeline: wgpu::ComputePipeline,
     bw_pipeline: wgpu::ComputePipeline,
     blend_pipeline: wgpu::ComputePipeline,
+    filters: filters_gpu::FilterPipelines,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -301,8 +391,7 @@ impl WgpuBackend {
             &wgpu::DeviceDescriptor {
                 label: Some("Russet Universal GPU Device"),
                 required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                required_limits: adapter.limits(),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -377,10 +466,13 @@ impl WgpuBackend {
             })
         };
 
+        let filters = filters_gpu::FilterPipelines::new(&device);
+
         Some(Self {
             invert_pipeline: make_pipeline("invert_rgba8"),
             bw_pipeline: make_pipeline("black_white_6ch_rgba8"),
             blend_pipeline: make_pipeline("blend_rgba8"),
+            filters,
             device,
             queue,
             adapter_info,
@@ -585,6 +677,95 @@ impl ComputeBackend for WgpuBackend {
             BlackWhiteUniform::zeroed(),
         );
     }
+
+    fn apply_lut_rgb8(
+        &self,
+        surface: &mut Surface,
+        r_lut: &[u8; 256],
+        g_lut: &[u8; 256],
+        b_lut: &[u8; 256],
+    ) {
+        self.filters
+            .apply_lut_rgb8(&self.device, &self.queue, surface, r_lut, g_lut, b_lut);
+    }
+
+    fn vibrance(&self, surface: &mut Surface, vibrance_val: f64, saturation_val: f64) {
+        self.filters.vibrance(
+            &self.device,
+            &self.queue,
+            surface,
+            vibrance_val,
+            saturation_val,
+        );
+    }
+
+    fn photo_filter(
+        &self,
+        surface: &mut Surface,
+        filter_rgb8: [u8; 3],
+        density: f64,
+        preserve_luminosity: bool,
+    ) {
+        self.filters.photo_filter(
+            &self.device,
+            &self.queue,
+            surface,
+            filter_rgb8,
+            density,
+            preserve_luminosity,
+        );
+    }
+
+    fn gaussian_blur(&self, surface: &mut Surface, radius: f64) {
+        self.filters
+            .gaussian_blur(&self.device, &self.queue, surface, radius);
+    }
+
+    fn unsharp_mask(&self, surface: &mut Surface, amount_percent: f64, radius: f64, threshold: u8) {
+        self.filters.unsharp_mask(
+            &self.device,
+            &self.queue,
+            surface,
+            amount_percent,
+            radius,
+            threshold,
+        );
+    }
+
+    fn high_pass(&self, surface: &mut Surface, radius: f64) {
+        self.filters
+            .high_pass(&self.device, &self.queue, surface, radius);
+    }
+
+    fn motion_blur(&self, surface: &mut Surface, angle: f64, distance: f64) {
+        self.filters
+            .motion_blur(&self.device, &self.queue, surface, angle, distance);
+    }
+
+    fn surface_blur(&self, surface: &mut Surface, radius: usize, threshold: u8) {
+        self.filters
+            .surface_blur(&self.device, &self.queue, surface, radius, threshold);
+    }
+
+    fn mosaic(&self, surface: &mut Surface, cell_size: usize) {
+        self.filters
+            .mosaic(&self.device, &self.queue, surface, cell_size);
+    }
+
+    fn twirl(&self, surface: &mut Surface, angle: f64) {
+        self.filters
+            .twirl(&self.device, &self.queue, surface, angle);
+    }
+
+    fn spherize(&self, surface: &mut Surface, amount: f64, mode: SphereMode) {
+        self.filters
+            .spherize(&self.device, &self.queue, surface, amount, mode);
+    }
+
+    fn pinch(&self, surface: &mut Surface, amount: f64) {
+        self.filters
+            .pinch(&self.device, &self.queue, surface, amount);
+    }
 }
 
 /// Runtime compute dispatcher that automatically selects the fastest hardware GPU
@@ -707,6 +888,114 @@ impl ComputeBackend for ComputeEngine {
             Self::Cpu(c) => c.blend(dst, src, mode, opacity),
         }
     }
+
+    fn apply_lut_rgb8(
+        &self,
+        surface: &mut Surface,
+        r_lut: &[u8; 256],
+        g_lut: &[u8; 256],
+        b_lut: &[u8; 256],
+    ) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.apply_lut_rgb8(surface, r_lut, g_lut, b_lut),
+            Self::Cpu(c) => c.apply_lut_rgb8(surface, r_lut, g_lut, b_lut),
+        }
+    }
+
+    fn vibrance(&self, surface: &mut Surface, vibrance_val: f64, saturation_val: f64) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.vibrance(surface, vibrance_val, saturation_val),
+            Self::Cpu(c) => c.vibrance(surface, vibrance_val, saturation_val),
+        }
+    }
+
+    fn photo_filter(
+        &self,
+        surface: &mut Surface,
+        filter_rgb8: [u8; 3],
+        density: f64,
+        preserve_luminosity: bool,
+    ) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.photo_filter(surface, filter_rgb8, density, preserve_luminosity),
+            Self::Cpu(c) => c.photo_filter(surface, filter_rgb8, density, preserve_luminosity),
+        }
+    }
+
+    fn gaussian_blur(&self, surface: &mut Surface, radius: f64) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.gaussian_blur(surface, radius),
+            Self::Cpu(c) => c.gaussian_blur(surface, radius),
+        }
+    }
+
+    fn unsharp_mask(&self, surface: &mut Surface, amount_percent: f64, radius: f64, threshold: u8) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.unsharp_mask(surface, amount_percent, radius, threshold),
+            Self::Cpu(c) => c.unsharp_mask(surface, amount_percent, radius, threshold),
+        }
+    }
+
+    fn high_pass(&self, surface: &mut Surface, radius: f64) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.high_pass(surface, radius),
+            Self::Cpu(c) => c.high_pass(surface, radius),
+        }
+    }
+
+    fn motion_blur(&self, surface: &mut Surface, angle: f64, distance: f64) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.motion_blur(surface, angle, distance),
+            Self::Cpu(c) => c.motion_blur(surface, angle, distance),
+        }
+    }
+
+    fn surface_blur(&self, surface: &mut Surface, radius: usize, threshold: u8) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.surface_blur(surface, radius, threshold),
+            Self::Cpu(c) => c.surface_blur(surface, radius, threshold),
+        }
+    }
+
+    fn mosaic(&self, surface: &mut Surface, cell_size: usize) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.mosaic(surface, cell_size),
+            Self::Cpu(c) => c.mosaic(surface, cell_size),
+        }
+    }
+
+    fn twirl(&self, surface: &mut Surface, angle: f64) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.twirl(surface, angle),
+            Self::Cpu(c) => c.twirl(surface, angle),
+        }
+    }
+
+    fn spherize(&self, surface: &mut Surface, amount: f64, mode: SphereMode) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.spherize(surface, amount, mode),
+            Self::Cpu(c) => c.spherize(surface, amount, mode),
+        }
+    }
+
+    fn pinch(&self, surface: &mut Surface, amount: f64) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Wgpu(g) => g.pinch(surface, amount),
+            Self::Cpu(c) => c.pinch(surface, amount),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -813,5 +1102,167 @@ mod tests {
         let mut hm = ps_bg.clone();
         engine.blend(&mut hm, &ps_fg, BlendMode::HardMix, 0.70);
         assert_eq!(hm.get_pixel(0, 0)[2], 1);
+    }
+
+    fn max_abs_diff_and_exact_pct(a: &Surface, b: &Surface) -> (i32, f64) {
+        assert_eq!(a.bytes().len(), b.bytes().len());
+        let mut max_err = 0i32;
+        let mut exact = 0usize;
+        for (&x, &y) in a.bytes().iter().zip(b.bytes().iter()) {
+            let d = (x as i32 - y as i32).abs();
+            if d == 0 {
+                exact += 1;
+            }
+            if d > max_err {
+                max_err = d;
+            }
+        }
+        let pct = (exact as f64) * 100.0 / (a.bytes().len().max(1) as f64);
+        (max_err, pct)
+    }
+
+    #[test]
+    fn all_19_filter_shaders_gpu_vs_cpu_parity() {
+        let engine = ComputeEngine::auto_detect();
+        let cpu = CpuBackend;
+        let base = test_pattern(192, 128);
+
+        // 1. LUT RGB8 — bit-exact (MAXERR == 0)
+        let mut r_lut = [0u8; 256];
+        let mut g_lut = [0u8; 256];
+        let mut b_lut = [0u8; 256];
+        for i in 0..256usize {
+            r_lut[i] = ((i * 220) / 255).min(255) as u8;
+            g_lut[i] = (i as u8).saturating_add(15);
+            b_lut[i] = (255 - i) as u8;
+        }
+        let (mut g, mut c) = (base.clone(), base.clone());
+        engine.apply_lut_rgb8(&mut g, &r_lut, &g_lut, &b_lut);
+        cpu.apply_lut_rgb8(&mut c, &r_lut, &g_lut, &b_lut);
+        assert_eq!(g, c, "lut_rgb8 GPU/CPU bit-exact");
+
+        // 2. Vibrance (+40 / +20 and -35 / 0) — f32 vs f64 <= 1 LSB, >= 99.5% exact
+        for (v, s) in [(40.0, 20.0), (-35.0, 0.0)] {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.vibrance(&mut g, v, s);
+            cpu.vibrance(&mut c, v, s);
+            let (max_e, pct) = max_abs_diff_and_exact_pct(&g, &c);
+            assert!(
+                max_e <= 1 && pct >= 99.5,
+                "vibrance({v},{s}) max_err={max_e} exact={pct:.3}%"
+            );
+        }
+
+        // 3. Photo Filter (Warming 85, preserve_luminosity true & false) — <= 1 LSB, >= 99.5% exact
+        for pres in [true, false] {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.photo_filter(&mut g, [236, 138, 0], 25.0, pres);
+            cpu.photo_filter(&mut c, [236, 138, 0], 25.0, pres);
+            let (max_e, pct) = max_abs_diff_and_exact_pct(&g, &c);
+            assert!(
+                max_e <= 1 && pct >= 99.5,
+                "photo_filter(pres={pres}) max_err={max_e} exact={pct:.3}%"
+            );
+        }
+
+        // 4. Gaussian Blur (FIR r=1.5 AND odd-box r=6.0) — bit-exact (MAXERR == 0)!
+        for r in [1.5, 6.0] {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.gaussian_blur(&mut g, r);
+            cpu.gaussian_blur(&mut c, r);
+            assert_eq!(g, c, "gaussian_blur(r={r}) GPU/CPU bit-exact");
+        }
+
+        // 5. Fused Unsharp Mask (FIR r=1.5 and odd-box r=4.0) — <= 1 LSB, >= 99.9% exact
+        for r in [1.5, 4.0] {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.unsharp_mask(&mut g, 150.0, r, 4);
+            cpu.unsharp_mask(&mut c, 150.0, r, 4);
+            let (max_e, pct) = max_abs_diff_and_exact_pct(&g, &c);
+            assert!(
+                max_e <= 1 && pct >= 99.9,
+                "unsharp_mask(r={r}) max_err={max_e} exact={pct:.3}%"
+            );
+        }
+
+        // 6. Fused High Pass (r=1.5 and r=8.0) — bit-exact (MAXERR == 0)!
+        for r in [1.5, 8.0] {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.high_pass(&mut g, r);
+            cpu.high_pass(&mut c, r);
+            assert_eq!(g, c, "high_pass(r={r}) GPU/CPU bit-exact");
+        }
+
+        // 7. Motion Blur (0° horizontal exact, 90° transposed exact, 30° oblique 3-pass Keys shear)
+        for (ang, dist, exact_req) in [(0.0, 20.0, true), (90.0, 16.0, true), (30.0, 24.0, false)] {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.motion_blur(&mut g, ang, dist);
+            cpu.motion_blur(&mut c, ang, dist);
+            if exact_req {
+                assert_eq!(g, c, "motion_blur({ang}°, {dist}px) bit-exact");
+            } else {
+                let (max_e, pct) = max_abs_diff_and_exact_pct(&g, &c);
+                assert!(
+                    max_e <= 1 && pct >= 99.5,
+                    "motion_blur({ang}°, {dist}px) max_err={max_e} exact={pct:.3}%"
+                );
+            }
+        }
+
+        // 8. Surface Blur (bilateral) — <= 1 LSB, >= 99.5% exact
+        {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.surface_blur(&mut g, 4, 25);
+            cpu.surface_blur(&mut c, 4, 25);
+            let (max_e, pct) = max_abs_diff_and_exact_pct(&g, &c);
+            assert!(
+                max_e <= 1 && pct >= 99.5,
+                "surface_blur max_err={max_e} exact={pct:.3}%"
+            );
+        }
+
+        // 9. Mosaic (2-pass GPU avg+fill) — bit-exact (MAXERR == 0)!
+        {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.mosaic(&mut g, 12);
+            cpu.mosaic(&mut c, 12);
+            assert_eq!(g, c, "mosaic GPU/CPU bit-exact");
+        }
+
+        // 10. Twirl, Spherize (Normal / Horiz / Vert), Pinch — <= 1 LSB, >= 99.0% exact
+        {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.twirl(&mut g, 90.0);
+            cpu.twirl(&mut c, 90.0);
+            let (max_e, pct) = max_abs_diff_and_exact_pct(&g, &c);
+            assert!(
+                max_e <= 1 && pct >= 99.0,
+                "twirl max_err={max_e} exact={pct:.3}%"
+            );
+        }
+        for mode in [
+            SphereMode::Normal,
+            SphereMode::HorizontalOnly,
+            SphereMode::VerticalOnly,
+        ] {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.spherize(&mut g, 75.0, mode);
+            cpu.spherize(&mut c, 75.0, mode);
+            let (max_e, pct) = max_abs_diff_and_exact_pct(&g, &c);
+            assert!(
+                max_e <= 1 && pct >= 99.0,
+                "spherize({mode:?}) max_err={max_e} exact={pct:.3}%"
+            );
+        }
+        {
+            let (mut g, mut c) = (base.clone(), base.clone());
+            engine.pinch(&mut g, 50.0);
+            cpu.pinch(&mut c, 50.0);
+            let (max_e, pct) = max_abs_diff_and_exact_pct(&g, &c);
+            assert!(
+                max_e <= 1 && pct >= 99.0,
+                "pinch max_err={max_e} exact={pct:.3}%"
+            );
+        }
     }
 }
