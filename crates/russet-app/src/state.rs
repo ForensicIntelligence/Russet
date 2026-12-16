@@ -13,7 +13,7 @@ use eframe::egui;
 use russet_ai::{CloudImageProvider, EditPlan};
 use russet_api::CommandRequest;
 use russet_core::{
-    ColorEncoding, ColorMode, Document, HistoryStack, LayerKnockout, PixelDepth, Surface,
+    BlendMode, ColorEncoding, ColorMode, Document, HistoryStack, LayerKnockout, PixelDepth, Surface,
 };
 use russet_imaging::{
     composite_document, PolarMode, ResamplingMethod, RippleSize, SphereMode, StrokePosition,
@@ -219,51 +219,6 @@ impl ActiveTool {
             Self::RotateView => "R",
             Self::Zoom => "Z",
             _ => "",
-        }
-    }
-
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Self::Move => "✥",
-            Self::Artboard => "⊞",
-            Self::Marquee | Self::RowMarquee | Self::ColumnMarquee => "▭",
-            Self::EllipticalMarquee => "◯",
-            Self::Lasso | Self::PolygonLasso | Self::MagneticLasso => "∿",
-            Self::ObjectSelection | Self::QuickSelection | Self::MagicWand => "✦",
-            Self::Crop | Self::PerspectiveCrop => "⌌",
-            Self::Slice => "✂",
-            Self::Frame => "⊠",
-            Self::Eyedropper | Self::ColorSampler => "◎",
-            Self::Ruler => "📏",
-            Self::Count => "#",
-            Self::SpotHealing | Self::Remove | Self::HealingBrush | Self::Patch | Self::RedEye => {
-                "✚"
-            }
-            Self::Brush | Self::ColorReplacement | Self::MixerBrush => "✎",
-            Self::Pencil => "✏",
-            Self::CloneStamp | Self::PatternStamp => "⏚",
-            Self::HistoryBrush | Self::ArtHistoryBrush => "↺",
-            Self::Eraser | Self::BackgroundEraser | Self::MagicEraser => "⌫",
-            Self::Gradient => "◧",
-            Self::PaintBucket => "▧",
-            Self::BlurBrush => "💧",
-            Self::SharpenBrush => "▲",
-            Self::SmudgeBrush => "☞",
-            Self::Dodge => "◐",
-            Self::Burn => "🔥",
-            Self::Sponge => "◌",
-            Self::Pen | Self::FreeformPen | Self::CurvaturePen => "✒",
-            Self::HorizontalType | Self::VerticalType | Self::TypeMask => "T",
-            Self::PathSelection | Self::DirectSelection => "➤",
-            Self::Rectangle => "□",
-            Self::Ellipse => "○",
-            Self::Triangle => "△",
-            Self::Polygon => "⬠",
-            Self::Star => "☆",
-            Self::Line => "╱",
-            Self::Hand => "✋",
-            Self::RotateView => "↻",
-            Self::Zoom => "🔍",
         }
     }
 
@@ -825,4 +780,305 @@ pub struct SplashState {
     pub shown_at: Instant,
     pub visible: bool,
     pub texture: Option<egui::TextureHandle>,
+}
+
+/// Built-in Photoshop-style brush preset.
+#[derive(Debug, Clone, Copy)]
+pub struct BrushPreset {
+    pub name: &'static str,
+    pub size: f32,
+    pub hardness: f32,
+    pub opacity: f32,
+    pub flow: f32,
+    pub spacing: f32,
+    pub scattering: f32,
+}
+
+impl BrushPreset {
+    pub const BUILTINS: &'static [BrushPreset] = &[
+        BrushPreset {
+            name: "Soft Round",
+            size: 30.0,
+            hardness: 0.15,
+            opacity: 1.0,
+            flow: 1.0,
+            spacing: 0.18,
+            scattering: 0.0,
+        },
+        BrushPreset {
+            name: "Hard Round",
+            size: 24.0,
+            hardness: 0.98,
+            opacity: 1.0,
+            flow: 1.0,
+            spacing: 0.15,
+            scattering: 0.0,
+        },
+        BrushPreset {
+            name: "Soft Airbrush",
+            size: 64.0,
+            hardness: 0.05,
+            opacity: 0.65,
+            flow: 0.35,
+            spacing: 0.12,
+            scattering: 0.0,
+        },
+        BrushPreset {
+            name: "Detail Pencil",
+            size: 6.0,
+            hardness: 1.0,
+            opacity: 1.0,
+            flow: 1.0,
+            spacing: 0.10,
+            scattering: 0.0,
+        },
+        BrushPreset {
+            name: "Textured Chalk",
+            size: 36.0,
+            hardness: 0.72,
+            opacity: 0.85,
+            flow: 0.80,
+            spacing: 0.28,
+            scattering: 0.18,
+        },
+        BrushPreset {
+            name: "Spatter Scatter",
+            size: 28.0,
+            hardness: 0.88,
+            opacity: 0.90,
+            flow: 0.75,
+            spacing: 0.45,
+            scattering: 0.55,
+        },
+    ];
+}
+
+/// Complete Photoshop / Photato Brush & Painting Options Bar state.
+#[derive(Debug, Clone)]
+pub struct BrushOptions {
+    pub size: f32,
+    pub hardness: f32,
+    pub blend_mode: BlendMode,
+    pub opacity: f32,
+    pub flow: f32,
+    pub smoothing: f32,
+    pub spacing: f32,
+    pub scattering: f32,
+    pub airbrush: bool,
+    pub pressure_size: bool,
+    pub pressure_opacity: bool,
+    pub active_preset: usize,
+}
+
+impl Default for BrushOptions {
+    fn default() -> Self {
+        Self {
+            size: 30.0,
+            hardness: 0.75,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            flow: 1.0,
+            smoothing: 0.10,
+            spacing: 0.18,
+            scattering: 0.0,
+            airbrush: false,
+            pressure_size: false,
+            pressure_opacity: false,
+            active_preset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionCombineMode {
+    New,
+    Add,
+    Subtract,
+    Intersect,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectionToolOptions {
+    pub combine: SelectionCombineMode,
+    pub feather_px: f32,
+    pub anti_alias: bool,
+    pub tolerance: u8,
+    pub contiguous: bool,
+}
+
+impl Default for SelectionToolOptions {
+    fn default() -> Self {
+        Self {
+            combine: SelectionCombineMode::New,
+            feather_px: 0.0,
+            anti_alias: true,
+            tolerance: 32,
+            contiguous: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientStyle {
+    Linear,
+    Radial,
+    Angle,
+    Reflected,
+    Diamond,
+}
+
+#[derive(Debug, Clone)]
+pub struct GradientToolOptions {
+    pub style: GradientStyle,
+    pub reverse: bool,
+    pub opacity: f32,
+}
+
+impl Default for GradientToolOptions {
+    fn default() -> Self {
+        Self {
+            style: GradientStyle::Linear,
+            reverse: false,
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ShapeToolOptions {
+    pub fill_enabled: bool,
+    pub stroke_enabled: bool,
+    pub stroke_color: [u8; 3],
+    pub stroke_width: f32,
+    pub polygon_sides: usize,
+}
+
+impl Default for ShapeToolOptions {
+    fn default() -> Self {
+        Self {
+            fill_enabled: true,
+            stroke_enabled: false,
+            stroke_color: [255, 255, 255],
+            stroke_width: 3.0,
+            polygon_sides: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MoveToolOptions {
+    pub auto_select: bool,
+    pub show_transform_controls: bool,
+}
+
+impl Default for MoveToolOptions {
+    fn default() -> Self {
+        Self {
+            auto_select: true,
+            show_transform_controls: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropAspectPreset {
+    Unconstrained,
+    Square1x1,
+    Ratio4x3,
+    Ratio3x2,
+    Ratio16x9,
+}
+
+impl CropAspectPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unconstrained => "Ratio (Free)",
+            Self::Square1x1 => "1 : 1 (Square)",
+            Self::Ratio4x3 => "4 : 3",
+            Self::Ratio3x2 => "3 : 2",
+            Self::Ratio16x9 => "16 : 9",
+        }
+    }
+
+    pub fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Unconstrained => None,
+            Self::Square1x1 => Some(1.0),
+            Self::Ratio4x3 => Some(4.0 / 3.0),
+            Self::Ratio3x2 => Some(1.5),
+            Self::Ratio16x9 => Some(16.0 / 9.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CropToolOptions {
+    pub aspect: CropAspectPreset,
+    pub delete_cropped_pixels: bool,
+}
+
+impl Default for CropToolOptions {
+    fn default() -> Self {
+        Self {
+            aspect: CropAspectPreset::Unconstrained,
+            delete_cropped_pixels: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RulerState {
+    pub start: Option<(f32, f32)>,
+    pub end: Option<(f32, f32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeToolOptions {
+    pub text: String,
+    pub font_family: String,
+    pub size_pt: f32,
+    pub align: TextAlign,
+}
+
+impl Default for TypeToolOptions {
+    fn default() -> Self {
+        Self {
+            text: "RUSSET".into(),
+            font_family: "Helvetica Neue".into(),
+            size_pt: 42.0,
+            align: TextAlign::Left,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenMode {
+    Standard,
+    FullWithMenus,
+    CanvasOnly,
+}
+
+impl ScreenMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::FullWithMenus,
+            Self::FullWithMenus => Self::CanvasOnly,
+            Self::CanvasOnly => Self::Standard,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard Screen Mode",
+            Self::FullWithMenus => "Full Screen with Menu Bar",
+            Self::CanvasOnly => "Full Screen Canvas Mode",
+        }
+    }
 }

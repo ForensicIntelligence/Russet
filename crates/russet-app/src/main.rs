@@ -1,6 +1,7 @@
 mod bench;
 mod dialogs;
 mod gui;
+mod icons;
 mod menus;
 mod state;
 
