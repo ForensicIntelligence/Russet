@@ -106,11 +106,8 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                             app.quick_export_png();
                             ui.close_menu();
                         }
-                        if ui
-                            .button("Export As… (PNG / JPEG / TIFF / WebP / EXR / PDF)")
-                            .clicked()
-                        {
-                            app.save_file_dialog(true);
+                        if ui.button("Export As…  (⌥⇧⌘W)").clicked() {
+                            app.open_export_as_dialog();
                             ui.close_menu();
                         }
                         if ui.button("Export Layers to PSD…").clicked() {
@@ -125,6 +122,20 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                     }
                     ui.separator();
                     ui.menu_button("Scripts", |ui| {
+                        if ui.button("Image Processor… (Batch Folder)").clicked() {
+                            app.dialog = Some(ActiveDialog::ImageProcessor {
+                                input_dir: String::new(),
+                                output_dir: String::new(),
+                                format_idx: 0,
+                                resize_enabled: false,
+                                max_w: 1920,
+                                max_h: 1080,
+                                action_idx: 0,
+                                status: String::new(),
+                            });
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button("Delete All Empty Layers").clicked() {
                             app.delete_hidden_or_empty_layers(false);
                             ui.close_menu();
@@ -178,6 +189,13 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                         app.dialog = Some(ActiveDialog::Fill {
                             contents: FillChoice::Foreground,
                             opacity_pct: 100.0,
+                        });
+                        ui.close_menu();
+                    }
+                    if ui.button("Content-Aware Fill…").clicked() {
+                        app.dialog = Some(ActiveDialog::ContentAwareFill {
+                            iterations: 48,
+                            feather_px: 2.0,
                         });
                         ui.close_menu();
                     }
@@ -504,6 +522,16 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                         app.duplicate_active_document();
                         ui.close_menu();
                     }
+                    if ui.button("Apply Image…").clicked() {
+                        app.dialog = Some(ActiveDialog::ApplyImage {
+                            source_layer_idx: 0,
+                            channel: 0,
+                            blend_mode: russet_core::BlendMode::Multiply,
+                            opacity_pct: 100.0,
+                            invert: false,
+                        });
+                        ui.close_menu();
+                    }
                 });
 
                 // 5. Layer
@@ -794,6 +822,27 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                         ui.close_menu();
                     }
                     ui.separator();
+                    if ui.button("Color Range…").clicked() {
+                        app.dialog = Some(ActiveDialog::ColorRange {
+                            mode: 0,
+                            target_rgb: app.fg_color,
+                            fuzziness: 48.0,
+                            invert: false,
+                        });
+                        ui.close_menu();
+                    }
+                    if ui.button("Select and Mask…  (⌥⌘R)").clicked() {
+                        app.dialog = Some(ActiveDialog::SelectAndMask {
+                            smooth: 0.0,
+                            feather: 0.0,
+                            contrast: 0.0,
+                            shift_edge: 0.0,
+                            output_mode: 0,
+                            orig_mask: None,
+                        });
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("Subject (On-Device AI)").clicked() {
                         if let Some(tab) = app.active_tab_mut() {
                             if let Ok(flat) = composite_document(&tab.doc) {
@@ -866,6 +915,45 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
                         app.repeat_last_filter();
                         ui.close_menu();
                     }
+                    ui.separator();
+                    if ui.button("Camera Raw Filter…  (⇧⌘A)").clicked() {
+                        app.open_camera_raw_dialog();
+                        ui.close_menu();
+                    }
+                    if ui.button("Liquify / Warp…  (⇧⌘X)").clicked() {
+                        app.dialog = Some(ActiveDialog::LiquifyWarp {
+                            preset: 1,
+                            strength: 35.0,
+                            center_x: 0.5,
+                            center_y: 0.5,
+                            radius: 0.5,
+                        });
+                        ui.close_menu();
+                    }
+                    ui.menu_button("Blur Gallery", |ui| {
+                        if ui.button("Tilt-Shift…").clicked() {
+                            app.dialog = Some(ActiveDialog::BlurGallery {
+                                is_iris: false,
+                                blur_radius: 12.0,
+                                center_x: 0.5,
+                                center_y: 0.5,
+                                focus_size: 0.30,
+                                feather: 0.25,
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button("Iris Blur…").clicked() {
+                            app.dialog = Some(ActiveDialog::BlurGallery {
+                                is_iris: true,
+                                blur_radius: 12.0,
+                                center_x: 0.5,
+                                center_y: 0.5,
+                                focus_size: 0.35,
+                                feather: 0.25,
+                            });
+                            ui.close_menu();
+                        }
+                    });
                     ui.separator();
                     ui.menu_button("Blur", |ui| {
                         if ui.button("Blur").clicked() {

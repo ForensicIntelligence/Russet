@@ -994,6 +994,44 @@ impl RussetApp {
         }
     }
 
+    pub fn open_camera_raw_dialog(&mut self) {
+        self.dialog = Some(ActiveDialog::CameraRaw {
+            temperature: 0.0,
+            tint: 0.0,
+            exposure: 0.0,
+            contrast: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            clarity: 0.0,
+            vibrance: 0.0,
+            saturation: 0.0,
+            vignette: 0.0,
+            grain: 0.0,
+        });
+    }
+
+    pub fn open_export_as_dialog(&mut self) {
+        let (w, h) = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| (t.doc.width, t.doc.height))
+            .unwrap_or((1280, 800));
+        self.dialog = Some(ActiveDialog::ExportAs {
+            format_idx: 0,
+            width: w,
+            height: h,
+            constrain: true,
+            aspect: (w as f64) / (h.max(1) as f64),
+            resample: russet_imaging::ResamplingMethod::Bicubic,
+            jpeg_quality: 90,
+            embed_srgb: true,
+            estimated_bytes: None,
+            last_sig: String::new(),
+        });
+    }
+
     pub fn quick_export_png(&mut self) {
         let default_name = self
             .tabs
@@ -2146,6 +2184,27 @@ impl RussetApp {
             });
         } else if cmd && ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
             self.repeat_last_filter();
+        } else if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::A)) {
+            self.open_camera_raw_dialog();
+        } else if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::X)) {
+            self.dialog = Some(ActiveDialog::LiquifyWarp {
+                preset: 1,
+                strength: 35.0,
+                center_x: 0.5,
+                center_y: 0.5,
+                radius: 0.5,
+            });
+        } else if cmd && ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::R)) {
+            self.dialog = Some(ActiveDialog::SelectAndMask {
+                smooth: 0.0,
+                feather: 0.0,
+                contrast: 0.0,
+                shift_edge: 0.0,
+                output_mode: 0,
+                orig_mask: None,
+            });
+        } else if cmd && shift && ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::W)) {
+            self.open_export_as_dialog();
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::R)) {
             self.vis.show_rulers = !self.vis.show_rulers;
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::Semicolon)) {
@@ -2770,8 +2829,8 @@ impl RussetApp {
                         if ui.small_button("AI").on_hover_text("OpenRouter / OpenUncensored Studio").clicked() {
                             self.open_ai_studio_dialog(CloudImageProvider::OpenRouter);
                         }
-                        if ui.small_button("Export").on_hover_text("Export As…").clicked() {
-                            self.save_file_dialog(true);
+                        if ui.small_button("Export").on_hover_text("Export As… (⌥⇧⌘W)").clicked() {
+                            self.open_export_as_dialog();
                         }
                         if ui.small_button("Guide").on_hover_text("Offline Workflow Guide / Helper").clicked() {
                             self.vis.show_right_dock = true;
