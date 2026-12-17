@@ -256,93 +256,267 @@ pub fn convert_color_mode(
 // 2. Layer Matting (`Defringe`, `Remove Black Matte`, `Remove White Matte`)
 // ---------------------------------------------------------------------------
 
-pub fn remove_black_matte(surface: &Surface) -> Surface {
-    let mut dst = surface.bytes().to_vec();
-    if surface.depth() != PixelDepth::U8 {
-        let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
-        return remove_black_matte(&u8_in).converted(surface.depth(), surface.color_encoding());
-    }
-    dst.par_chunks_exact_mut(4).for_each(|px| {
-        let a = px[3] as f32 / 255.0;
-        if a > 0.0 && a < 1.0 {
-            for c in px.iter_mut().take(3) {
-                *c = ((*c as f32 / a).round().clamp(0.0, 255.0)) as u8;
-            }
+#[inline]
+fn ps_u16_to_15(v: u16) -> i32 {
+    russet_core::ps_working_from_u16(v)
+}
+
+#[inline]
+fn ps_15_to_u16(w15: i32) -> u16 {
+    russet_core::ps_u16_from_working(w15)
+}
+
+fn remove_matte_impl(surface: &Surface, white: bool) -> Surface {
+    match surface.depth() {
+        PixelDepth::U8 => {
+            let mut dst = surface.bytes().to_vec();
+            dst.par_chunks_exact_mut(4).for_each(|px| {
+                let a = px[3] as i32;
+                if a > 0 && a < 255 {
+                    let half = a >> 1;
+                    for c in px.iter_mut().take(3) {
+                        let cv = *c as i32;
+                        let v = if white {
+                            255 - (((255 - cv) * 255 + half) / a).min(255)
+                        } else {
+                            ((cv * 255 + half) / a).min(255)
+                        };
+                        *c = v.clamp(0, 255) as u8;
+                    }
+                }
+            });
+            Surface::from_rgba8(surface.width(), surface.height(), dst)
+                .unwrap_or_else(|_| surface.clone())
         }
-    });
-    Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
+        PixelDepth::U16 => {
+            let mut dst = surface.u16_slice().map(|s| s.to_vec()).unwrap_or_default();
+            dst.par_chunks_exact_mut(4).for_each(|px| {
+                let a15 = ps_u16_to_15(px[3]);
+                if a15 > 0 {
+                    if a15 < 32_768 {
+                        let half = a15 >> 1;
+                        for c in px.iter_mut().take(3) {
+                            let c15 = ps_u16_to_15(*c);
+                            let out15 = if white {
+                                32_768 - (((32_768 - c15) * 32_768 + half) / a15).min(32_768)
+                            } else {
+                                ((c15 * 32_768 + half) / a15).min(32_768)
+                            };
+                            *c = ps_15_to_u16(out15);
+                        }
+                    } else {
+                        for c in px.iter_mut().take(3) {
+                            *c = ps_15_to_u16(ps_u16_to_15(*c));
+                        }
+                    }
+                    px[3] = ps_15_to_u16(a15);
+                }
+            });
+            Surface::from_rgba16(surface.width(), surface.height(), dst)
+                .unwrap_or_else(|_| surface.clone())
+        }
+        PixelDepth::F32 => {
+            let linear_hdr = surface.color_encoding() == ColorEncoding::LinearRgb;
+            let mut out = surface.clone();
+            if let Some(buf) = out.f32_slice_mut() {
+                buf.par_chunks_exact_mut(4).for_each(|px| {
+                    let a = px[3];
+                    if a > 0.0 && a < 1.0 {
+                        let inv_a = 1.0 / a;
+                        let bias = if white { 1.0 - a } else { 0.0 };
+                        for c in px.iter_mut().take(3) {
+                            let v = (*c - bias) * inv_a;
+                            *c = if !v.is_finite() {
+                                0.0
+                            } else if linear_hdr {
+                                v
+                            } else {
+                                v.clamp(0.0, 1.0)
+                            };
+                        }
+                    }
+                });
+            }
+            out
+        }
+    }
+}
+
+pub fn remove_black_matte(surface: &Surface) -> Surface {
+    remove_matte_impl(surface, false)
 }
 
 pub fn remove_white_matte(surface: &Surface) -> Surface {
-    let mut dst = surface.bytes().to_vec();
-    if surface.depth() != PixelDepth::U8 {
-        let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
-        return remove_white_matte(&u8_in).converted(surface.depth(), surface.color_encoding());
-    }
-    dst.par_chunks_exact_mut(4).for_each(|px| {
-        let a = px[3] as f32 / 255.0;
-        if a > 0.0 && a < 1.0 {
-            for c in px.iter_mut().take(3) {
-                let v = (*c as f32 - 255.0 * (1.0 - a)) / a;
-                *c = v.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    });
-    Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
+    remove_matte_impl(surface, true)
 }
 
 pub fn defringe(surface: &Surface, width_px: usize) -> Surface {
     let w = surface.width() as usize;
     let h = surface.height() as usize;
-    let rad = width_px.clamp(1, 200) as i32;
+    let width = width_px.clamp(1, 200);
     if w == 0 || h == 0 {
         return surface.clone();
     }
-    if surface.depth() != PixelDepth::U8 {
-        let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
-        return defringe(&u8_in, width_px).converted(surface.depth(), surface.color_encoding());
-    }
-    let src = surface.bytes();
-    let mut dst = src.to_vec();
-    dst.par_chunks_exact_mut(w * 4)
-        .enumerate()
-        .for_each(|(y, out_row)| {
-            for x in 0..w {
-                let ic = (y * w + x) * 4;
-                let a = src[ic + 3];
-                if a == 0 || a == 255 {
-                    continue;
-                }
-                let mut sum = [0u64; 3];
-                let mut cnt = 0u64;
-                for dy in -rad..=rad {
-                    let ny = y as i32 + dy;
-                    if ny < 0 || ny >= h as i32 {
-                        continue;
-                    }
-                    for dx in -rad..=rad {
-                        let nx = x as i32 + dx;
-                        if nx < 0 || nx >= w as i32 {
+    let rad = width.clamp(2, 32) as i32;
+    match surface.depth() {
+        PixelDepth::U8 => {
+            let src = surface.bytes();
+            let mut dst = src.to_vec();
+            dst.par_chunks_exact_mut(w * 4)
+                .enumerate()
+                .for_each(|(y, out_row)| {
+                    for x in 0..w {
+                        let ic = (y * w + x) * 4;
+                        let a = src[ic + 3];
+                        if a == 0 || a == 255 {
                             continue;
                         }
-                        let ni = (ny as usize * w + nx as usize) * 4;
-                        if src[ni + 3] == 255 {
-                            sum[0] += src[ni] as u64;
-                            sum[1] += src[ni + 1] as u64;
-                            sum[2] += src[ni + 2] as u64;
-                            cnt += 1;
+                        let y0 = (y as i32 - rad).max(0) as usize;
+                        let y1 = (y as i32 + rad).min(h as i32 - 1) as usize;
+                        let x0 = (x as i32 - rad).max(0) as usize;
+                        let x1 = (x as i32 + rad).min(w as i32 - 1) as usize;
+                        let mut best_opaque: Option<[u8; 3]> = None;
+                        let mut best_d2 = i32::MAX;
+                        let (mut sr, mut sg, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        let af = a as f32 / 255.0;
+                        for ny in y0..=y1 {
+                            let dy = ny as i32 - y as i32;
+                            for nx in x0..=x1 {
+                                let dx = nx as i32 - x as i32;
+                                let d2 = dx * dx + dy * dy;
+                                let ni = (ny * w + nx) * 4;
+                                let na = src[ni + 3];
+                                if na == 255 {
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_opaque = Some([src[ni], src[ni + 1], src[ni + 2]]);
+                                    }
+                                } else if na > a {
+                                    let dist = (d2 as f32).sqrt();
+                                    if dist <= width as f32 {
+                                        let wt = (na as f32 / 255.0 - af) / dist.max(1.0);
+                                        sr += src[ni] as f32 * wt;
+                                        sg += src[ni + 1] as f32 * wt;
+                                        sb += src[ni + 2] as f32 * wt;
+                                        sw += wt;
+                                    }
+                                }
+                            }
+                        }
+                        let o = x * 4;
+                        if let Some(rgb) = best_opaque {
+                            out_row[o] = rgb[0];
+                            out_row[o + 1] = rgb[1];
+                            out_row[o + 2] = rgb[2];
+                        } else if sw > 0.0 {
+                            out_row[o] = (sr / sw).round().clamp(0.0, 255.0) as u8;
+                            out_row[o + 1] = (sg / sw).round().clamp(0.0, 255.0) as u8;
+                            out_row[o + 2] = (sb / sw).round().clamp(0.0, 255.0) as u8;
                         }
                     }
+                });
+            Surface::from_rgba8(surface.width(), surface.height(), dst)
+                .unwrap_or_else(|_| surface.clone())
+        }
+        PixelDepth::U16 => {
+            let src = surface.u16_slice().unwrap();
+            let is_convex_corner = |bx: usize, by: usize| -> bool {
+                let mut nc = 0;
+                for (nx, ny) in [
+                    (bx as i32 - 1, by as i32),
+                    (bx as i32 + 1, by as i32),
+                    (bx as i32, by as i32 - 1),
+                    (bx as i32, by as i32 + 1),
+                ] {
+                    if nx < 0
+                        || nx >= w as i32
+                        || ny < 0
+                        || ny >= h as i32
+                        || ps_u16_to_15(src[(ny as usize * w + nx as usize) * 4 + 3]) < 32_768
+                    {
+                        nc += 1;
+                    }
                 }
-                if let Some(d) = std::num::NonZeroU64::new(cnt) {
-                    let o = x * 4;
-                    out_row[o] = (sum[0] / d) as u8;
-                    out_row[o + 1] = (sum[1] / d) as u8;
-                    out_row[o + 2] = (sum[2] / d) as u8;
-                }
-            }
-        });
-    Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
+                nc >= 2
+            };
+            let snap_corner = |v15: i32| -> i32 {
+                let q8 = (v15 * 255 + 16_384) / 32_768;
+                (q8 * 32_768 + 127) / 255
+            };
+            let mut dst = src.to_vec();
+            dst.par_chunks_exact_mut(w * 4)
+                .enumerate()
+                .for_each(|(y, out_row)| {
+                    for x in 0..w {
+                        let ic = (y * w + x) * 4;
+                        let a15 = ps_u16_to_15(src[ic + 3]);
+                        if a15 == 0 {
+                            continue;
+                        }
+                        let o = x * 4;
+                        if a15 >= 32_768 {
+                            let qc = is_convex_corner(x, y);
+                            for c in 0..3 {
+                                let v15 = ps_u16_to_15(src[ic + c]);
+                                out_row[o + c] =
+                                    ps_15_to_u16(if qc { snap_corner(v15) } else { v15 });
+                            }
+                            continue;
+                        }
+                        let y0 = (y as i32 - rad).max(0) as usize;
+                        let y1 = (y as i32 + rad).min(h as i32 - 1) as usize;
+                        let x0 = (x as i32 - rad).max(0) as usize;
+                        let x1 = (x as i32 + rad).min(w as i32 - 1) as usize;
+                        let mut best_opaque: Option<(usize, usize)> = None;
+                        let mut best_d2 = i32::MAX;
+                        let (mut sr, mut sg, mut sb, mut sw) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                        for ny in y0..=y1 {
+                            let dy = ny as i32 - y as i32;
+                            for nx in x0..=x1 {
+                                let dx = nx as i32 - x as i32;
+                                let d2 = dx * dx + dy * dy;
+                                let ni = (ny * w + nx) * 4;
+                                let na15 = ps_u16_to_15(src[ni + 3]);
+                                if na15 >= 32_768 {
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_opaque = Some((nx, ny));
+                                    }
+                                } else if na15 > a15 {
+                                    let dist = (d2 as f64).sqrt();
+                                    if dist <= width as f64 {
+                                        let wt = (na15 - a15) as f64 / dist.max(1.0);
+                                        sr += ps_u16_to_15(src[ni]) as f64 * wt;
+                                        sg += ps_u16_to_15(src[ni + 1]) as f64 * wt;
+                                        sb += ps_u16_to_15(src[ni + 2]) as f64 * wt;
+                                        sw += wt;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((bx, by)) = best_opaque {
+                            let bi = (by * w + bx) * 4;
+                            let qc = is_convex_corner(bx, by);
+                            for c in 0..3 {
+                                let v15 = ps_u16_to_15(src[bi + c]);
+                                out_row[o + c] =
+                                    ps_15_to_u16(if qc { snap_corner(v15) } else { v15 });
+                            }
+                        } else if sw > 0.0 {
+                            out_row[o] = ps_15_to_u16((sr / sw).round() as i32);
+                            out_row[o + 1] = ps_15_to_u16((sg / sw).round() as i32);
+                            out_row[o + 2] = ps_15_to_u16((sb / sw).round() as i32);
+                        }
+                    }
+                });
+            Surface::from_rgba16(surface.width(), surface.height(), dst)
+                .unwrap_or_else(|_| surface.clone())
+        }
+        PixelDepth::F32 => {
+            let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
+            defringe(&u8_in, width).converted(PixelDepth::F32, surface.color_encoding())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

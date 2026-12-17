@@ -244,23 +244,13 @@ pub fn build_levels_lut8(ch: LevelsChannel) -> [u8; 256] {
     let gamma = (ch.gamma as f64).max(0.01);
     let p = 1.0 / gamma;
     let has_toe = gamma > 1.0;
-    let s0 = if has_toe { 2.0f64.powf(gamma) } else { 0.0 };
-    let t0 = if has_toe {
-        (2.0 * 2.0f64.powf(gamma * gamma / (1.0 - gamma))).min(0.5)
-    } else {
-        0.0
-    };
-    let s1 = if has_toe { p * t0.powf(p - 1.0) } else { 0.0 };
-    let y1 = if has_toe { t0.powf(p) } else { 0.0 };
+    let t0 = 8.5 / 255.0;
 
     let mut g_lut = [0usize; 256];
     for (u, slot) in g_lut.iter_mut().enumerate() {
         let t = (u as f64) / 255.0;
-        let val = if has_toe && t < t0 && t0 > 0.0 {
-            let z = t / t0;
-            let z2 = z * z;
-            let z3 = z2 * z;
-            s0 * t0 * (z3 - 2.0 * z2 + z) + y1 * (-2.0 * z3 + 3.0 * z2) + s1 * t0 * (z3 - z2)
+        let val = if has_toe && t < t0 {
+            (t / t0) * t0.powf(p)
         } else if t <= 0.0 {
             0.0
         } else {

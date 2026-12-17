@@ -1003,7 +1003,9 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
         "image.depth_8" => app.set_document_depth(PixelDepth::U8),
         "image.depth_16" => app.set_document_depth(PixelDepth::U16),
         "image.depth_32" => app.set_document_depth(PixelDepth::F32),
-        "image.auto_tone" => app.apply_active_layer_op("Auto Tone", |_, s| *s = equalize(s)),
+        "image.auto_tone" => app.apply_active_layer_op("Auto Tone", |_, s| {
+            *s = russet_imaging::auto_tone_calibrated(s, 0.001);
+        }),
         "image.auto_contrast" => app.apply_auto_contrast(),
         "image.auto_color" => {
             app.apply_active_layer_op("Auto Color", |_, s| {

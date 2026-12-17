@@ -703,7 +703,9 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
 
             ui.separator();
             if mbtn(ui, "Auto Tone  (⇧⌘L)").clicked() {
-                app.apply_active_layer_op("Auto Tone", |_, s| *s = equalize(s));
+                app.apply_active_layer_op("Auto Tone", |_, s| {
+                    *s = russet_imaging::auto_tone_calibrated(s, 0.001);
+                });
                 ui.close_menu();
             }
             if mbtn(ui, "Auto Contrast  (⌥⇧⌘L)").clicked() {

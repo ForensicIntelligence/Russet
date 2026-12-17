@@ -1896,8 +1896,34 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
     let lm_len = r.read_len(is_psb)?;
     let lm_end = r.pos + lm_len;
     if lm_len > 0 && r.pos < lm_end {
-        let li_len = r.read_len(is_psb)?;
-        let li_end = r.pos + li_len;
+        let mut li_len = r.read_len(is_psb)?;
+        let mut li_end = r.pos + li_len;
+        // Photoshop stores 16-bit and 32-bit layers inside Global Additional Layer Info
+        // blocks (`Lr16` / `Lr32`) with `li_len == 0` in the legacy Layer Info header.
+        if li_len == 0 && r.pos + 4 <= lm_end {
+            let glm_len = r.read_u32()? as usize;
+            r.pos = (r.pos + glm_len).min(lm_end);
+            while r.pos + 12 <= lm_end {
+                let sig = r.read_bytes(4)?;
+                if sig != b"8BIM" && sig != b"8B64" {
+                    break;
+                }
+                let key: [u8; 4] = r.read_bytes(4)?.try_into().unwrap();
+                let blk_len = if is_psb && is_psb_64bit_tag(&key) {
+                    r.read_u64()? as usize
+                } else {
+                    r.read_u32()? as usize
+                };
+                if (key == *b"Lr16" || key == *b"Lr32") && blk_len >= 2 && r.pos + blk_len <= lm_end
+                {
+                    li_len = blk_len;
+                    li_end = r.pos + blk_len;
+                    break;
+                }
+                let padded = (blk_len + 3) & !3;
+                r.pos = (r.pos + padded).min(lm_end);
+            }
+        }
         if li_len > 0 {
             let count_raw = r.read_i16()?;
             let layer_count = count_raw.unsigned_abs() as usize;

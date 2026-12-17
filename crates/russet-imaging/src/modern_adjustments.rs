@@ -462,3 +462,126 @@ pub fn auto_color_calibrated(surface: &Surface, clip_percent: f64) -> Surface {
     });
     Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
 }
+
+/// Photoshop 27.2.0 calibrated Auto Tone (`Image > Auto Tone`):
+/// per-channel 0.1% shadow/highlight clip stretched linearly to `[0, 255]`.
+pub fn auto_tone_calibrated(surface: &Surface, clip_percent: f64) -> Surface {
+    let w = surface.width() as usize;
+    let h = surface.height() as usize;
+    let n = w * h;
+    if n == 0 {
+        return surface.clone();
+    }
+    let u8_in = if surface.depth() == PixelDepth::U8 {
+        surface.clone()
+    } else {
+        surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+    };
+    let src = u8_in.bytes();
+    let mut hist = [[0usize; 256]; 3];
+    for px in src.chunks_exact(4) {
+        hist[0][px[0] as usize] += 1;
+        hist[1][px[1] as usize] += 1;
+        hist[2][px[2] as usize] += 1;
+    }
+    let clip_count = ((n as f64) * clip_percent).floor() as usize;
+    let find_lo = |h_arr: &[usize; 256]| -> u8 {
+        let mut acc = 0usize;
+        for (v, &c) in h_arr.iter().enumerate() {
+            acc += c;
+            if acc > clip_count {
+                return v as u8;
+            }
+        }
+        0
+    };
+    let find_hi = |h_arr: &[usize; 256]| -> u8 {
+        let mut acc = 0usize;
+        for v in (0..256).rev() {
+            acc += h_arr[v];
+            if acc > clip_count {
+                return v as u8;
+            }
+        }
+        255
+    };
+    let params = crate::adjustments::LevelsParams {
+        rgb: crate::adjustments::LevelsChannel::default(),
+        red: crate::adjustments::LevelsChannel {
+            input_black: find_lo(&hist[0]),
+            input_white: find_hi(&hist[0]).max(find_lo(&hist[0]).saturating_add(1)),
+            ..Default::default()
+        },
+        green: crate::adjustments::LevelsChannel {
+            input_black: find_lo(&hist[1]),
+            input_white: find_hi(&hist[1]).max(find_lo(&hist[1]).saturating_add(1)),
+            ..Default::default()
+        },
+        blue: crate::adjustments::LevelsChannel {
+            input_black: find_lo(&hist[2]),
+            input_white: find_hi(&hist[2]).max(find_lo(&hist[2]).saturating_add(1)),
+            ..Default::default()
+        },
+    };
+    crate::adjustments::levels(surface, params)
+}
+
+/// Photoshop 27.2.0 calibrated Auto Contrast (`Image > Auto Contrast`):
+/// composite RGB 0.1% shadow/highlight clip stretched uniformly across R, G, B.
+pub fn auto_contrast_calibrated(surface: &Surface, clip_percent: f64) -> Surface {
+    let w = surface.width() as usize;
+    let h = surface.height() as usize;
+    let n = w * h;
+    if n == 0 {
+        return surface.clone();
+    }
+    let u8_in = if surface.depth() == PixelDepth::U8 {
+        surface.clone()
+    } else {
+        surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+    };
+    let src = u8_in.bytes();
+    let mut hist = [[0usize; 256]; 3];
+    for px in src.chunks_exact(4) {
+        hist[0][px[0] as usize] += 1;
+        hist[1][px[1] as usize] += 1;
+        hist[2][px[2] as usize] += 1;
+    }
+    let clip_count = ((n as f64) * clip_percent).floor() as usize;
+    let find_lo = |h_arr: &[usize; 256]| -> u8 {
+        let mut acc = 0usize;
+        for (v, &c) in h_arr.iter().enumerate() {
+            acc += c;
+            if acc > clip_count {
+                return v as u8;
+            }
+        }
+        0
+    };
+    let find_hi = |h_arr: &[usize; 256]| -> u8 {
+        let mut acc = 0usize;
+        for v in (0..256).rev() {
+            acc += h_arr[v];
+            if acc > clip_count {
+                return v as u8;
+            }
+        }
+        255
+    };
+    let lo = find_lo(&hist[0])
+        .min(find_lo(&hist[1]))
+        .min(find_lo(&hist[2]));
+    let hi = find_hi(&hist[0])
+        .max(find_hi(&hist[1]))
+        .max(find_hi(&hist[2]))
+        .max(lo.saturating_add(1));
+    let params = crate::adjustments::LevelsParams {
+        rgb: crate::adjustments::LevelsChannel {
+            input_black: lo,
+            input_white: hi,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    crate::adjustments::levels(surface, params)
+}

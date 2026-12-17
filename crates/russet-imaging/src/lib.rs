@@ -62,9 +62,10 @@ pub use distort::{
 };
 pub use filter_gallery::*;
 pub use filters::{
-    blur_3x3, box_blur, dust_and_scratches, emboss, feather_box_widths, feather_mask, find_edges,
-    gaussian_blur, gaussian_box_widths, gaussian_half_kernel, high_pass, median, mosaic,
-    motion_blur, sharpen_3x3, sharpen_more_3x3, solarize, surface_blur, unsharp_mask,
+    average_filter, blur_3x3, box_blur, dust_and_scratches, emboss, feather_box_widths,
+    feather_mask, find_edges, gaussian_blur, gaussian_box_widths, gaussian_half_kernel, high_pass,
+    median, mosaic, motion_blur, sharpen_3x3, sharpen_more_3x3, solarize, surface_blur,
+    unsharp_mask,
 };
 pub use filters_detail::*;
 pub use filters_distort_ext::*;

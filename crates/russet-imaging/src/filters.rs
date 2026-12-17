@@ -1328,3 +1328,52 @@ pub fn solarize(surface: &Surface) -> Surface {
     }
     out
 }
+
+/// Photoshop 27.2.0 calibrated Average (`Filter > Blur > Average`):
+/// fills every pixel's RGB with the rounded mean RGB across the surface while preserving alpha.
+pub fn average_filter(surface: &Surface) -> Surface {
+    let n = (surface.width() as u64) * (surface.height() as u64);
+    if n == 0 {
+        return surface.clone();
+    }
+    let mut out = surface.clone();
+    match surface.depth() {
+        PixelDepth::U8 => {
+            let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+            for px in surface.bytes().chunks_exact(4) {
+                sr += px[0] as u64;
+                sg += px[1] as u64;
+                sb += px[2] as u64;
+            }
+            let r = ((sr + n / 2) / n).min(255) as u8;
+            let g = ((sg + n / 2) / n).min(255) as u8;
+            let b = ((sb + n / 2) / n).min(255) as u8;
+            out.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+            });
+        }
+        PixelDepth::U16 | PixelDepth::F32 => {
+            let (mut sr, mut sg, mut sb) = (0.0f64, 0.0f64, 0.0f64);
+            for y in 0..surface.height() {
+                for x in 0..surface.width() {
+                    let p = surface.get_pixel_f32(x, y);
+                    sr += p.r as f64;
+                    sg += p.g as f64;
+                    sb += p.b as f64;
+                }
+            }
+            let mr = (sr / n as f64) as f32;
+            let mg = (sg / n as f64) as f32;
+            let mb = (sb / n as f64) as f32;
+            for y in 0..out.height() {
+                for x in 0..out.width() {
+                    let a = surface.get_pixel_f32(x, y).a;
+                    out.set_pixel_f32(x, y, Pixel::new(mr, mg, mb, a));
+                }
+            }
+        }
+    }
+    out
+}

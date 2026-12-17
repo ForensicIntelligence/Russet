@@ -606,8 +606,11 @@ pub fn halftone_pattern_dot(
     let sz = size.clamp(1, 12);
     let cntr = contrast.clamp(0, 50);
     let period = (2 * sz + 1) as usize;
-    let pw = w + 4;
-    let ph = h + 4;
+    let pad = sz as usize;
+    let bsz = sz + 1;
+    let b_lo = -(sz / 2);
+    let pw = w + 2 * pad;
+    let ph = h + 2 * pad;
     let src = surface.bytes();
     let n = w * h;
     let gray: Vec<i32> = (0..n)
@@ -621,21 +624,21 @@ pub fn halftone_pattern_dot(
         .collect();
     let mut buf = vec![0i32; pw * ph];
     for py in 0..ph {
-        let sy = (py as i32 - 2).clamp(0, h as i32 - 1) as usize * w;
-        let ky = py.saturating_sub(2) / period;
+        let sy = (py as i32 - pad as i32).clamp(0, h as i32 - 1) as usize * w;
+        let ky = py.saturating_sub(pad) / period;
         for px in 0..pw {
-            let sx = (px as i32 - 2).clamp(0, w as i32 - 1) as usize;
-            let kx = px.saturating_sub(2) / period;
+            let sx = (px as i32 - pad as i32).clamp(0, w as i32 - 1) as usize;
+            let kx = px.saturating_sub(pad) / period;
             let wt = if ((kx + ky) & 1) == 1 { 84 } else { 40 };
             buf[py * pw + px] = (gray[sy + sx] * wt + 127) / 255;
         }
     }
-    buf = gallery_box_clamp(&buf, pw, ph, 3, -1);
-    buf = gallery_box_clamp(&buf, pw, ph, 3, -1);
+    buf = gallery_box_clamp(&buf, pw, ph, bsz, b_lo);
+    buf = gallery_box_clamp(&buf, pw, ph, bsz, b_lo);
     let mut vals = vec![0i32; n];
     let mut hist = [0usize; 256];
     for y in 0..h {
-        let sr = (y + 2) * pw + 2;
+        let sr = (y + pad) * pw + pad;
         for x in 0..w {
             let v = buf[sr + x].clamp(0, 255);
             vals[y * w + x] = v;
