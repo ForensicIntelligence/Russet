@@ -3,6 +3,7 @@ name = "russet-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Native pure-Rust cross-platform desktop application for Russet (Photato on Rust) — zero Electron, zero WebView"
 
 [dependencies]

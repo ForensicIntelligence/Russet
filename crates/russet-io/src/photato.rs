@@ -857,7 +857,7 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
                 BlendIfChannel::Blue,
             ]
             .into_iter()
-            .zip(bands.into_iter())
+            .zip(bands)
             {
                 s.set_band(
                     ch,
