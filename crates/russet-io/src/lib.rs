@@ -17,7 +17,9 @@
 
 pub mod error;
 pub mod icc;
+pub mod luts;
 pub mod photato;
+pub mod photato_swift;
 pub mod presets;
 pub mod psd;
 pub mod raster;
@@ -33,8 +35,15 @@ pub use icc::{
     build_icc_v2_profile, convert_surface_profile, identify_working_space, parse_icc_profile,
     validate_working_rgb_icc, ParsedIccProfile, RenderingIntent, WorkingSpace,
 };
+pub use luts::{
+    apply_color_lut, encode_cube_lut, parse_3dl_lut, parse_cube_lut, parse_lut_auto, ColorLut,
+};
 pub use photato::{decode_photato, encode_photato, PHOTATO_ARCHIVE_VERSION};
-pub use presets::{decode_aco, decode_ase, encode_aco, encode_ase, ColorSwatch};
+pub use photato_swift::{decode_swift_photato, is_swift_photato_archive};
+pub use presets::{
+    decode_abr, decode_aco, decode_ase, decode_grd, decode_pat, encode_abr, encode_aco, encode_ase,
+    encode_grd, encode_pat, BrushPreset, ColorSwatch, GradientPreset, GradientStop, PatternPreset,
+};
 pub use psd::{
     decode_psd, encode_psd, packbits_decode_row, packbits_encode_row, PsdCompression, PsdVersion,
     PsdWriteOptions,
@@ -528,5 +537,176 @@ mod tests {
             swatches
         );
         assert_eq!(decode_ase(&encode_ase(&swatches)).unwrap(), swatches);
+    }
+
+    #[test]
+    fn adobe_abr_grd_pat_and_cube_3dl_luts_round_trip() {
+        // 1. ABR brushes (computed + sampled tip)
+        let brushes = vec![
+            BrushPreset {
+                name: "Round Brush 1".into(),
+                diameter: 42.0,
+                hardness: 0.75,
+                spacing: 0.25,
+                tip_mask: None,
+            },
+            BrushPreset {
+                name: "Sampled Brush 2".into(),
+                diameter: 4.0,
+                hardness: 1.0,
+                spacing: 0.15,
+                tip_mask: Some((4, 4, vec![255; 16])),
+            },
+        ];
+        let dec_abr = decode_abr(&encode_abr(&brushes).unwrap()).unwrap();
+        assert_eq!(dec_abr.len(), 2);
+        assert!((dec_abr[0].diameter - 42.0).abs() < 0.01);
+        assert_eq!(dec_abr[1].tip_mask.as_ref().unwrap().0, 4);
+
+        // 2. GRD gradients (8BGR v3)
+        let grads = vec![GradientPreset {
+            name: "Russet Sunset".into(),
+            stops: vec![
+                GradientStop {
+                    position: 0.0,
+                    midpoint: 0.5,
+                    rgb: [245, 92, 36],
+                },
+                GradientStop {
+                    position: 1.0,
+                    midpoint: 0.5,
+                    rgb: [252, 210, 88],
+                },
+            ],
+        }];
+        let dec_grd = decode_grd(&encode_grd(&grads).unwrap()).unwrap();
+        assert_eq!(dec_grd.len(), 1);
+        assert_eq!(dec_grd[0].name, "Russet Sunset");
+        assert_eq!(dec_grd[0].stops[0].rgb, [245, 92, 36]);
+        assert_eq!(dec_grd[0].stops[1].rgb, [252, 210, 88]);
+
+        // 3. PAT patterns (8BPT v1)
+        let pats = vec![PatternPreset {
+            name: "Checker Tile".into(),
+            id: "pat-01".into(),
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+        }];
+        let dec_pat = decode_pat(&encode_pat(&pats).unwrap()).unwrap();
+        assert_eq!(dec_pat, pats);
+
+        // 4. .cube 3D LUT + .3dl LUT + tetrahedral evaluation (invert LUT)
+        let cube_txt = "\
+TITLE \"Invert 2x2x2\"
+LUT_3D_SIZE 2
+1.0 1.0 1.0
+0.0 1.0 1.0
+1.0 0.0 1.0
+0.0 0.0 1.0
+1.0 1.0 0.0
+0.0 1.0 0.0
+1.0 0.0 0.0
+0.0 0.0 0.0
+";
+        let lut = parse_cube_lut(cube_txt).unwrap();
+        assert_eq!(lut.title(), "Invert 2x2x2");
+        let re_encoded = encode_cube_lut(&lut).unwrap();
+        let lut2 = parse_lut_auto(&re_encoded, "test").unwrap();
+        let mut s = Surface::filled(4, 4, [60, 120, 200, 255]);
+        apply_color_lut(&mut s, &lut2, 1.0);
+        assert_eq!(s.get_pixel(0, 0), [195, 135, 55, 255]);
+
+        let dl_txt = "\
+0 1023
+0 0 0
+0 0 1023
+0 1023 0
+0 1023 1023
+1023 0 0
+1023 0 1023
+1023 1023 0
+1023 1023 1023
+";
+        let id_lut = parse_3dl_lut(dl_txt, "Identity").unwrap();
+        let mut s2 = Surface::filled(2, 2, [40, 140, 220, 255]);
+        apply_color_lut(&mut s2, &id_lut, 1.0);
+        assert_eq!(s2.get_pixel(0, 0), [40, 140, 220, 255]);
+    }
+
+    #[test]
+    fn swift_photato_chunked_bplist_and_extra_rasters_decode() {
+        // Extra rasters: BMP, GIF, TGA, QOI
+        let base = Surface::filled(8, 8, [180, 90, 45, 255]);
+        for fmt in [
+            ImageFormat::Bmp,
+            ImageFormat::Gif,
+            ImageFormat::Tga,
+            ImageFormat::Qoi,
+        ] {
+            let enc = encode_raster(&base, fmt, &RasterEncodeOptions::default()).unwrap();
+            let dec = decode_standard(&enc, fmt).unwrap();
+            assert_eq!(dec.surface.width(), 8);
+            assert_eq!(dec.surface.height(), 8);
+        }
+
+        // Construct a genuine Swift Photato v11 `PHOTATO\0` chunked binary-plist archive
+        use sha2::{Digest, Sha256};
+        let mut doc_dict = plist::Dictionary::new();
+        doc_dict.insert("name".into(), plist::Value::String("SwiftPhoto".into()));
+        doc_dict.insert("width".into(), plist::Value::Integer(4u64.into()));
+        doc_dict.insert("height".into(), plist::Value::Integer(4u64.into()));
+        doc_dict.insert("dpi".into(), plist::Value::Real(300.0));
+        let mut layer_dict = plist::Dictionary::new();
+        layer_dict.insert("name".into(), plist::Value::String("Portrait".into()));
+        layer_dict.insert("visible".into(), plist::Value::Boolean(true));
+        layer_dict.insert("opacity".into(), plist::Value::Real(0.85));
+        layer_dict.insert("blendMode".into(), plist::Value::String("softLight".into()));
+        layer_dict.insert(
+            "rgba8".into(),
+            plist::Value::Data([200u8, 100, 50, 255].repeat(16)),
+        );
+        doc_dict.insert(
+            "layers".into(),
+            plist::Value::Array(vec![plist::Value::Dictionary(layer_dict)]),
+        );
+        let mut env = plist::Dictionary::new();
+        env.insert(
+            "magic".into(),
+            plist::Value::String("PhotatoChunked".into()),
+        );
+        env.insert("version".into(), plist::Value::Integer(11u64.into()));
+        env.insert("document".into(), plist::Value::Dictionary(doc_dict));
+
+        let mut manifest = Vec::new();
+        plist::to_writer_binary(&mut manifest, &plist::Value::Dictionary(env)).unwrap();
+        let sha = Sha256::digest(&manifest);
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(b"PHOTATO\0");
+        archive.extend_from_slice(&11u32.to_le_bytes());
+        archive.extend_from_slice(&0u32.to_le_bytes());
+        let off = archive.len() as u64;
+        archive.extend_from_slice(&manifest);
+        archive.extend_from_slice(b"PHTEND11");
+        archive.extend_from_slice(&off.to_le_bytes());
+        archive.extend_from_slice(&(manifest.len() as u64).to_le_bytes());
+        archive.extend_from_slice(&sha);
+
+        assert!(is_swift_photato_archive(&archive));
+        assert_eq!(
+            ImageFormat::detect(&archive, None),
+            Some(ImageFormat::Photato)
+        );
+        let opened = open_document_bytes(&archive, "fallback", None).unwrap();
+        assert_eq!(opened.name, "SwiftPhoto");
+        assert_eq!(opened.width, 4);
+        assert_eq!(opened.height, 4);
+        assert!((opened.dpi - 300.0).abs() < 0.01);
+        assert_eq!(opened.layers.len(), 1);
+        assert_eq!(opened.layers[0].name, "Portrait");
+        assert_eq!(opened.layers[0].blend_mode, BlendMode::SoftLight);
     }
 }

@@ -673,7 +673,12 @@ fn read_zip_bytes(zip: &mut ZipArchive<Cursor<&[u8]>>, path: &str) -> IoResult<V
 }
 
 /// Decodes a lossless `.photato` / `.russet` archive back into a full `Document`.
+/// Automatically recognizes both Russet ZIP archives (`PK\x03\x04`) and macOS Swift Photato
+/// native binary/plist archives (`PHOTATO\0` & `bplist00`).
 pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
+    if crate::photato_swift::is_swift_photato_archive(bytes) {
+        return crate::photato_swift::decode_swift_photato(bytes);
+    }
     let mut zip = ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| IoError::InvalidFormat(format!("invalid .photato ZIP archive: {e}")))?;
     let manifest_bytes = read_zip_bytes(&mut zip, "manifest.json")?;

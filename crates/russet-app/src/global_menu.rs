@@ -277,6 +277,10 @@ fn build_native_12_menus(
         &transform_sub,
         &sep(),
         &mi("app.settings_profile", "Convert to Profile…"),
+        &mi(
+            "edit.import_preset",
+            "Import Adobe Preset (.abr / .grd / .pat / .aco / .ase)…",
+        ),
     ]);
 
     // 4. Image
@@ -310,6 +314,7 @@ fn build_native_12_menus(
         &mi("adj.threshold", "Threshold…"),
         &mi("adj.gradient_map", "Gradient Map…"),
         &mi("adj.selective_color", "Selective Color…"),
+        &mi("adj.color_lookup", "Color Lookup (.cube / .3dl)…"),
         &sep(),
         &mi("adj.desaturate", "Desaturate"),
         &mi("adj.equalize", "Equalize"),
@@ -876,6 +881,8 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
                 relative: true,
             });
         }
+        "adj.color_lookup" => app.apply_lut_file_dialog(),
+        "edit.import_preset" => app.import_adobe_preset_dialog(),
         "adj.desaturate" => app.apply_active_layer_op("Desaturate", |_, s| *s = desaturate(s)),
         "adj.equalize" => app.apply_active_layer_op("Equalize", |_, s| *s = equalize(s)),
 

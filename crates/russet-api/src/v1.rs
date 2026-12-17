@@ -600,3 +600,284 @@ pub async fn batch_process(
     )
         .into_response()
 }
+
+// ---------------------------------------------------------------------------
+// 3D LUTs (.cube / .3dl), Preferences, PDF Inspect & Automation Events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterLutRequest {
+    pub name: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyLutRequest {
+    pub name: Option<String>,
+    pub content: Option<String>,
+    #[serde(default = "default_lut_intensity")]
+    pub intensity: f32,
+}
+
+fn default_lut_intensity() -> f32 {
+    1.0
+}
+
+pub async fn list_luts(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let lib = state.luts_library.read().await;
+    let items: Vec<Value> = lib
+        .iter()
+        .map(|(k, v)| json!({ "name": k, "title": v.title(), "gridSize": v.grid_size() }))
+        .collect();
+    (StatusCode::OK, Json(json!({ "luts": items }))).into_response()
+}
+
+pub async fn register_lut(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterLutRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let hint = req.name.as_deref().unwrap_or("Custom LUT");
+    let lut = match russet_io::parse_lut_auto(&req.content, hint) {
+        Ok(l) => l,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid LUT: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    let key = req.name.unwrap_or_else(|| lut.title().to_string());
+    let grid = lut.grid_size();
+    state.luts_library.write().await.insert(key.clone(), lut);
+    (
+        StatusCode::CREATED,
+        Json(json!({ "name": key, "gridSize": grid })),
+    )
+        .into_response()
+}
+
+pub async fn clear_luts(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let count = state.luts_library.read().await.len();
+    state.luts_library.write().await.clear();
+    (StatusCode::OK, Json(json!({ "cleared": count }))).into_response()
+}
+
+pub async fn apply_document_lut(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ApplyLutRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let lut = if let Some(ref text) = req.content {
+        match russet_io::parse_lut_auto(text, req.name.as_deref().unwrap_or("Inline LUT")) {
+            Ok(l) => l,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid inline LUT: {e}") })),
+                )
+                    .into_response()
+            }
+        }
+    } else if let Some(ref name) = req.name {
+        let Some(found) = state.luts_library.read().await.get(name).cloned() else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("LUT '{name}' not found") })),
+            )
+                .into_response();
+        };
+        found
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Provide either 'name' or 'content' for LUT" })),
+        )
+            .into_response();
+    };
+
+    let mut docs = state.documents.write().await;
+    let Some(m) = docs.get_mut(&id).filter(|d| d.shared) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Document not found or not shared" })),
+        )
+            .into_response();
+    };
+    let target_id = m
+        .doc
+        .active_layer_id
+        .or_else(|| m.doc.layers.last().map(|l| l.id));
+    if let Some(lid) = target_id {
+        if let Some(layer) = m.doc.layer_mut(lid) {
+            if let russet_core::LayerContent::Raster(ref mut arc) = layer.content {
+                let surf = Arc::make_mut(arc);
+                russet_io::apply_color_lut(surf, &lut, req.intensity);
+            }
+        }
+        m.doc.revision += 1;
+        m.history
+            .push(format!("Color Lookup ({})", lut.title()), m.doc.clone());
+    }
+    let rev = m.doc.revision;
+    drop(docs);
+    state.notify_change(&id);
+    (
+        StatusCode::OK,
+        Json(json!({ "id": id, "revision": rev, "lut": lut.title() })),
+    )
+        .into_response()
+}
+
+pub async fn get_color_settings(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let prefs = state.color_settings.read().await.clone();
+    (StatusCode::OK, Json(prefs)).into_response()
+}
+
+pub async fn put_color_settings(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(val): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let mut guard = state.color_settings.write().await;
+    if let (Some(dst), Some(src)) = (guard.as_object_mut(), val.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    (StatusCode::OK, Json(guard.clone())).into_response()
+}
+
+pub async fn get_file_handling_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let prefs = state.file_handling_prefs.read().await.clone();
+    (StatusCode::OK, Json(prefs)).into_response()
+}
+
+pub async fn put_file_handling_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(val): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let mut guard = state.file_handling_prefs.write().await;
+    if let (Some(dst), Some(src)) = (guard.as_object_mut(), val.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    (StatusCode::OK, Json(guard.clone())).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfInspectRequest {
+    pub content_base64: String,
+}
+
+pub async fn inspect_pdf(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(req): Json<PdfInspectRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(req.content_base64.trim())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid base64 PDF payload" })),
+        )
+            .into_response();
+    };
+    if !raw.starts_with(b"%PDF-") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Payload is not a valid PDF document" })),
+        )
+            .into_response();
+    }
+    let txt = String::from_utf8_lossy(&raw);
+    let version = txt
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("%PDF-"))
+        .unwrap_or("1.4")
+        .trim()
+        .to_string();
+    let page_count = txt
+        .matches("/Type /Page")
+        .count()
+        .saturating_sub(txt.matches("/Type /Pages").count())
+        .max(1);
+    let image_count = txt.matches("/Subtype /Image").count();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "pdfVersion": version,
+            "bytes": raw.len(),
+            "pageCount": page_count,
+            "imageCount": image_count,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn get_automation_events(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let epoch = state
+        .change_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let last_doc = state.last_changed_doc.lock().ok().and_then(|g| g.clone());
+    let doc_count = state.documents.read().await.len();
+    let job_count = state.jobs.read().await.len();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "epoch": epoch,
+            "lastChangedDocument": last_doc,
+            "openDocuments": doc_count,
+            "v2Jobs": job_count,
+            "timestamp": crate::state::iso_utc_now(),
+        })),
+    )
+        .into_response()
+}

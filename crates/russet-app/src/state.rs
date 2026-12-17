@@ -559,6 +559,9 @@ pub struct DesktopDoc {
     pub layer_comps: Vec<LayerCompEntry>,
     pub selection_contour_ptr: usize,
     pub selection_contour: Vec<((f32, f32), (f32, f32))>,
+    pub slices: Vec<[u32; 4]>,
+    pub count_markers: Vec<(f32, f32)>,
+    pub frame_rect: Option<([u32; 4], bool)>,
 }
 
 /// Interactive Free Transform (`⌘T`) state for scaling, rotating, and translating the active layer.
@@ -604,6 +607,9 @@ impl DesktopDoc {
             layer_comps: Vec::new(),
             selection_contour_ptr: 0,
             selection_contour: Vec::new(),
+            slices: Vec::new(),
+            count_markers: Vec::new(),
+            frame_rect: None,
         }
     }
 

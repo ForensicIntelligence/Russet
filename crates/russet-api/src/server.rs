@@ -37,6 +37,19 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         )
         .route("/v1/actions", get(v1::list_actions).post(v1::save_action))
         .route("/v1/batch-process", post(v1::batch_process))
+        .route("/v1/luts", get(v1::list_luts).post(v1::register_lut))
+        .route("/v1/luts/clear", post(v1::clear_luts))
+        .route("/v1/documents/{id}/apply-lut", post(v1::apply_document_lut))
+        .route(
+            "/v1/preferences/color-settings",
+            get(v1::get_color_settings).put(v1::put_color_settings),
+        )
+        .route(
+            "/v1/preferences/photoshop-file-handling",
+            get(v1::get_file_handling_prefs).put(v1::put_file_handling_prefs),
+        )
+        .route("/v1/pdf/inspect", post(v1::inspect_pdf))
+        .route("/v1/automation/events", get(v1::get_automation_events))
         // BYOK Cloud & On-Device AI Routes
         .route("/v1/ai/providers", get(ai_routes::get_ai_providers))
         .route(

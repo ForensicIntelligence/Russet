@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use russet_ai::{CloudAiClient, DefaultCredentialStore};
 use russet_core::{Document, EngineMode, HistoryStack};
 use russet_gpu::ComputeEngine;
+use russet_io::ColorLut;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -114,6 +115,9 @@ pub struct ApiState {
     pub engine: Arc<ComputeEngine>,
     pub documents: RwLock<HashMap<String, ManagedDocument>>,
     pub actions_library: RwLock<HashMap<String, Vec<CommandRequest>>>,
+    pub luts_library: RwLock<HashMap<String, ColorLut>>,
+    pub color_settings: RwLock<serde_json::Value>,
+    pub file_handling_prefs: RwLock<serde_json::Value>,
     pub jobs: RwLock<HashMap<String, StoredV2Job>>,
     pub credentials: DefaultCredentialStore,
     pub ai_client: CloudAiClient,
@@ -146,6 +150,21 @@ impl ApiState {
             engine,
             documents: RwLock::new(HashMap::new()),
             actions_library: RwLock::new(HashMap::new()),
+            luts_library: RwLock::new(HashMap::new()),
+            color_settings: RwLock::new(serde_json::json!({
+                "workingRgb": "sRGB IEC61966-2.1",
+                "workingCmyk": "U.S. Web Coated (SWOP) v2",
+                "workingGray": "Dot Gain 20%",
+                "renderingIntent": "relativeColorimetric",
+                "blackPointCompensation": true,
+                "engineMode": "photoshop2026Calibrated"
+            })),
+            file_handling_prefs: RwLock::new(serde_json::json!({
+                "maximizePsdCompatibility": true,
+                "saveAsOriginalFolder": true,
+                "autoRecoveryMinutes": 10,
+                "defaultNativeFormat": "photato"
+            })),
             jobs: RwLock::new(HashMap::new()),
             credentials: DefaultCredentialStore::new(),
             ai_client: CloudAiClient::new(),

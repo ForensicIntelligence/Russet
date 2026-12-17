@@ -301,6 +301,13 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 });
                 ui.close_menu();
             }
+            if ui
+                .button("Import Adobe Preset (.abr / .grd / .pat / .aco / .ase)…")
+                .clicked()
+            {
+                app.import_adobe_preset_dialog();
+                ui.close_menu();
+            }
         });
 
         // 4. Image
@@ -465,6 +472,10 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                         black: 0,
                         relative: true,
                     });
+                    ui.close_menu();
+                }
+                if ui.button("Color Lookup (.cube / .3dl)…").clicked() {
+                    app.apply_lut_file_dialog();
                     ui.close_menu();
                 }
                 ui.separator();

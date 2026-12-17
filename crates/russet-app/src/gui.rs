@@ -104,6 +104,10 @@ pub struct RussetApp {
     egui_ctx: Option<egui::Context>,
     global_menu: GlobalMenuController,
     trackpad: TrackpadMonitor,
+    pub patch_source_mode: bool,
+    pub frame_elliptical: bool,
+    pub direct_sel_vertex: Option<usize>,
+    path_drag_last: Option<(f32, f32)>,
 }
 
 pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -441,6 +445,10 @@ impl RussetApp {
             egui_ctx: Some(ctx),
             global_menu,
             trackpad,
+            patch_source_mode: true,
+            frame_elliptical: false,
+            direct_sel_vertex: None,
+            path_drag_last: None,
         };
         if let Some(port) = cfg.api_port {
             app.start_local_api_server_with_token(port, cfg.api_token);
@@ -957,7 +965,7 @@ impl RussetApp {
                 "Supported Images & Documents",
                 &[
                     "png", "jpg", "jpeg", "webp", "tif", "tiff", "psd", "psb", "exr", "photato",
-                    "russet", "bmp", "gif",
+                    "russet", "bmp", "gif", "tga", "qoi", "hdr", "ico",
                 ],
             )
             .pick_file();
@@ -1398,6 +1406,274 @@ impl RussetApp {
                 }
             }
         });
+    }
+
+    /// Applies feathered Photoshop Patch Tool cloning between selection & dragged sample offset.
+    pub fn apply_patch_blend(&mut self, dx: i32, dy: i32) {
+        let source_mode = self.patch_source_mode;
+        let sel_opt = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.doc.selection.clone());
+        let Some(sel) = sel_opt else {
+            return;
+        };
+        let (sw, sh) = (sel.width, sel.height);
+        let mut mask_rgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
+        for (i, &c) in sel.coverage.iter().enumerate() {
+            mask_rgba[i * 4] = c;
+            mask_rgba[i * 4 + 1] = c;
+            mask_rgba[i * 4 + 2] = c;
+            mask_rgba[i * 4 + 3] = 255;
+        }
+        let Ok(mask_surf) = Surface::from_rgba8(sw, sh, mask_rgba) else {
+            return;
+        };
+        let feathered = russet_imaging::feather_mask(&mask_surf, 4.0);
+        self.apply_active_layer_op("Patch Tool", |_, s| {
+            let orig = s.clone();
+            let (w, h) = (s.width(), s.height());
+            for y in 0..h.min(sh) {
+                for x in 0..w.min(sw) {
+                    let cov = feathered.get_pixel(x, y)[0];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let (dst_x, dst_y, src_x, src_y) = if source_mode {
+                        (x as i32, y as i32, x as i32 + dx, y as i32 + dy)
+                    } else {
+                        (x as i32 + dx, y as i32 + dy, x as i32, y as i32)
+                    };
+                    if dst_x >= 0
+                        && dst_y >= 0
+                        && (dst_x as u32) < w
+                        && (dst_y as u32) < h
+                        && src_x >= 0
+                        && src_y >= 0
+                        && (src_x as u32) < w
+                        && (src_y as u32) < h
+                    {
+                        let sp = orig.get_pixel(src_x as u32, src_y as u32);
+                        let dp = orig.get_pixel(dst_x as u32, dst_y as u32);
+                        let a = cov as f32 / 255.0;
+                        let inv = 1.0 - a;
+                        s.set_pixel(
+                            dst_x as u32,
+                            dst_y as u32,
+                            [
+                                (sp[0] as f32 * a + dp[0] as f32 * inv).round() as u8,
+                                (sp[1] as f32 * a + dp[1] as f32 * inv).round() as u8,
+                                (sp[2] as f32 * a + dp[2] as f32 * inv).round() as u8,
+                                (sp[3] as f32 * a + dp[3] as f32 * inv).round() as u8,
+                            ],
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// Exports all Slice Tool rectangles as numbered PNGs into a user-selected directory.
+    pub fn export_active_slices(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Ok(comp) = russet_imaging::composite_document(&tab.doc) else {
+            return;
+        };
+        let mut count = 0usize;
+        for (idx, &[sx, sy, sw, sh]) in tab.slices.iter().enumerate() {
+            let mut sub = Surface::new(sw.max(1), sh.max(1));
+            for y in 0..sh {
+                for x in 0..sw {
+                    if sx + x < comp.width() && sy + y < comp.height() {
+                        sub.set_pixel(x, y, comp.get_pixel(sx + x, sy + y));
+                    }
+                }
+            }
+            if let Ok(bytes) =
+                russet_io::encode_png(&sub, &russet_io::RasterEncodeOptions::default())
+            {
+                let out_path = dir.join(format!("slice_{:02}.png", idx + 1));
+                if std::fs::write(out_path, bytes).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        self.status_message = format!("Exported {count} slices to {}", dir.display());
+    }
+
+    /// Imports an image and clips it cleanly into the active Frame Tool rectangle or ellipse.
+    pub fn place_image_in_active_frame(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Images",
+                &[
+                    "png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp", "gif", "psd", "exr",
+                ],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok(loaded) = open_document(&path) else {
+            self.status_message = "Could not open image for Frame".into();
+            return;
+        };
+        let Ok(src) = russet_imaging::composite_document(&loaded) else {
+            return;
+        };
+        if let Some(tab) = self.active_tab_mut() {
+            let Some(([fx, fy, fw, fh], ell)) = tab.frame_rect else {
+                return;
+            };
+            let Ok(resized) = russet_imaging::resize(
+                &src,
+                fw.max(1),
+                fh.max(1),
+                russet_imaging::ResamplingMethod::Bicubic,
+            ) else {
+                return;
+            };
+            let (dw, dh) = (tab.doc.width, tab.doc.height);
+            let mut layer_surf = Surface::new(dw, dh);
+            let cx = fw as f32 * 0.5;
+            let cy = fh as f32 * 0.5;
+            for y in 0..fh {
+                for x in 0..fw {
+                    if ell {
+                        let nx = (x as f32 + 0.5 - cx) / cx.max(1.0);
+                        let ny = (y as f32 + 0.5 - cy) / cy.max(1.0);
+                        if nx * nx + ny * ny > 1.0 {
+                            continue;
+                        }
+                    }
+                    if fx + x < dw && fy + y < dh {
+                        layer_surf.set_pixel(fx + x, fy + y, resized.get_pixel(x, y));
+                    }
+                }
+            }
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Framed Image");
+            tab.doc
+                .add_raster_layer(format!("Frame: {name}"), layer_surf, None);
+            tab.frame_rect = None;
+            tab.commit_state("Place Image in Frame");
+            self.status_message = format!("Placed '{name}' inside Frame ({fw}×{fh})");
+        }
+    }
+
+    /// Loads a `.cube` or `.3dl` 3D Color LUT file and applies tetrahedral color lookup to the active layer.
+    pub fn apply_lut_file_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("3D/1D Color LUTs", &["cube", "3dl"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok(txt) = std::fs::read_to_string(&path) else {
+            self.status_message = "Could not read LUT file".into();
+            return;
+        };
+        let hint = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Color LUT");
+        match russet_io::parse_lut_auto(&txt, hint) {
+            Ok(lut) => {
+                let title = lut.title().to_string();
+                self.apply_active_layer_op(format!("Color Lookup ({title})"), |_, s| {
+                    russet_io::apply_color_lut(s, &lut, 1.0);
+                });
+                self.status_message = format!("Applied Color Lookup LUT: {title}");
+            }
+            Err(e) => {
+                self.status_message = format!("LUT parse failed: {e}");
+            }
+        }
+    }
+
+    /// Imports Adobe Photoshop presets (`.abr` brushes, `.grd` gradients, `.pat` patterns, `.aco`/`.ase` swatches).
+    pub fn import_adobe_preset_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Adobe Photoshop Presets",
+                &["abr", "grd", "pat", "aco", "ase"],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.status_message = "Could not read preset file".into();
+            return;
+        };
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "aco" => match russet_io::decode_aco(&bytes) {
+                Ok(sw) => {
+                    let n = sw.len();
+                    self.swatches.extend(sw);
+                    self.status_message = format!("Imported {n} swatches from .aco");
+                }
+                Err(e) => self.status_message = format!("ACO import error: {e}"),
+            },
+            "ase" => match russet_io::decode_ase(&bytes) {
+                Ok(sw) => {
+                    let n = sw.len();
+                    self.swatches.extend(sw);
+                    self.status_message = format!("Imported {n} swatches from .ase");
+                }
+                Err(e) => self.status_message = format!("ASE import error: {e}"),
+            },
+            "abr" => match russet_io::decode_abr(&bytes) {
+                Ok(brushes) => {
+                    if let Some(first) = brushes.first() {
+                        self.brush.size = first.diameter.clamp(1.0, 500.0);
+                        self.brush.hardness = first.hardness;
+                        self.brush.spacing = first.spacing.clamp(0.05, 2.0);
+                    }
+                    self.status_message = format!(
+                        "Imported {} Photoshop brush preset(s) from .abr",
+                        brushes.len()
+                    );
+                }
+                Err(e) => self.status_message = format!("ABR import error: {e}"),
+            },
+            "grd" => match russet_io::decode_grd(&bytes) {
+                Ok(grads) => {
+                    if let Some(first) = grads.first() {
+                        if let (Some(a), Some(b)) = (first.stops.first(), first.stops.last()) {
+                            self.fg_color = a.rgb;
+                            self.bg_color = b.rgb;
+                            self.color_hsv = rgb_to_hsv(a.rgb);
+                        }
+                    }
+                    self.status_message =
+                        format!("Imported {} Photoshop gradient(s) from .grd", grads.len());
+                }
+                Err(e) => self.status_message = format!("GRD import error: {e}"),
+            },
+            "pat" => match russet_io::decode_pat(&bytes) {
+                Ok(pats) => {
+                    self.status_message = format!(
+                        "Imported {} Photoshop pattern tile(s) from .pat",
+                        pats.len()
+                    );
+                }
+                Err(e) => self.status_message = format!("PAT import error: {e}"),
+            },
+            _ => self.status_message = format!("Unsupported preset extension '.{ext}'"),
+        }
     }
 
     pub fn crop_to_selection_or_rect(&mut self) {
@@ -2853,6 +3129,98 @@ impl RussetApp {
                             }
                         }
 
+                        ActiveTool::Patch => {
+                            ui.label("Patch:");
+                            ui.selectable_value(&mut self.patch_source_mode, true, "Source");
+                            ui.selectable_value(&mut self.patch_source_mode, false, "Destination");
+                            ui.label(
+                                egui::RichText::new(
+                                    "Draw loop to select, then drag selection to patch source",
+                                )
+                                .weak(),
+                            );
+                        }
+                        ActiveTool::Slice => {
+                            let n = self
+                                .tabs
+                                .get(self.active_tab)
+                                .map(|t| t.slices.len())
+                                .unwrap_or(0);
+                            ui.label(format!("Slices: {n}"));
+                            if n > 0 {
+                                if ui.small_button("Export Slices (PNG)…").clicked() {
+                                    self.export_active_slices();
+                                }
+                                if ui.small_button("Clear Slices").clicked() {
+                                    if let Some(tab) = self.active_tab_mut() {
+                                        tab.slices.clear();
+                                    }
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Drag on canvas to define export slices")
+                                        .weak(),
+                                );
+                            }
+                        }
+                        ActiveTool::Frame => {
+                            ui.label("Shape:");
+                            ui.selectable_value(&mut self.frame_elliptical, false, "Rectangle");
+                            ui.selectable_value(&mut self.frame_elliptical, true, "Ellipse");
+                            let has_frame = self
+                                .tabs
+                                .get(self.active_tab)
+                                .and_then(|t| t.frame_rect)
+                                .is_some();
+                            if has_frame {
+                                if ui
+                                    .add(
+                                        egui::Button::new("Place Image in Frame…")
+                                            .fill(StudioTheme::ACCENT),
+                                    )
+                                    .clicked()
+                                {
+                                    self.place_image_in_active_frame();
+                                }
+                                if ui.small_button("Clear Frame").clicked() {
+                                    if let Some(tab) = self.active_tab_mut() {
+                                        tab.frame_rect = None;
+                                    }
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Drag to draw a clipping image frame")
+                                        .weak(),
+                                );
+                            }
+                        }
+                        ActiveTool::Count => {
+                            let n = self
+                                .tabs
+                                .get(self.active_tab)
+                                .map(|t| t.count_markers.len())
+                                .unwrap_or(0);
+                            ui.label(format!("Count Total: {n}"));
+                            if n > 0 && ui.small_button("Clear Count").clicked() {
+                                if let Some(tab) = self.active_tab_mut() {
+                                    tab.count_markers.clear();
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new("Click to place marker • Right-click to remove")
+                                    .weak(),
+                            );
+                        }
+                        ActiveTool::PathSelection => {
+                            ui.label("Drag to move entire active vector path");
+                        }
+                        ActiveTool::DirectSelection => {
+                            ui.label("Drag individual path anchor vertices to reshape");
+                            if let Some(vi) = self.direct_sel_vertex {
+                                ui.label(format!("Selected Anchor: #{}", vi + 1));
+                            }
+                        }
+
                         ActiveTool::Ruler => {
                             if let (Some((x0, y0)), Some((x1, y1))) =
                                 (self.ruler.start, self.ruler.end)
@@ -3454,13 +3822,10 @@ impl RussetApp {
                     }
                 }
 
-                // Active Vector Path overlay + anchor handles
+                // Active Vector Path overlay + anchor handles (rotation-aware)
                 if let Some((pts, closed)) = &active_path_view {
                     if !pts.is_empty() {
-                        let sp: Vec<egui::Pos2> = pts
-                            .iter()
-                            .map(|&(x, y)| canvas_rect.min + egui::vec2(x * zoom, y * zoom))
-                            .collect();
+                        let sp: Vec<egui::Pos2> = pts.iter().map(|&(x, y)| c2s(x, y)).collect();
                         for seg in sp.windows(2) {
                             painter.line_segment(
                                 [seg[0], seg[1]],
@@ -3473,9 +3838,20 @@ impl RussetApp {
                                 egui::Stroke::new(1.5_f32, StudioTheme::ACCENT),
                             );
                         }
-                        for &pt in &sp {
-                            let hr = egui::Rect::from_center_size(pt, egui::vec2(6.0, 6.0));
-                            painter.rect_filled(hr, 0.0, egui::Color32::WHITE);
+                        for (idx, &pt) in sp.iter().enumerate() {
+                            let is_sel = self.tool == ActiveTool::DirectSelection
+                                && self.direct_sel_vertex == Some(idx);
+                            let sz = if is_sel { 9.0 } else { 6.0 };
+                            let hr = egui::Rect::from_center_size(pt, egui::vec2(sz, sz));
+                            painter.rect_filled(
+                                hr,
+                                0.0,
+                                if is_sel {
+                                    StudioTheme::ACCENT
+                                } else {
+                                    egui::Color32::WHITE
+                                },
+                            );
                             painter.rect_stroke(
                                 hr,
                                 0.0,
@@ -3486,7 +3862,77 @@ impl RussetApp {
                     }
                 }
 
-                // Live Shape drag preview overlay
+                // Slice Tool overlays (numbered Photoshop blue slice boxes)
+                if let Some(tab) = self.tabs.get(self.active_tab) {
+                    if !tab.slices.is_empty() {
+                        let slice_col = egui::Color32::from_rgb(58, 152, 245);
+                        for (idx, &[sx, sy, sw, sh]) in tab.slices.iter().enumerate() {
+                            let p0 = c2s(sx as f32, sy as f32);
+                            let p1 = c2s((sx + sw) as f32, sy as f32);
+                            let p2 = c2s((sx + sw) as f32, (sy + sh) as f32);
+                            let p3 = c2s(sx as f32, (sy + sh) as f32);
+                            let st = egui::Stroke::new(1.5_f32, slice_col);
+                            painter.line_segment([p0, p1], st);
+                            painter.line_segment([p1, p2], st);
+                            painter.line_segment([p2, p3], st);
+                            painter.line_segment([p3, p0], st);
+                            let badge = egui::Rect::from_min_size(p0, egui::vec2(22.0, 15.0));
+                            painter.rect_filled(badge, 2.0, slice_col);
+                            painter.text(
+                                badge.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("{:02}", idx + 1),
+                                egui::FontId::proportional(10.0),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    }
+                    // Frame Tool placeholder overlay (crossed diagonals)
+                    if let Some(([fx, fy, fw, fh], ell)) = tab.frame_rect {
+                        let p0 = c2s(fx as f32, fy as f32);
+                        let p1 = c2s((fx + fw) as f32, fy as f32);
+                        let p2 = c2s((fx + fw) as f32, (fy + fh) as f32);
+                        let p3 = c2s(fx as f32, (fy + fh) as f32);
+                        let st = egui::Stroke::new(1.5_f32, StudioTheme::ACCENT);
+                        if ell {
+                            let c = c2s(fx as f32 + fw as f32 * 0.5, fy as f32 + fh as f32 * 0.5);
+                            let r = (fw.min(fh) as f32 * 0.5 * zoom).max(4.0);
+                            painter.circle_stroke(c, r, st);
+                        } else {
+                            painter.line_segment([p0, p1], st);
+                            painter.line_segment([p1, p2], st);
+                            painter.line_segment([p2, p3], st);
+                            painter.line_segment([p3, p0], st);
+                        }
+                        let diag = egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgba_unmultiplied(76, 153, 240, 165),
+                        );
+                        painter.line_segment([p0, p2], diag);
+                        painter.line_segment([p1, p3], diag);
+                    }
+                    // Count Tool numbered markers
+                    if !tab.count_markers.is_empty() {
+                        for (idx, &(mx, my)) in tab.count_markers.iter().enumerate() {
+                            let sp = c2s(mx, my);
+                            painter.circle_filled(sp, 9.0, egui::Color32::from_rgb(245, 200, 38));
+                            painter.circle_stroke(
+                                sp,
+                                9.0,
+                                egui::Stroke::new(1.25_f32, egui::Color32::from_rgb(25, 28, 36)),
+                            );
+                            painter.text(
+                                sp,
+                                egui::Align2::CENTER_CENTER,
+                                format!("{}", idx + 1),
+                                egui::FontId::proportional(10.5),
+                                egui::Color32::from_rgb(20, 22, 28),
+                            );
+                        }
+                    }
+                }
+
+                // Live Shape / Slice / Frame drag preview overlay
                 if matches!(
                     self.tool,
                     ActiveTool::Rectangle
@@ -3495,6 +3941,8 @@ impl RussetApp {
                         | ActiveTool::Polygon
                         | ActiveTool::Star
                         | ActiveTool::Line
+                        | ActiveTool::Slice
+                        | ActiveTool::Frame
                 ) {
                     if let (Some((x0, y0)), Some(hp)) = (self.drag_start, resp.hover_pos()) {
                         let p0 = canvas_rect.min + egui::vec2(x0 * zoom, y0 * zoom);
@@ -4655,6 +5103,221 @@ impl RussetApp {
                                     let lbl = format!("{} Stroke", self.tool.title());
                                     if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                                         tab.commit_state(lbl);
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Patch => {
+                            let has_existing_sel = self
+                                .tabs
+                                .get(self.active_tab)
+                                .and_then(|t| t.doc.selection.as_ref())
+                                .is_some();
+                            if !has_existing_sel {
+                                // Stage 1: Freehand lasso contour to define patch region
+                                if resp.drag_started() {
+                                    self.lasso_points.clear();
+                                    if let Some(pos) = resp.interact_pointer_pos() {
+                                        self.lasso_points.push(to_canvas(pos));
+                                    }
+                                } else if resp.dragged() {
+                                    if let Some(pos) = resp.interact_pointer_pos() {
+                                        let pt = to_canvas(pos);
+                                        let add = self
+                                            .lasso_points
+                                            .last()
+                                            .map(|&(lx, ly)| (pt.0 - lx).hypot(pt.1 - ly) >= 3.0)
+                                            .unwrap_or(true);
+                                        if add {
+                                            self.lasso_points.push(pt);
+                                        }
+                                    }
+                                }
+                                if resp.drag_stopped() {
+                                    let pts = std::mem::take(&mut self.lasso_points);
+                                    if pts.len() >= 3 {
+                                        if let Some((w, h)) = self
+                                            .tabs
+                                            .get(self.active_tab)
+                                            .map(|t| (t.doc.width, t.doc.height))
+                                        {
+                                            let mask = rasterize_polygon_mask(w, h, &pts);
+                                            self.combine_selection(mask);
+                                            self.status_message = "Patch region selected — drag selection to sample area".into();
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Stage 2: Drag selection to sample offset and seamlessly blend on release
+                                if resp.drag_started() {
+                                    self.drag_start = resp.interact_pointer_pos().map(to_canvas);
+                                }
+                                if resp.drag_stopped() {
+                                    if let (Some((x0, y0)), Some(pos)) =
+                                        (self.drag_start.take(), resp.interact_pointer_pos())
+                                    {
+                                        let (x1, y1) = to_canvas(pos);
+                                        let dx = (x1 - x0).round() as i32;
+                                        let dy = (y1 - y0).round() as i32;
+                                        if dx != 0 || dy != 0 {
+                                            self.apply_patch_blend(dx, dy);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Slice => {
+                            if resp.drag_started() {
+                                self.drag_start = resp.interact_pointer_pos().map(to_canvas);
+                            }
+                            if resp.drag_stopped() {
+                                if let (Some((x0, y0)), Some(pos)) =
+                                    (self.drag_start.take(), resp.interact_pointer_pos())
+                                {
+                                    let (x1, y1) = to_canvas(pos);
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        let rx = x0.min(x1).max(0.0) as u32;
+                                        let ry = y0.min(y1).max(0.0) as u32;
+                                        let rw = ((x0 - x1).abs() as u32)
+                                            .min(tab.doc.width.saturating_sub(rx));
+                                        let rh = ((y0 - y1).abs() as u32)
+                                            .min(tab.doc.height.saturating_sub(ry));
+                                        if rw >= 4 && rh >= 4 {
+                                            tab.slices.push([rx, ry, rw, rh]);
+                                            self.status_message = format!(
+                                                "Added Slice #{:02} ({rw}×{rh} at {rx},{ry})",
+                                                tab.slices.len()
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Frame => {
+                            if resp.drag_started() {
+                                self.drag_start = resp.interact_pointer_pos().map(to_canvas);
+                            }
+                            if resp.drag_stopped() {
+                                if let (Some((x0, y0)), Some(pos)) =
+                                    (self.drag_start.take(), resp.interact_pointer_pos())
+                                {
+                                    let (x1, y1) = to_canvas(pos);
+                                    let ell = self.frame_elliptical;
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        let rx = x0.min(x1).max(0.0) as u32;
+                                        let ry = y0.min(y1).max(0.0) as u32;
+                                        let rw = ((x0 - x1).abs() as u32)
+                                            .min(tab.doc.width.saturating_sub(rx));
+                                        let rh = ((y0 - y1).abs() as u32)
+                                            .min(tab.doc.height.saturating_sub(ry));
+                                        if rw >= 8 && rh >= 8 {
+                                            tab.frame_rect = Some(([rx, ry, rw, rh], ell));
+                                            self.status_message = format!(
+                                                "Frame placed ({rw}×{rh}) — click 'Place Image in Frame…' in Options Bar"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Count => {
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let pt = to_canvas(pos);
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        tab.count_markers.push(pt);
+                                        self.status_message =
+                                            format!("Count marker #{} placed", tab.count_markers.len());
+                                    }
+                                }
+                            } else if resp.secondary_clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        if let Some((best_i, _)) = tab
+                                            .count_markers
+                                            .iter()
+                                            .enumerate()
+                                            .min_by(|(_, a), (_, b)| {
+                                                let da = (a.0 - cx).hypot(a.1 - cy);
+                                                let db = (b.0 - cx).hypot(b.1 - cy);
+                                                da.partial_cmp(&db)
+                                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                            })
+                                        {
+                                            tab.count_markers.remove(best_i);
+                                            self.status_message = format!(
+                                                "Removed marker ({} remaining)",
+                                                tab.count_markers.len()
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::PathSelection => {
+                            if resp.drag_started() {
+                                self.path_drag_last = resp.interact_pointer_pos().map(to_canvas);
+                            } else if resp.dragged() {
+                                if let (Some((lx, ly)), Some(pos)) =
+                                    (self.path_drag_last, resp.interact_pointer_pos())
+                                {
+                                    let (cx, cy) = to_canvas(pos);
+                                    let (dx, dy) = (cx - lx, cy - ly);
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        if let Some(pi) = tab.active_path {
+                                            if let Some(vp) = tab.paths.get_mut(pi) {
+                                                for p in &mut vp.points {
+                                                    p.0 += dx;
+                                                    p.1 += dy;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    self.path_drag_last = Some((cx, cy));
+                                }
+                            }
+                            if resp.drag_stopped() {
+                                self.path_drag_last = None;
+                            }
+                        }
+                        ActiveTool::DirectSelection => {
+                            if resp.drag_started() || resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    let hit_r = 18.0 / zoom.max(0.1);
+                                    let found = self.tabs.get(self.active_tab).and_then(|tab| {
+                                        let pi = tab.active_path?;
+                                        let vp = tab.paths.get(pi)?;
+                                        vp.points
+                                            .iter()
+                                            .enumerate()
+                                            .filter_map(|(i, &(px, py))| {
+                                                let d = (px - cx).hypot(py - cy);
+                                                (d <= hit_r).then_some((i, d))
+                                            })
+                                            .min_by(|a, b| {
+                                                a.1.partial_cmp(&b.1)
+                                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                            })
+                                            .map(|(i, _)| i)
+                                    });
+                                    self.direct_sel_vertex = found;
+                                }
+                            }
+                            if resp.dragged() {
+                                if let (Some(vi), Some(pos)) =
+                                    (self.direct_sel_vertex, resp.interact_pointer_pos())
+                                {
+                                    let pt = to_canvas(pos);
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        if let Some(pi) = tab.active_path {
+                                            if let Some(vp) = tab.paths.get_mut(pi) {
+                                                if let Some(slot) = vp.points.get_mut(vi) {
+                                                    *slot = pt;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

@@ -28,6 +28,10 @@ pub enum ImageFormat {
     OpenExr,
     Bmp,
     Gif,
+    Tga,
+    Qoi,
+    Ico,
+    Hdr,
     Pdf,
     Psd,
     Psb,
@@ -62,7 +66,18 @@ impl ImageFormat {
         if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
             return Some(Self::Gif);
         }
+        if bytes.len() >= 4 && &bytes[0..4] == b"qoif" {
+            return Some(Self::Qoi);
+        }
+        if bytes.len() >= 10 && (&bytes[0..10] == b"#?RADIANCE" || &bytes[0..6] == b"#?RGBE") {
+            return Some(Self::Hdr);
+        }
         if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
+            return Some(Self::Photato);
+        }
+        if (bytes.len() >= 8 && &bytes[0..8] == b"PHOTATO\0")
+            || (bytes.len() >= 6 && &bytes[0..6] == b"bplist")
+        {
             return Some(Self::Photato);
         }
         path.and_then(Self::from_path)
@@ -78,6 +93,10 @@ impl ImageFormat {
             "exr" => Some(Self::OpenExr),
             "bmp" => Some(Self::Bmp),
             "gif" => Some(Self::Gif),
+            "tga" => Some(Self::Tga),
+            "qoi" => Some(Self::Qoi),
+            "ico" => Some(Self::Ico),
+            "hdr" => Some(Self::Hdr),
             "pdf" => Some(Self::Pdf),
             "psd" => Some(Self::Psd),
             "psb" => Some(Self::Psb),
@@ -536,6 +555,10 @@ pub fn decode_standard(bytes: &[u8], fmt: ImageFormat) -> IoResult<DecodedRaster
         ImageFormat::WebP => image::ImageFormat::WebP,
         ImageFormat::Bmp => image::ImageFormat::Bmp,
         ImageFormat::Gif => image::ImageFormat::Gif,
+        ImageFormat::Tga => image::ImageFormat::Tga,
+        ImageFormat::Qoi => image::ImageFormat::Qoi,
+        ImageFormat::Ico => image::ImageFormat::Ico,
+        ImageFormat::Hdr => image::ImageFormat::Hdr,
         ImageFormat::Png => return decode_png(bytes),
         ImageFormat::Tiff => return decode_tiff(bytes),
         ImageFormat::OpenExr => return decode_exr(bytes),
@@ -699,6 +722,58 @@ pub fn encode_raster(
                 image::ExtendedColorType::Rgba8,
             )
             .map_err(|e| IoError::InvalidFormat(format!("BMP encode failed: {e}")))?;
+            Ok(out)
+        }
+        ImageFormat::Gif => {
+            let s8 = if surface.depth() == PixelDepth::U8 {
+                surface.clone()
+            } else {
+                surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+            };
+            let mut out = Vec::new();
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+            let frame = image::Frame::new(
+                image::RgbaImage::from_raw(s8.width(), s8.height(), s8.bytes().to_vec())
+                    .ok_or_else(|| IoError::InvalidFormat("GIF buffer size mismatch".into()))?,
+            );
+            enc.encode_frame(frame)
+                .map_err(|e| IoError::InvalidFormat(format!("GIF encode failed: {e}")))?;
+            drop(enc);
+            Ok(out)
+        }
+        ImageFormat::Tga => {
+            let s8 = if surface.depth() == PixelDepth::U8 {
+                surface.clone()
+            } else {
+                surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+            };
+            let mut out = Vec::new();
+            let enc = image::codecs::tga::TgaEncoder::new(&mut out);
+            enc.encode(
+                s8.bytes(),
+                s8.width(),
+                s8.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| IoError::InvalidFormat(format!("TGA encode failed: {e}")))?;
+            Ok(out)
+        }
+        ImageFormat::Qoi => {
+            use image::ImageEncoder;
+            let s8 = if surface.depth() == PixelDepth::U8 {
+                surface.clone()
+            } else {
+                surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+            };
+            let mut out = Vec::new();
+            let enc = image::codecs::qoi::QoiEncoder::new(&mut out);
+            enc.write_image(
+                s8.bytes(),
+                s8.width(),
+                s8.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| IoError::InvalidFormat(format!("QOI encode failed: {e}")))?;
             Ok(out)
         }
         other => Err(IoError::Unsupported(format!(

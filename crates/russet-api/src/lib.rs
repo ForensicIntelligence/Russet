@@ -356,7 +356,64 @@ mod tests {
         assert_eq!(sr["width"], 64);
         assert_eq!(sr["height"], 48);
 
-        // 6. Both bundled Browser Web Studios serve 200 OK with strict CSP headers!
+        // 6. Extended /v1 routes: 3D LUTs, Preferences, PDF Inspect & Automation Events
+        let invert_cube = "TITLE \"TestInvert\"\nLUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n";
+        let (st, _, _) = http_req(
+            addr,
+            "POST",
+            "/v1/luts",
+            Some(&token),
+            Some(&json!({ "name": "TestInvert", "content": invert_cube }).to_string()),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let (st, _, body) = http_req(
+            addr,
+            "POST",
+            &format!("/v1/documents/{doc_id}/apply-lut"),
+            Some(&token),
+            Some(&json!({ "name": "TestInvert", "intensity": 1.0 }).to_string()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let lut_res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(lut_res["lut"], "TestInvert");
+
+        let (st, _, body) = http_req(
+            addr,
+            "GET",
+            "/v1/preferences/color-settings",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let cs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cs["engineMode"], "photoshop2026Calibrated");
+
+        let pdf_bytes =
+            russet_io::encode_pdf(&russet_core::Surface::filled(4, 4, [255; 4]), 72.0).unwrap();
+        let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(&pdf_bytes);
+        let (st, _, body) = http_req(
+            addr,
+            "POST",
+            "/v1/pdf/inspect",
+            Some(&token),
+            Some(&json!({ "contentBase64": pdf_b64 }).to_string()),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let pi: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pi["pageCount"], 1);
+        assert_eq!(pi["imageCount"], 1);
+
+        let (st, _, body) =
+            http_req(addr, "GET", "/v1/automation/events", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let ev: Value = serde_json::from_slice(&body).unwrap();
+        assert!(ev["epoch"].as_u64().unwrap_or(0) >= 1);
+
+        // 7. Both bundled Browser Web Studios serve 200 OK with strict CSP headers!
         for path in ["/", "/studio/v1", "/studio/v2"] {
             let (st, hdrs, body) = http_req(addr, "GET", path, None, None).await;
             assert_eq!(st, 200, "Web studio {path} must return 200");

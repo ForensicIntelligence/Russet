@@ -129,12 +129,26 @@ Executed the full **15-operation simultaneous real-time benchmark** (`Photato Bu
 
 ---
 
+### 2026-12-16 — Deep Parity Closure (`v0.1.2`): 61/61 Active Tools, Adobe Presets & LUTs, Swift `.photato` Cross-Loader & Extended `/v1` API
+
+- **61 / 61 Active Toolbar Tools (`gui.rs` & `state.rs`):**
+  - Wired the final 6 specialized Photoshop tools with full Options Bar controls, rotation-aware overlays & canvas handlers: **Patch** (Source/Destination feathered patch cloning), **Slice** (numbered blue slices + batch PNG slice export), **Frame** (Rectangle/Ellipse clipping frames + `Place Image in Frame…`), **Count** (numbered canvas markers + right-click removal), **PathSelection** (whole-path drag translation), and **DirectSelection** (individual anchor vertex dragging).
+- **Adobe Preset Codecs, 3D LUTs, Extended Rasters & Swift `.photato` Cross-Loader (`russet-io`):**
+  - Added `luts.rs`: Iridas/Adobe **`.cube`** (1D & 3D) and Autodesk **`.3dl`** parsers + `.cube` encoder + 6-tetrahedron 3D LUT evaluator, wired into `Image > Adjustments > Color Lookup (.cube / .3dl)…` and `/v1/luts`.
+  - Extended `presets.rs`: Photoshop **`.abr`** (v1/v2/v6 sampled brushes), **`.grd`** (`8BGR` v3/v5 gradients), and **`.pat`** (`8BPT` v1 tileable patterns) alongside `.aco`/`.ase` swatches, wired into `Edit > Import Adobe Preset…`.
+  - Added `photato_swift.rs`: transparent cross-loader detecting macOS Swift Photato native `PHOTATO\0` (chunked binary plist + SHA-256 footer + zlib `TileArchive` Float32 tiles) and legacy `bplist00` `.photato` files directly in `open_document`.
+  - Expanded pure-Rust raster support to include **BMP, GIF, TGA, QOI, ICO, and Radiance HDR** alongside PNG 8/16, JPEG, TIFF, WebP, OpenEXR, PDF, PSD & PSB.
+- **Extended `/v1` Local Automation API (`russet-api`):**
+  - Added `/v1/luts`, `/v1/luts/clear`, `/v1/documents/{id}/apply-lut`, `/v1/preferences/color-settings`, `/v1/preferences/photoshop-file-handling`, `/v1/pdf/inspect`, and `/v1/automation/events`, verified end-to-end via live loopback tests alongside all 9 Adobe `/v2/*` routes.
+
+---
+
 ## Verification Summary (Current `main`)
 
 | Check | Status | Details |
 |---|---|---|
 | `cargo fmt --all -- --check` | PASS | 100% formatted across all 7 crates |
-| `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** |
-| `cargo test --workspace` | PASS | **33 tests** passing (core, imaging, gpu, io, api, ai, app + trackpad & menu invariants) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** (Rust 1.94 & CI Rust 1.100 verified) |
+| `cargo test --workspace` | PASS | **35 tests** passing (core, imaging, gpu, io, api, ai, app + LUTs/ABR/GRD/PAT/Swift `.photato`/trackpad) |
 | `cargo test -p russet-gpu --no-default-features` | PASS | **4 tests** passing (deterministic CPU fallback parity) |
 | Live Photato 1089 vs. Russet 15-Op Race | PASS | **14 – 1 Russet** · **`5.99×` faster** · **`100.00% <= 2 LSB`** across 15/15 ops |
