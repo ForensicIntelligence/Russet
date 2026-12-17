@@ -950,6 +950,158 @@ fn ui_properties_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                         AdjustmentSpec::Invert => {
                             ui.label(egui::RichText::new("Invert (non-destructive)").weak());
                         }
+                        AdjustmentSpec::Levels {
+                            in_black,
+                            in_white,
+                            gamma,
+                            out_black,
+                            out_white,
+                        } => {
+                            changed |= ui
+                                .add(egui::Slider::new(in_black, 0.0..=253.0).text("In Black"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(gamma, 0.1..=9.99).text("Gamma"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(in_white, 2.0..=255.0).text("In White"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(out_black, 0.0..=255.0).text("Out Black"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(out_white, 0.0..=255.0).text("Out White"))
+                                .changed();
+                        }
+                        AdjustmentSpec::Curves { points } => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Curves ({} control points)",
+                                    points.len()
+                                ))
+                                .weak(),
+                            );
+                        }
+                        AdjustmentSpec::HueSaturation {
+                            hue,
+                            saturation,
+                            lightness,
+                            colorize,
+                        } => {
+                            changed |= ui
+                                .add(egui::Slider::new(hue, -180.0..=180.0).text("Hue"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(saturation, -100.0..=100.0).text("Sat"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(lightness, -100.0..=100.0).text("Light"))
+                                .changed();
+                            changed |= ui.checkbox(colorize, "Colorize").changed();
+                        }
+                        AdjustmentSpec::ColorBalance {
+                            midtones,
+                            preserve_luminosity,
+                            ..
+                        } => {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut midtones[0], -100.0..=100.0).text("C-R"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut midtones[1], -100.0..=100.0).text("M-G"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut midtones[2], -100.0..=100.0).text("Y-B"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(preserve_luminosity, "Preserve Luminosity")
+                                .changed();
+                        }
+                        AdjustmentSpec::ChannelMixer { monochrome, .. } => {
+                            changed |= ui.checkbox(monochrome, "Monochrome").changed();
+                        }
+                        AdjustmentSpec::GradientMap { reverse, .. } => {
+                            changed |= ui.checkbox(reverse, "Reverse").changed();
+                        }
+                        AdjustmentSpec::ModernColorVibrance {
+                            temperature,
+                            tint,
+                            vibrance,
+                            saturation,
+                        } => {
+                            changed |= ui
+                                .add(egui::Slider::new(temperature, -100.0..=100.0).text("Temp"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(tint, -100.0..=100.0).text("Tint"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(vibrance, -100.0..=100.0).text("Vib"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(saturation, -100.0..=100.0).text("Sat"))
+                                .changed();
+                        }
+                        AdjustmentSpec::ModernLight {
+                            exposure,
+                            contrast,
+                            highlights,
+                            shadows,
+                            whites,
+                            blacks,
+                        } => {
+                            changed |= ui
+                                .add(egui::Slider::new(exposure, -4.0..=4.0).text("Exposure"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(contrast, -100.0..=100.0).text("Contrast"))
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(highlights, -100.0..=100.0)
+                                        .text("Highlights"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(shadows, -100.0..=100.0).text("Shadows"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(whites, -100.0..=100.0).text("Whites"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(blacks, -100.0..=100.0).text("Blacks"))
+                                .changed();
+                        }
+                        AdjustmentSpec::ModernClarityDehaze { clarity, dehaze } => {
+                            changed |= ui
+                                .add(egui::Slider::new(clarity, -100.0..=100.0).text("Clarity"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(dehaze, -100.0..=100.0).text("Dehaze"))
+                                .changed();
+                        }
+                        AdjustmentSpec::ModernGrain {
+                            amount,
+                            size,
+                            roughness,
+                            ..
+                        } => {
+                            changed |= ui
+                                .add(egui::Slider::new(amount, 0.0..=100.0).text("Amount"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(size, 0.0..=100.0).text("Size"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(roughness, 0.0..=100.0).text("Roughness"))
+                                .changed();
+                        }
                     }
                     ui.separator();
                 }

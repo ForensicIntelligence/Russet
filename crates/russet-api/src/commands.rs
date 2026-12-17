@@ -1217,6 +1217,47 @@ pub fn execute_single_mutation(
                         ],
                     }
                 }),
+                bevel_emboss: p
+                    .get("bevelEmboss")
+                    .and_then(|v| v.as_bool())
+                    .filter(|&b| b)
+                    .map(|_| russet_imaging::layer_styles::BevelEmbossStyle {
+                        enabled: true,
+                        size: p.get("bevelSize").and_then(|v| v.as_f64()).unwrap_or(5.0),
+                        depth_percent: p
+                            .get("bevelDepth")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(100.0),
+                        ..Default::default()
+                    }),
+                inner_glow: p
+                    .get("innerGlow")
+                    .and_then(|v| v.as_bool())
+                    .filter(|&b| b)
+                    .map(|_| russet_imaging::layer_styles::InnerGlowStyle {
+                        enabled: true,
+                        size: p
+                            .get("innerGlowSize")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(5.0),
+                        ..Default::default()
+                    }),
+                satin: p
+                    .get("satin")
+                    .and_then(|v| v.as_bool())
+                    .filter(|&b| b)
+                    .map(|_| russet_imaging::layer_styles::SatinStyle {
+                        enabled: true,
+                        ..Default::default()
+                    }),
+                gradient_overlay: p
+                    .get("gradientOverlay")
+                    .and_then(|v| v.as_bool())
+                    .filter(|&b| b)
+                    .map(|_| russet_imaging::layer_styles::GradientOverlayStyle {
+                        enabled: true,
+                        ..Default::default()
+                    }),
                 stroke: p
                     .get("strokeSize")
                     .and_then(|v| v.as_u64())
@@ -1248,7 +1289,11 @@ pub fn execute_single_mutation(
             doc.icc_profile = Some(Arc::new(dst.to_icc_bytes()));
         }
 
-        other => return Err(format!("unknown command '{other}'")),
+        other => {
+            if !crate::commands_ext::try_execute_extended(other, doc, req.layer_id, p)? {
+                return Err(format!("unknown command '{other}'"));
+            }
+        }
     }
     Ok(None)
 }

@@ -1,12 +1,16 @@
 //! Color models, bit depths, pixel types, and all 27 Photoshop 2026 (27.2.0) blend modes.
 
-/// Document color mode matching Photoshop & Photato Build 1089.
+/// Document color mode matching Photoshop 2026 & Photato Build 1089 (all 8 modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColorMode {
     Rgb,
     Grayscale,
     Cmyk,
     Lab,
+    Multichannel,
+    Duotone,
+    Indexed,
+    Bitmap,
 }
 
 impl ColorMode {
@@ -14,8 +18,8 @@ impl ColorMode {
     #[inline]
     pub const fn color_channels(self) -> usize {
         match self {
-            Self::Rgb | Self::Lab => 3,
-            Self::Grayscale => 1,
+            Self::Rgb | Self::Lab | Self::Multichannel => 3,
+            Self::Grayscale | Self::Duotone | Self::Indexed | Self::Bitmap => 1,
             Self::Cmyk => 4,
         }
     }

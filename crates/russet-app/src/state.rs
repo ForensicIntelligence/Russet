@@ -59,18 +59,21 @@ pub enum ActiveTool {
     Crop,
     PerspectiveCrop,
     Slice,
+    SliceSelect,
     // 6. Frame
     Frame,
     // 7. Eyedropper / Measurement
     Eyedropper,
     ColorSampler,
     Ruler,
+    Note,
     Count,
     // 8. Healing / Retouch
     SpotHealing,
     Remove,
     HealingBrush,
     Patch,
+    ContentAwareMove,
     RedEye,
     // 9. Painting
     Brush,
@@ -116,6 +119,7 @@ pub enum ActiveTool {
     Polygon,
     Star,
     Line,
+    CustomShape,
     // 20. Navigation
     Hand,
     RotateView,
@@ -141,15 +145,18 @@ impl ActiveTool {
             Self::Crop => "Crop Tool",
             Self::PerspectiveCrop => "Perspective Crop Tool",
             Self::Slice => "Slice Tool",
+            Self::SliceSelect => "Slice Select Tool",
             Self::Frame => "Frame Tool",
             Self::Eyedropper => "Eyedropper Tool",
             Self::ColorSampler => "Color Sampler Tool",
             Self::Ruler => "Ruler Tool",
+            Self::Note => "Note Tool",
             Self::Count => "Count Tool",
             Self::SpotHealing => "Spot Healing Brush Tool",
             Self::Remove => "Remove Tool",
             Self::HealingBrush => "Healing Brush Tool",
             Self::Patch => "Patch Tool",
+            Self::ContentAwareMove => "Content-Aware Move Tool",
             Self::RedEye => "Red Eye Tool",
             Self::Brush => "Brush Tool",
             Self::Pencil => "Pencil Tool",
@@ -184,6 +191,7 @@ impl ActiveTool {
             Self::Polygon => "Polygon Tool",
             Self::Star => "Star Tool",
             Self::Line => "Line Tool",
+            Self::CustomShape => "Custom Shape Tool",
             Self::Hand => "Hand Tool",
             Self::RotateView => "Rotate View Tool",
             Self::Zoom => "Zoom Tool",
@@ -196,12 +204,15 @@ impl ActiveTool {
             Self::Marquee | Self::EllipticalMarquee => "M",
             Self::Lasso | Self::PolygonLasso | Self::MagneticLasso => "L",
             Self::ObjectSelection | Self::QuickSelection | Self::MagicWand => "W",
-            Self::Crop | Self::PerspectiveCrop | Self::Slice => "C",
+            Self::Crop | Self::PerspectiveCrop | Self::Slice | Self::SliceSelect => "C",
             Self::Frame => "K",
-            Self::Eyedropper | Self::ColorSampler | Self::Ruler | Self::Count => "I",
-            Self::SpotHealing | Self::Remove | Self::HealingBrush | Self::Patch | Self::RedEye => {
-                "J"
-            }
+            Self::Eyedropper | Self::ColorSampler | Self::Ruler | Self::Note | Self::Count => "I",
+            Self::SpotHealing
+            | Self::Remove
+            | Self::HealingBrush
+            | Self::Patch
+            | Self::ContentAwareMove
+            | Self::RedEye => "J",
             Self::Brush | Self::Pencil | Self::ColorReplacement | Self::MixerBrush => "B",
             Self::CloneStamp | Self::PatternStamp => "S",
             Self::HistoryBrush | Self::ArtHistoryBrush => "Y",
@@ -216,7 +227,8 @@ impl ActiveTool {
             | Self::Triangle
             | Self::Polygon
             | Self::Star
-            | Self::Line => "U",
+            | Self::Line
+            | Self::CustomShape => "U",
             Self::Hand => "H",
             Self::RotateView => "R",
             Self::Zoom => "Z",
@@ -235,12 +247,18 @@ impl ActiveTool {
         ],
         &[Self::Lasso, Self::PolygonLasso, Self::MagneticLasso],
         &[Self::ObjectSelection, Self::QuickSelection, Self::MagicWand],
-        &[Self::Crop, Self::PerspectiveCrop, Self::Slice],
+        &[
+            Self::Crop,
+            Self::PerspectiveCrop,
+            Self::Slice,
+            Self::SliceSelect,
+        ],
         &[Self::Frame],
         &[
             Self::Eyedropper,
             Self::ColorSampler,
             Self::Ruler,
+            Self::Note,
             Self::Count,
         ],
         &[
@@ -248,6 +266,7 @@ impl ActiveTool {
             Self::Remove,
             Self::HealingBrush,
             Self::Patch,
+            Self::ContentAwareMove,
             Self::RedEye,
         ],
         &[
@@ -272,6 +291,7 @@ impl ActiveTool {
             Self::Polygon,
             Self::Star,
             Self::Line,
+            Self::CustomShape,
         ],
         &[Self::Hand, Self::RotateView],
         &[Self::Zoom],
@@ -1585,5 +1605,19 @@ impl ScreenMode {
             Self::FullWithMenus => "Full Screen with Menu Bar",
             Self::CanvasOnly => "Full Screen Canvas Mode",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_has_all_65_photoshop_tools() {
+        let total: usize = ActiveTool::GROUPS.iter().map(|g| g.len()).sum();
+        assert_eq!(
+            total, 65,
+            "Russet toolbar must cover all 65 Photoshop/Photato tools"
+        );
     }
 }

@@ -1352,11 +1352,15 @@ impl RussetApp {
     pub fn set_document_mode(&mut self, mode: ColorMode) {
         if let Some(tab) = self.active_tab_mut() {
             tab.doc.color_mode = mode;
-            if mode == ColorMode::Grayscale {
-                for layer in &mut tab.doc.layers {
-                    if let LayerContent::Raster(s) = &mut layer.content {
-                        *s = Arc::new(desaturate(s));
-                    }
+            for layer in &mut tab.doc.layers {
+                if let LayerContent::Raster(s) = &mut layer.content {
+                    *s = Arc::new(russet_imaging::convert_color_mode(
+                        s,
+                        mode,
+                        russet_imaging::BitmapDitherMethod::FloydSteinberg,
+                        256,
+                        [180, 120, 60],
+                    ));
                 }
             }
             tab.commit_state(format!("Mode → {mode:?}"));
@@ -3111,7 +3115,8 @@ impl RussetApp {
                         | ActiveTool::Triangle
                         | ActiveTool::Polygon
                         | ActiveTool::Star
-                        | ActiveTool::Line => {
+                        | ActiveTool::Line
+                        | ActiveTool::CustomShape => {
                             ui.checkbox(&mut self.shape_opts.fill_enabled, "Fill");
                             ui.color_edit_button_srgb(&mut self.fg_color);
                             ui.checkbox(&mut self.shape_opts.stroke_enabled, "Stroke");
@@ -3130,7 +3135,7 @@ impl RussetApp {
                             }
                         }
 
-                        ActiveTool::Patch => {
+                        ActiveTool::Patch | ActiveTool::ContentAwareMove => {
                             ui.label("Patch:");
                             ui.selectable_value(&mut self.patch_source_mode, true, "Source");
                             ui.selectable_value(&mut self.patch_source_mode, false, "Destination");
@@ -3141,7 +3146,7 @@ impl RussetApp {
                                 .weak(),
                             );
                         }
-                        ActiveTool::Slice => {
+                        ActiveTool::Slice | ActiveTool::SliceSelect => {
                             let n = self
                                 .tabs
                                 .get(self.active_tab)
@@ -3195,7 +3200,7 @@ impl RussetApp {
                                 );
                             }
                         }
-                        ActiveTool::Count => {
+                        ActiveTool::Note | ActiveTool::Count => {
                             let n = self
                                 .tabs
                                 .get(self.active_tab)
@@ -3942,7 +3947,9 @@ impl RussetApp {
                         | ActiveTool::Polygon
                         | ActiveTool::Star
                         | ActiveTool::Line
+                        | ActiveTool::CustomShape
                         | ActiveTool::Slice
+                        | ActiveTool::SliceSelect
                         | ActiveTool::Frame
                 ) {
                     if let (Some((x0, y0)), Some(hp)) = (self.drag_start, resp.hover_pos()) {
@@ -4531,7 +4538,8 @@ impl RussetApp {
                         | ActiveTool::Triangle
                         | ActiveTool::Polygon
                         | ActiveTool::Star
-                        | ActiveTool::Line => {
+                        | ActiveTool::Line
+                        | ActiveTool::CustomShape => {
                             let shape_tool = self.tool;
                             if resp.drag_started() {
                                 self.drag_start = resp.interact_pointer_pos().map(to_canvas);
@@ -5120,7 +5128,7 @@ impl RussetApp {
                                 }
                             }
                         }
-                        ActiveTool::Patch => {
+                        ActiveTool::Patch | ActiveTool::ContentAwareMove => {
                             let has_existing_sel = self
                                 .tabs
                                 .get(self.active_tab)
@@ -5179,7 +5187,7 @@ impl RussetApp {
                                 }
                             }
                         }
-                        ActiveTool::Slice => {
+                        ActiveTool::Slice | ActiveTool::SliceSelect => {
                             if resp.drag_started() {
                                 self.drag_start = resp.interact_pointer_pos().map(to_canvas);
                             }
@@ -5233,7 +5241,7 @@ impl RussetApp {
                                 }
                             }
                         }
-                        ActiveTool::Count => {
+                        ActiveTool::Note | ActiveTool::Count => {
                             if resp.clicked() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
                                     let pt = to_canvas(pos);

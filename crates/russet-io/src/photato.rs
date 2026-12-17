@@ -143,6 +143,62 @@ enum AdjustmentDto {
     Threshold {
         level: u8,
     },
+    Levels {
+        in_black: f32,
+        in_white: f32,
+        gamma: f32,
+        out_black: f32,
+        out_white: f32,
+    },
+    Curves {
+        points: Vec<(f32, f32)>,
+    },
+    HueSaturation {
+        hue: f32,
+        saturation: f32,
+        lightness: f32,
+        colorize: bool,
+    },
+    ColorBalance {
+        shadows: [f32; 3],
+        midtones: [f32; 3],
+        highlights: [f32; 3],
+        preserve_luminosity: bool,
+    },
+    ChannelMixer {
+        red: [f32; 4],
+        green: [f32; 4],
+        blue: [f32; 4],
+        monochrome: bool,
+    },
+    GradientMap {
+        stops: Vec<(f32, [u8; 3])>,
+        reverse: bool,
+    },
+    ModernColorVibrance {
+        temperature: f32,
+        tint: f32,
+        vibrance: f32,
+        saturation: f32,
+    },
+    ModernLight {
+        exposure: f32,
+        contrast: f32,
+        highlights: f32,
+        shadows: f32,
+        whites: f32,
+        blacks: f32,
+    },
+    ModernClarityDehaze {
+        clarity: f32,
+        dehaze: f32,
+    },
+    ModernGrain {
+        amount: f32,
+        size: f32,
+        roughness: f32,
+        seed: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -209,6 +265,10 @@ fn mode_str(m: ColorMode) -> &'static str {
         ColorMode::Grayscale => "gray",
         ColorMode::Cmyk => "cmyk",
         ColorMode::Lab => "lab",
+        ColorMode::Multichannel => "multichannel",
+        ColorMode::Duotone => "duotone",
+        ColorMode::Indexed => "indexed",
+        ColorMode::Bitmap => "bitmap",
     }
 }
 
@@ -218,6 +278,10 @@ fn parse_mode(s: &str) -> IoResult<ColorMode> {
         "gray" => Ok(ColorMode::Grayscale),
         "cmyk" => Ok(ColorMode::Cmyk),
         "lab" => Ok(ColorMode::Lab),
+        "multichannel" => Ok(ColorMode::Multichannel),
+        "duotone" => Ok(ColorMode::Duotone),
+        "indexed" => Ok(ColorMode::Indexed),
+        "bitmap" => Ok(ColorMode::Bitmap),
         other => Err(IoError::InvalidFormat(format!(
             "unknown color mode '{other}'"
         ))),
@@ -369,7 +433,7 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
                 LayerContentDto::Raster(meta)
             }
             LayerContent::SolidFill(px) => LayerContentDto::SolidFill([px.r, px.g, px.b, px.a]),
-            LayerContent::Adjustment(spec) => LayerContentDto::Adjustment(match *spec {
+            LayerContent::Adjustment(spec) => LayerContentDto::Adjustment(match spec {
                 AdjustmentSpec::Invert => AdjustmentDto::Invert,
                 AdjustmentSpec::BlackWhite {
                     red,
@@ -379,49 +443,147 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
                     blue,
                     magenta,
                 } => AdjustmentDto::BlackWhite {
-                    red,
-                    yellow,
-                    green,
-                    cyan,
-                    blue,
-                    magenta,
+                    red: *red,
+                    yellow: *yellow,
+                    green: *green,
+                    cyan: *cyan,
+                    blue: *blue,
+                    magenta: *magenta,
                 },
                 AdjustmentSpec::BrightnessContrast {
                     brightness,
                     contrast,
                     legacy,
                 } => AdjustmentDto::BrightnessContrast {
-                    brightness,
-                    contrast,
-                    legacy,
+                    brightness: *brightness,
+                    contrast: *contrast,
+                    legacy: *legacy,
                 },
                 AdjustmentSpec::Exposure {
                     exposure,
                     offset,
                     gamma,
                 } => AdjustmentDto::Exposure {
-                    exposure,
-                    offset,
-                    gamma,
+                    exposure: *exposure,
+                    offset: *offset,
+                    gamma: *gamma,
                 },
                 AdjustmentSpec::Vibrance {
                     vibrance,
                     saturation,
                 } => AdjustmentDto::Vibrance {
-                    vibrance,
-                    saturation,
+                    vibrance: *vibrance,
+                    saturation: *saturation,
                 },
                 AdjustmentSpec::PhotoFilter {
                     rgb,
                     density,
                     preserve_luminosity,
                 } => AdjustmentDto::PhotoFilter {
-                    rgb,
-                    density,
-                    preserve_luminosity,
+                    rgb: *rgb,
+                    density: *density,
+                    preserve_luminosity: *preserve_luminosity,
                 },
-                AdjustmentSpec::Posterize { levels } => AdjustmentDto::Posterize { levels },
-                AdjustmentSpec::Threshold { level } => AdjustmentDto::Threshold { level },
+                AdjustmentSpec::Posterize { levels } => {
+                    AdjustmentDto::Posterize { levels: *levels }
+                }
+                AdjustmentSpec::Threshold { level } => AdjustmentDto::Threshold { level: *level },
+                AdjustmentSpec::Levels {
+                    in_black,
+                    in_white,
+                    gamma,
+                    out_black,
+                    out_white,
+                } => AdjustmentDto::Levels {
+                    in_black: *in_black,
+                    in_white: *in_white,
+                    gamma: *gamma,
+                    out_black: *out_black,
+                    out_white: *out_white,
+                },
+                AdjustmentSpec::Curves { points } => AdjustmentDto::Curves {
+                    points: points.clone(),
+                },
+                AdjustmentSpec::HueSaturation {
+                    hue,
+                    saturation,
+                    lightness,
+                    colorize,
+                } => AdjustmentDto::HueSaturation {
+                    hue: *hue,
+                    saturation: *saturation,
+                    lightness: *lightness,
+                    colorize: *colorize,
+                },
+                AdjustmentSpec::ColorBalance {
+                    shadows,
+                    midtones,
+                    highlights,
+                    preserve_luminosity,
+                } => AdjustmentDto::ColorBalance {
+                    shadows: *shadows,
+                    midtones: *midtones,
+                    highlights: *highlights,
+                    preserve_luminosity: *preserve_luminosity,
+                },
+                AdjustmentSpec::ChannelMixer {
+                    red,
+                    green,
+                    blue,
+                    monochrome,
+                } => AdjustmentDto::ChannelMixer {
+                    red: *red,
+                    green: *green,
+                    blue: *blue,
+                    monochrome: *monochrome,
+                },
+                AdjustmentSpec::GradientMap { stops, reverse } => AdjustmentDto::GradientMap {
+                    stops: stops.clone(),
+                    reverse: *reverse,
+                },
+                AdjustmentSpec::ModernColorVibrance {
+                    temperature,
+                    tint,
+                    vibrance,
+                    saturation,
+                } => AdjustmentDto::ModernColorVibrance {
+                    temperature: *temperature,
+                    tint: *tint,
+                    vibrance: *vibrance,
+                    saturation: *saturation,
+                },
+                AdjustmentSpec::ModernLight {
+                    exposure,
+                    contrast,
+                    highlights,
+                    shadows,
+                    whites,
+                    blacks,
+                } => AdjustmentDto::ModernLight {
+                    exposure: *exposure,
+                    contrast: *contrast,
+                    highlights: *highlights,
+                    shadows: *shadows,
+                    whites: *whites,
+                    blacks: *blacks,
+                },
+                AdjustmentSpec::ModernClarityDehaze { clarity, dehaze } => {
+                    AdjustmentDto::ModernClarityDehaze {
+                        clarity: *clarity,
+                        dehaze: *dehaze,
+                    }
+                }
+                AdjustmentSpec::ModernGrain {
+                    amount,
+                    size,
+                    roughness,
+                    seed,
+                } => AdjustmentDto::ModernGrain {
+                    amount: *amount,
+                    size: *size,
+                    roughness: *roughness,
+                    seed: *seed,
+                },
             }),
             LayerContent::Group { pass_through } => LayerContentDto::Group {
                 pass_through: *pass_through,
@@ -796,6 +958,96 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
                 },
                 AdjustmentDto::Posterize { levels } => AdjustmentSpec::Posterize { levels },
                 AdjustmentDto::Threshold { level } => AdjustmentSpec::Threshold { level },
+                AdjustmentDto::Levels {
+                    in_black,
+                    in_white,
+                    gamma,
+                    out_black,
+                    out_white,
+                } => AdjustmentSpec::Levels {
+                    in_black,
+                    in_white,
+                    gamma,
+                    out_black,
+                    out_white,
+                },
+                AdjustmentDto::Curves { points } => AdjustmentSpec::Curves { points },
+                AdjustmentDto::HueSaturation {
+                    hue,
+                    saturation,
+                    lightness,
+                    colorize,
+                } => AdjustmentSpec::HueSaturation {
+                    hue,
+                    saturation,
+                    lightness,
+                    colorize,
+                },
+                AdjustmentDto::ColorBalance {
+                    shadows,
+                    midtones,
+                    highlights,
+                    preserve_luminosity,
+                } => AdjustmentSpec::ColorBalance {
+                    shadows,
+                    midtones,
+                    highlights,
+                    preserve_luminosity,
+                },
+                AdjustmentDto::ChannelMixer {
+                    red,
+                    green,
+                    blue,
+                    monochrome,
+                } => AdjustmentSpec::ChannelMixer {
+                    red,
+                    green,
+                    blue,
+                    monochrome,
+                },
+                AdjustmentDto::GradientMap { stops, reverse } => {
+                    AdjustmentSpec::GradientMap { stops, reverse }
+                }
+                AdjustmentDto::ModernColorVibrance {
+                    temperature,
+                    tint,
+                    vibrance,
+                    saturation,
+                } => AdjustmentSpec::ModernColorVibrance {
+                    temperature,
+                    tint,
+                    vibrance,
+                    saturation,
+                },
+                AdjustmentDto::ModernLight {
+                    exposure,
+                    contrast,
+                    highlights,
+                    shadows,
+                    whites,
+                    blacks,
+                } => AdjustmentSpec::ModernLight {
+                    exposure,
+                    contrast,
+                    highlights,
+                    shadows,
+                    whites,
+                    blacks,
+                },
+                AdjustmentDto::ModernClarityDehaze { clarity, dehaze } => {
+                    AdjustmentSpec::ModernClarityDehaze { clarity, dehaze }
+                }
+                AdjustmentDto::ModernGrain {
+                    amount,
+                    size,
+                    roughness,
+                    seed,
+                } => AdjustmentSpec::ModernGrain {
+                    amount,
+                    size,
+                    roughness,
+                    seed,
+                },
             }),
             LayerContentDto::Group { pass_through } => LayerContent::Group { pass_through },
             LayerContentDto::VectorShape {

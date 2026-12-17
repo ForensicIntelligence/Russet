@@ -143,6 +143,162 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                 *preserve_luminosity,
             );
         }
+        AdjustmentSpec::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+        } => {
+            let ch = crate::adjustments::LevelsChannel {
+                input_black: in_black.round().clamp(0.0, 255.0) as u8,
+                input_white: in_white.round().clamp(0.0, 255.0) as u8,
+                gamma: *gamma,
+                output_black: out_black.round().clamp(0.0, 255.0) as u8,
+                output_white: out_white.round().clamp(0.0, 255.0) as u8,
+            };
+            return crate::adjustments::levels(
+                source,
+                crate::adjustments::LevelsParams {
+                    rgb: ch,
+                    red: crate::adjustments::LevelsChannel::default(),
+                    green: crate::adjustments::LevelsChannel::default(),
+                    blue: crate::adjustments::LevelsChannel::default(),
+                },
+            );
+        }
+        AdjustmentSpec::Curves { points } => {
+            let pts: Vec<crate::adjustments::CurvePoint> = points
+                .iter()
+                .map(|&(x, y)| crate::adjustments::CurvePoint {
+                    input: x.round().clamp(0.0, 255.0) as u8,
+                    output: y.round().clamp(0.0, 255.0) as u8,
+                })
+                .collect();
+            return crate::adjustments::curves(
+                source,
+                &crate::adjustments::CurvesParams {
+                    rgb: crate::adjustments::CurveChannel { points: pts },
+                    red: crate::adjustments::CurveChannel::default(),
+                    green: crate::adjustments::CurveChannel::default(),
+                    blue: crate::adjustments::CurveChannel::default(),
+                },
+            );
+        }
+        AdjustmentSpec::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+            colorize,
+        } => {
+            let vals = crate::adjustments::HueSatValues {
+                hue: hue.round() as i32,
+                saturation: saturation.round() as i32,
+                lightness: lightness.round() as i32,
+            };
+            return crate::adjustments::hue_saturation(
+                source,
+                &crate::adjustments::HueSaturationParams {
+                    master: vals,
+                    colorize: *colorize,
+                    colorization: vals,
+                    ranges: Vec::new(),
+                },
+            );
+        }
+        AdjustmentSpec::ColorBalance {
+            shadows,
+            midtones,
+            highlights,
+            preserve_luminosity,
+        } => {
+            return crate::adjustments::color_balance(
+                source,
+                crate::adjustments::ColorBalanceParams {
+                    shadows: crate::adjustments::ColorBalanceTriplet {
+                        cyan_red: shadows[0].round() as i32,
+                        magenta_green: shadows[1].round() as i32,
+                        yellow_blue: shadows[2].round() as i32,
+                    },
+                    midtones: crate::adjustments::ColorBalanceTriplet {
+                        cyan_red: midtones[0].round() as i32,
+                        magenta_green: midtones[1].round() as i32,
+                        yellow_blue: midtones[2].round() as i32,
+                    },
+                    highlights: crate::adjustments::ColorBalanceTriplet {
+                        cyan_red: highlights[0].round() as i32,
+                        magenta_green: highlights[1].round() as i32,
+                        yellow_blue: highlights[2].round() as i32,
+                    },
+                    preserve_luminosity: *preserve_luminosity,
+                },
+            );
+        }
+        AdjustmentSpec::ChannelMixer {
+            red,
+            green,
+            blue,
+            monochrome,
+        } => {
+            let mix = |a: [f32; 4]| [a[0] as f64, a[1] as f64, a[2] as f64, a[3] as f64];
+            return crate::adjustments::channel_mixer(
+                source,
+                [mix(*red), mix(*green), mix(*blue)],
+                *monochrome,
+            );
+        }
+        AdjustmentSpec::GradientMap { stops, reverse } => {
+            let gs: Vec<crate::adjustments::GradientStop> = stops
+                .iter()
+                .map(|&(pos, rgb)| crate::adjustments::GradientStop { location: pos, rgb })
+                .collect();
+            return crate::adjustments::gradient_map(source, &gs, *reverse);
+        }
+        AdjustmentSpec::ModernColorVibrance {
+            temperature,
+            tint,
+            vibrance,
+            saturation,
+        } => {
+            return crate::modern_adjustments::modern_color_vibrance(
+                source,
+                *temperature,
+                *tint,
+                *vibrance,
+                *saturation,
+            );
+        }
+        AdjustmentSpec::ModernLight {
+            exposure,
+            contrast,
+            highlights,
+            shadows,
+            whites,
+            blacks,
+        } => {
+            return crate::modern_adjustments::modern_light(
+                source,
+                *exposure,
+                *contrast,
+                *highlights,
+                *shadows,
+                *whites,
+                *blacks,
+            );
+        }
+        AdjustmentSpec::ModernClarityDehaze { clarity, dehaze } => {
+            return crate::modern_adjustments::modern_clarity_dehaze(source, *clarity, *dehaze);
+        }
+        AdjustmentSpec::ModernGrain {
+            amount,
+            size,
+            roughness,
+            seed,
+        } => {
+            return crate::modern_adjustments::modern_grain(
+                source, *amount, *size, *roughness, *seed,
+            );
+        }
     }
     out
 }

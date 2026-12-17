@@ -5,6 +5,7 @@
 
 pub mod ai_routes;
 pub mod commands;
+pub mod commands_ext;
 pub mod server;
 pub mod state;
 pub mod v1;

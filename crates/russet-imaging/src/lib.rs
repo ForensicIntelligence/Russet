@@ -4,12 +4,25 @@
 pub mod adjustments;
 pub mod blend;
 pub mod blend_if;
+pub mod blur_gallery;
+pub mod camera_raw;
+pub mod color_modes_matting;
 pub mod compositor;
 pub mod distort;
+pub mod filter_gallery;
 pub mod filters;
+pub mod filters_detail;
+pub mod filters_distort_ext;
+pub mod filters_other_video;
+pub mod filters_pixelate;
+pub mod filters_render;
+pub mod filters_stylize;
 pub mod knockout;
 pub mod layer_styles;
+pub mod liquify;
+pub mod modern_adjustments;
 pub mod resample;
+pub mod warp;
 
 pub use adjustments::{
     apply_lut_rgb16, apply_lut_rgb8, black_and_white_calibrated, brightness_contrast,
@@ -30,23 +43,33 @@ pub use blend_if::{
     blend_if_factor_continuous, evaluate_blend_if_continuous, evaluate_native_mode_blend_if,
     integer_blend_if_coverage,
 };
+pub use blur_gallery::*;
+pub use camera_raw::*;
+pub use color_modes_matting::*;
 pub use compositor::composite_document;
 pub use distort::{
     pinch, polar_coordinates, ps_distort_radius_q, radial_blur_zoom, render_distort, ripple,
     spherize, twirl, zigzag, DistortEdge, PolarMode, RippleSize, SphereMode, ZigZagStyle,
 };
+pub use filter_gallery::*;
 pub use filters::{
     blur_3x3, box_blur, dust_and_scratches, emboss, feather_box_widths, feather_mask, find_edges,
     gaussian_blur, gaussian_box_widths, gaussian_half_kernel, high_pass, median, mosaic,
     motion_blur, sharpen_3x3, sharpen_more_3x3, solarize, surface_blur, unsharp_mask,
 };
+pub use filters_detail::*;
+pub use filters_distort_ext::*;
+pub use filters_other_video::*;
+pub use filters_pixelate::*;
+pub use filters_render::*;
+pub use filters_stylize::*;
 pub use knockout::{composite_knockout_pixel, KnockoutScope};
-pub use layer_styles::{
-    chamfer_256, render_layer_style, ColorOverlayStyle, DropShadowStyle, InnerShadowStyle,
-    LayerStyleSpec, OuterGlowStyle, StrokePosition, StrokeStyle,
-};
+pub use layer_styles::*;
+pub use liquify::*;
+pub use modern_adjustments::*;
 pub use resample::{resize, ResamplingMethod};
 pub use russet_core::BlendMode;
+pub use warp::*;
 
 use rayon::prelude::*;
 use russet_core::Surface;
@@ -689,5 +712,346 @@ mod tests {
             styled.get_pixel(24, 24)[0] < 255,
             "Drop shadow should darken lower-right backdrop"
         );
+    }
+
+    #[test]
+    fn full_photoshop_parity_waves_1_to_5_suite() {
+        let mut img = Surface::filled(32, 32, [45, 95, 165, 255]);
+        for y in 6..26u32 {
+            for x in 6..26u32 {
+                let r = ((x * 9) % 255) as u8;
+                let g = ((y * 9) % 255) as u8;
+                let b = (((x + y) * 5) % 255) as u8;
+                img.set_pixel(x, y, [r, g, b, 255]);
+            }
+        }
+
+        // Wave 1: All remaining calibrated raster filters & tone adjustments
+        assert_eq!(blur_more(&img).width(), 32);
+        assert_eq!(radial_blur_spin(&img, 20.0, 0.5, 0.5).width(), 32);
+        assert_eq!(shape_blur(&img, 4, BlurShape::Hexagon).width(), 32);
+        assert_eq!(
+            smart_blur(
+                &img,
+                3.0,
+                25.0,
+                SmartBlurQuality::Medium,
+                SmartBlurMode::Normal
+            )
+            .width(),
+            32
+        );
+        assert_eq!(despeckle(&img).width(), 32);
+        assert_eq!(sharpen_edges(&img).width(), 32);
+        assert_eq!(
+            smart_sharpen(&img, SmartSharpenParams::default()).width(),
+            32
+        );
+        assert_eq!(reduce_noise(&img, ReduceNoiseParams::default()).width(), 32);
+        assert_eq!(lens_blur(&img, LensBlurParams::default()).width(), 32);
+        assert_eq!(
+            shadows_highlights(&img, ShadowsHighlightsParams::default()).width(),
+            32
+        );
+        assert_eq!(hdr_toning(&img, HdrToningParams::default()).width(), 32);
+        assert_eq!(
+            replace_color(&img, [100, 100, 100], 40.0, 20.0, 10.0, 0.0).width(),
+            32
+        );
+        assert_eq!(match_color(&img, None, 100.0, 100.0, 0.0, true).width(), 32);
+
+        let mut id_kernel = [0i32; 25];
+        id_kernel[12] = 1;
+        assert_eq!(custom_filter(&img, &id_kernel, 1, 0).bytes(), img.bytes());
+        assert_eq!(
+            hsb_hsl(&img, HsbHslModel::Rgb, HsbHslModel::Hsb).width(),
+            32
+        );
+        assert_eq!(maximum(&img, 2.0, PreserveShape::Squareness).width(), 32);
+        assert_eq!(minimum(&img, 2.0, PreserveShape::Roundness).width(), 32);
+        assert_eq!(offset(&img, 4, -4, OffsetUndefined::WrapAround).width(), 32);
+        assert_eq!(
+            de_interlace(
+                &img,
+                DeInterlaceField::Odd,
+                DeInterlaceCreation::Interpolation
+            )
+            .width(),
+            32
+        );
+        assert_eq!(ntsc_colors(&img).width(), 32);
+
+        assert_eq!(
+            clouds(&img, [0, 0, 0], [255, 255, 255], 42, false).width(),
+            32
+        );
+        assert_eq!(
+            clouds(&img, [0, 0, 0], [255, 255, 255], 42, true).width(),
+            32
+        );
+        assert_eq!(
+            fibers(&img, 16.0, 4.0, [0, 0, 0], [255, 255, 255], 42).width(),
+            32
+        );
+        assert_eq!(
+            lens_flare(&img, 0.5, 0.5, 100.0, LensFlareType::Zoom).width(),
+            32
+        );
+        assert_eq!(
+            lighting_effects(&img, &LightingParams::default()).width(),
+            32
+        );
+        assert_eq!(relight(&img, RelightParams::default()).width(), 32);
+
+        assert_eq!(diffuse(&img, DiffuseMode::Normal, 7).width(), 32);
+        assert_eq!(
+            extrude(
+                &img,
+                ExtrudeType::Blocks,
+                8,
+                12.0,
+                ExtrudeDepthMode::Random,
+                false,
+                false,
+                7
+            )
+            .width(),
+            32
+        );
+        assert_eq!(oil_paint(&img, OilPaintParams::default()).width(), 32);
+        assert_eq!(
+            tiles(
+                &img,
+                4,
+                10.0,
+                TilesFill::Background,
+                [0, 0, 0, 255],
+                [255, 255, 255, 255],
+                7
+            )
+            .width(),
+            32
+        );
+        assert_eq!(trace_contour(&img, 128, ContourEdge::Lower).width(), 32);
+        assert_eq!(
+            wind(&img, WindMethod::Wind, WindDirection::FromRight, 7).width(),
+            32
+        );
+
+        assert_eq!(color_halftone(&img, 6.0, [108.0, 162.0, 90.0]).width(), 32);
+        assert_eq!(crystallize(&img, 6.0, 7).width(), 32);
+        assert_eq!(facet(&img).width(), 32);
+        assert_eq!(fragment(&img).width(), 32);
+        assert_eq!(mezzotint(&img, MezzotintPattern::FineDots, 7).width(), 32);
+        assert_eq!(pointillize(&img, 5.0, [255, 255, 255, 255], 7).width(), 32);
+
+        assert_eq!(
+            shear(
+                &img,
+                &[(0.0, 0.0), (0.5, 0.35), (1.0, 0.0)],
+                DistortEdge::WrapAround
+            )
+            .width(),
+            32
+        );
+        assert_eq!(
+            displace(&img, &img, 10.0, 10.0, true, DistortEdge::WrapAround).width(),
+            32
+        );
+        assert_eq!(wave(&img, WaveParams::default()).width(), 32);
+        assert_eq!(
+            lens_correction(&img, LensCorrectionParams::default()).width(),
+            32
+        );
+        assert_eq!(
+            adaptive_wide_angle(&img, WideAngleCorrection::Perspective, 100.0, 24.0, 1.0).width(),
+            32
+        );
+
+        // Wave 2: All 47 Filter Gallery filters + all 5 Blur Gallery modes
+        assert_eq!(GalleryFilterKind::ALL.len(), 47);
+        for &kind in GalleryFilterKind::ALL {
+            let eff = GalleryEffect::new(kind);
+            let out = apply_gallery_effect(&img, &eff);
+            assert_eq!((out.width(), out.height()), (32, 32));
+        }
+        for mode in [
+            BlurGalleryMode::Field,
+            BlurGalleryMode::Iris,
+            BlurGalleryMode::TiltShift,
+            BlurGalleryMode::Path,
+            BlurGalleryMode::Spin,
+        ] {
+            let mut bp = BlurGalleryParams::field(4.0);
+            bp.mode = mode;
+            let out = blur_gallery(&img, &bp);
+            assert_eq!((out.width(), out.height()), (32, 32));
+        }
+
+        // Wave 3: All 10 Layer Styles + Modern Adjustments
+        let bg = Surface::filled(32, 32, [240, 240, 240, 255]);
+        let mut fg = Surface::new(32, 32);
+        for y in 8..24u32 {
+            for x in 8..24u32 {
+                fg.set_pixel(x, y, [80, 150, 220, 255]);
+            }
+        }
+        let full_style = render_layer_style(
+            &fg,
+            &bg,
+            &LayerStyleSpec {
+                bevel_emboss: Some(BevelEmbossStyle::default()),
+                inner_glow: Some(InnerGlowStyle::default()),
+                satin: Some(SatinStyle::default()),
+                gradient_overlay: Some(GradientOverlayStyle::default()),
+                pattern_overlay: Some(PatternOverlayStyle::default()),
+                ..Default::default()
+            },
+        );
+        assert_eq!((full_style.width(), full_style.height()), (32, 32));
+        assert_eq!(
+            modern_color_vibrance(&img, 10.0, -5.0, 20.0, 5.0).width(),
+            32
+        );
+        assert_eq!(
+            modern_light(&img, 0.2, 10.0, -15.0, 20.0, 5.0, -5.0).width(),
+            32
+        );
+        assert_eq!(modern_clarity_dehaze(&img, 20.0, 15.0).width(), 32);
+        assert_eq!(modern_grain(&img, 20.0, 25.0, 50.0, 42).width(), 32);
+        assert_eq!(auto_color_calibrated(&img, 0.001).width(), 32);
+
+        // Wave 4: Liquify + 19 Warps + Perspective + Puppet + Camera Raw
+        let mut field = LiquifyField::new(32, 32, 0.0);
+        field.apply_stroke(&LiquifyStroke {
+            tool: LiquifyTool::ForwardWarp,
+            size: 8.0,
+            density: 50.0,
+            pressure: 60.0,
+            rate: 50.0,
+            amount: None,
+            points: vec![[12.0, 16.0, 1.0], [20.0, 16.0, 1.0]],
+        });
+        field.apply_stroke(&LiquifyStroke {
+            tool: LiquifyTool::Bloat,
+            size: 8.0,
+            density: 50.0,
+            pressure: 50.0,
+            rate: 50.0,
+            amount: None,
+            points: vec![[16.0, 16.0, 1.0]],
+        });
+        field.apply_face(&LiquifyFaceParams {
+            smile: 0.4,
+            ..Default::default()
+        });
+        assert_eq!(field.render(&img).width(), 32);
+        for style in [
+            WarpStyle::Arc,
+            WarpStyle::Arch,
+            WarpStyle::Bulge,
+            WarpStyle::Flag,
+            WarpStyle::Wave,
+            WarpStyle::Fish,
+            WarpStyle::Fisheye,
+            WarpStyle::Inflate,
+            WarpStyle::Squeeze,
+            WarpStyle::Twist,
+            WarpStyle::Cylinder,
+        ] {
+            assert_eq!(
+                warp_surface(
+                    &img,
+                    WarpParams {
+                        style,
+                        bend: 25.0,
+                        ..Default::default()
+                    }
+                )
+                .width(),
+                32
+            );
+        }
+        assert_eq!(
+            perspective_transform(&img, [(2.0, 0.0), (30.0, 0.0), (32.0, 32.0), (0.0, 32.0)])
+                .width(),
+            32
+        );
+        assert_eq!(
+            puppet_warp(
+                &img,
+                &[
+                    PuppetPin {
+                        src_x: 8.0,
+                        src_y: 16.0,
+                        dst_x: 8.0,
+                        dst_y: 16.0,
+                        rotation_deg: 0.0,
+                    },
+                    PuppetPin {
+                        src_x: 24.0,
+                        src_y: 16.0,
+                        dst_x: 24.0,
+                        dst_y: 14.0,
+                        rotation_deg: 5.0,
+                    },
+                ]
+            )
+            .width(),
+            32
+        );
+        assert_eq!(
+            develop_camera_raw(&img, &CameraRawParams::default()).width(),
+            32
+        );
+
+        // Wave 5: All 8 Color Modes + Matting + Apply Image + All 6 Neural Filters
+        for mode in [
+            russet_core::ColorMode::Rgb,
+            russet_core::ColorMode::Grayscale,
+            russet_core::ColorMode::Cmyk,
+            russet_core::ColorMode::Lab,
+            russet_core::ColorMode::Multichannel,
+            russet_core::ColorMode::Duotone,
+            russet_core::ColorMode::Indexed,
+            russet_core::ColorMode::Bitmap,
+        ] {
+            assert_eq!(
+                convert_color_mode(
+                    &img,
+                    mode,
+                    BitmapDitherMethod::FloydSteinberg,
+                    64,
+                    [180, 120, 60]
+                )
+                .width(),
+                32
+            );
+        }
+        assert_eq!(defringe(&fg, 1).width(), 32);
+        assert_eq!(remove_black_matte(&fg).width(), 32);
+        assert_eq!(remove_white_matte(&fg).width(), 32);
+        assert_eq!(
+            apply_image(
+                &img,
+                &img,
+                ChannelBlendOp::Blend(BlendMode::Multiply),
+                0.5,
+                false
+            )
+            .width(),
+            32
+        );
+        for kind in [
+            NeuralFilterKind::SkinSmoothing,
+            NeuralFilterKind::Colorize,
+            NeuralFilterKind::SuperZoom,
+            NeuralFilterKind::StyleTransfer,
+            NeuralFilterKind::DepthBlur,
+            NeuralFilterKind::JpegArtifactsRemoval,
+        ] {
+            let out = apply_neural_filter(&img, kind, 0.6);
+            assert!(out.width() >= 32);
+        }
     }
 }

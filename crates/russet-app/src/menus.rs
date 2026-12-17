@@ -291,6 +291,83 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     app.flip_document(false);
                     ui.close_menu();
                 }
+                ui.separator();
+                ui.menu_button("Warp (16 Presets)", |ui| {
+                    let presets: &[(&str, russet_imaging::WarpStyle)] = &[
+                        ("Arc", russet_imaging::WarpStyle::Arc),
+                        ("Arc Lower", russet_imaging::WarpStyle::ArcLower),
+                        ("Arc Upper", russet_imaging::WarpStyle::ArcUpper),
+                        ("Arch", russet_imaging::WarpStyle::Arch),
+                        ("Bulge", russet_imaging::WarpStyle::Bulge),
+                        ("Shell Lower", russet_imaging::WarpStyle::ShellLower),
+                        ("Shell Upper", russet_imaging::WarpStyle::ShellUpper),
+                        ("Flag", russet_imaging::WarpStyle::Flag),
+                        ("Wave", russet_imaging::WarpStyle::Wave),
+                        ("Fish", russet_imaging::WarpStyle::Fish),
+                        ("Rise", russet_imaging::WarpStyle::Rise),
+                        ("Fisheye", russet_imaging::WarpStyle::Fisheye),
+                        ("Inflate", russet_imaging::WarpStyle::Inflate),
+                        ("Squeeze", russet_imaging::WarpStyle::Squeeze),
+                        ("Twist", russet_imaging::WarpStyle::Twist),
+                        ("Cylinder", russet_imaging::WarpStyle::Cylinder),
+                    ];
+                    for &(label, style) in presets {
+                        if ui.button(label).clicked() {
+                            let name = format!("Warp: {label}");
+                            app.apply_active_layer_op(&name, |_, s| {
+                                *s = russet_imaging::warp_surface(
+                                    s,
+                                    russet_imaging::WarpParams {
+                                        style,
+                                        bend: 35.0,
+                                        ..Default::default()
+                                    },
+                                );
+                            });
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if ui.button("Perspective Tilt").clicked() {
+                    app.apply_active_layer_op("Perspective Transform", |_, s| {
+                        let w = s.width() as f64;
+                        let h = s.height() as f64;
+                        let dst = [(w * 0.08, 0.0), (w * 0.92, 0.0), (w, h), (0.0, h)];
+                        *s = russet_imaging::perspective_transform(s, dst);
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Puppet Warp (Flex)").clicked() {
+                    app.apply_active_layer_op("Puppet Warp", |_, s| {
+                        let w = s.width() as f64;
+                        let h = s.height() as f64;
+                        let pins = [
+                            russet_imaging::PuppetPin {
+                                src_x: w * 0.2,
+                                src_y: h * 0.5,
+                                dst_x: w * 0.2,
+                                dst_y: h * 0.5,
+                                rotation_deg: 0.0,
+                            },
+                            russet_imaging::PuppetPin {
+                                src_x: w * 0.5,
+                                src_y: h * 0.5,
+                                dst_x: w * 0.5,
+                                dst_y: h * 0.44,
+                                rotation_deg: 0.0,
+                            },
+                            russet_imaging::PuppetPin {
+                                src_x: w * 0.8,
+                                src_y: h * 0.5,
+                                dst_x: w * 0.8,
+                                dst_y: h * 0.5,
+                                rotation_deg: 0.0,
+                            },
+                        ];
+                        *s = russet_imaging::puppet_warp(s, &pins);
+                    });
+                    ui.close_menu();
+                }
             });
             ui.separator();
             if ui.button("Convert to Profile…").clicked() {
@@ -313,12 +390,24 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
         // 4. Image
         ui.menu_button("Image", |ui| {
             ui.menu_button("Mode", |ui| {
-                if ui.button("RGB Color").clicked() {
-                    app.set_document_mode(ColorMode::Rgb);
+                if ui.button("Bitmap (1-bit Dither)").clicked() {
+                    app.set_document_mode(ColorMode::Bitmap);
                     ui.close_menu();
                 }
                 if ui.button("Grayscale").clicked() {
                     app.set_document_mode(ColorMode::Grayscale);
+                    ui.close_menu();
+                }
+                if ui.button("Duotone").clicked() {
+                    app.set_document_mode(ColorMode::Duotone);
+                    ui.close_menu();
+                }
+                if ui.button("Indexed Color…").clicked() {
+                    app.set_document_mode(ColorMode::Indexed);
+                    ui.close_menu();
+                }
+                if ui.button("RGB Color").clicked() {
+                    app.set_document_mode(ColorMode::Rgb);
                     ui.close_menu();
                 }
                 if ui.button("CMYK Color").clicked() {
@@ -327,6 +416,10 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
                 if ui.button("Lab Color").clicked() {
                     app.set_document_mode(ColorMode::Lab);
+                    ui.close_menu();
+                }
+                if ui.button("Multichannel").clicked() {
+                    app.set_document_mode(ColorMode::Multichannel);
                     ui.close_menu();
                 }
                 ui.separator();
@@ -479,6 +572,63 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     ui.close_menu();
                 }
                 ui.separator();
+                if ui.button("Shadows/Highlights…").clicked() {
+                    app.apply_active_layer_op("Shadows/Highlights", |_, s| {
+                        *s = russet_imaging::shadows_highlights(
+                            s,
+                            russet_imaging::ShadowsHighlightsParams::default(),
+                        );
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("HDR Toning…").clicked() {
+                    app.apply_active_layer_op("HDR Toning", |_, s| {
+                        *s = russet_imaging::hdr_toning(
+                            s,
+                            russet_imaging::HdrToningParams::default(),
+                        );
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Replace Color…").clicked() {
+                    let target = app.fg_color;
+                    app.apply_active_layer_op("Replace Color", |_, s| {
+                        *s = russet_imaging::replace_color(s, target, 40.0, 30.0, 15.0, 0.0);
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Match Color…").clicked() {
+                    app.apply_active_layer_op("Match Color", |_, s| {
+                        *s = russet_imaging::match_color(s, None, 100.0, 100.0, 0.0, true);
+                    });
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Color & Vibrance (Modern)").clicked() {
+                    app.apply_active_layer_op("Color & Vibrance", |_, s| {
+                        *s = russet_imaging::modern_color_vibrance(s, 8.0, 0.0, 20.0, 0.0);
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Light (Modern)").clicked() {
+                    app.apply_active_layer_op("Modern Light", |_, s| {
+                        *s = russet_imaging::modern_light(s, 0.0, 12.0, 0.0, 15.0, 0.0, 0.0);
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Clarity & Dehaze (Modern)").clicked() {
+                    app.apply_active_layer_op("Clarity & Dehaze", |_, s| {
+                        *s = russet_imaging::modern_clarity_dehaze(s, 25.0, 15.0);
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Grain (Modern)").clicked() {
+                    app.apply_active_layer_op("Modern Grain", |_, s| {
+                        *s = russet_imaging::modern_grain(s, 25.0, 25.0, 50.0, 42);
+                    });
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Desaturate  (⇧⌘U)").clicked() {
                     app.apply_active_layer_op("Desaturate", |_, s| *s = desaturate(s));
                     ui.close_menu();
@@ -496,6 +646,12 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
             }
             if ui.button("Auto Contrast  (⌥⇧⌘L)").clicked() {
                 app.apply_auto_contrast();
+                ui.close_menu();
+            }
+            if ui.button("Auto Color  (⇧⌘B)").clicked() {
+                app.apply_active_layer_op("Auto Color", |_, s| {
+                    *s = russet_imaging::auto_color_calibrated(s, 0.001);
+                });
                 ui.close_menu();
             }
             ui.separator();
@@ -661,24 +817,80 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     app.open_layer_style_dialog(false);
                     ui.close_menu();
                 }
-                if ui.button("Drop Shadow…").clicked() {
-                    app.open_layer_style_dialog(false);
+                ui.separator();
+                if ui.button("Bevel & Emboss…").clicked() {
+                    app.apply_active_layer_op("Bevel & Emboss", |_, s| {
+                        let styles = russet_imaging::LayerStyleSpec {
+                            bevel_emboss: Some(russet_imaging::BevelEmbossStyle::default()),
+                            ..Default::default()
+                        };
+                        let bg = russet_core::Surface::new(s.width(), s.height());
+                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Stroke…").clicked() {
+                    app.open_layer_style_dialog(true);
                     ui.close_menu();
                 }
                 if ui.button("Inner Shadow…").clicked() {
                     app.open_layer_style_dialog(false);
                     ui.close_menu();
                 }
-                if ui.button("Outer Glow…").clicked() {
-                    app.open_layer_style_dialog(false);
+                if ui.button("Inner Glow…").clicked() {
+                    app.apply_active_layer_op("Inner Glow", |_, s| {
+                        let styles = russet_imaging::LayerStyleSpec {
+                            inner_glow: Some(russet_imaging::InnerGlowStyle::default()),
+                            ..Default::default()
+                        };
+                        let bg = russet_core::Surface::new(s.width(), s.height());
+                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Satin…").clicked() {
+                    app.apply_active_layer_op("Satin", |_, s| {
+                        let styles = russet_imaging::LayerStyleSpec {
+                            satin: Some(russet_imaging::SatinStyle::default()),
+                            ..Default::default()
+                        };
+                        let bg = russet_core::Surface::new(s.width(), s.height());
+                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
+                    });
                     ui.close_menu();
                 }
                 if ui.button("Color Overlay…").clicked() {
                     app.open_layer_style_dialog(false);
                     ui.close_menu();
                 }
-                if ui.button("Stroke…").clicked() {
-                    app.open_layer_style_dialog(true);
+                if ui.button("Gradient Overlay…").clicked() {
+                    app.apply_active_layer_op("Gradient Overlay", |_, s| {
+                        let styles = russet_imaging::LayerStyleSpec {
+                            gradient_overlay: Some(russet_imaging::GradientOverlayStyle::default()),
+                            ..Default::default()
+                        };
+                        let bg = russet_core::Surface::new(s.width(), s.height());
+                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Pattern Overlay…").clicked() {
+                    app.apply_active_layer_op("Pattern Overlay", |_, s| {
+                        let styles = russet_imaging::LayerStyleSpec {
+                            pattern_overlay: Some(russet_imaging::PatternOverlayStyle::default()),
+                            ..Default::default()
+                        };
+                        let bg = russet_core::Surface::new(s.width(), s.height());
+                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Outer Glow…").clicked() {
+                    app.open_layer_style_dialog(false);
+                    ui.close_menu();
+                }
+                if ui.button("Drop Shadow…").clicked() {
+                    app.open_layer_style_dialog(false);
                     ui.close_menu();
                 }
             });
@@ -759,6 +971,183 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                         );
                         tab.commit_state("Photo Filter Adjustment Layer");
                     }
+                    ui.close_menu();
+                }
+                if ui.button("Levels").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Levels 1",
+                            AdjustmentSpec::Levels {
+                                in_black: 0.0,
+                                in_white: 255.0,
+                                gamma: 1.0,
+                                out_black: 0.0,
+                                out_white: 255.0,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Levels Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Curves").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Curves 1",
+                            AdjustmentSpec::Curves {
+                                points: vec![(0.0, 0.0), (128.0, 128.0), (255.0, 255.0)],
+                            },
+                            None,
+                        );
+                        tab.commit_state("Curves Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Hue/Saturation").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Hue/Saturation 1",
+                            AdjustmentSpec::HueSaturation {
+                                hue: 0.0,
+                                saturation: 0.0,
+                                lightness: 0.0,
+                                colorize: false,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Hue/Sat Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Color Balance").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Color Balance 1",
+                            AdjustmentSpec::ColorBalance {
+                                shadows: [0.0; 3],
+                                midtones: [0.0; 3],
+                                highlights: [0.0; 3],
+                                preserve_luminosity: true,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Color Balance Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Channel Mixer").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Channel Mixer 1",
+                            AdjustmentSpec::ChannelMixer {
+                                red: [100.0, 0.0, 0.0, 0.0],
+                                green: [0.0, 100.0, 0.0, 0.0],
+                                blue: [0.0, 0.0, 100.0, 0.0],
+                                monochrome: false,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Channel Mixer Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Gradient Map").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Gradient Map 1",
+                            AdjustmentSpec::GradientMap {
+                                stops: vec![(0.0, [0, 0, 0]), (1.0, [255, 255, 255])],
+                                reverse: false,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Gradient Map Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Color & Vibrance (Modern)").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Color & Vibrance 1",
+                            AdjustmentSpec::ModernColorVibrance {
+                                temperature: 0.0,
+                                tint: 0.0,
+                                vibrance: 20.0,
+                                saturation: 0.0,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Color & Vibrance Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Light (Modern)").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Light 1",
+                            AdjustmentSpec::ModernLight {
+                                exposure: 0.0,
+                                contrast: 10.0,
+                                highlights: 0.0,
+                                shadows: 0.0,
+                                whites: 0.0,
+                                blacks: 0.0,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Light Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Clarity & Dehaze (Modern)").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Clarity & Dehaze 1",
+                            AdjustmentSpec::ModernClarityDehaze {
+                                clarity: 20.0,
+                                dehaze: 0.0,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Clarity & Dehaze Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Grain (Modern)").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Grain 1",
+                            AdjustmentSpec::ModernGrain {
+                                amount: 25.0,
+                                size: 25.0,
+                                roughness: 50.0,
+                                seed: 1,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Grain Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Matting", |ui| {
+                if ui.button("Defringe (1 px)").clicked() {
+                    app.apply_active_layer_op("Defringe", |_, s| {
+                        *s = russet_imaging::color_modes_matting::defringe(s, 1)
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Remove Black Matte").clicked() {
+                    app.apply_active_layer_op("Remove Black Matte", |_, s| {
+                        *s = russet_imaging::color_modes_matting::remove_black_matte(s)
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Remove White Matte").clicked() {
+                    app.apply_active_layer_op("Remove White Matte", |_, s| {
+                        *s = russet_imaging::color_modes_matting::remove_white_matte(s)
+                    });
                     ui.close_menu();
                 }
             });
@@ -987,6 +1376,129 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 app.open_camera_raw_dialog();
                 ui.close_menu();
             }
+            ui.menu_button("Filter Gallery (All 47)", |ui| {
+                use russet_imaging::filter_gallery::{
+                    apply_gallery_effect, GalleryEffect, GalleryFilterKind,
+                };
+                let groups: &[(&str, &[(&str, GalleryFilterKind)])] = &[
+                    (
+                        "Artistic (15)",
+                        &[
+                            ("Colored Pencil", GalleryFilterKind::ColoredPencil),
+                            ("Cutout", GalleryFilterKind::Cutout),
+                            ("Dry Brush", GalleryFilterKind::DryBrush),
+                            ("Film Grain", GalleryFilterKind::FilmGrain),
+                            ("Fresco", GalleryFilterKind::Fresco),
+                            ("Neon Glow", GalleryFilterKind::NeonGlow),
+                            ("Paint Daubs", GalleryFilterKind::PaintDaubs),
+                            ("Palette Knife", GalleryFilterKind::PaletteKnife),
+                            ("Plastic Wrap", GalleryFilterKind::PlasticWrap),
+                            ("Poster Edges", GalleryFilterKind::PosterEdges),
+                            ("Rough Pastels", GalleryFilterKind::RoughPastels),
+                            ("Smudge Stick", GalleryFilterKind::SmudgeStick),
+                            ("Sponge", GalleryFilterKind::Sponge),
+                            ("Underpainting", GalleryFilterKind::Underpainting),
+                            ("Watercolor", GalleryFilterKind::Watercolor),
+                        ],
+                    ),
+                    (
+                        "Brush Strokes (8)",
+                        &[
+                            ("Accented Edges", GalleryFilterKind::AccentedEdges),
+                            ("Angled Strokes", GalleryFilterKind::AngledStrokes),
+                            ("Crosshatch", GalleryFilterKind::Crosshatch),
+                            ("Dark Strokes", GalleryFilterKind::DarkStrokes),
+                            ("Ink Outlines", GalleryFilterKind::InkOutlines),
+                            ("Spatter", GalleryFilterKind::Spatter),
+                            ("Sprayed Strokes", GalleryFilterKind::SprayedStrokes),
+                            ("Sumi-e", GalleryFilterKind::SumiE),
+                        ],
+                    ),
+                    (
+                        "Distort (3)",
+                        &[
+                            ("Diffuse Glow", GalleryFilterKind::DiffuseGlow),
+                            ("Glass", GalleryFilterKind::Glass),
+                            ("Ocean Ripple", GalleryFilterKind::OceanRipple),
+                        ],
+                    ),
+                    (
+                        "Sketch (14)",
+                        &[
+                            ("Bas Relief", GalleryFilterKind::BasRelief),
+                            ("Chalk & Charcoal", GalleryFilterKind::ChalkCharcoal),
+                            ("Charcoal", GalleryFilterKind::Charcoal),
+                            ("Chrome", GalleryFilterKind::Chrome),
+                            ("Conté Crayon", GalleryFilterKind::ConteCrayon),
+                            ("Graphic Pen", GalleryFilterKind::GraphicPen),
+                            ("Halftone Pattern", GalleryFilterKind::HalftonePattern),
+                            ("Note Paper", GalleryFilterKind::NotePaper),
+                            ("Photocopy", GalleryFilterKind::Photocopy),
+                            ("Plaster", GalleryFilterKind::Plaster),
+                            ("Reticulation", GalleryFilterKind::Reticulation),
+                            ("Stamp", GalleryFilterKind::Stamp),
+                            ("Torn Edges", GalleryFilterKind::TornEdges),
+                            ("Water Paper", GalleryFilterKind::WaterPaper),
+                        ],
+                    ),
+                    (
+                        "Stylize (1)",
+                        &[("Glowing Edges", GalleryFilterKind::GlowingEdges)],
+                    ),
+                    (
+                        "Texture (6)",
+                        &[
+                            ("Craquelure", GalleryFilterKind::Craquelure),
+                            ("Grain", GalleryFilterKind::Grain),
+                            ("Mosaic Tiles", GalleryFilterKind::MosaicTiles),
+                            ("Patchwork", GalleryFilterKind::Patchwork),
+                            ("Stained Glass", GalleryFilterKind::StainedGlass),
+                            ("Texturizer", GalleryFilterKind::Texturizer),
+                        ],
+                    ),
+                ];
+                for &(gname, items) in groups {
+                    ui.menu_button(gname, |ui| {
+                        for &(label, kind) in items {
+                            if ui.button(label).clicked() {
+                                let fg = app.fg_color;
+                                let bg = app.bg_color;
+                                app.apply_active_layer_op(label, move |_, s| {
+                                    let mut eff = GalleryEffect::new(kind);
+                                    eff.foreground = fg;
+                                    eff.background = bg;
+                                    *s = apply_gallery_effect(s, &eff);
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+            });
+            if ui.button("Lens Correction (Auto)").clicked() {
+                app.apply_active_layer_op("Lens Correction", |_, s| {
+                    *s = russet_imaging::filters_distort_ext::lens_correction(
+                        s,
+                        russet_imaging::filters_distort_ext::LensCorrectionParams {
+                            distortion: -10.0,
+                            ..Default::default()
+                        },
+                    )
+                });
+                ui.close_menu();
+            }
+            if ui.button("Adaptive Wide Angle").clicked() {
+                app.apply_active_layer_op("Adaptive Wide Angle", |_, s| {
+                    *s = russet_imaging::filters_distort_ext::adaptive_wide_angle(
+                        s,
+                        russet_imaging::filters_distort_ext::WideAngleCorrection::Fisheye,
+                        16.0,
+                        1.0,
+                        100.0,
+                    )
+                });
+                ui.close_menu();
+            }
             if ui.button("Liquify / Warp…  (⇧⌘X)").clicked() {
                 app.dialog = Some(ActiveDialog::LiquifyWarp {
                     preset: 1,
@@ -997,15 +1509,34 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 });
                 ui.close_menu();
             }
+            ui.menu_button("Neural Filters (Local AI)", |ui| {
+                use russet_imaging::color_modes_matting::{apply_neural_filter, NeuralFilterKind};
+                for (label, kind) in [
+                    ("Skin Smoothing", NeuralFilterKind::SkinSmoothing),
+                    ("Colorize", NeuralFilterKind::Colorize),
+                    ("Super Zoom (2×)", NeuralFilterKind::SuperZoom),
+                    ("Style Transfer", NeuralFilterKind::StyleTransfer),
+                    ("Depth Blur", NeuralFilterKind::DepthBlur),
+                    (
+                        "JPEG Artifacts Removal",
+                        NeuralFilterKind::JpegArtifactsRemoval,
+                    ),
+                ] {
+                    if ui.button(label).clicked() {
+                        app.apply_active_layer_op(label, move |_, s| {
+                            *s = apply_neural_filter(s, kind, 0.7);
+                        });
+                        ui.close_menu();
+                    }
+                }
+            });
             ui.menu_button("Blur Gallery", |ui| {
-                if ui.button("Tilt-Shift…").clicked() {
-                    app.dialog = Some(ActiveDialog::BlurGallery {
-                        is_iris: false,
-                        blur_radius: 12.0,
-                        center_x: 0.5,
-                        center_y: 0.5,
-                        focus_size: 0.30,
-                        feather: 0.25,
+                if ui.button("Field Blur").clicked() {
+                    app.apply_active_layer_op("Field Blur", |_, s| {
+                        *s = russet_imaging::blur_gallery::blur_gallery(
+                            s,
+                            &russet_imaging::blur_gallery::BlurGalleryParams::field(12.0),
+                        )
                     });
                     ui.close_menu();
                 }
@@ -1020,11 +1551,67 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     });
                     ui.close_menu();
                 }
+                if ui.button("Tilt-Shift…").clicked() {
+                    app.dialog = Some(ActiveDialog::BlurGallery {
+                        is_iris: false,
+                        blur_radius: 12.0,
+                        center_x: 0.5,
+                        center_y: 0.5,
+                        focus_size: 0.30,
+                        feather: 0.25,
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Path Blur").clicked() {
+                    app.apply_active_layer_op("Path Blur", |_, s| {
+                        *s = russet_imaging::blur_gallery::blur_gallery(
+                            s,
+                            &russet_imaging::blur_gallery::BlurGalleryParams::path(25.0),
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Spin Blur").clicked() {
+                    app.apply_active_layer_op("Spin Blur", |_, s| {
+                        *s = russet_imaging::blur_gallery::blur_gallery(
+                            s,
+                            &russet_imaging::blur_gallery::BlurGalleryParams::spin(18.0),
+                        )
+                    });
+                    ui.close_menu();
+                }
             });
             ui.separator();
             ui.menu_button("Blur", |ui| {
+                if ui.button("Average").clicked() {
+                    app.apply_active_layer_op("Average", |_, s| {
+                        let bytes = s.bytes();
+                        let (mut sr, mut sg, mut sb, mut n) = (0u64, 0u64, 0u64, 0u64);
+                        for px in bytes.chunks_exact(4) {
+                            sr += px[0] as u64;
+                            sg += px[1] as u64;
+                            sb += px[2] as u64;
+                            n += 1;
+                        }
+                        if n > 0 {
+                            let (r, g, b) = ((sr / n) as u8, (sg / n) as u8, (sb / n) as u8);
+                            for px in s.bytes_mut().chunks_exact_mut(4) {
+                                px[0] = r;
+                                px[1] = g;
+                                px[2] = b;
+                            }
+                        }
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Blur").clicked() {
                     app.apply_active_layer_op("Blur", |_, s| *s = blur_3x3(s));
+                    ui.close_menu();
+                }
+                if ui.button("Blur More").clicked() {
+                    app.apply_active_layer_op("Blur More", |_, s| {
+                        *s = russet_imaging::filters_detail::blur_more(s)
+                    });
                     ui.close_menu();
                 }
                 if ui.button("Box Blur…").clicked() {
@@ -1033,6 +1620,15 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
                 if ui.button("Gaussian Blur…").clicked() {
                     app.dialog = Some(ActiveDialog::GaussianBlur { radius: 8.0 });
+                    ui.close_menu();
+                }
+                if ui.button("Lens Blur").clicked() {
+                    app.apply_active_layer_op("Lens Blur", |_, s| {
+                        *s = russet_imaging::filters_detail::lens_blur(
+                            s,
+                            russet_imaging::filters_detail::LensBlurParams::default(),
+                        )
+                    });
                     ui.close_menu();
                 }
                 if ui.button("Motion Blur…").clicked() {
@@ -1046,6 +1642,34 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     app.dialog = Some(ActiveDialog::RadialBlur { amount: 20.0 });
                     ui.close_menu();
                 }
+                if ui.button("Radial Blur (Spin)").clicked() {
+                    app.apply_active_layer_op("Radial Blur (Spin)", |_, s| {
+                        *s = russet_imaging::filters_detail::radial_blur_spin(s, 15.0, 0.5, 0.5)
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Shape Blur (Hexagon)").clicked() {
+                    app.apply_active_layer_op("Shape Blur", |_, s| {
+                        *s = russet_imaging::filters_detail::shape_blur(
+                            s,
+                            8,
+                            russet_imaging::filters_detail::BlurShape::Hexagon,
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Smart Blur").clicked() {
+                    app.apply_active_layer_op("Smart Blur", |_, s| {
+                        *s = russet_imaging::filters_detail::smart_blur(
+                            s,
+                            3.0,
+                            25.0,
+                            russet_imaging::filters_detail::SmartBlurQuality::Low,
+                            russet_imaging::filters_detail::SmartBlurMode::Normal,
+                        )
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Surface Blur…").clicked() {
                     app.dialog = Some(ActiveDialog::SurfaceBlur {
                         radius: 6,
@@ -1055,6 +1679,20 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
             });
             ui.menu_button("Distort", |ui| {
+                if ui.button("Displace").clicked() {
+                    app.apply_active_layer_op("Displace", |_, s| {
+                        let m = s.clone();
+                        *s = russet_imaging::filters_distort_ext::displace(
+                            s,
+                            &m,
+                            10.0,
+                            10.0,
+                            true,
+                            russet_imaging::distort::DistortEdge::RepeatEdgePixels,
+                        )
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Pinch…").clicked() {
                     app.dialog = Some(ActiveDialog::Pinch { amount: 50.0 });
                     ui.close_menu();
@@ -1072,6 +1710,16 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     });
                     ui.close_menu();
                 }
+                if ui.button("Shear").clicked() {
+                    app.apply_active_layer_op("Shear", |_, s| {
+                        *s = russet_imaging::filters_distort_ext::shear(
+                            s,
+                            &[(0.0, 0.0), (0.5, 0.35), (1.0, 0.0)],
+                            russet_imaging::distort::DistortEdge::RepeatEdgePixels,
+                        )
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Spherize…").clicked() {
                     app.dialog = Some(ActiveDialog::Spherize {
                         amount: 75.0,
@@ -1081,6 +1729,15 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
                 if ui.button("Twirl…").clicked() {
                     app.dialog = Some(ActiveDialog::Twirl { angle: 90.0 });
+                    ui.close_menu();
+                }
+                if ui.button("Wave").clicked() {
+                    app.apply_active_layer_op("Wave", |_, s| {
+                        *s = russet_imaging::filters_distort_ext::wave(
+                            s,
+                            russet_imaging::filters_distort_ext::WaveParams::default(),
+                        )
+                    });
                     ui.close_menu();
                 }
                 if ui.button("ZigZag…").clicked() {
@@ -1093,6 +1750,12 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
             });
             ui.menu_button("Noise", |ui| {
+                if ui.button("Despeckle").clicked() {
+                    app.apply_active_layer_op("Despeckle", |_, s| {
+                        *s = russet_imaging::filters_detail::despeckle(s)
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Dust & Scratches…").clicked() {
                     app.dialog = Some(ActiveDialog::DustAndScratches {
                         radius: 2,
@@ -1104,10 +1767,125 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     app.dialog = Some(ActiveDialog::Median { radius: 2 });
                     ui.close_menu();
                 }
+                if ui.button("Reduce Noise").clicked() {
+                    app.apply_active_layer_op("Reduce Noise", |_, s| {
+                        *s = russet_imaging::filters_detail::reduce_noise(
+                            s,
+                            russet_imaging::filters_detail::ReduceNoiseParams::default(),
+                        )
+                    });
+                    ui.close_menu();
+                }
             });
             ui.menu_button("Pixelate", |ui| {
+                if ui.button("Color Halftone").clicked() {
+                    app.apply_active_layer_op("Color Halftone", |_, s| {
+                        *s = russet_imaging::filters_pixelate::color_halftone(
+                            s,
+                            8.0,
+                            [108.0, 162.0, 90.0],
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Crystallize").clicked() {
+                    app.apply_active_layer_op("Crystallize", |_, s| {
+                        *s = russet_imaging::filters_pixelate::crystallize(s, 12.0, 1)
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Facet").clicked() {
+                    app.apply_active_layer_op("Facet", |_, s| {
+                        *s = russet_imaging::filters_pixelate::facet(s)
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Fragment").clicked() {
+                    app.apply_active_layer_op("Fragment", |_, s| {
+                        *s = russet_imaging::filters_pixelate::fragment(s)
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Mezzotint").clicked() {
+                    app.apply_active_layer_op("Mezzotint", |_, s| {
+                        *s = russet_imaging::filters_pixelate::mezzotint(
+                            s,
+                            russet_imaging::filters_pixelate::MezzotintPattern::FineDots,
+                            1,
+                        )
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Mosaic…").clicked() {
                     app.dialog = Some(ActiveDialog::Mosaic { cell_size: 16 });
+                    ui.close_menu();
+                }
+                if ui.button("Pointillize").clicked() {
+                    let bg = app.bg_color;
+                    app.apply_active_layer_op("Pointillize", move |_, s| {
+                        *s = russet_imaging::filters_pixelate::pointillize(
+                            s,
+                            10.0,
+                            [bg[0], bg[1], bg[2], 255],
+                            1,
+                        )
+                    });
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Render", |ui| {
+                if ui.button("Clouds").clicked() {
+                    let fg = app.fg_color;
+                    let bg = app.bg_color;
+                    app.apply_active_layer_op("Clouds", move |_, s| {
+                        *s = russet_imaging::filters_render::clouds(s, fg, bg, 1, false)
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Difference Clouds").clicked() {
+                    let fg = app.fg_color;
+                    let bg = app.bg_color;
+                    app.apply_active_layer_op("Difference Clouds", move |_, s| {
+                        *s = russet_imaging::filters_render::clouds(s, fg, bg, 1, true)
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Fibers").clicked() {
+                    let fg = app.fg_color;
+                    let bg = app.bg_color;
+                    app.apply_active_layer_op("Fibers", move |_, s| {
+                        *s = russet_imaging::filters_render::fibers(s, 16.0, 4.0, fg, bg, 1)
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Lens Flare").clicked() {
+                    app.apply_active_layer_op("Lens Flare", |_, s| {
+                        *s = russet_imaging::filters_render::lens_flare(
+                            s,
+                            0.35,
+                            0.3,
+                            100.0,
+                            russet_imaging::filters_render::LensFlareType::Zoom,
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Lighting Effects").clicked() {
+                    app.apply_active_layer_op("Lighting Effects", |_, s| {
+                        *s = russet_imaging::filters_render::lighting_effects(
+                            s,
+                            &russet_imaging::filters_render::LightingParams::default(),
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Relight").clicked() {
+                    app.apply_active_layer_op("Relight", |_, s| {
+                        *s = russet_imaging::filters_render::relight(
+                            s,
+                            russet_imaging::filters_render::RelightParams::default(),
+                        )
+                    });
                     ui.close_menu();
                 }
             });
@@ -1116,8 +1894,23 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     app.apply_active_layer_op("Sharpen", |_, s| *s = sharpen_3x3(s));
                     ui.close_menu();
                 }
+                if ui.button("Sharpen Edges").clicked() {
+                    app.apply_active_layer_op("Sharpen Edges", |_, s| {
+                        *s = russet_imaging::filters_detail::sharpen_edges(s)
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Sharpen More").clicked() {
                     app.apply_active_layer_op("Sharpen More", |_, s| *s = sharpen_more_3x3(s));
+                    ui.close_menu();
+                }
+                if ui.button("Smart Sharpen").clicked() {
+                    app.apply_active_layer_op("Smart Sharpen", |_, s| {
+                        *s = russet_imaging::filters_detail::smart_sharpen(
+                            s,
+                            russet_imaging::filters_detail::SmartSharpenParams::default(),
+                        )
+                    });
                     ui.close_menu();
                 }
                 if ui.button("Unsharp Mask…").clicked() {
@@ -1130,6 +1923,16 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
             });
             ui.menu_button("Stylize", |ui| {
+                if ui.button("Diffuse").clicked() {
+                    app.apply_active_layer_op("Diffuse", |_, s| {
+                        *s = russet_imaging::filters_stylize::diffuse(
+                            s,
+                            russet_imaging::filters_stylize::DiffuseMode::Normal,
+                            1,
+                        )
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Emboss…").clicked() {
                     app.dialog = Some(ActiveDialog::Emboss {
                         angle: 135.0,
@@ -1138,18 +1941,152 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     });
                     ui.close_menu();
                 }
+                if ui.button("Extrude").clicked() {
+                    app.apply_active_layer_op("Extrude", |_, s| {
+                        *s = russet_imaging::filters_stylize::extrude(
+                            s,
+                            russet_imaging::filters_stylize::ExtrudeType::Blocks,
+                            24,
+                            30.0,
+                            russet_imaging::filters_stylize::ExtrudeDepthMode::Random,
+                            false,
+                            false,
+                            1,
+                        )
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Find Edges").clicked() {
                     app.apply_active_layer_op("Find Edges", |_, s| *s = find_edges(s));
+                    ui.close_menu();
+                }
+                if ui.button("Oil Paint").clicked() {
+                    app.apply_active_layer_op("Oil Paint", |_, s| {
+                        *s = russet_imaging::filters_stylize::oil_paint(
+                            s,
+                            russet_imaging::filters_stylize::OilPaintParams::default(),
+                        )
+                    });
                     ui.close_menu();
                 }
                 if ui.button("Solarize").clicked() {
                     app.apply_active_layer_op("Solarize", |_, s| *s = solarize(s));
                     ui.close_menu();
                 }
+                if ui.button("Tiles").clicked() {
+                    let fg = app.fg_color;
+                    let bg = app.bg_color;
+                    app.apply_active_layer_op("Tiles", move |_, s| {
+                        *s = russet_imaging::filters_stylize::tiles(
+                            s,
+                            10,
+                            10.0,
+                            russet_imaging::filters_stylize::TilesFill::Background,
+                            [fg[0], fg[1], fg[2], 255],
+                            [bg[0], bg[1], bg[2], 255],
+                            1,
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Trace Contour").clicked() {
+                    app.apply_active_layer_op("Trace Contour", |_, s| {
+                        *s = russet_imaging::filters_stylize::trace_contour(
+                            s,
+                            128,
+                            russet_imaging::filters_stylize::ContourEdge::Lower,
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Wind").clicked() {
+                    app.apply_active_layer_op("Wind", |_, s| {
+                        *s = russet_imaging::filters_stylize::wind(
+                            s,
+                            russet_imaging::filters_stylize::WindMethod::Wind,
+                            russet_imaging::filters_stylize::WindDirection::FromRight,
+                            1,
+                        )
+                    });
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Video", |ui| {
+                if ui.button("De-Interlace").clicked() {
+                    app.apply_active_layer_op("De-Interlace", |_, s| {
+                        *s = russet_imaging::filters_other_video::de_interlace(
+                            s,
+                            russet_imaging::filters_other_video::DeInterlaceField::Odd,
+                            russet_imaging::filters_other_video::DeInterlaceCreation::Interpolation,
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("NTSC Colors").clicked() {
+                    app.apply_active_layer_op("NTSC Colors", |_, s| {
+                        *s = russet_imaging::filters_other_video::ntsc_colors(s)
+                    });
+                    ui.close_menu();
+                }
             });
             ui.menu_button("Other", |ui| {
+                if ui.button("Custom (Edge Enhance)").clicked() {
+                    app.apply_active_layer_op("Custom Filter", |_, s| {
+                        let mut k = [0i32; 25];
+                        k[7] = -1;
+                        k[11] = -1;
+                        k[12] = 5;
+                        k[13] = -1;
+                        k[17] = -1;
+                        *s = russet_imaging::filters_other_video::custom_filter(s, &k, 1, 0);
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("High Pass…").clicked() {
                     app.dialog = Some(ActiveDialog::HighPass { radius: 8.0 });
+                    ui.close_menu();
+                }
+                if ui.button("HSB/HSL").clicked() {
+                    app.apply_active_layer_op("HSB/HSL", |_, s| {
+                        *s = russet_imaging::filters_other_video::hsb_hsl(
+                            s,
+                            russet_imaging::filters_other_video::HsbHslModel::Rgb,
+                            russet_imaging::filters_other_video::HsbHslModel::Hsl,
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Maximum (2 px)").clicked() {
+                    app.apply_active_layer_op("Maximum", |_, s| {
+                        *s = russet_imaging::filters_other_video::maximum(
+                            s,
+                            2.0,
+                            russet_imaging::filters_other_video::PreserveShape::Roundness,
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Minimum (2 px)").clicked() {
+                    app.apply_active_layer_op("Minimum", |_, s| {
+                        *s = russet_imaging::filters_other_video::minimum(
+                            s,
+                            2.0,
+                            russet_imaging::filters_other_video::PreserveShape::Roundness,
+                        )
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Offset (Half Wrap)").clicked() {
+                    app.apply_active_layer_op("Offset", |_, s| {
+                        let hw = (s.width() / 2) as i32;
+                        let hh = (s.height() / 2) as i32;
+                        *s = russet_imaging::filters_other_video::offset(
+                            s,
+                            hw,
+                            hh,
+                            russet_imaging::filters_other_video::OffsetUndefined::WrapAround,
+                        )
+                    });
                     ui.close_menu();
                 }
             });

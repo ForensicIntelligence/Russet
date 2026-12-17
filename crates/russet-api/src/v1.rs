@@ -53,6 +53,11 @@ pub async fn get_capabilities(State(state): State<Arc<ApiState>>, headers: Heade
             .get(ENGINE_MODE_HEADER)
             .and_then(|v| v.to_str().ok()),
     );
+    let mut all_commands: Vec<&str> = Vec::with_capacity(
+        IMPLEMENTED_V1_COMMANDS.len() + crate::commands_ext::EXTENDED_V1_COMMANDS.len(),
+    );
+    all_commands.extend_from_slice(IMPLEMENTED_V1_COMMANDS);
+    all_commands.extend_from_slice(crate::commands_ext::EXTENDED_V1_COMMANDS);
     let body = json!({
         "product": "Russet (Photato on Rust)",
         "version": env!("CARGO_PKG_VERSION"),
@@ -66,8 +71,8 @@ pub async fn get_capabilities(State(state): State<Arc<ApiState>>, headers: Heade
         },
         "v1Routes": V1_ROUTES,
         "v2Routes": ADOBE_V2_ROUTES,
-        "commands": IMPLEMENTED_V1_COMMANDS,
-        "exportFormats": ["png", "jpg", "psd", "psb", "photato", "tiff", "webp", "exr", "pdf"],
+        "commands": all_commands,
+        "exportFormats": ["png", "jpg", "psd", "psb", "photato", "tiff", "webp", "exr", "pdf", "bmp", "gif", "tga", "qoi", "ico", "hdr", "jxl"],
     });
     with_engine_header(
         (StatusCode::OK, Json(body)).into_response(),

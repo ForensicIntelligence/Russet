@@ -186,7 +186,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
                 Stroke::new(0.9_f32, dim),
             );
         }
-        ActiveTool::Slice => {
+        ActiveTool::Slice | ActiveTool::SliceSelect => {
             painter.add(Shape::convex_polygon(
                 vec![
                     c + Vec2::new(-s * 0.75, s * 0.70),
@@ -232,6 +232,24 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
                 painter.line_segment([p, p + Vec2::new(-1.5, -3.5)], st_thin);
             }
         }
+        ActiveTool::Note => {
+            let r = Rect::from_center_size(c, Vec2::new(s * 1.35, s * 1.45));
+            painter.rect_stroke(r, 1.5, st, egui::StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    c + Vec2::new(-s * 0.40, -s * 0.25),
+                    c + Vec2::new(s * 0.40, -s * 0.25),
+                ],
+                st_thin,
+            );
+            painter.line_segment(
+                [
+                    c + Vec2::new(-s * 0.40, s * 0.15),
+                    c + Vec2::new(s * 0.25, s * 0.15),
+                ],
+                st_thin,
+            );
+        }
         ActiveTool::Count => {
             painter.circle_stroke(c - Vec2::new(2.0, 2.0), s * 0.45, st);
             painter.circle_filled(c + Vec2::new(s * 0.45, s * 0.45), 2.2, col);
@@ -242,6 +260,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
         | ActiveTool::Remove
         | ActiveTool::HealingBrush
         | ActiveTool::Patch
+        | ActiveTool::ContentAwareMove
         | ActiveTool::RedEye => {
             // Angled band-aid capsule with dots
             let p0 = c + Vec2::new(-s * 0.55, s * 0.55);
@@ -546,6 +565,17 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
                 ],
                 Stroke::new(2.0_f32, col),
             );
+        }
+        ActiveTool::CustomShape => {
+            // Blob/amoeba custom shape glyph
+            let pts: Vec<Pos2> = (0..12)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 12.0;
+                    let r = s * (0.58 + 0.22 * (a * 3.0).sin());
+                    c + Vec2::angled(a) * r
+                })
+                .collect();
+            painter.add(Shape::closed_line(pts, st));
         }
 
         // 20. Hand / Rotate View

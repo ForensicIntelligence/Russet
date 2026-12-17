@@ -47,6 +47,62 @@ pub enum AdjustmentSpec {
     Threshold {
         level: u8,
     },
+    Levels {
+        in_black: f32,
+        in_white: f32,
+        gamma: f32,
+        out_black: f32,
+        out_white: f32,
+    },
+    Curves {
+        points: Vec<(f32, f32)>,
+    },
+    HueSaturation {
+        hue: f32,
+        saturation: f32,
+        lightness: f32,
+        colorize: bool,
+    },
+    ColorBalance {
+        shadows: [f32; 3],
+        midtones: [f32; 3],
+        highlights: [f32; 3],
+        preserve_luminosity: bool,
+    },
+    ChannelMixer {
+        red: [f32; 4],
+        green: [f32; 4],
+        blue: [f32; 4],
+        monochrome: bool,
+    },
+    GradientMap {
+        stops: Vec<(f32, [u8; 3])>,
+        reverse: bool,
+    },
+    ModernColorVibrance {
+        temperature: f32,
+        tint: f32,
+        vibrance: f32,
+        saturation: f32,
+    },
+    ModernLight {
+        exposure: f32,
+        contrast: f32,
+        highlights: f32,
+        shadows: f32,
+        whites: f32,
+        blacks: f32,
+    },
+    ModernClarityDehaze {
+        clarity: f32,
+        dehaze: f32,
+    },
+    ModernGrain {
+        amount: f32,
+        size: f32,
+        roughness: f32,
+        seed: u32,
+    },
 }
 
 /// Content carried by a layer node in the document tree.

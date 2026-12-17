@@ -467,18 +467,26 @@ fn is_psb_64bit_tag(key: &[u8; 4]) -> bool {
 
 fn color_mode_to_psd(mode: ColorMode) -> u16 {
     match mode {
+        ColorMode::Bitmap => 0,
         ColorMode::Grayscale => 1,
+        ColorMode::Indexed => 2,
         ColorMode::Rgb => 3,
         ColorMode::Cmyk => 4,
+        ColorMode::Multichannel => 7,
+        ColorMode::Duotone => 8,
         ColorMode::Lab => 9,
     }
 }
 
 fn psd_to_color_mode(v: u16) -> IoResult<ColorMode> {
     match v {
+        0 => Ok(ColorMode::Bitmap),
         1 => Ok(ColorMode::Grayscale),
+        2 => Ok(ColorMode::Indexed),
         3 => Ok(ColorMode::Rgb),
         4 => Ok(ColorMode::Cmyk),
+        7 => Ok(ColorMode::Multichannel),
+        8 => Ok(ColorMode::Duotone),
         9 => Ok(ColorMode::Lab),
         other => Err(IoError::Unsupported(format!(
             "unsupported PSD color mode {other}"
@@ -561,7 +569,7 @@ fn extract_surface_planes(
     }
 
     match mode {
-        ColorMode::Grayscale => {
+        ColorMode::Grayscale | ColorMode::Duotone | ColorMode::Indexed | ColorMode::Bitmap => {
             let mut gray = Vec::new();
             if let Some(p) = s.native_planes().filter(|p| p.mode == ColorMode::Grayscale) {
                 for &v in &p.data {
@@ -628,7 +636,18 @@ fn extract_surface_planes(
             }
             vec![(-1, alpha), (0, l_p), (1, a_p), (2, b_p)]
         }
-        ColorMode::Rgb => unreachable!(),
+        ColorMode::Rgb | ColorMode::Multichannel => {
+            let (mut r_p, mut g_p, mut b_p) = (Vec::new(), Vec::new(), Vec::new());
+            for y in 0..s.height() {
+                for x in 0..s.width() {
+                    let px = s.get_pixel_f32(x, y);
+                    push_sample(&mut r_p, px.r, depth);
+                    push_sample(&mut g_p, px.g, depth);
+                    push_sample(&mut b_p, px.b, depth);
+                }
+            }
+            vec![(-1, alpha), (0, r_p), (1, g_p), (2, b_p)]
+        }
     }
 }
 
@@ -721,7 +740,7 @@ fn assemble_surface_from_planes(
         let y = (idx / (w as usize)) as u32;
         let a = read_f32(alpha, idx, 1.0);
         match mode {
-            ColorMode::Grayscale => {
+            ColorMode::Grayscale | ColorMode::Duotone | ColorMode::Indexed | ColorMode::Bitmap => {
                 let g = read_f32(planes.get(&0), idx, 0.0);
                 native.push(g);
                 surf.set_pixel_f32(x, y, Pixel::new(g, g, g, a));
@@ -745,7 +764,13 @@ fn assemble_surface_from_planes(
                 let (r, g, b) = lab_unit_to_rgb(l, aa, bb);
                 surf.set_pixel_f32(x, y, Pixel::new(r, g, b, a));
             }
-            ColorMode::Rgb => unreachable!(),
+            ColorMode::Rgb | ColorMode::Multichannel => {
+                let r = read_f32(planes.get(&0), idx, 0.0);
+                let g = read_f32(planes.get(&1), idx, 0.0);
+                let b = read_f32(planes.get(&2), idx, 0.0);
+                native.extend_from_slice(&[r, g, b]);
+                surf.set_pixel_f32(x, y, Pixel::new(r, g, b, a));
+            }
         }
     }
     let _ = surf.set_native_planes(NativeChannelPlanes {
@@ -899,7 +924,7 @@ fn push_tagged_block(out: &mut Vec<u8>, key: &[u8; 4], payload: &[u8], is_psb: b
 
 fn encode_adjustment_tag(spec: &AdjustmentSpec) -> (&'static [u8; 4], Vec<u8>) {
     let mut buf = Vec::new();
-    match *spec {
+    match spec {
         AdjustmentSpec::Invert => (b"nvrt", vec![0, 0, 0, 0]),
         AdjustmentSpec::BlackWhite {
             red,
@@ -909,7 +934,7 @@ fn encode_adjustment_tag(spec: &AdjustmentSpec) -> (&'static [u8; 4], Vec<u8>) {
             blue,
             magenta,
         } => {
-            for v in [red, yellow, green, cyan, blue, magenta] {
+            for v in [*red, *yellow, *green, *cyan, *blue, *magenta] {
                 buf.extend_from_slice(&v.to_be_bytes());
             }
             (b"blwh", buf)
@@ -921,7 +946,7 @@ fn encode_adjustment_tag(spec: &AdjustmentSpec) -> (&'static [u8; 4], Vec<u8>) {
         } => {
             buf.extend_from_slice(&brightness.to_be_bytes());
             buf.extend_from_slice(&contrast.to_be_bytes());
-            buf.push(u8::from(legacy));
+            buf.push(u8::from(*legacy));
             (b"brit", buf)
         }
         AdjustmentSpec::Exposure {
@@ -948,11 +973,11 @@ fn encode_adjustment_tag(spec: &AdjustmentSpec) -> (&'static [u8; 4], Vec<u8>) {
             density,
             preserve_luminosity,
         } => {
-            for v in rgb {
+            for v in *rgb {
                 buf.extend_from_slice(&v.to_be_bytes());
             }
             buf.extend_from_slice(&density.to_be_bytes());
-            buf.push(u8::from(preserve_luminosity));
+            buf.push(u8::from(*preserve_luminosity));
             (b"phfl", buf)
         }
         AdjustmentSpec::Posterize { levels } => {
@@ -960,9 +985,82 @@ fn encode_adjustment_tag(spec: &AdjustmentSpec) -> (&'static [u8; 4], Vec<u8>) {
             (b"post", buf)
         }
         AdjustmentSpec::Threshold { level } => {
-            buf.extend_from_slice(&(level as u16).to_be_bytes());
+            buf.extend_from_slice(&(*level as u16).to_be_bytes());
             (b"thrs", buf)
         }
+        AdjustmentSpec::Levels {
+            in_black,
+            in_white,
+            gamma,
+            out_black,
+            out_white,
+        } => {
+            for v in [*in_black, *in_white, *gamma, *out_black, *out_white] {
+                buf.extend_from_slice(&v.to_be_bytes());
+            }
+            (b"levl", buf)
+        }
+        AdjustmentSpec::Curves { points } => {
+            buf.extend_from_slice(&(points.len() as u16).to_be_bytes());
+            for &(x, y) in points {
+                buf.extend_from_slice(&x.to_be_bytes());
+                buf.extend_from_slice(&y.to_be_bytes());
+            }
+            (b"curv", buf)
+        }
+        AdjustmentSpec::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+            colorize,
+        } => {
+            for v in [*hue, *saturation, *lightness] {
+                buf.extend_from_slice(&v.to_be_bytes());
+            }
+            buf.push(u8::from(*colorize));
+            (b"hue2", buf)
+        }
+        AdjustmentSpec::ColorBalance {
+            shadows,
+            midtones,
+            highlights,
+            preserve_luminosity,
+        } => {
+            for arr in [shadows, midtones, highlights] {
+                for v in *arr {
+                    buf.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            buf.push(u8::from(*preserve_luminosity));
+            (b"blnc", buf)
+        }
+        AdjustmentSpec::ChannelMixer {
+            red,
+            green,
+            blue,
+            monochrome,
+        } => {
+            for arr in [red, green, blue] {
+                for v in *arr {
+                    buf.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            buf.push(u8::from(*monochrome));
+            (b"mixr", buf)
+        }
+        AdjustmentSpec::GradientMap { stops, reverse } => {
+            buf.push(u8::from(*reverse));
+            buf.extend_from_slice(&(stops.len() as u16).to_be_bytes());
+            for &(p, rgb) in stops {
+                buf.extend_from_slice(&p.to_be_bytes());
+                buf.extend_from_slice(&rgb);
+            }
+            (b"grdm", buf)
+        }
+        AdjustmentSpec::ModernColorVibrance { .. }
+        | AdjustmentSpec::ModernLight { .. }
+        | AdjustmentSpec::ModernClarityDehaze { .. }
+        | AdjustmentSpec::ModernGrain { .. } => (b"vibA", vec![0, 0, 0, 0]),
     }
 }
 
