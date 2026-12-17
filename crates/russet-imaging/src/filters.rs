@@ -1116,10 +1116,13 @@ pub fn dust_and_scratches(surface: &Surface, radius: usize, threshold: u8) -> Su
             .par_chunks_exact_mut(4)
             .zip(med.bytes().par_chunks_exact(4))
             .for_each(|(s, m)| {
-                for c in 0..3 {
-                    if (s[c] as i32 - m[c] as i32).abs() > thr {
-                        s[c] = m[c];
-                    }
+                let dr = (s[0] as i32 - m[0] as i32).abs();
+                let dg = (s[1] as i32 - m[1] as i32).abs();
+                let db = (s[2] as i32 - m[2] as i32).abs();
+                if dr.max(dg).max(db) > thr {
+                    s[0] = m[0];
+                    s[1] = m[1];
+                    s[2] = m[2];
                 }
             });
     } else {
@@ -1128,12 +1131,13 @@ pub fn dust_and_scratches(surface: &Surface, radius: usize, threshold: u8) -> Su
             for x in 0..out.width() {
                 let sp = surface.get_pixel_f32(x, y);
                 let mp = med.get_pixel_f32(x, y);
-                let pick = |s: f32, m: f32| if (s - m).abs() > thr { m } else { s };
-                out.set_pixel_f32(
-                    x,
-                    y,
-                    Pixel::new(pick(sp.r, mp.r), pick(sp.g, mp.g), pick(sp.b, mp.b), sp.a),
-                );
+                let diff = (sp.r - mp.r)
+                    .abs()
+                    .max((sp.g - mp.g).abs())
+                    .max((sp.b - mp.b).abs());
+                if diff > thr {
+                    out.set_pixel_f32(x, y, Pixel::new(mp.r, mp.g, mp.b, sp.a));
+                }
             }
         }
     }

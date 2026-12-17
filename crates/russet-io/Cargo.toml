@@ -3,7 +3,7 @@ name = "russet-io"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "File format interchange, Adobe presets, 3D LUTs & ICC color management for Russet (PSD/PSB, .photato/.russet, PNG, JPEG, TIFF, WebP, OpenEXR, BMP, GIF, TGA, QOI, HDR, PDF, ACO/ASE/ABR/GRD/PAT, CUBE/3DL)"
+description = "File format interchange, Camera RAW, JPEG XL, Adobe presets, 3D LUTs & ICC color management for Russet (PSD/PSB, .photato/.russet, PNG, JPEG, TIFF, WebP, OpenEXR, JPEG XL, Camera RAW, BMP, GIF, TGA, QOI, HDR, PDF, ACO/ASE/ABR/GRD/PAT, CUBE/3DL)"
 
 [dependencies]
 russet-core = { path = "../russet-core" }
@@ -17,5 +17,7 @@ tiff = "0.9"
 exr = "1.73"
 plist = "1"
 sha2 = "0.10"
+jxl-oxide = "0.12"
+rawler = "0.7"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "webp", "bmp", "gif", "tga", "qoi", "ico", "hdr"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }

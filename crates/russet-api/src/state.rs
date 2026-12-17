@@ -118,6 +118,9 @@ pub struct ApiState {
     pub luts_library: RwLock<HashMap<String, ColorLut>>,
     pub color_settings: RwLock<serde_json::Value>,
     pub file_handling_prefs: RwLock<serde_json::Value>,
+    pub camera_raw_prefs: RwLock<serde_json::Value>,
+    pub shortcuts_prefs: RwLock<serde_json::Value>,
+    pub menus_prefs: RwLock<serde_json::Value>,
     pub jobs: RwLock<HashMap<String, StoredV2Job>>,
     pub credentials: DefaultCredentialStore,
     pub ai_client: CloudAiClient,
@@ -164,6 +167,21 @@ impl ApiState {
                 "saveAsOriginalFolder": true,
                 "autoRecoveryMinutes": 10,
                 "defaultNativeFormat": "photato"
+            })),
+            camera_raw_prefs: RwLock::new(serde_json::json!({
+                "colorSpace": "sRGB",
+                "bitDepth": 16,
+                "autoWhiteBalance": true,
+                "sharpenFor": "screen"
+            })),
+            shortcuts_prefs: RwLock::new(serde_json::json!({
+                "preset": "Photoshop Defaults",
+                "customBindings": {}
+            })),
+            menus_prefs: RwLock::new(serde_json::json!({
+                "showGlobalMenu": true,
+                "showInAppMenu": true,
+                "preset": "Photoshop Defaults"
             })),
             jobs: RwLock::new(HashMap::new()),
             credentials: DefaultCredentialStore::new(),

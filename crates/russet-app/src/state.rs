@@ -345,6 +345,26 @@ pub struct LayerCompEntry {
     pub offsets: Vec<(LayerId, i32, i32)>,
 }
 
+/// Live re-editable Type layer parameters (re-rendered via `fontdue` on edit).
+#[derive(Debug, Clone)]
+pub struct LiveTextMeta {
+    pub text: String,
+    pub font_family: String,
+    pub size_pt: f32,
+    pub align: TextAlign,
+    pub color: [u8; 3],
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Frame Animation Timeline entry (layer visibility snapshot + delay in milliseconds).
+#[derive(Debug, Clone)]
+pub struct AnimFrame {
+    pub name: String,
+    pub delay_ms: u32,
+    pub visibility: Vec<(LayerId, bool)>,
+}
+
 /// Workspace panel & overlay visibility toggles (matching Photato's `View > Show` & `Window`).
 #[derive(Debug, Clone)]
 pub struct WorkspaceVisibility {
@@ -355,6 +375,7 @@ pub struct WorkspaceVisibility {
     pub double_tool_columns: bool,
     pub show_right_dock: bool,
     pub show_contextual_bar: bool,
+    pub show_timeline: bool,
     pub show_rulers: bool,
     pub show_guides: bool,
     pub lock_guides: bool,
@@ -382,6 +403,7 @@ impl Default for WorkspaceVisibility {
             double_tool_columns: false,
             show_right_dock: true,
             show_contextual_bar: true,
+            show_timeline: false,
             show_rulers: false,
             show_guides: true,
             lock_guides: false,
@@ -562,6 +584,12 @@ pub struct DesktopDoc {
     pub slices: Vec<[u32; 4]>,
     pub count_markers: Vec<(f32, f32)>,
     pub frame_rect: Option<([u32; 4], bool)>,
+    pub text_layers: HashMap<LayerId, LiveTextMeta>,
+    pub anim_frames: Vec<AnimFrame>,
+    pub anim_current: usize,
+    pub anim_playing: bool,
+    pub anim_last_tick: f64,
+    pub smart_object_parent: Option<(usize, LayerId)>,
 }
 
 /// Interactive Free Transform (`⌘T`) state for scaling, rotating, and translating the active layer.
@@ -610,6 +638,12 @@ impl DesktopDoc {
             slices: Vec::new(),
             count_markers: Vec::new(),
             frame_rect: None,
+            text_layers: HashMap::new(),
+            anim_frames: Vec::new(),
+            anim_current: 0,
+            anim_playing: false,
+            anim_last_tick: 0.0,
+            smart_object_parent: None,
         }
     }
 

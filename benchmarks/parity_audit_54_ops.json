@@ -1,0 +1,386 @@
+{
+  "passed": 54,
+  "failed": 0,
+  "errors": 0,
+  "total": 54,
+  "results": [
+    {
+      "name": "Adj: Invert",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Adj: Exposure (+0.8 / 0.02 / 1.1)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Adj: Vibrance (+65 / +20)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Adj: Black & White (6-Channel)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Adj: Photo Filter (Warming 85, 50%)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Adj: Channel Mixer (Warm Swap)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Adj: Equalize",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Blur (3x3)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Sharpen (3x3)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Sharpen More (3x3)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Gaussian Blur (8.0 px)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Box Blur (6 px)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Unsharp Mask (150% / 2.0)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: High Pass (8.0 px)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Motion Blur (30 deg / 20 px)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Surface Blur (6 px / 25)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 1
+    },
+    {
+      "name": "Filter: Mosaic (16 px)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Median (3 px)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Dust & Scratches (3 px / 12)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Emboss (135 deg / 3 / 120%)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Find Edges",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Solarize",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Filter: Radial Blur Zoom (20)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 1
+    },
+    {
+      "name": "Distort: Spherize (+75% Horizontal)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Distort: Twirl (+90 deg)",
+      "status": "PASS",
+      "le2_pct": 99.996,
+      "mae": 0.0004,
+      "maxerr": 11
+    },
+    {
+      "name": "Distort: Pinch (+50%)",
+      "status": "PASS",
+      "le2_pct": 99.997,
+      "mae": 0.0002,
+      "maxerr": 7
+    },
+    {
+      "name": "Distort: Polar Coordinates (Rect->Polar)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "Distort: ZigZag (+40 / 5 ridges)",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Normal",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Darken",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Multiply",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Color Burn",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Linear Burn",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Darker Color",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Lighten",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Screen",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Color Dodge",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Linear Dodge",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Lighter Color",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Overlay",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Soft Light",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Hard Light",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Vivid Light",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Linear Light",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Pin Light",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Hard Mix",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Difference",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Exclusion",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Subtract",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Divide",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Hue",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Saturation",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Color",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    },
+    {
+      "name": "BlendMode: Luminosity",
+      "status": "PASS",
+      "le2_pct": 100.0,
+      "mae": 0.0,
+      "maxerr": 0
+    }
+  ]
+}

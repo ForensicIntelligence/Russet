@@ -26,6 +26,8 @@ pub enum ImageFormat {
     Tiff,
     WebP,
     OpenExr,
+    Jxl,
+    CameraRaw,
     Bmp,
     Gif,
     Tga,
@@ -51,7 +53,17 @@ impl ImageFormat {
             let ver = u16::from_be_bytes([bytes[4], bytes[5]]);
             return Some(if ver == 2 { Self::Psb } else { Self::Psd });
         }
+        if (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A)
+            || (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A")
+        {
+            return Some(Self::Jxl);
+        }
         if bytes.len() >= 4 && ((&bytes[0..4] == b"II*\0") || (&bytes[0..4] == b"MM\0*")) {
+            if let Some(p) = path {
+                if Self::from_path(p) == Some(Self::CameraRaw) {
+                    return Some(Self::CameraRaw);
+                }
+            }
             return Some(Self::Tiff);
         }
         if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
@@ -91,6 +103,9 @@ impl ImageFormat {
             "tif" | "tiff" => Some(Self::Tiff),
             "webp" => Some(Self::WebP),
             "exr" => Some(Self::OpenExr),
+            "jxl" => Some(Self::Jxl),
+            "dng" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "raf" | "rw2" | "pef" | "srw"
+            | "rwl" | "nrw" | "3fr" | "iiq" => Some(Self::CameraRaw),
             "bmp" => Some(Self::Bmp),
             "gif" => Some(Self::Gif),
             "tga" => Some(Self::Tga),
@@ -562,6 +577,8 @@ pub fn decode_standard(bytes: &[u8], fmt: ImageFormat) -> IoResult<DecodedRaster
         ImageFormat::Png => return decode_png(bytes),
         ImageFormat::Tiff => return decode_tiff(bytes),
         ImageFormat::OpenExr => return decode_exr(bytes),
+        ImageFormat::Jxl => return decode_jxl(bytes),
+        ImageFormat::CameraRaw => return decode_camera_raw(bytes),
         other => {
             return Err(IoError::Unsupported(format!(
                 "format {other:?} is not a flat raster format"
@@ -785,3 +802,92 @@ pub fn encode_raster(
 /// Helper to convert single `Pixel` RGB8 to `Surface` if needed.
 #[allow(dead_code)]
 fn _pixel_unused_guard(_p: Pixel) {}
+
+/// Decodes a JPEG XL (`.jxl`) image via pure-Rust `jxl-oxide`.
+pub fn decode_jxl(bytes: &[u8]) -> IoResult<DecodedRaster> {
+    let mut img = jxl_oxide::JxlImage::builder()
+        .read(Cursor::new(bytes))
+        .map_err(|e| IoError::InvalidFormat(format!("JXL open failed: {e}")))?;
+    img.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(
+        jxl_oxide::RenderingIntent::Relative,
+    ));
+    let render = img
+        .render_frame(0)
+        .map_err(|e| IoError::InvalidFormat(format!("JXL decode failed: {e}")))?;
+    let fb = render.image_all_channels();
+    let w = fb.width() as u32;
+    let h = fb.height() as u32;
+    let ch = fb.channels();
+    let samples = fb.buf();
+    let npix = (w as usize) * (h as usize);
+    let mut rgba = vec![255u8; npix * 4];
+    for i in 0..npix {
+        let base = i * ch;
+        let to_u8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 };
+        match ch {
+            1 => {
+                let g = to_u8(samples[base]);
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+            }
+            2 => {
+                let g = to_u8(samples[base]);
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = to_u8(samples[base + 1]);
+            }
+            3 => {
+                rgba[i * 4] = to_u8(samples[base]);
+                rgba[i * 4 + 1] = to_u8(samples[base + 1]);
+                rgba[i * 4 + 2] = to_u8(samples[base + 2]);
+            }
+            _ => {
+                rgba[i * 4] = to_u8(samples[base]);
+                rgba[i * 4 + 1] = to_u8(samples[base + 1]);
+                rgba[i * 4 + 2] = to_u8(samples[base + 2]);
+                rgba[i * 4 + 3] = to_u8(samples[base + 3]);
+            }
+        }
+    }
+    let surface = Surface::from_rgba8(w, h, rgba).map_err(|e| IoError::InvalidFormat(e.into()))?;
+    Ok(DecodedRaster {
+        surface,
+        dpi: 72.0,
+        icc_profile: None,
+    })
+}
+
+/// Decodes Camera RAW files (`.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.orf`, `.raf`, `.rw2`, etc.)
+/// via pure-Rust `rawler` with full demosaic, white balance, and sRGB development pipeline.
+pub fn decode_camera_raw(bytes: &[u8]) -> IoResult<DecodedRaster> {
+    use rawler::imgop::develop::RawDevelop;
+    use rawler::rawsource::RawSource;
+
+    let source = RawSource::new_from_slice(bytes);
+    let decoder = rawler::get_decoder(&source)
+        .map_err(|e| IoError::InvalidFormat(format!("Camera RAW probe failed: {e}")))?;
+    let raw_image = decoder
+        .raw_image(
+            &source,
+            &rawler::decoders::RawDecodeParams::default(),
+            false,
+        )
+        .map_err(|e| IoError::InvalidFormat(format!("Camera RAW decode failed: {e}")))?;
+    let dev = RawDevelop::default();
+    let img = dev
+        .develop_intermediate(&raw_image)
+        .map_err(|e| IoError::InvalidFormat(format!("Camera RAW develop failed: {e}")))?;
+    let dyn_img = img
+        .to_dynamic_image()
+        .ok_or_else(|| IoError::InvalidFormat("Camera RAW image conversion failed".into()))?;
+    let rgba = dyn_img.to_rgba8();
+    let surface = Surface::from_rgba8(rgba.width(), rgba.height(), rgba.into_raw())
+        .map_err(|e| IoError::InvalidFormat(e.into()))?;
+    Ok(DecodedRaster {
+        surface,
+        dpi: 300.0,
+        icc_profile: None,
+    })
+}

@@ -801,6 +801,92 @@ pub async fn put_file_handling_prefs(
     (StatusCode::OK, Json(guard.clone())).into_response()
 }
 
+pub async fn get_camera_raw_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    (
+        StatusCode::OK,
+        Json(state.camera_raw_prefs.read().await.clone()),
+    )
+        .into_response()
+}
+
+pub async fn put_camera_raw_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(val): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let mut guard = state.camera_raw_prefs.write().await;
+    if let (Some(dst), Some(src)) = (guard.as_object_mut(), val.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    (StatusCode::OK, Json(guard.clone())).into_response()
+}
+
+pub async fn get_shortcuts_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    (
+        StatusCode::OK,
+        Json(state.shortcuts_prefs.read().await.clone()),
+    )
+        .into_response()
+}
+
+pub async fn put_shortcuts_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(val): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let mut guard = state.shortcuts_prefs.write().await;
+    if let (Some(dst), Some(src)) = (guard.as_object_mut(), val.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    (StatusCode::OK, Json(guard.clone())).into_response()
+}
+
+pub async fn get_menus_prefs(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    (StatusCode::OK, Json(state.menus_prefs.read().await.clone())).into_response()
+}
+
+pub async fn put_menus_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(val): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let mut guard = state.menus_prefs.write().await;
+    if let (Some(dst), Some(src)) = (guard.as_object_mut(), val.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    (StatusCode::OK, Json(guard.clone())).into_response()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfInspectRequest {

@@ -48,6 +48,18 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
             "/v1/preferences/photoshop-file-handling",
             get(v1::get_file_handling_prefs).put(v1::put_file_handling_prefs),
         )
+        .route(
+            "/v1/preferences/camera-raw",
+            get(v1::get_camera_raw_prefs).put(v1::put_camera_raw_prefs),
+        )
+        .route(
+            "/v1/preferences/keyboard-shortcuts",
+            get(v1::get_shortcuts_prefs).put(v1::put_shortcuts_prefs),
+        )
+        .route(
+            "/v1/preferences/menus",
+            get(v1::get_menus_prefs).put(v1::put_menus_prefs),
+        )
         .route("/v1/pdf/inspect", post(v1::inspect_pdf))
         .route("/v1/automation/events", get(v1::get_automation_events))
         // BYOK Cloud & On-Device AI Routes

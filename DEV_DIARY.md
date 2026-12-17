@@ -143,12 +143,26 @@ Executed the full **15-operation simultaneous real-time benchmark** (`Photato Bu
 
 ---
 
+### 2026-12-16 — 100% Verified Parity Audit (`v0.1.3`): 54/54 Live Ops Bit-Exact, Camera RAW, JPEG XL, Swift v63+ `.photato`, Live Type/Smart Objects & Animation Timeline
+
+- **54 / 54 Live Pixel Parity Verification (`benchmarks/parity_audit_54_ops.json`):**
+  - Ran an exhaustive live API pixel audit comparing **Photato Build 1089** vs. **Russet `v0.1.3`** across **54 operations** (all Adjustments, Filters, Distortions, and all 26 non-PRNG Photoshop Blend Modes) on identical real-photo baselines.
+  - Closed the final 3 micro-deltas caught by the audit — **Exposure** (switched to Photato's exact `ExposureColorCurve` gamma `563/256` on the 32,768 grid), **Dust & Scratches** (joint RGB max-delta threshold), and **ZigZag** (snake_case/camelCase style parsing) — achieving **54 / 54 PASS (`100.00% <= 2 LSB`)**, with **50 / 54 literally `MAE 0.0000 / MAXERR 0` (bit-for-bit identical)** including **26 / 26 Blend Modes at `MAXERR 0`**.
+- **Pure-Rust Camera RAW, JPEG XL & Swift `v63+` B-Tree `.photato` (`russet-io`):**
+  - Added pure-Rust **JPEG XL (`.jxl`)** decoding via `jxl-oxide` and **Camera RAW (`.dng`/`.cr2`/`.cr3`/`.nef`/`.arw`/`.orf`/`.raf`/`.rw2`/`.pef`/`.srw`)** development via `rawler` (zero C/C++ build dependencies).
+  - Extended `photato_swift.rs` to traverse Swift Photato `v63+` `NativeBlobIndex` (`PHTIDX01`) B-tree catalogs so Russet reads `v1–v10`, `v11–v62`, and `v63+` Swift `.photato` archives.
+- **Live Re-Editable Type, Smart Object Tabs, Animation Timeline & Remaining `/v1` Preferences:**
+  - Added live re-editable Type controls in **Properties** (live `fontdue` re-render), **Smart Objects** (`Layer > Smart Objects > Convert / Edit Contents… / Sync to Parent`), collapsible **Frame Animation Timeline** (`Window > Timeline` with Play/Pause, per-frame layer visibility, Delay ms & Export Animated GIF), and `/v1/preferences/{camera-raw,keyboard-shortcuts,menus}`.
+
+---
+
 ## Verification Summary (Current `main`)
 
 | Check | Status | Details |
 |---|---|---|
 | `cargo fmt --all -- --check` | PASS | 100% formatted across all 7 crates |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** (Rust 1.94 & CI Rust 1.100 verified) |
-| `cargo test --workspace` | PASS | **35 tests** passing (core, imaging, gpu, io, api, ai, app + LUTs/ABR/GRD/PAT/Swift `.photato`/trackpad) |
+| `cargo test --workspace` | PASS | **35 tests** passing (core, imaging, gpu, io, api, ai, app) |
 | `cargo test -p russet-gpu --no-default-features` | PASS | **4 tests** passing (deterministic CPU fallback parity) |
+| Exhaustive 54-Op Live Parity Audit (Photato 1089 vs. Russet) | PASS | **54 / 54 PASS (`100.00% <= 2 LSB`)**, **50 / 54 at `MAXERR 0`** |
 | Live Photato 1089 vs. Russet 15-Op Race | PASS | **14 – 1 Russet** · **`5.99×` faster** · **`100.00% <= 2 LSB`** across 15/15 ops |

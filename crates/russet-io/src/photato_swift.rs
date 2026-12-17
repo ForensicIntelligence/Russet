@@ -47,7 +47,7 @@ pub fn decode_swift_photato(bytes: &[u8]) -> IoResult<Document> {
         .as_dictionary()
         .ok_or_else(|| IoError::InvalidFormat("Swift Photato plist root is not a dict".into()))?;
 
-    // Collect chunked blob table from `blobs` array if present
+    // Collect chunked blob table from `blobs` array (v11-v62) OR B-tree `index` catalog (v63+)
     let mut blob_map: HashMap<String, (usize, usize)> = blobs;
     if let Some(arr) = root_dict.get("blobs").and_then(Value::as_array) {
         for item in arr {
@@ -61,6 +61,9 @@ pub fn decode_swift_photato(bytes: &[u8]) -> IoResult<Document> {
                 }
             }
         }
+    }
+    if let Some(idx_dict) = root_dict.get("index").and_then(Value::as_dictionary) {
+        load_v63_btree_index(bytes, idx_dict, &mut blob_map)?;
     }
 
     let doc_dict = root_dict
@@ -333,4 +336,75 @@ fn parse_swift_blend_mode(s: &str) -> BlendMode {
         "luminosity" => BlendMode::Luminosity,
         _ => BlendMode::Normal,
     }
+}
+
+/// Traverses Swift Photato v63+ `NativeBlobIndex` (`PHTIDX01`) postorder B-tree and registers
+/// `"b<ordinal>"` blob byte ranges into `blob_map`.
+fn load_v63_btree_index(
+    archive: &[u8],
+    catalog: &plist::Dictionary,
+    blob_map: &mut BlobRangeMap,
+) -> IoResult<()> {
+    let payload_end = catalog
+        .get("payloadEnd")
+        .and_then(Value::as_unsigned_integer)
+        .unwrap_or(16) as usize;
+    let Some(root) = catalog.get("root").and_then(Value::as_dictionary) else {
+        return Ok(());
+    };
+    let root_off = root
+        .get("offset")
+        .and_then(Value::as_unsigned_integer)
+        .unwrap_or(0) as usize;
+    let root_len = root
+        .get("length")
+        .and_then(Value::as_unsigned_integer)
+        .unwrap_or(0) as usize;
+    walk_btree_node(archive, payload_end, root_off, root_len, blob_map)
+}
+
+fn walk_btree_node(
+    archive: &[u8],
+    index_base: usize,
+    node_rel_off: usize,
+    node_len: usize,
+    blob_map: &mut BlobRangeMap,
+) -> IoResult<()> {
+    let start = index_base.saturating_add(node_rel_off);
+    let end = start.saturating_add(node_len);
+    let node = archive
+        .get(start..end)
+        .ok_or_else(|| IoError::CorruptData("Swift v63 B-tree node out of bounds".into()))?;
+    if node.len() < 32 || &node[0..8] != b"PHTIDX01" {
+        return Err(IoError::InvalidFormat(
+            "Swift v63 B-tree node invalid magic".into(),
+        ));
+    }
+    let level = u32::from_le_bytes(node[8..12].try_into().unwrap());
+    let entries = u32::from_le_bytes(node[12..16].try_into().unwrap()) as usize;
+    let first = u64::from_le_bytes(node[16..24].try_into().unwrap());
+    if level == 0 {
+        // Leaf: 48 bytes per record (offset: u64, length: u64, sha256: [u8; 32])
+        for i in 0..entries {
+            let p = 32 + i * 48;
+            if p + 48 > node.len() {
+                break;
+            }
+            let off = u64::from_le_bytes(node[p..p + 8].try_into().unwrap()) as usize;
+            let len = u64::from_le_bytes(node[p + 8..p + 16].try_into().unwrap()) as usize;
+            blob_map.insert(format!("b{}", first + i as u64), (off, len));
+        }
+    } else {
+        // Branch: 80 bytes per child reference (offset: u64, length: u32, level: u32, first: u64, count: u64, spanStart: u64, spanEnd: u64, digest: 32)
+        for i in 0..entries {
+            let p = 32 + i * 80;
+            if p + 80 > node.len() {
+                break;
+            }
+            let child_off = u64::from_le_bytes(node[p..p + 8].try_into().unwrap()) as usize;
+            let child_len = u32::from_le_bytes(node[p + 8..p + 12].try_into().unwrap()) as usize;
+            walk_btree_node(archive, index_base, child_off, child_len, blob_map)?;
+        }
+    }
+    Ok(())
 }

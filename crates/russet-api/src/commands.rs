@@ -1128,10 +1128,9 @@ pub fn execute_single_mutation(
             mutate_target_raster(doc, req.layer_id, |s| engine.spherize(s, amt, mode))?;
         }
         "polar_coordinates" => {
-            let mode = if p.get("mode").and_then(|v| v.as_str()) == Some("polarToRectangular") {
-                PolarMode::PolarToRectangular
-            } else {
-                PolarMode::RectangularToPolar
+            let mode = match p.get("mode").and_then(|v| v.as_str()).unwrap_or("") {
+                "polarToRectangular" | "polar_to_rect" => PolarMode::PolarToRectangular,
+                _ => PolarMode::RectangularToPolar,
             };
             mutate_target_raster(doc, req.layer_id, |s| *s = polar_coordinates(s, mode))?;
         }
@@ -1143,8 +1142,8 @@ pub fn execute_single_mutation(
                 .and_then(|v| v.as_str())
                 .unwrap_or("pondRipples")
             {
-                "aroundCenter" => ZigZagStyle::AroundCenter,
-                "outFromCenter" => ZigZagStyle::OutFromCenter,
+                "aroundCenter" | "around_center" => ZigZagStyle::AroundCenter,
+                "outFromCenter" | "out_from_center" => ZigZagStyle::OutFromCenter,
                 _ => ZigZagStyle::PondRipples,
             };
             mutate_target_raster(doc, req.layer_id, |s| *s = zigzag(s, amt, ridges, style))?;

@@ -808,42 +808,91 @@ pub fn brightness_contrast(
 // ---------------------------------------------------------------------------
 
 /// Photoshop 27.2.0 calibrated Exposure (`exposure` in `-20..=20`, `offset` in `-0.5..=0.5`, `gamma` in `0.01..=9.99`).
-/// Preserves signed negative & >1.0 HDR values on `F32` linear surfaces.
+/// Uses exact `ExposureColorCurve` (gamma `563/256`, 4,096 intervals, 20-bit inverse endpoints, 32,768 grid)
+/// on integer RGB8/16 and signed linear HDR evaluation on `F32`.
 pub fn exposure(surface: &Surface, exposure_ev: f32, offset: f32, gamma: f32) -> Surface {
-    let gain = 2.0f64.powf(exposure_ev as f64);
-    let inv_gamma = 1.0 / (gamma.clamp(0.01, 9.99) as f64);
-    let off = offset as f64;
+    let gain_f = 2.0f32.powf(exposure_ev);
+    let inv_gamma_f = 1.0f32 / gamma.clamp(0.01, 9.99);
 
     match surface.depth() {
-        PixelDepth::U8 => {
-            let tables = ace_srgb_tables();
-            let mut lut = [0u8; 256];
-            for (i, slot) in lut.iter_mut().enumerate() {
-                let lin = tables.s2l_u8[i] * gain + off;
-                let shaped = if lin <= 0.0 { 0.0 } else { lin.powf(inv_gamma) };
-                *slot = ((ace_l2s(shaped) * 255.0 + 0.5).floor() as i32).clamp(0, 255) as u8;
+        PixelDepth::U8 | PixelDepth::U16 => {
+            const INTERVALS: usize = 4_096;
+            let curve_gamma: f32 = 563.0 / 256.0;
+            let curve_inv_gamma: f32 = 1.0 / curve_gamma;
+            let fixed_scale: f32 = 1_048_576.0;
+            let mut forward = [0.0f32; INTERVALS + 1];
+            let mut inverse = [0.0f32; INTERVALS + 1];
+            for k in 0..=INTERVALS {
+                let x = (k as f64) / (INTERVALS as f64);
+                forward[k] = x.powf(curve_gamma as f64) as f32;
+                let inv_v = ((k as f32) / (INTERVALS as f32)).powf(curve_inv_gamma);
+                inverse[k] = (inv_v * fixed_scale).round() / fixed_scale;
             }
-            apply_lut_rgb8(surface, &lut, &lut, &lut)
-        }
-        PixelDepth::U16 => {
-            let mut lut = [0i32; 4097];
-            for (k, slot) in lut.iter_mut().enumerate() {
-                let lin = ace_s2l_icc((k as f64) / 4096.0) * gain + off;
-                let shaped = if lin <= 0.0 { 0.0 } else { lin.powf(inv_gamma) };
-                *slot = ((ace_l2s(shaped) * 32_768.0 + 0.5).floor() as i32).clamp(0, 32_768);
+            let decode = |code: i32| -> f32 {
+                if code < 128 {
+                    return (code as f32 / 32_768.0).powf(curve_gamma);
+                }
+                let index = (code / 8) as usize;
+                let rem = code % 8;
+                let left = forward[index];
+                if rem == 0 {
+                    left
+                } else {
+                    left + (forward[index + 1] - left) * (rem as f32 / 8.0)
+                }
+            };
+            let encode = |val: f32| -> f32 {
+                let address = val * (INTERVALS as f32);
+                let index = address as usize;
+                if index >= INTERVALS {
+                    return 1.0;
+                }
+                let left = inverse[index];
+                (inverse[index + 1] - left).mul_add(address - index as f32, left)
+            };
+
+            if surface.depth() == PixelDepth::U8 {
+                let mut lut = [0u8; 256];
+                for (i, slot) in lut.iter_mut().enumerate() {
+                    let working = ((i as i32) * 32_768 + 127) / 255;
+                    let linear = decode(working).mul_add(gain_f, offset);
+                    let result = if linear <= 0.0 {
+                        0
+                    } else if linear >= 1.0 {
+                        255
+                    } else {
+                        let encoded = encode(linear.powf(inv_gamma_f));
+                        let adjusted = (encoded * 32_768.0 + 0.5).floor() as i32;
+                        ((adjusted * 255 + 16_384) / 32_768).clamp(0, 255)
+                    };
+                    *slot = result as u8;
+                }
+                apply_lut_rgb8(surface, &lut, &lut, &lut)
+            } else {
+                let mut lut = [0i32; 4097];
+                for (k, slot) in lut.iter_mut().enumerate() {
+                    let working = (k as i32) * 8;
+                    let linear = decode(working).mul_add(gain_f, offset);
+                    *slot = if linear <= 0.0 {
+                        0
+                    } else if linear >= 1.0 {
+                        32_768
+                    } else {
+                        let encoded = encode(linear.powf(inv_gamma_f));
+                        ((encoded * 32_768.0 + 0.5).floor() as i32).clamp(0, 32_768)
+                    };
+                }
+                apply_lut_rgb16(surface, &lut, &lut, &lut, None)
             }
-            apply_lut_rgb16(surface, &lut, &lut, &lut, None)
         }
         PixelDepth::F32 => {
             // Exact signed linear HDR evaluation (preserves negative samples with sign-preserving gamma)
-            let gain_f = 2.0f32.powf(exposure_ev);
-            let inv_g_f = 1.0f32 / gamma.clamp(0.01, 9.99);
             let eval_hdr = |v: f32| -> f32 {
                 let shifted = v.mul_add(gain_f, offset);
                 if shifted == 0.0 {
                     0.0
                 } else {
-                    shifted.abs().powf(inv_g_f).copysign(shifted)
+                    shifted.abs().powf(inv_gamma_f).copysign(shifted)
                 }
             };
             let mut out = surface.clone();

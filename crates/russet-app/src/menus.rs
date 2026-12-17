@@ -638,6 +638,21 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 ui.close_menu();
             }
             ui.separator();
+            ui.menu_button("Smart Objects", |ui| {
+                if ui.button("Convert to Smart Object").clicked() {
+                    app.convert_active_to_smart_object();
+                    ui.close_menu();
+                }
+                if ui.button("Edit Contents…").clicked() {
+                    app.edit_active_smart_object();
+                    ui.close_menu();
+                }
+                if ui.button("Sync Smart Object to Parent").clicked() {
+                    app.sync_smart_object_to_parent();
+                    ui.close_menu();
+                }
+            });
+            ui.separator();
             ui.menu_button("Layer Style", |ui| {
                 if ui
                     .button("Blending Options / Blend If / Knockout…")
@@ -1345,6 +1360,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
             ui.checkbox(&mut app.vis.show_options_bar, "Options");
             ui.checkbox(&mut app.vis.show_tools_rail, "Tools");
             ui.checkbox(&mut app.vis.show_contextual_bar, "Contextual Task Bar");
+            ui.checkbox(&mut app.vis.show_timeline, "Timeline (Frame Animation)");
             ui.separator();
             if ui.button("Local HTTP API & Web Studios…").clicked() {
                 app.dialog = Some(ActiveDialog::LocalApiServer);

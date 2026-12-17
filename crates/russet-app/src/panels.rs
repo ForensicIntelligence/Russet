@@ -814,6 +814,45 @@ fn ui_properties_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
 
                 let mut changed = false;
 
+                // Live Non-Destructive Re-Editable Type Layer controls!
+                let mut re_render_text: Option<crate::state::LiveTextMeta> = None;
+                if let Some(tm) = tab.text_layers.get_mut(&aid) {
+                    ui.label(egui::RichText::new("Live Type Layer").weak().size(10.5));
+                    let mut t_changed = false;
+                    t_changed |= ui.text_edit_singleline(&mut tm.text).changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Size:");
+                        t_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut tm.size_pt)
+                                    .range(8.0..=300.0)
+                                    .suffix(" pt"),
+                            )
+                            .changed();
+                        t_changed |= ui.color_edit_button_srgb(&mut tm.color).changed();
+                    });
+                    if t_changed {
+                        re_render_text = Some(tm.clone());
+                    }
+                    ui.separator();
+                }
+                if let Some(tm) = re_render_text {
+                    let surf = crate::typography::rasterize_truetype_text(
+                        doc_w,
+                        doc_h,
+                        tm.x,
+                        tm.y,
+                        &tm.text,
+                        &tm.font_family,
+                        tm.size_pt,
+                        tm.align,
+                        tm.color,
+                    );
+                    layer.name = format!("T: {}", tm.text);
+                    layer.content = LayerContent::Raster(std::sync::Arc::new(surf));
+                    changed = true;
+                }
+
                 // Live Non-Destructive Adjustment Layer controls right inside Properties!
                 if let LayerContent::Adjustment(spec) = &mut layer.content {
                     ui.label(

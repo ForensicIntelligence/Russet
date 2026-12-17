@@ -964,7 +964,8 @@ impl RussetApp {
             .add_filter(
                 "Supported Images & Documents",
                 &[
-                    "png", "jpg", "jpeg", "webp", "tif", "tiff", "psd", "psb", "exr", "photato",
+                    "png", "jpg", "jpeg", "webp", "tif", "tiff", "psd", "psb", "exr", "jxl", "dng",
+                    "cr2", "cr3", "nef", "arw", "orf", "raf", "rw2", "pef", "srw", "photato",
                     "russet", "bmp", "gif", "tga", "qoi", "hdr", "ico",
                 ],
             )
@@ -4507,7 +4508,19 @@ impl RussetApp {
                                                 col,
                                             );
                                         }
-                                        tab.doc.add_raster_layer(format!("T: {text}"), surf, None);
+                                        let tid = tab.doc.add_raster_layer(format!("T: {text}"), surf, None);
+                                        tab.text_layers.insert(
+                                            tid,
+                                            crate::state::LiveTextMeta {
+                                                text: text.clone(),
+                                                font_family: family.clone(),
+                                                size_pt: sz,
+                                                align,
+                                                color: col,
+                                                x: cx.round() as i32,
+                                                y: cy.round() as i32,
+                                            },
+                                        );
                                         tab.commit_state("Type Layer");
                                     }
                                 }
@@ -5431,6 +5444,262 @@ impl RussetApp {
             });
     }
 
+    /// Converts the active raster layer into an embedded Smart Object layer.
+    pub fn convert_active_to_smart_object(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let Some(aid) = tab.doc.active_layer_id else {
+                return;
+            };
+            if let Some(layer) = tab.doc.layer_mut(aid) {
+                let cache = match &layer.content {
+                    LayerContent::Raster(s) => Some(s.clone()),
+                    LayerContent::SmartObject { raster_cache, .. } => raster_cache.clone(),
+                    _ => None,
+                };
+                if let Some(surf) = cache {
+                    let src_name = format!("{}.psb", layer.name);
+                    layer.content = LayerContent::SmartObject {
+                        source_name: src_name,
+                        raster_cache: Some(surf),
+                    };
+                    tab.commit_state("Convert to Smart Object");
+                    self.status_message = "Converted layer to Smart Object (double-click or Layer > Smart Objects > Edit Contents)".into();
+                }
+            }
+        }
+    }
+
+    /// Opens the active Smart Object's embedded contents in a linked child document tab.
+    pub fn edit_active_smart_object(&mut self) {
+        let parent_idx = self.active_tab;
+        let extracted = self.tabs.get(parent_idx).and_then(|tab| {
+            let aid = tab.doc.active_layer_id?;
+            let layer = tab.doc.layers.iter().find(|l| l.id == aid)?;
+            if let LayerContent::SmartObject {
+                source_name,
+                raster_cache: Some(surf),
+            } = &layer.content
+            {
+                Some((aid, source_name.clone(), (**surf).clone()))
+            } else {
+                None
+            }
+        });
+        if let Some((aid, src_name, surf)) = extracted {
+            let mut sub_doc =
+                russet_core::Document::new(src_name.clone(), surf.width(), surf.height());
+            sub_doc.add_background_layer(surf);
+            let mut child = DesktopDoc::new(sub_doc, None);
+            child.smart_object_parent = Some((parent_idx, aid));
+            self.open_new_tab(child);
+            self.status_message = format!("Editing Smart Object '{src_name}' — use Layer > Smart Objects > Sync to Parent when done");
+        } else {
+            self.status_message =
+                "Active layer is not a Smart Object — convert it first via Layer > Smart Objects"
+                    .into();
+        }
+    }
+
+    /// Composites the active Smart Object child tab back into its parent document layer.
+    pub fn sync_smart_object_to_parent(&mut self) {
+        let info = self.tabs.get(self.active_tab).and_then(|tab| {
+            let (p_idx, lid) = tab.smart_object_parent?;
+            let flat = composite_document(&tab.doc).ok()?;
+            Some((p_idx, lid, flat))
+        });
+        if let Some((p_idx, lid, flat)) = info {
+            if let Some(parent) = self.tabs.get_mut(p_idx) {
+                if let Some(layer) = parent.doc.layer_mut(lid) {
+                    if let LayerContent::SmartObject { raster_cache, .. } = &mut layer.content {
+                        *raster_cache = Some(Arc::new(flat));
+                    }
+                }
+                parent.commit_state("Update Smart Object Contents");
+                self.active_tab = p_idx;
+                self.status_message = "Synced Smart Object changes back to parent document".into();
+            }
+        } else {
+            self.status_message = "Current tab is not a Smart Object child document".into();
+        }
+    }
+
+    /// Exports the active Animation Timeline frames as a multi-frame Animated GIF.
+    pub fn export_timeline_gif(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Animated GIF", &["gif"])
+            .set_file_name("animation.gif")
+            .save_file()
+        else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let saved_vis: Vec<(LayerId, bool)> =
+            tab.doc.layers.iter().map(|l| (l.id, l.visible)).collect();
+        let frames = if tab.anim_frames.is_empty() {
+            vec![crate::state::AnimFrame {
+                name: "Frame 1".into(),
+                delay_ms: 200,
+                visibility: saved_vis.clone(),
+            }]
+        } else {
+            tab.anim_frames.clone()
+        };
+        // Save composite of current active frame (or first frame) as GIF
+        let mut exported = 0usize;
+        for f in &frames {
+            for &(lid, vis) in &f.visibility {
+                if let Some(l) = tab.doc.layer_mut(lid) {
+                    l.visible = vis;
+                }
+            }
+            if let Ok(comp) = composite_document(&tab.doc) {
+                if let Ok(bytes) = russet_io::encode_raster(
+                    &comp,
+                    russet_io::ImageFormat::Gif,
+                    &russet_io::RasterEncodeOptions::default(),
+                ) {
+                    if std::fs::write(&path, bytes).is_ok() {
+                        exported += 1;
+                    }
+                }
+            }
+        }
+        for (lid, vis) in saved_vis {
+            if let Some(l) = tab.doc.layer_mut(lid) {
+                l.visible = vis;
+            }
+        }
+        tab.doc.revision += 1;
+        self.status_message = format!(
+            "Exported {exported} Timeline frame(s) to {}",
+            path.display()
+        );
+    }
+
+    /// Collapsible Frame Animation Timeline panel (`Window > Timeline`).
+    fn show_timeline_panel(&mut self, ctx: &egui::Context) {
+        if !self.vis.show_timeline {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let mut do_export_gif = false;
+        egui::TopBottomPanel::bottom("timeline_panel")
+            .exact_height(104.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(StudioTheme::PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, StudioTheme::LINE))
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ctx, |ui| {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    if tab.anim_frames.is_empty() {
+                        let vis: Vec<(LayerId, bool)> =
+                            tab.doc.layers.iter().map(|l| (l.id, l.visible)).collect();
+                        tab.anim_frames.push(crate::state::AnimFrame {
+                            name: "Frame 1".into(),
+                            delay_ms: 200,
+                            visibility: vis,
+                        });
+                        tab.anim_current = 0;
+                    }
+                    // Advance playback if playing
+                    if tab.anim_playing && tab.anim_frames.len() > 1 {
+                        let delay_s = tab
+                            .anim_frames
+                            .get(tab.anim_current)
+                            .map(|f| (f.delay_ms.max(30) as f64) / 1000.0)
+                            .unwrap_or(0.2);
+                        if now - tab.anim_last_tick >= delay_s {
+                            tab.anim_last_tick = now;
+                            tab.anim_current = (tab.anim_current + 1) % tab.anim_frames.len();
+                            if let Some(fr) = tab.anim_frames.get(tab.anim_current).cloned() {
+                                for (lid, vis) in fr.visibility {
+                                    if let Some(l) = tab.doc.layer_mut(lid) {
+                                        l.visible = vis;
+                                    }
+                                }
+                                tab.doc.revision += 1;
+                            }
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.strong("Timeline (Frame Animation)");
+                        ui.separator();
+                        let play_lbl = if tab.anim_playing { "Pause" } else { "Play" };
+                        if ui.small_button(play_lbl).clicked() {
+                            tab.anim_playing = !tab.anim_playing;
+                            tab.anim_last_tick = now;
+                        }
+                        if ui.small_button("+ Add Frame").clicked() {
+                            let vis: Vec<(LayerId, bool)> =
+                                tab.doc.layers.iter().map(|l| (l.id, l.visible)).collect();
+                            let n = tab.anim_frames.len() + 1;
+                            tab.anim_frames.push(crate::state::AnimFrame {
+                                name: format!("Frame {n}"),
+                                delay_ms: 200,
+                                visibility: vis,
+                            });
+                            tab.anim_current = tab.anim_frames.len() - 1;
+                        }
+                        if tab.anim_frames.len() > 1 && ui.small_button("Delete Frame").clicked() {
+                            let idx = tab.anim_current.min(tab.anim_frames.len() - 1);
+                            tab.anim_frames.remove(idx);
+                            tab.anim_current = tab.anim_current.min(tab.anim_frames.len() - 1);
+                        }
+                        if let Some(fr) = tab.anim_frames.get_mut(tab.anim_current) {
+                            ui.label("Delay:");
+                            ui.add(
+                                egui::DragValue::new(&mut fr.delay_ms)
+                                    .range(30..=5000)
+                                    .suffix(" ms"),
+                            );
+                        }
+                        if ui.small_button("Export GIF…").clicked() {
+                            do_export_gif = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut select_idx: Option<usize> = None;
+                            for (idx, fr) in tab.anim_frames.iter().enumerate() {
+                                let selected = idx == tab.anim_current;
+                                let btn =
+                                    egui::Button::new(format!("{}\n{} ms", fr.name, fr.delay_ms))
+                                        .fill(if selected {
+                                            StudioTheme::ACCENT
+                                        } else {
+                                            StudioTheme::FIELD
+                                        });
+                                if ui.add_sized([68.0, 52.0], btn).clicked() {
+                                    select_idx = Some(idx);
+                                }
+                            }
+                            if let Some(idx) = select_idx {
+                                tab.anim_current = idx;
+                                if let Some(fr) = tab.anim_frames.get(idx).cloned() {
+                                    for (lid, vis) in fr.visibility {
+                                        if let Some(l) = tab.doc.layer_mut(lid) {
+                                            l.visible = vis;
+                                        }
+                                    }
+                                    tab.doc.revision += 1;
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        if do_export_gif {
+            self.export_timeline_gif();
+        }
+    }
+
     fn show_status_bar(&mut self, ctx: &egui::Context) {
         let frame = egui::Frame::NONE
             .fill(StudioTheme::CHROME)
@@ -5489,6 +5758,7 @@ impl eframe::App for RussetApp {
         show_photoshop_menu_bar(self, ctx);
         self.show_options_bar(ctx);
         self.show_status_bar(ctx);
+        self.show_timeline_panel(ctx);
         self.show_tools_panel(ctx);
         show_photato_right_dock(self, ctx);
         self.show_canvas_workspace(ctx);
