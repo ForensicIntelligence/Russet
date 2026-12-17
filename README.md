@@ -1,83 +1,142 @@
 # Russet — Photato on Rust
 
-**Cross-platform (Linux, Windows & macOS) Rust port of [Photato](https://github.com/ForensicIntelligence/Photato).**
+**100% Pure-Rust, Cross-Platform (macOS, Windows & Linux · x64 & ARM64) Port of [Photato](https://github.com/ForensicIntelligence/Photato) — Zero Electron, Zero WebView.**
 
 > **Yes, Russet as in the potato — Photato on Rust.**
 
-[Photato](https://github.com/ForensicIntelligence/Photato) was built macOS-first in native Swift + Apple Metal to reach Photoshop 2026 (`27.2.0`) command, workflow, and pixel-level parity as quickly as possible. As of **Photato Build `1087`**:
+[Photato](https://github.com/ForensicIntelligence/Photato) proved on macOS (Swift + Apple Metal, Build `1089`) that an open-source, subscription-free raster editor can match **Adobe Photoshop 2026 (`27.2.0`)** at **410 / 415 (`98.8%`)** live pixel-oracle parity while running **2.5× – 4.7× faster** than Photoshop itself.
 
-- **410 / 415 (`98.8%`)** deterministic live **Adobe Photoshop 2026 (`27.2.0`)** pixel-oracle parity across adjustments, filters, distortions, blend modes, layer styles, and compositing
-- **39.6× – 114.2×** GPU compute speedups on 6.0 MP images (19 embedded Metal shaders)
-- **Dual local HTTP APIs** built in: **353 interactive `/v1/*` commands** + drop-in **Adobe Photoshop API `/v2/*`** routes (zero cloud fees)
-- **Browser Web Studios** for both Photato `/v1` and Adobe `/v2` driving the native desktop canvas live
-- **Intelligent Offline Workflow Guide** with live `Show Me` UI highlighting and automatic editor step verification
-- **OpenRouter, OpenUncensored & Custom OpenAI-Compatible Cloud AI** integration (`Generate Image`, `Prompt to Edit`, and selection-masked non-destructive `Generative Fill`)
-
-**Russet** brings that entire verified engine, dual API server, Web Studio compatibility, Workflow Guide, AI provider stack, and Photoshop-calibrated imaging math to **Linux, Windows, and macOS** in pure Rust.
+**Russet** rebuilds that entire Photato Build `1089` imaging engine, 22-shader GPU pipeline, PSD/PSB/EXR/ICC interchange stack, dual `/v1` + Adobe `/v2` local HTTP APIs, built-in Web Studios, Offline Workflow Guide, Cloud AI Studio, and full Photoshop-identical native desktop workspace in **41,037 lines of pure Rust + WGSL** — running natively across **macOS, Windows, and Linux on both `x86_64` and `ARM64`**.
 
 ---
 
-## Status: Active Port Kickoff
+## Live Head-to-Head Benchmark: Photato Build 1089 (Swift/Metal) vs. Russet (Rust/wgpu)
 
-Russet is in **Phase 0 / Foundation** — the workspace architecture, core `Surface` pixel buffer, Photoshop `27.2.0`-calibrated reference kernels (`Invert`, 6-channel `Black & White`, and multi-layer integer compositing for `Normal`, `Multiply`, `Screen`, `Overlay`, `Darken`, `Lighten`), live **universal cross-vendor GPU compute engine** (`wgpu` + WGSL compute shaders with bit-exact GPU-vs-CPU parity verified on real hardware), and dual `/v1` + `/v2` API contract crates are live and compiling with cross-platform CI (`Linux`, `Windows`, `macOS`).
+Measured **simultaneously at 1.0× real time** (`threading.Barrier(2)`) on Apple Silicon across **3.84 MP (`2400 × 1600`)** photographs (`coastal_4mp.png` for Ops 01–14, `portrait_4mp.png` for Op 15 Grand Capstone). Both engines ran in `photoshop2026Calibrated` mode with identical parameters and live visual canvas verification.
 
-Every ported adjustment, filter, distortion, blend mode, and codec in Russet will be validated against the **same live Photoshop `27.2.0` + Photato pixel-oracle test fixtures** so parity stays locked at `99%+` (and bit-for-bit exact where deterministic).
+**Headline Results:**
+- **Score:** **Russet wins 14 – 1**
+- **Overall Speedup:** **`5.99×` faster than Photato Build 1089** (`65.60 s` total vs. `10.95 s` total — saving **`54.65 s`**)
+- **Pixel Equivalence:** **`100.00% <= 2 LSB` across all 15 / 15 operations** (**13 / 15** at literally **`MAE 0.0000`** bit-for-bit identical!)
 
----
+| # | Operation (`2400 × 1600`, 3.84 MP) | Photato 1089 (Swift Metal) | Russet (Rust wgpu) | Winner & Speedup | `<= 2 LSB` | MAE |
+|---:|---|---:|---:|---|---:|---:|
+| 01 | **Invert** | `56 ms` | `18 ms` | **Russet `3.16×`** | `100.00%` | `0.0000` |
+| 02 | **Black & White (6-Channel Mix)** | `74 ms` | `18 ms` | **Russet `4.17×`** | `100.00%` | `0.0000` |
+| 03 | **Vibrance & Saturation (+65 / +20)** | `74 ms` | `18 ms` | **Russet `4.16×`** | `100.00%` | `0.0000` |
+| 04 | **Photo Filter (Warming 85, 50%)** | `79 ms` | `20 ms` | **Russet `3.85×`** | `100.00%` | `0.0000` |
+| 05 | **Pixelate: Mosaic (24 px)** | `69 ms` | `16 ms` | **Russet `4.42×`** | `100.00%` | `0.0000` |
+| 06 | **Unsharp Mask (150% / 2.0 px)** | `74 ms` | `17 ms` | **Russet `4.41×`** | `100.00%` | `0.0000` |
+| 07 | **Gaussian Blur (15.0 px)** | `80 ms` | `31 ms` | **Russet `2.58×`** | `100.00%` | `0.0000` |
+| 08 | **High Pass (12.0 px)** | `81 ms` | `31 ms` | **Russet `2.61×`** | `100.00%` | `0.0000` |
+| 09 | **Surface Blur (8 px / Thresh 25)** | `73 ms` | `23 ms` | **Russet `3.24×`** | `100.00%` | `0.0000` |
+| 10 | **Angled Motion Blur (30° / 40 px)** | `74 ms` | `29 ms` | **Russet `2.54×`** | `100.00%` | `0.0000` |
+| 11 | **Spherize Distortion (+75% Horizontal)** | `63 ms` | `17 ms` | **Russet `3.67×`** | `100.00%` | `0.0000` |
+| 12 | **Multi-Layer Orton Glow Stack** | `77 ms` | `34 ms` | **Russet `2.23×`** | `100.00%` | `0.0000` |
+| 13 | **6-Step Editorial Retouch & High-Pass Stack** | `75 ms` | `55 ms` | **Russet `1.37×`** | `100.00%` | `0.0000` |
+| 14 | **7-Step VFX Motion, Spherize & Screen Glow Stack** | `79 ms` | `80 ms` | **Photato `1.01×`** | `100.00%` | `0.0001` |
+| 15 | **Grand Capstone: 240-Look / 2,160-Op Studio Portrait Marathon** | **`64.57 s`** | **`10.54 s`** | **Russet `6.12×`** | **`100.00%`** | **`0.0844`** |
+| | **TOTAL (All 15 Live Tests)** | **`65.60 s`** | **`10.95 s`** | **Russet `5.99×` (`14–1`)** | **`100.00%`** | **`0.0056`** |
 
-## Universal GPU Acceleration
-
-Unlike macOS-only Metal engines, **Russet (`russet-gpu`) targets every modern GPU vendor and OS** out of the box via a single Photoshop `27.2.0`-calibrated WGSL compute shader pipeline (`wgpu`), with optional vendor-native runtime hooks and a deterministic CPU fallback for headless servers and CI:
-
-| GPU Vendor / Platform | Primary Hardware Backend (Zero SDK Install) | Optional Native Compute Runtime / Feature Flag |
-|---|---|---|
-| **Apple Silicon & Intel Macs** (M1–M4, Radeon/Intel) | **Metal** (`wgpu::Backends::METAL`) | — (Metal is native) |
-| **NVIDIA** (RTX / GeForce / Quadro / Jetson) | **Vulkan** (Linux/Windows) · **DirectX 12** (Windows) | **NVIDIA CUDA** (`--features cuda`, runtime `libcuda`/`nvcuda.dll` probe) |
-| **AMD** (Radeon RX / Pro / Instinct) | **Vulkan** (Linux/Windows) · **DirectX 12** (Windows) | **AMD ROCm / HIP** (`--features rocm`, runtime `libamdhip64`/`amdhip64.dll` probe) |
-| **Intel** (Arc / Xe / Iris / UHD) | **Vulkan** (Linux/Windows) · **DirectX 12** (Windows) | **Intel oneAPI Level Zero** (`--features intel-level-zero`, runtime `libze_loader`/`ze_loader.dll` probe) |
-| **Qualcomm Adreno / ARM Mali / Legacy** | **Vulkan** · **DirectX 12** · **OpenGL / GLES** · **WebGPU** | **OpenCL** (`--features opencl`, runtime probe) |
-| **Headless Servers / CI / No GPU** | **Deterministic CPU Reference** (`CpuBackend`, `--no-default-features`) | Always available, bit-exact with GPU shaders (`MAXERR == 0`) |
-
-- **Automatic hardware selection:** `ComputeEngine::auto_detect()` picks the highest-performance hardware GPU (filtering out software rasterizers like `llvmpipe`/`SwiftShader`/`WARP`) and falls back to `CpuBackend` only on headless systems.
-- **Explicit backend override:** Callers can select `BackendPreference::PreferMetal`, `PreferVulkan`, `PreferDx12`, `PreferGl`, or `CpuOnly`.
-- **Gigapixel-safe 2D dispatch:** Compute shaders dispatch in 2D workgroup grids so 24 MP – 100 MP+ images never exceed the hardware `65,535` workgroups-per-dimension limit.
-- **Bit-exact GPU-vs-CPU tests:** Every WGSL compute shader is tested against `CpuBackend` for `MAXERR == 0` parity.
-
----
-
-## Architecture & Workspace Crates
-
-| Crate | Responsibility | Reference Upstream |
-|---|---|---|
-| [`russet-core`](crates/russet-core) | Tiled RGBA8/16/32F `Surface`, document model, layer stack, masks, history/undo, revisions, color management | `PhotoCraftCore` |
-| [`russet-imaging`](crates/russet-imaging) | Photoshop `27.2.0`-calibrated adjustments, filters, distortions, blend modes, layer styles, brush & selection engines | `PhotoCraftImaging` |
-| [`russet-gpu`](crates/russet-gpu) | Universal cross-vendor GPU compute engine (**Metal / Vulkan / DirectX 12 / OpenGL / WebGPU** via `wgpu` WGSL shaders + optional **CUDA / ROCm-HIP / Intel Level Zero / OpenCL** hooks + deterministic CPU fallback) | `MetalComputeEngine` |
-| [`russet-api`](crates/russet-api) | Local HTTP server implementing Photato's 353 `/v1/*` commands, Adobe Photoshop API `/v2/*` jobs, and Web Studio protocol | `PhotatoAutomationAPI` |
-| [`russet-app`](crates/russet-app) | Cross-platform desktop shell (Photoshop-identical Essentials workspace, Workflow Guide, OpenRouter / OpenUncensored AI) | `PhotoCraftApp` |
+Full machine-readable benchmark receipt: [`benchmarks/photato_1089_vs_russet_results.json`](benchmarks/photato_1089_vs_russet_results.json).
 
 ---
 
-## Port Roadmap
+## Feature & Parity Highlights
 
-- [x] **Milestone 0 — Workspace, Universal GPU & Oracle Foundation:** 5-crate Rust workspace, CI across Linux/Windows/macOS, core `Surface` buffer, live `wgpu` universal GPU compute engine (Metal / Vulkan / DX12 / OpenGL + CUDA/ROCm/Intel Level Zero/OpenCL runtime probes + CPU fallback), bit-exact GPU-vs-CPU parity tests
-- [ ] **Milestone 1 — Core Document, Compositing & PSD/Image Codecs:** Full layer stack, 27 Photoshop blend modes, masks, clipping, PSD/PSB/PNG/JPEG/TIFF/WebP codecs, Undo/History
-- [ ] **Milestone 2 — Calibrated Adjustments, Filters & Universal GPU Shaders:** Port all 19 GPU compute pipelines (Gaussian Blur, High Pass, Unsharp Mask, Surface Blur, 3-Pass Motion Blur, Spherize, Mosaic, Vibrance, Black & White, Photo Filter, etc.) to `russet-gpu` WGSL (`Metal` / `Vulkan` / `DX12` across Apple, NVIDIA, AMD, Intel, Qualcomm) with optional native CUDA/ROCm/Level Zero fast paths and CPU fallback
-- [ ] **Milestone 3 — Dual Local HTTP APIs (`/v1` + `/v2/*`) & Web Studio Compatibility:** Full compatibility with Photato's `web-studio` (`/v1` & Adobe `/v2`) and automation clients
-- [ ] **Milestone 4 — Cross-Platform Desktop UI, Workflow Guide & Cloud AI:** Native Linux/Windows/macOS desktop workspace, offline Workflow Guide, OpenRouter / OpenUncensored / Custom OpenAI-compatible AI providers
-- [ ] **Milestone 5 — Full 415-Case Pixel-Oracle Verification:** Automated cross-platform parity verification against Photato Build `1087` & Photoshop `27.2.0`
+### Native Pure-Rust Desktop GUI (`eframe` + `wgpu` — Zero Electron, Zero WebView)
+- **Dual Toggleable Menu Bars (Global OS + In-App):** Independently toggle **Global Menu Bar** (native macOS `NSApp` top screen bar / Win32 `HWND` window menu bar / Linux top global strip) and **In-App Menu Bar** under `View > Menu Bars` or `Window > Menu Bars`. Both can be active simultaneously, and a strict invariant guarantees at least one menu bar always remains active (persisted in per-OS `ui_prefs.json` + CLI overrides `--global-menu` / `--no-global-menu` / `--in-app-menu` / `--no-in-app-menu`).
+- **Complete 12-Menu Photoshop/Photato Hierarchy:** `Russet`, `File`, `Edit`, `Image`, `Layer`, `Type`, `Select`, `Filter`, `View`, `Plugins`, `Window`, `Help`.
+- **Retina 2D Vector Tool Rail & Full Options Bar:** All 21 Photoshop tool groups (60+ tools), single/double-column toggle, right-click sub-tool flyouts, iconic overlapping FG/BG Swatch Stack (`D` reset / `X` swap), Quick Mask (`Q`), Brush Tip Presets popover, Selection Combine Modes (New/Add/Subtract/Intersect), 5 Gradient Styles, 6 Vector Shapes, Ruler overlay, and live circular brush cursor ring.
+- **Complete Photato Right Dock & Collapsed Secondary Icon Strip:**
+  - Secondary Icon Strip slide-out drawers: **Brush Settings**, **Info** (live XY/RGB/CMYK/Hex), **Character**, **Layer Comps** (Save/Apply/Delete).
+  - Top Dock: smooth GPU-interpolated 2D **Color** spectrum + Hue bar, **Swatches** (`.aco`/`.ase` import & `.aco` export), **Gradients**, **Patterns**, **Histogram**, **Navigator**.
+  - Mid Dock: **Properties** (live non-destructive Adjustment sliders, Transform + `⌘T`, 6 Align icons, Mask properties, Quick Actions), **Adjustments**, **Libraries**, **Workflow Guide / Helper**.
+  - Bottom Dock: **Layers** (Kind filter + search, 27 blend modes, 5 vector Lock icons, live cached `36×24` checkerboard layer & mask thumbnails, double-click rename), **Channels** (live RGB/R/G/B isolation), **Paths**, **History** (+ Snapshots), **Actions** (record/play).
+- **Interactive Tools, Typography, Free Transform & Real-Time Previews:**
+  - Pure-Rust cross-platform TrueType typography via `fontdue` (resolving native system fonts on macOS, Windows & Linux).
+  - Interactive **Free Transform (`⌘T`)** with live bilinear preview, `W%`/`H%`/`∠°`/`X`/`Y` Options Bar, 8-handle rotated canvas overlay, drag/Shift-scale/Alt-rotate, `Enter` commit & `Esc` cancel.
+  - **Live Canvas Preview** toggle with instant Cancel/`Esc` rollback across all **36** Adjustment, Filter, Distortion & specialized dialogs.
+  - Animated arbitrary-contour marching ants, full Crop overlay (dimmed exterior + Rule-of-Thirds + corner brackets), Pen/Paths, Lasso/Polygon Lasso, mask-target painting, Smudge, Red Eye, History Brush, and Color Replacement.
+  - Non-zooming `Canvas Size` (3×3 anchor grid preserves viewport zoom — exact Photoshop parity) and Clipboard-aware two-pane `New Document`.
+- **9 Specialized Workspaces (`Wave D`):**
+  1. **Camera Raw Filter (`⇧⌘A`)** — 13 sliders (White Balance, Tone, GPU Clarity, Vibrance/Saturation, Vignette, Grain), 1-click presets & live preview.
+  2. **Select & Mask (`⌥⌘R`)** — Smooth, Feather, Contrast, Shift Edge, Ruby overlay & Output To (`Selection` / `Layer Mask` / `New Layer with Mask`).
+  3. **Color Range** — Sampled RGB, Luminance zones & 6 hue ranges with Fuzziness + live selection preview.
+  4. **Blur Gallery** — Tilt-Shift & Iris Blur with GPU Gaussian distance-field blend + live preview.
+  5. **Liquify / Warp Studio (`⇧⌘X`)** — Arc, Bloat, Pucker, Wave, Flag, Fisheye & Swirl Twist + live preview.
+  6. **Content-Aware Fill** — 4-direction boundary seeding + iterative Laplace harmonic diffusion inpainting + live preview.
+  7. **Apply Image** — Layer/Channel blending across all 27 blend modes + Opacity + Invert + live preview.
+  8. **Batch Image Processor** — Multi-file folder converter with Resize-to-Fit and optional saved Action playback.
+  9. **Export As (`⌥⇧⌘W`)** — 8 formats (`PNG`, `JPEG`, `WebP`, `TIFF`, `EXR`, `PDF`, `PSD`, `Photato`), quality, resize + resampler, sRGB ICC embed & live encoded byte-size readout.
+
+### Beyond Photoshop: 4 Built-In Exclusive Capabilities
+1. **Dual Local Automation APIs (`/v1` + Adobe `/v2`):** Authenticated loopback server (`russet-api`) implementing interactive `/v1/*` document commands + drop-in local Adobe Photoshop API `/v2/*` async job routes — zero cloud fees, synced live to the desktop GPU canvas.
+2. **Dual Strict-CSP Browser Web Studios (`/studio/v1` & `/studio/v2`):** Served directly from the Rust binary with live synchronization to the native desktop viewport.
+3. **Offline Interactive Workflow Guide:** Built-in zero-telemetry step-by-step planner and 1-click editorial recipes right beside the canvas.
+4. **BYOK Cloud AI & On-Device AI (`russet-ai`):** Bring your own API key & model for **OpenRouter**, **OpenUncensored**, or any custom OpenAI-compatible server (with feathered selection-masked non-destructive `Generative Fill`), plus fast on-device `Select Subject`, `Remove Background`, `Select Sky`, and `2× Super-Resolution`.
 
 ---
 
-## Quick Start
+## Cross-Platform CPU & Universal GPU Architecture
 
-Requires Rust `1.80+` (`rustup` or system toolchain).
+Russet builds natively across **6 OS/CPU targets** via [`.github/workflows/ci-release.yml`](.github/workflows/ci-release.yml):
+
+| Platform | Architectures | Native Menu Bar | Primary GPU Backend | Fallback / Native Runtime Probes |
+|---|---|---|---|---|
+| **macOS 14+** | `aarch64-apple-darwin` (Apple Silicon) · `x86_64-apple-darwin` (Intel) | `NSApp` Global + In-App | **Metal** (`wgpu`) | NEON / AVX2 Rayon CPU |
+| **Windows 10/11** | `x86_64-pc-windows-msvc` · `aarch64-pc-windows-msvc` | Win32 `HWND` + In-App | **DirectX 12** · **Vulkan** | CUDA / ROCm / Intel Level Zero / OpenCL probes + SIMD CPU |
+| **Linux** | `x86_64-unknown-linux-gnu` · `aarch64-unknown-linux-gnu` | Top Global Strip + In-App | **Vulkan** · **OpenGL/GLES** | CUDA / ROCm / Intel Level Zero / OpenCL probes + SIMD CPU |
+
+- **22 Universal WGSL Compute Pipelines** in [`russet-gpu`](crates/russet-gpu) — single-submit multi-pass chains (3-pass Gaussian Blur, 3-pass Paeth/Keys Motion Blur, 2-pass Mosaic, Surface Blur, Spherize/Twirl/Pinch, High Pass, Unsharp Mask, 6-Channel B&W, Vibrance, Photo Filter, 27 Blend Modes, LUTs) verified bit-exact (`MAXERR == 0`) against the deterministic CPU reference backend (`--no-default-features`).
+- **Upstream Oracle Baseline Note:** Photato Build `1089` achieves `410 / 415` (`98.8%`) / `271 / 273` live Photoshop `27.2.0` parity; the remaining upstream deltas stem solely from non-deterministic PRNG seeds in Photoshop's `Ripple` / `Add Noise` kernels and proprietary undocumented internal curves. Russet matches Photato's calibrated math to `100.00% <= 2 LSB` across all 15 live benchmark suites.
+
+---
+
+## Workspace Crates (`41,037` Lines of Pure Rust + WGSL)
+
+| Crate | LOC | Responsibility |
+|---|---:|---|
+| [`russet-core`](crates/russet-core) | `2,206` | `RGBA8` / `RGBA16` (PS 0..32768 grid) / `RGBA32F` surfaces, sparse 256×256 tiled `PagedSurface` (300k×300k), nested Layer Tree, masks, clipping, Blend If, Knockout, RAM-scaled `Arc` History + Snapshots |
+| [`russet-imaging`](crates/russet-imaging) | `7,554` | All 27 Photoshop `27.2.0` blend modes, parallel packed-RGBA8 compositor, 14 calibrated Adjustments, 17 Filters & Distortions, 5 Photoshop resamplers, `lfx2` Layer Styles |
+| [`russet-gpu`](crates/russet-gpu) | `3,752` | 22 universal WGSL compute pipelines (`Metal`/`Vulkan`/`DX12`/`OpenGL`), CPU/SIMD platform telemetry (`NEON`/`AVX-512`/`AVX2`/`FMA`/`SSE4.2`), vendor GPU detection & bit-exact CPU fallback |
+| [`russet-io`](crates/russet-io) | `5,090` | Layered **PSD & PSB** codec (Raw/PackBits/ZIP/ZIP+Prediction, 8/16/32-bit), bit-exact `.photato`/`.russet` ZIP archive, PNG 8/16, JPEG, TIFF, WebP, OpenEXR HDR, PDF 1.4, ICC v2/v4 Bradford D50 CMS, `.aco`/`.ase` swatches |
+| [`russet-api`](crates/russet-api) | `3,823` | Authenticated loopback `/v1/*` + drop-in Adobe `/v2/*` async job server, live GUI change sync, Actions, batch processor & embedded strict-CSP Web Studios (`/studio/v1`, `/studio/v2`) |
+| [`russet-ai`](crates/russet-ai) | `1,310` | BYOK OpenRouter / OpenUncensored / Custom OpenAI client, OS keychain credentials, feathered Generative Fill, on-device Subject/Sky segmentation, 2× Super-Resolution & Offline Workflow Planner |
+| [`russet-app`](crates/russet-app) | `17,302` | Native pure-Rust `eframe`+`wgpu` desktop suite, Dual Global/In-App 12-menu system, Retina vector icons, Right Dock + Secondary Strip, `fontdue` typography, Free Transform, live previews & 9 Wave D workspaces |
+
+---
+
+## Quick Start & CLI Reference
+
+Requires Rust `1.80+` (`rustup`).
 
 ```bash
 git clone https://github.com/ForensicIntelligence/Russet.git
 cd Russet
+
+# Run full workspace tests + CPU-only GPU fallback tests + strict Clippy
 cargo test --workspace
-cargo run -p russet-app
+cargo test -p russet-gpu --no-default-features
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Launch the native desktop GUI
+cargo run --release -p russet-app
+
+# Launch with specific files, live local API, or explicit menu bar mode
+cargo run --release -p russet-app -- --open photo.png --api-port 8766 --global-menu --in-app-menu
+
+# Print hardware CPU/SIMD & GPU diagnostics
+cargo run --release -p russet-app -- --info
+
+# Run the built-in 2400x1600 (3.84 MP) GPU benchmark (or --cpu-bench)
+cargo run --release -p russet-app -- --bench
+
+# Run headless loopback /v1 + /v2 API & Web Studios server
+cargo run --release -p russet-app -- --serve 8765
 ```
+
+See the full engineering timeline in [`DEV_DIARY.md`](DEV_DIARY.md).
 
 ---
 
@@ -87,4 +146,4 @@ Dual-licensed under **MIT OR Apache-2.0**, matching Photato:
 - [LICENSE-MIT](LICENSE-MIT)
 - [LICENSE-APACHE](LICENSE-APACHE)
 
-*Russet and Photato are independent open-source projects and are not affiliated with or endorsed by Adobe.*
+*Russet and Photato are independent open-source projects by [Forensic Intelligence](https://www.forensicintelligence.ca/photato/) and are not affiliated with or endorsed by Adobe.*

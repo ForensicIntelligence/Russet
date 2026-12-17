@@ -1,0 +1,127 @@
+# Russet — Photato on Rust: Development Diary
+
+Complete engineering record of rebuilding **Photato Build 1089** in **100% pure Rust + WGSL** (zero Electron, zero WebView) across macOS, Windows, and Linux (`x86_64` & `ARM64`).
+
+- **Repository:** `https://github.com/ForensicIntelligence/Russet`
+- **Upstream Reference Baseline:** `Photato Build 1089` (`410 / 415` = `98.8%` live Adobe Photoshop `27.2.0` pixel-oracle parity)
+- **Current Codebase:** **`41,037` lines** of pure Rust + WGSL across **7 crates**, **34** automated workspace & CPU-fallback tests passing, **0** Clippy warnings (`-D warnings`).
+
+---
+
+## Crate Inventory
+
+| Crate | Lines (Rust + WGSL) | Role |
+|---|---:|---|
+| `crates/russet-core` | `2,206` | Multi-depth `Surface` (`U8`/`U16`/`F32`), sparse tiled `PagedSurface`, Layer Tree, Masks, History + Snapshots |
+| `crates/russet-imaging` | `7,554` | 27 PS `27.2.0` blend modes, parallel compositor, 14 Adjustments, 17 Filters/Distortions, 5 Resamplers, `lfx2` Layer Styles |
+| `crates/russet-gpu` | `3,752` | 22 universal WGSL compute pipelines (`wgpu`), CPU/SIMD platform telemetry, vendor probes & bit-exact CPU fallback |
+| `crates/russet-io` | `5,090` | Layered PSD/PSB, bit-exact `.photato`/`.russet`, PNG 8/16, JPEG, TIFF, WebP, OpenEXR HDR, PDF 1.4, ICC CMS, `.aco`/`.ase` |
+| `crates/russet-api` | `3,823` | Authenticated loopback `/v1/*` + drop-in Adobe `/v2/*` server, live GUI sync, Actions & strict-CSP Web Studios |
+| `crates/russet-ai` | `1,310` | BYOK OpenRouter / OpenUncensored / Custom OpenAI client, on-device Subject/Sky segmentation, 2× Super-Res & Offline Helper |
+| `crates/russet-app` | `17,302` | Native `eframe`+`wgpu` desktop suite, Dual Global/In-App 12-menu system, Retina icons, Docks, Typography, Transform & 9 Workspaces |
+| **Total** | **`41,037`** | **100% Pure Rust + WGSL · Zero Electron · Zero WebView** |
+
+---
+
+## Chronological Engineering Log
+
+### 2026-12-15 — Foundation & Swift-to-Rust Sync Pipeline
+
+- **`e825b75` — Initial Russet Workspace Foundation**
+  - Created the multi-crate Cargo workspace (`russet-core`, `russet-imaging`, `russet-gpu`, `russet-api`, `russet-app`), core `Surface` pixel buffer, initial Photoshop `27.2.0`-calibrated kernels (`Invert`, 6-channel `Black & White`, integer blend anchors), and cross-platform CI skeleton.
+- **`1bca7a1` — Photato → Russet Swift-to-Rust Commit-Sync Pipeline**
+  - Added automated sync tracking (`SYNC_STATE.json`, `.russet-sync/`, `scripts/`) so upstream Photato commits can be tracked and mirrored cleanly into Russet.
+
+---
+
+### 2026-12-16 — Phases 1 through 7c (Engine, GPU, I/O, APIs, AI & Desktop Shell)
+
+- **`476e9e9` — Universal Cross-Vendor GPU Compute Engine**
+  - Built `russet-gpu` on `wgpu` targeting **Metal** (macOS), **Vulkan** (Linux/Windows), **DirectX 12** (Windows), and **OpenGL/GLES**, plus optional vendor-native runtime probes (`CUDA`, `ROCm/HIP`, `Intel oneAPI Level Zero`, `OpenCL`) and a deterministic `CpuBackend` (`--no-default-features`) verified bit-exact (`MAXERR == 0`).
+- **`27187a9` — Phase 1: Core Document Graph, 27 Blend Modes & Parallel Compositor**
+  - Implemented `U8`, Photoshop `0..32768` `U16`, and linear HDR `F32` pixel storage, sparse `256×256` `PagedSurface` (tested on `300,000 × 300,000` canvas with single allocated tile), nested Pass-Through/Isolated layer groups, clipping masks, `Blend If` (Gray/R/G/B with feather), Shallow/Deep `Knockout`, RAM-scaled `Arc` History with undo/redo, all **27 Photoshop `27.2.0` blend modes** (CPU + GPU WGSL), and Rayon parallel packed-RGBA8 compositing.
+- **`c81a1fd` — Phase 2: Calibrated Adjustments, Filters, Distortions, Resampling & `lfx2` Styles**
+  - Ported all **14 Photoshop-calibrated Adjustments** (Levels, Curves, Brightness/Contrast Modern & Legacy, Exposure HDR, Vibrance, Color Balance, Photo Filter ACE XYZ_D50, 6-Channel Black & White + Tint, Hue/Saturation, Channel Mixer, Selective Color, Gradient Map, Posterize, Threshold, Invert, Desaturate, Equalize), **17 Filters & Distortions** (3-pass Gaussian Blur, Box Blur, 3-pass Paeth/Keys Motion Blur, Radial Zoom Blur, bilateral Surface Blur, High Pass, Unsharp Mask, Median, Dust & Scratches, Mosaic, Emboss, Find Edges, Solarize, Spherize, Twirl, Pinch, Polar Coordinates, ZigZag, Ripple), **5 Photoshop Resamplers** (`Nearest`, `Bilinear`, `Bicubic`, `Bicubic Sharper`, `Bicubic Smoother`), and **`lfx2` Layer Styles** (Drop Shadow, Inner Shadow, Outer Glow, Color Overlay, Stroke). Validated with live Photoshop `27.2.0` oracle unit tests.
+- **`fcbd033` — Phase 3: 22-Shader Universal WGSL Compute Engine & Single-Submit Chains**
+  - Expanded `russet-gpu` to **22 WGSL compute pipelines** with single-submit multi-pass command encoding (eliminating per-pass host readbacks on Gaussian Blur, Motion Blur, Surface Blur, Mosaic, Unsharp Mask, High Pass, etc.) and verified bit-exact GPU-vs-CPU parity across all 19 filter shaders plus 3 core shaders.
+- **`dad2241` — Phase 4: `russet-io` Complete File Format & ICC Color Management Stack**
+  - Built pure-Rust layered **PSD & PSB** reader/writer (Raw, PackBits, ZIP, ZIP-with-Prediction across 8/16/32-bit RGB, Grayscale, CMYK, Lab), bit-for-bit lossless `.photato`/`.russet` ZIP archive, PNG (8/16-bit + `iCCP` + `pHYs` DPI), JPEG, TIFF (8/16/32-bit), WebP, OpenEXR 32-bit linear HDR (preserving `< 0.0` and `> 1.0`), PDF 1.4 export, ICC v2/v4 Bradford D50 working-space CMS (`sRGB`, `Display P3`, `Adobe RGB 1998`, `ProPhoto RGB`, `Linear sRGB`, `Gray 2.2`, `Dot Gain 20%`, `SWOP CMYK v2`), and Photoshop `.aco`/`.ase` swatch interchange.
+- **`d6b0953` — Phase 5: `russet-api` Dual Local HTTP APIs & Strict-CSP Web Studios**
+  - Built authenticated loopback HTTP server supporting interactive `/v1/*` document commands + drop-in local **Adobe Photoshop API `/v2/*`** async job routes, Actions recording/playback, batch mutation endpoints, and embedded strict-CSP browser Web Studios (`/studio/v1` and `/studio/v2`) with zero-mock loopback E2E tests.
+- **`dda81c7` — Phase 6: `russet-ai` Cloud BYOK Providers & On-Device AI**
+  - Implemented BYOK **OpenRouter**, **OpenUncensored**, and custom OpenAI-compatible clients with secure credential storage and feathered non-destructive selection-masked `Generative Fill`, plus on-device `Select Subject`, `Remove Background`, `Select Sky`, `2× Super-Resolution`, and offline workflow planning (`plan_edits_offline`).
+- **`478ed72` — Phase 7: Native Pure-Rust Desktop GUI (`eframe` + `wgpu`)**
+  - Built the zero-Electron, zero-WebView native desktop application with Photoshop dark-neutral `StudioTheme`, multi-tab workspace, Clipboard-aware two-pane `New Document`, non-zooming `Canvas Size` (3×3 anchor grid), artistic Photato Man splash screen, and Adobe-style About dialog.
+- **`df574fe` — Phase 7b: Complete 12-Menu Bar & 44-Dialog Wiring**
+  - Added all 12 Photoshop/Photato menus (`menus.rs`), all 44 `ActiveDialog` workflows (`dialogs.rs`), and clickable `HistoryStack::entries()`/`jump_to()`.
+- **`e4823db` — Phase 7c: Live Desktop GUI ↔ Local API Synchronization**
+  - Wired atomic `change_epoch`, `last_changed_doc`, and `on_change` egui repaint wakeup so external `/v1` & `/v2` API commands update the native GPU viewport in real time, plus `revert`/`focus` commands and CLI launch flags (`--open`, `--api-port`, `--api-token`, `--window-pos`, `--window-size`, `--no-splash`).
+- **`e415078` — Cross-Platform `x64` & `ARM64` Architecture Support & 6-Target CI Matrix**
+  - Added `CpuPlatformInfo` runtime SIMD detection (`NEON`, `AVX-512`, `AVX2`, `FMA`, `SSE4.2`, `SSE2`), Qualcomm Adreno & ARM Mali vendor recognition, ARM64 Linux ROCm/LevelZero probes, and full 6-target CI & release workflow (`.github/workflows/ci-release.yml`: macOS ARM64/x64, Windows x64/ARM64, Linux x64/ARM64).
+
+---
+
+### 2026-12-16 — Visual & Interactive Parity Waves A – D
+
+After capturing our first side-by-side viewport comparison (`twins_check.png`) against Photato Build `1089`, we executed four focused parity waves to close every visual and workflow gap:
+
+- **`8922848` — Wave A: Retina 2D Vector Icons, FG/BG Swatch Stack & Full Options Bar**
+  - Created `icons.rs` with custom Retina 2D vector icons (`egui::Painter`) for all 21 tool groups (eliminating Unicode missing-glyph boxes), Photoshop overlapping FG/BG Swatch Stack (`D`/`X`), Quick Mask icon, Selection Mode icons, 5 Layer Lock icons, 6 Align icons, and Home icon.
+  - Upgraded the Options Bar with Brush Tip & Presets popover (6 built-in presets), blend mode, opacity, flow, smoothing, airbrush, pressure toggles, 5 Gradient styles (`Linear`, `Radial`, `Angle`, `Reflected`, `Diamond`), Ruler measurement overlay, layer lock enforcement, selection-clipped painting, and live circular brush cursor ring.
+- **`1c4ca6a` — Wave B: Photato Right Dock, Secondary Icon Strip & Live Thumbnails**
+  - Extracted `panels.rs` with collapsed Secondary Icon Strip + slide-out drawers (`Brush Settings`, `Info` with live XY/RGB/CMYK/Hex, `Character`, `Layer Comps`).
+  - Built GPU-interpolated 2D Saturation/Brightness spectrum mesh + smooth Hue spectrum, `Swatches` (`.aco`/`.ase` import/export), `Gradients`, `Patterns`, `Histogram`, `Navigator` (with red viewport box), `Properties` (live non-destructive Adjustment sliders, Transform, 6 Align icons, Mask Properties, Quick Actions), `Adjustments`, `Libraries`, `Guide/Helper`, `Layers` (Kind filter + search, 27 blend modes, 5 locks, live cached `36×24` checkerboard layer & mask thumbnails, double-click rename), `Channels` (live RGB/R/G/B isolation), `Paths` (polygon rasterizer), `History` (+ Snapshots), and `Actions`.
+- **`45a8e63` — Wave C: Interactive Tools, TrueType Typography, Free Transform & Live Previews**
+  - Added pure-Rust cross-platform TrueType rasterizer (`typography.rs` via `fontdue`) resolving native system fonts across macOS, Windows, and Linux.
+  - Implemented interactive **Free Transform (`⌘T`)** with live bilinear preview, `W%`/`H%`/`∠°`/`X`/`Y` Options Bar, 8-handle rotated canvas box, and drag/Shift-scale/Alt-rotate.
+  - Wired **Live Canvas Preview** + instant Cancel/`Esc` rollback across all Adjustment, Filter, and Distortion dialogs.
+  - Added arbitrary-contour animated marching ants, full Photoshop Crop overlay (dimmed exterior + Rule-of-Thirds + corner brackets), Pen/Paths with anchor handles, Freehand/Magnetic/Polygon Lasso, Row/Column Marquee, Object/Quick Selection, all 6 Vector Shapes (Fill/Stroke + live drag preview), mask-target painting, Smudge, Red Eye, History Brush, and Color Replacement.
+- **`7eac2aa` — Wave D: 9 Specialized Photato Workspaces & Dialogs**
+  - Created `workspaces.rs` implementing:
+    1. **Camera Raw Filter (`⇧⌘A`)** — 13 sliders + GPU clarity/vibrance + presets + live preview
+    2. **Select & Mask (`⌥⌘R`)** — Smooth, Feather, Contrast, Shift Edge, Ruby overlay & Output To
+    3. **Color Range** — Sampled RGB, Luminance zones & 6 hue ranges with live selection preview
+    4. **Blur Gallery** — Tilt-Shift & Iris Blur via GPU Gaussian distance-field blend + live preview
+    5. **Liquify / Warp Studio (`⇧⌘X`)** — Arc, Bloat, Pucker, Wave, Flag, Fisheye & Swirl Twist + live preview
+    6. **Content-Aware Fill** — 4-direction boundary seeding + iterative Laplace diffusion inpainting + live preview
+    7. **Apply Image** — Source layer/channel blending across all 27 blend modes + live preview
+    8. **Batch Image Processor** — Multi-file folder converter + Resize-to-Fit + saved Action playback
+    9. **Export As (`⌥⇧⌘W`)** — 8 formats, quality, resize + resampler, sRGB ICC embed & live byte-size readout.
+- **`700b04f` — Glyph Polish**
+  - Replaced the final 4 non-ASCII glyphs in Russet's Options & Contextual bars with crisp ASCII labels so twin viewports rendered with zero missing-glyph boxes.
+
+---
+
+### 2026-12-16 — Live Photato Build 1089 vs. Russet Head-to-Head Benchmark & Broadcast Video
+
+Executed the full **15-operation simultaneous real-time benchmark** (`Photato Build 1089` Left vs. `Russet` Right on `2400 × 1600`, 3.84 MP images) and rendered the `2560 × 1080` Cinema Ultrawide broadcast showcase video (`3m 44s`, 60 fps visual-paint verification, 10× pixel-diff maps, unbroken `64.57 s` vs. `10.54 s` Grand Capstone marathon, 4 live exclusive capabilities demos, and FI end card):
+
+- **Ops 01 – 14 (`coastal_4mp.png`):** `Photato 1.03 s` vs. `Russet 0.41 s` — **Russet wins 13 / 14**, **`100.00% <= 2 LSB`** on all 14 ops (`0.0000 MAE` on Ops 01–13, `0.0001 MAE` on Op 14 7-Step VFX Stack).
+- **Op 15 Grand Capstone (`portrait_4mp.png`, 240 Looks / 2,160 full 3.84 MP GPU + Compositor operations — apples-to-apples 1 native Action/batch call per look):**
+  - **Photato Build 1089 (Swift + Metal):** `64.57 s`
+  - **Russet (Pure Rust + wgpu):** `10.54 s` (**`6.12×` faster**, `54.03 s` saved)
+  - **Final Chiaroscuro Portrait Equivalence:** **`100.00% <= 2 LSB`** (`MAE 0.0844`)
+- **Grand Total (All 15 Live Tests):**
+  - **Photato Build 1089:** `65.60 s`
+  - **Russet:** `10.95 s` (**`5.99×` faster overall**, **14 – 1** win record, **`100.00% <= 2 LSB`** across **15 / 15** operations)
+
+---
+
+### 2026-12-16 — Dual Toggleable Global OS & In-App Menu Bars
+
+- **`1daa003` — Independently Toggleable Global OS Menu Bar & In-App Menu Bar**
+  - Added `global_menu.rs` (`muda` on macOS & Windows; clean top global strip on Linux with zero GTK window coupling) exposing the identical 12-menu hierarchy in both the OS Global Menu Bar and the In-App Menu Bar.
+  - Added `View > Menu Bars` and `Window > Menu Bars` checkboxes (`Global Menu Bar`, `In-App Menu Bar`) in both menus, enforcing a strict **at-least-one-active invariant** (`show_global_menu || show_in_app_menu`) while allowing both to be active simultaneously.
+  - Persisted preferences to per-OS `ui_prefs.json`, added CLI overrides (`--global-menu` / `--no-global-menu` / `--in-app-menu` / `--no-in-app-menu`), added invariant unit tests, and live-verified native macOS Global Menu Bar population and dynamic removal.
+
+---
+
+## Verification Summary (Current `main`)
+
+| Check | Status | Details |
+|---|---|---|
+| `cargo fmt --all -- --check` | PASS | 100% formatted across all 7 crates |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** |
+| `cargo test --workspace` | PASS | **30 tests** passing (core, imaging, gpu, io, api, ai, app) |
+| `cargo test -p russet-gpu --no-default-features` | PASS | **4 tests** passing (deterministic CPU fallback parity) |
+| Live Photato 1089 vs. Russet 15-Op Race | PASS | **14 – 1 Russet** · **`5.99×` faster** · **`100.00% <= 2 LSB`** across 15/15 ops |
