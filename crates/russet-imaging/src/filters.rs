@@ -13,8 +13,8 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 use russet_core::{
-    ps_normalized_from_working, ps_working_from_f32, unit, ColorEncoding, Pixel, PixelDepth,
-    Surface,
+    ps_normalized_from_working, ps_u16_from_working, ps_working_from_f32, ps_working_from_u16,
+    unit, ColorEncoding, Pixel, PixelDepth, Surface,
 };
 
 // ---------------------------------------------------------------------------
@@ -27,19 +27,33 @@ fn read_working_i32(surface: &Surface) -> Vec<i32> {
     let mut buf = vec![0i32; w * h * 4];
     match surface.depth() {
         PixelDepth::U8 => {
-            for (dst, &b) in buf.iter_mut().zip(surface.bytes().iter()) {
-                *dst = b as i32;
-            }
+            buf.par_chunks_exact_mut(w * 4)
+                .zip(surface.bytes().par_chunks_exact(w * 4))
+                .for_each(|(dst, src)| {
+                    for (d, &b) in dst.iter_mut().zip(src.iter()) {
+                        *d = b as i32;
+                    }
+                });
         }
         PixelDepth::U16 => {
-            for y in 0..h {
-                for x in 0..w {
-                    let p = surface.get_pixel_f32(x as u32, y as u32);
-                    let i = (y * w + x) * 4;
-                    buf[i] = ps_working_from_f32(p.r, PixelDepth::U16);
-                    buf[i + 1] = ps_working_from_f32(p.g, PixelDepth::U16);
-                    buf[i + 2] = ps_working_from_f32(p.b, PixelDepth::U16);
-                    buf[i + 3] = ps_working_from_f32(p.a, PixelDepth::U16);
+            if let Some(u16s) = surface.u16_slice() {
+                buf.par_chunks_exact_mut(w * 4)
+                    .zip(u16s.par_chunks_exact(w * 4))
+                    .for_each(|(dst, src)| {
+                        for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                            *d = ps_working_from_u16(v);
+                        }
+                    });
+            } else {
+                for y in 0..h {
+                    for x in 0..w {
+                        let p = surface.get_pixel_f32(x as u32, y as u32);
+                        let i = (y * w + x) * 4;
+                        buf[i] = ps_working_from_f32(p.r, PixelDepth::U16);
+                        buf[i + 1] = ps_working_from_f32(p.g, PixelDepth::U16);
+                        buf[i + 2] = ps_working_from_f32(p.b, PixelDepth::U16);
+                        buf[i + 3] = ps_working_from_f32(p.a, PixelDepth::U16);
+                    }
                 }
             }
         }
@@ -72,33 +86,51 @@ fn write_working_i32(template: &Surface, buf: &[i32]) -> Surface {
     );
     match depth {
         PixelDepth::U8 => {
-            for (dst, &v) in out.bytes_mut().iter_mut().zip(buf.iter()) {
-                *dst = v.clamp(0, 255) as u8;
-            }
+            out.bytes_mut()
+                .par_chunks_exact_mut(w * 4)
+                .zip(buf.par_chunks_exact(w * 4))
+                .for_each(|(dst, src)| {
+                    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                        *d = v.clamp(0, 255) as u8;
+                    }
+                });
         }
         PixelDepth::U16 => {
-            for y in 0..h {
-                for x in 0..w {
-                    let i = (y * w + x) * 4;
-                    out.set_pixel_f32(
-                        x as u32,
-                        y as u32,
-                        Pixel::new(
-                            ps_normalized_from_working(buf[i].clamp(0, max_int), PixelDepth::U16),
-                            ps_normalized_from_working(
-                                buf[i + 1].clamp(0, max_int),
-                                PixelDepth::U16,
+            if let Some(u16s) = out.u16_slice_mut() {
+                u16s.par_chunks_exact_mut(w * 4)
+                    .zip(buf.par_chunks_exact(w * 4))
+                    .for_each(|(dst, src)| {
+                        for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                            *d = ps_u16_from_working(v.clamp(0, max_int));
+                        }
+                    });
+            } else {
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = (y * w + x) * 4;
+                        out.set_pixel_f32(
+                            x as u32,
+                            y as u32,
+                            Pixel::new(
+                                ps_normalized_from_working(
+                                    buf[i].clamp(0, max_int),
+                                    PixelDepth::U16,
+                                ),
+                                ps_normalized_from_working(
+                                    buf[i + 1].clamp(0, max_int),
+                                    PixelDepth::U16,
+                                ),
+                                ps_normalized_from_working(
+                                    buf[i + 2].clamp(0, max_int),
+                                    PixelDepth::U16,
+                                ),
+                                ps_normalized_from_working(
+                                    buf[i + 3].clamp(0, max_int),
+                                    PixelDepth::U16,
+                                ),
                             ),
-                            ps_normalized_from_working(
-                                buf[i + 2].clamp(0, max_int),
-                                PixelDepth::U16,
-                            ),
-                            ps_normalized_from_working(
-                                buf[i + 3].clamp(0, max_int),
-                                PixelDepth::U16,
-                            ),
-                        ),
-                    );
+                        );
+                    }
                 }
             }
         }
@@ -180,35 +212,40 @@ fn run_odd_box_passes(src: &[i32], w: usize, h: usize, widths: &[usize]) -> Vec<
         let denom = (bw * bw) as i32;
         let half_d = denom / 2;
         let mut next = vec![0i32; next_h * next_w * 4];
-        // Process vertical columns (parallelized across row tiles or column strips)
-        for x in 0..next_w {
-            let (mut r, mut g, mut b, mut a) = (0i32, 0i32, 0i32, 0i32);
-            for k in 0..bw {
-                let i = (k * next_w + x) * 4;
-                r += h_sum[i];
-                g += h_sum[i + 1];
-                b += h_sum[i + 2];
-                a += h_sum[i + 3];
-            }
-            let d0 = x * 4;
-            next[d0] = (r + half_d) / denom;
-            next[d0 + 1] = (g + half_d) / denom;
-            next[d0 + 2] = (b + half_d) / denom;
-            next[d0 + 3] = (a + half_d) / denom;
-            for y in 1..next_h {
-                let sub_i = ((y - 1) * next_w + x) * 4;
-                let add_i = ((y + bw - 1) * next_w + x) * 4;
-                r += h_sum[add_i] - h_sum[sub_i];
-                g += h_sum[add_i + 1] - h_sum[sub_i + 1];
-                b += h_sum[add_i + 2] - h_sum[sub_i + 2];
-                a += h_sum[add_i + 3] - h_sum[sub_i + 3];
-                let d = (y * next_w + x) * 4;
-                next[d] = (r + half_d) / denom;
-                next[d + 1] = (g + half_d) / denom;
-                next[d + 2] = (b + half_d) / denom;
-                next[d + 3] = (a + half_d) / denom;
-            }
-        }
+        // Parallel row-band vertical sliding sum: each horizontal band computes its own
+        // initial column-sum vector over `bw` rows, then streams cache-friendly row-by-row.
+        let stride = next_w * 4;
+        let band_rows = (next_h / rayon::current_num_threads().max(1)).max(16);
+        next.par_chunks_mut(band_rows * stride)
+            .enumerate()
+            .for_each(|(band_idx, band)| {
+                let y0 = band_idx * band_rows;
+                let rows_in_band = band.len() / stride;
+                if rows_in_band == 0 {
+                    return;
+                }
+                let mut acc = vec![0i32; stride];
+                for k in 0..bw {
+                    let srow = &h_sum[(y0 + k) * stride..(y0 + k + 1) * stride];
+                    for (a, &v) in acc.iter_mut().zip(srow.iter()) {
+                        *a += v;
+                    }
+                }
+                for (d, &a) in band[..stride].iter_mut().zip(acc.iter()) {
+                    *d = (a + half_d) / denom;
+                }
+                for dy in 1..rows_in_band {
+                    let y = y0 + dy;
+                    let sub_row = &h_sum[(y - 1) * stride..y * stride];
+                    let add_row = &h_sum[(y + bw - 1) * stride..(y + bw) * stride];
+                    let drow = &mut band[dy * stride..(dy + 1) * stride];
+                    for i in 0..stride {
+                        let v = acc[i] + add_row[i] - sub_row[i];
+                        acc[i] = v;
+                        drow[i] = (v + half_d) / denom;
+                    }
+                }
+            });
         cur = next;
         cur_w = next_w;
         cur_h = next_h;
@@ -473,17 +510,91 @@ pub fn feather_mask(surface: &Surface, radius: f64) -> Surface {
 
 /// Photoshop 27.2.0 calibrated 2D integer Box Blur (`(sum + area/2) / area`).
 pub fn box_blur(surface: &Surface, radius: usize) -> Surface {
-    if radius == 0 || surface.depth() == PixelDepth::F32 {
+    let w = surface.width() as usize;
+    let h = surface.height() as usize;
+    if radius == 0 || w == 0 || h == 0 || surface.depth() == PixelDepth::F32 {
         return surface.clone();
     }
-    let src = read_working_i32(surface);
     let bw = 2 * radius + 1;
-    let res = run_odd_box_passes(
-        &src,
-        surface.width() as usize,
-        surface.height() as usize,
-        &[bw],
-    );
+    if surface.depth() == PixelDepth::U8 {
+        let src = surface.bytes();
+        let stride = w * 4;
+        let r = radius as isize;
+        let denom = (bw * bw) as i32;
+        let half_d = denom / 2;
+        // Pass 1: parallel O(1) horizontal sliding sum directly on packed RGBA8 (zero i32 copy)
+        let mut h_sum = vec![0i32; h * stride];
+        h_sum
+            .par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .for_each(|(drow, srow)| {
+                let (mut sr, mut sg, mut sb, mut sa) = (0i32, 0i32, 0i32, 0i32);
+                for dx in -r..=r {
+                    let sx = dx.clamp(0, w as isize - 1) as usize * 4;
+                    sr += srow[sx] as i32;
+                    sg += srow[sx + 1] as i32;
+                    sb += srow[sx + 2] as i32;
+                    sa += srow[sx + 3] as i32;
+                }
+                drow[0] = sr;
+                drow[1] = sg;
+                drow[2] = sb;
+                drow[3] = sa;
+                for x in 1..w {
+                    let sub_x = (x as isize - 1 - r).clamp(0, w as isize - 1) as usize * 4;
+                    let add_x = (x as isize + r).clamp(0, w as isize - 1) as usize * 4;
+                    sr += srow[add_x] as i32 - srow[sub_x] as i32;
+                    sg += srow[add_x + 1] as i32 - srow[sub_x + 1] as i32;
+                    sb += srow[add_x + 2] as i32 - srow[sub_x + 2] as i32;
+                    sa += srow[add_x + 3] as i32 - srow[sub_x + 3] as i32;
+                    let o = x * 4;
+                    drow[o] = sr;
+                    drow[o + 1] = sg;
+                    drow[o + 2] = sb;
+                    drow[o + 3] = sa;
+                }
+            });
+        // Pass 2: parallel row-band cache-friendly vertical sliding sum directly into RGBA8
+        let mut dst = vec![0u8; h * stride];
+        let band_rows = (h / rayon::current_num_threads().max(1)).max(16);
+        dst.par_chunks_mut(band_rows * stride)
+            .enumerate()
+            .for_each(|(band_idx, band)| {
+                let y0 = band_idx * band_rows;
+                let rows_in_band = band.len() / stride;
+                if rows_in_band == 0 {
+                    return;
+                }
+                let mut acc = vec![0i32; stride];
+                for dy in -r..=r {
+                    let sy = (y0 as isize + dy).clamp(0, h as isize - 1) as usize;
+                    let srow = &h_sum[sy * stride..(sy + 1) * stride];
+                    for (a, &v) in acc.iter_mut().zip(srow.iter()) {
+                        *a += v;
+                    }
+                }
+                for (d, &a) in band[..stride].iter_mut().zip(acc.iter()) {
+                    *d = ((a + half_d) / denom).clamp(0, 255) as u8;
+                }
+                for dy in 1..rows_in_band {
+                    let y = y0 + dy;
+                    let sub_y = (y as isize - 1 - r).clamp(0, h as isize - 1) as usize;
+                    let add_y = (y as isize + r).clamp(0, h as isize - 1) as usize;
+                    let sub_row = &h_sum[sub_y * stride..(sub_y + 1) * stride];
+                    let add_row = &h_sum[add_y * stride..(add_y + 1) * stride];
+                    let drow = &mut band[dy * stride..(dy + 1) * stride];
+                    for i in 0..stride {
+                        let v = acc[i] + add_row[i] - sub_row[i];
+                        acc[i] = v;
+                        drow[i] = ((v + half_d) / denom).clamp(0, 255) as u8;
+                    }
+                }
+            });
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
+    }
+    let src = read_working_i32(surface);
+    let res = run_odd_box_passes(&src, w, h, &[bw]);
     write_working_i32(surface, &res)
 }
 
@@ -961,6 +1072,63 @@ fn convolve_3x3_cross(
 ) -> Surface {
     let w = surface.width() as usize;
     let h = surface.height() as usize;
+    if w == 0 || h == 0 {
+        return surface.clone();
+    }
+    if surface.depth() == PixelDepth::U8 {
+        let src = surface.bytes();
+        let stride = w * 4;
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(y, drow)| {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(h - 1);
+                let r_up = &src[ym * stride..(ym + 1) * stride];
+                let r_mid = &src[y * stride..(y + 1) * stride];
+                let r_dn = &src[yp * stride..(yp + 1) * stride];
+                if diag == 0 {
+                    for x in 0..w {
+                        let xm = x.saturating_sub(1) * 4;
+                        let xc = x * 4;
+                        let xp = (x + 1).min(w - 1) * 4;
+                        for c in 0..3 {
+                            let s = center * r_mid[xc + c] as i32
+                                + ortho
+                                    * (r_up[xc + c] as i32
+                                        + r_dn[xc + c] as i32
+                                        + r_mid[xm + c] as i32
+                                        + r_mid[xp + c] as i32);
+                            drow[xc + c] = ((s + bias) >> shift).clamp(0, 255) as u8;
+                        }
+                        drow[xc + 3] = r_mid[xc + 3];
+                    }
+                } else {
+                    for x in 0..w {
+                        let xm = x.saturating_sub(1) * 4;
+                        let xc = x * 4;
+                        let xp = (x + 1).min(w - 1) * 4;
+                        for c in 0..3 {
+                            let s = center * r_mid[xc + c] as i32
+                                + ortho
+                                    * (r_up[xc + c] as i32
+                                        + r_dn[xc + c] as i32
+                                        + r_mid[xm + c] as i32
+                                        + r_mid[xp + c] as i32)
+                                + diag
+                                    * (r_up[xm + c] as i32
+                                        + r_up[xp + c] as i32
+                                        + r_dn[xm + c] as i32
+                                        + r_dn[xp + c] as i32);
+                            drow[xc + c] = ((s + bias) >> shift).clamp(0, 255) as u8;
+                        }
+                        drow[xc + 3] = r_mid[xc + 3];
+                    }
+                }
+            });
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
+    }
     let max_int = surface.depth().working_max();
     let src = read_working_i32(surface);
     let mut dst = vec![0i32; w * h * 4];
@@ -1026,45 +1194,105 @@ pub fn median(surface: &Surface, radius: usize) -> Surface {
 
     if surface.depth() == PixelDepth::U8 {
         let src = surface.bytes();
-        let mut out = surface.clone();
-        out.bytes_mut()
-            .par_chunks_exact_mut(w * 4)
+        let mut dst = vec![0u8; src.len()];
+        let mid_rank_i = mid_rank as i32;
+        // Parallel Huang's sliding-column 256-bin histogram + 16-bin coarse bucket accelerator
+        // O(W * H * (R + 32)) / cores, 0-bit identical to full-window histogram sort.
+        dst.par_chunks_exact_mut(w * 4)
             .enumerate()
             .for_each(|(y, drow)| {
-                let mut hist = [[0usize; 256]; 3];
                 let yi = y as isize;
-                for x in 0..w {
-                    for h_ch in &mut hist {
-                        h_ch.fill(0);
+                let mut row_ptrs = Vec::with_capacity(2 * radius + 1);
+                for dy in -r..=r {
+                    let sy = (yi + dy).clamp(0, h as isize - 1) as usize;
+                    row_ptrs.push(&src[sy * w * 4..(sy + 1) * w * 4]);
+                }
+                let mut h_r = [0i32; 256];
+                let mut h_g = [0i32; 256];
+                let mut h_b = [0i32; 256];
+                let mut c_r = [0i32; 16];
+                let mut c_g = [0i32; 16];
+                let mut c_b = [0i32; 16];
+
+                // Seed x = 0 window
+                for dx in -r..=r {
+                    let sx = dx.clamp(0, w as isize - 1) as usize * 4;
+                    for &srow in &row_ptrs {
+                        let vr = srow[sx] as usize;
+                        let vg = srow[sx + 1] as usize;
+                        let vb = srow[sx + 2] as usize;
+                        h_r[vr] += 1;
+                        c_r[vr >> 4] += 1;
+                        h_g[vg] += 1;
+                        c_g[vg >> 4] += 1;
+                        h_b[vb] += 1;
+                        c_b[vb >> 4] += 1;
                     }
-                    let xi = x as isize;
-                    for dy in -r..=r {
-                        let sy = (yi + dy).clamp(0, h as isize - 1) as usize * w;
-                        for dx in -r..=r {
-                            let sx = (xi + dx).clamp(0, w as isize - 1) as usize;
-                            let si = (sy + sx) * 4;
-                            hist[0][src[si] as usize] += 1;
-                            hist[1][src[si + 1] as usize] += 1;
-                            hist[2][src[si + 2] as usize] += 1;
+                }
+
+                #[inline(always)]
+                fn find_med(hist: &[i32; 256], coarse: &[i32; 16], target: i32) -> u8 {
+                    let mut acc = 0i32;
+                    let mut bucket = 0usize;
+                    while bucket < 16 {
+                        let next = acc + coarse[bucket];
+                        if next > target {
+                            break;
+                        }
+                        acc = next;
+                        bucket += 1;
+                    }
+                    let base = (bucket.min(15)) << 4;
+                    for off in 0..16 {
+                        acc += hist[base + off];
+                        if acc > target {
+                            return (base + off) as u8;
+                        }
+                    }
+                    255
+                }
+
+                let cur_row = &src[y * w * 4..(y + 1) * w * 4];
+                drow[0] = find_med(&h_r, &c_r, mid_rank_i);
+                drow[1] = find_med(&h_g, &c_g, mid_rank_i);
+                drow[2] = find_med(&h_b, &c_b, mid_rank_i);
+                drow[3] = cur_row[3];
+
+                for x in 1..w {
+                    let out_x = (x as isize - 1 - r).clamp(0, w as isize - 1) as usize * 4;
+                    let in_x = (x as isize + r).clamp(0, w as isize - 1) as usize * 4;
+                    if out_x != in_x {
+                        for &srow in &row_ptrs {
+                            let or = srow[out_x] as usize;
+                            let og = srow[out_x + 1] as usize;
+                            let ob = srow[out_x + 2] as usize;
+                            h_r[or] -= 1;
+                            c_r[or >> 4] -= 1;
+                            h_g[og] -= 1;
+                            c_g[og >> 4] -= 1;
+                            h_b[ob] -= 1;
+                            c_b[ob >> 4] -= 1;
+
+                            let ir = srow[in_x] as usize;
+                            let ig = srow[in_x + 1] as usize;
+                            let ib = srow[in_x + 2] as usize;
+                            h_r[ir] += 1;
+                            c_r[ir >> 4] += 1;
+                            h_g[ig] += 1;
+                            c_g[ig >> 4] += 1;
+                            h_b[ib] += 1;
+                            c_b[ib >> 4] += 1;
                         }
                     }
                     let d = x * 4;
-                    for c in 0..3 {
-                        let mut acc = 0usize;
-                        let mut med = 0u8;
-                        for (v, &cnt) in hist[c].iter().enumerate() {
-                            acc += cnt;
-                            if acc > mid_rank {
-                                med = v as u8;
-                                break;
-                            }
-                        }
-                        drow[d + c] = med;
-                    }
-                    drow[d + 3] = src[(y * w + x) * 4 + 3];
+                    drow[d] = find_med(&h_r, &c_r, mid_rank_i);
+                    drow[d + 1] = find_med(&h_g, &c_g, mid_rank_i);
+                    drow[d + 2] = find_med(&h_b, &c_b, mid_rank_i);
+                    drow[d + 3] = cur_row[d + 3];
                 }
             });
-        return out;
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
     }
 
     let mut out = surface.clone();
@@ -1105,39 +1333,44 @@ pub fn median(surface: &Surface, radius: usize) -> Surface {
 
 /// Photoshop 27.2.0 calibrated Dust & Scratches (`median` gated by `threshold`).
 pub fn dust_and_scratches(surface: &Surface, radius: usize, threshold: u8) -> Surface {
-    let med = median(surface, radius);
+    let mut med = median(surface, radius);
     if threshold == 0 {
         return med;
     }
-    let mut out = surface.clone();
     if surface.depth() == PixelDepth::U8 {
         let thr = threshold as i32;
-        out.bytes_mut()
-            .par_chunks_exact_mut(4)
-            .zip(med.bytes().par_chunks_exact(4))
-            .for_each(|(s, m)| {
-                let dr = (s[0] as i32 - m[0] as i32).abs();
-                let dg = (s[1] as i32 - m[1] as i32).abs();
-                let db = (s[2] as i32 - m[2] as i32).abs();
-                if dr.max(dg).max(db) > thr {
-                    s[0] = m[0];
-                    s[1] = m[1];
-                    s[2] = m[2];
+        let stride = (surface.width() as usize) * 4;
+        let src = surface.bytes();
+        med.bytes_mut()
+            .par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .for_each(|(mrow, srow)| {
+                for (m, s) in mrow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    let dr = (s[0] as i32 - m[0] as i32).abs();
+                    let dg = (s[1] as i32 - m[1] as i32).abs();
+                    let db = (s[2] as i32 - m[2] as i32).abs();
+                    if dr.max(dg).max(db) <= thr {
+                        m[0] = s[0];
+                        m[1] = s[1];
+                        m[2] = s[2];
+                    }
+                    m[3] = s[3];
                 }
             });
-    } else {
-        let thr = threshold as f32 / 255.0;
-        for y in 0..out.height() {
-            for x in 0..out.width() {
-                let sp = surface.get_pixel_f32(x, y);
-                let mp = med.get_pixel_f32(x, y);
-                let diff = (sp.r - mp.r)
-                    .abs()
-                    .max((sp.g - mp.g).abs())
-                    .max((sp.b - mp.b).abs());
-                if diff > thr {
-                    out.set_pixel_f32(x, y, Pixel::new(mp.r, mp.g, mp.b, sp.a));
-                }
+        return med;
+    }
+    let mut out = surface.clone();
+    let thr = threshold as f32 / 255.0;
+    for y in 0..out.height() {
+        for x in 0..out.width() {
+            let sp = surface.get_pixel_f32(x, y);
+            let mp = med.get_pixel_f32(x, y);
+            let diff = (sp.r - mp.r)
+                .abs()
+                .max((sp.g - mp.g).abs())
+                .max((sp.b - mp.b).abs());
+            if diff > thr {
+                out.set_pixel_f32(x, y, Pixel::new(mp.r, mp.g, mp.b, sp.a));
             }
         }
     }
@@ -1171,7 +1404,50 @@ pub fn emboss(surface: &Surface, angle: f64, height: i32, amount: i32) -> Surfac
 
     let w = surface.width() as usize;
     let h = surface.height() as usize;
-    if surface.depth() == PixelDepth::U8 || surface.depth() == PixelDepth::U16 {
+    if w == 0 || h == 0 {
+        return surface.clone();
+    }
+    if surface.depth() == PixelDepth::U8 {
+        let src = surface.bytes();
+        let stride = w * 4;
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(y, drow)| {
+                let yi = y as i32;
+                let max_x = w as i32 - 1;
+                let max_y = h as i32 - 1;
+                let cur_row = &src[y * stride..(y + 1) * stride];
+                for x in 0..w {
+                    let xi = x as i32;
+                    let (mut ar, mut ag, mut ab) = (0i32, 0i32, 0i32);
+                    for &(kx, ky, wi) in &taps {
+                        let sx = (xi + kx).clamp(0, max_x) as usize;
+                        let sy = (yi + ky).clamp(0, max_y) as usize;
+                        let si = (sy * w + sx) * 4;
+                        ar += src[si] as i32 * wi;
+                        ag += src[si + 1] as i32 * wi;
+                        ab += src[si + 2] as i32 * wi;
+                    }
+                    let d = x * 4;
+                    let fin = |acc: i32| -> u8 {
+                        let delta = if acc >= 0 {
+                            (acc + 49) / 100
+                        } else {
+                            -((-acc + 49) / 100)
+                        };
+                        (128 + delta).clamp(0, 255) as u8
+                    };
+                    drow[d] = fin(ar);
+                    drow[d + 1] = fin(ag);
+                    drow[d + 2] = fin(ab);
+                    drow[d + 3] = cur_row[d + 3];
+                }
+            });
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
+    }
+    if surface.depth() == PixelDepth::U16 {
         let is16 = surface.depth() == PixelDepth::U16;
         let src = read_working_i32(surface);
         let mut dst = vec![0i32; w * h * 4];
@@ -1246,7 +1522,46 @@ pub fn emboss(surface: &Surface, angle: f64, height: i32, amount: i32) -> Surfac
 pub fn find_edges(surface: &Surface) -> Surface {
     let w = surface.width() as usize;
     let h = surface.height() as usize;
-    if surface.depth() == PixelDepth::U8 || surface.depth() == PixelDepth::U16 {
+    if w == 0 || h == 0 {
+        return surface.clone();
+    }
+    if surface.depth() == PixelDepth::U8 {
+        let src = surface.bytes();
+        let stride = w * 4;
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(y, drow)| {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(h - 1);
+                let r_up = &src[ym * stride..(ym + 1) * stride];
+                let r_mid = &src[y * stride..(y + 1) * stride];
+                let r_dn = &src[yp * stride..(yp + 1) * stride];
+                for x in 0..w {
+                    let xm = x.saturating_sub(1) * 4;
+                    let xc = x * 4;
+                    let xp = (x + 1).min(w - 1) * 4;
+                    for c in 0..3 {
+                        let tl = r_up[xm + c] as i32;
+                        let tc = r_up[xc + c] as i32;
+                        let tr = r_up[xp + c] as i32;
+                        let ml = r_mid[xm + c] as i32;
+                        let mr = r_mid[xp + c] as i32;
+                        let bl = r_dn[xm + c] as i32;
+                        let bc = r_dn[xc + c] as i32;
+                        let br = r_dn[xp + c] as i32;
+                        let gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+                        let gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+                        let mag = ((gx * gx + gy * gy) as f64).sqrt() as i32;
+                        drow[xc + c] = (255 - mag).clamp(0, 255) as u8;
+                    }
+                    drow[xc + 3] = r_mid[xc + 3];
+                }
+            });
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
+    }
+    if surface.depth() == PixelDepth::U16 {
         let is16 = surface.depth() == PixelDepth::U16;
         let src = read_working_i32(surface);
         let mut dst = vec![0i32; w * h * 4];

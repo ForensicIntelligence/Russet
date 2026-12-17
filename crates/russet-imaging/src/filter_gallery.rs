@@ -318,36 +318,69 @@ fn gallery_hsb_to_rgb94(h: i32, s: i32, v: i32) -> (i32, i32, i32) {
 
 fn gallery_median_plane(src: &[i32], w: usize, h: usize, smoothness: i32) -> Vec<i32> {
     let sm = smoothness.clamp(1, 15);
-    if sm <= 1 {
+    if sm <= 1 || w == 0 || h == 0 {
         return src.to_vec();
     }
     let m0 = -(sm / 2);
     let m1 = m0 + sm - 1;
     let target_rank = (sm * sm - 1) / 2;
     let mut out = vec![0i32; w * h];
+    // Parallel Huang's sliding-column 256-bin histogram + 16-bin coarse bucket accelerator.
     out.par_chunks_exact_mut(w)
         .enumerate()
         .for_each(|(y, row)| {
+            let yi = y as i32;
+            let mut row_ptrs = Vec::with_capacity(sm as usize);
+            for dy in m0..=m1 {
+                let yy = (yi + dy).clamp(0, h as i32 - 1) as usize;
+                row_ptrs.push(&src[yy * w..(yy + 1) * w]);
+            }
             let mut hist = [0i32; 256];
-            for (x, slot) in row.iter_mut().enumerate() {
-                hist.fill(0);
-                for dy in m0..=m1 {
-                    let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize * w;
-                    for dx in m0..=m1 {
-                        let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
-                        hist[src[yy + xx].clamp(0, 255) as usize] += 1;
-                    }
+            let mut coarse = [0i32; 16];
+            for dx in m0..=m1 {
+                let xx = dx.clamp(0, w as i32 - 1) as usize;
+                for &srow in &row_ptrs {
+                    let v = srow[xx].clamp(0, 255) as usize;
+                    hist[v] += 1;
+                    coarse[v >> 4] += 1;
                 }
-                let mut acc = 0;
-                let mut med = 0;
-                for (v, &cnt) in hist.iter().enumerate() {
-                    acc += cnt;
-                    if acc > target_rank {
-                        med = v as i32;
+            }
+            #[inline(always)]
+            fn find_med(hist: &[i32; 256], coarse: &[i32; 16], target: i32) -> i32 {
+                let mut acc = 0i32;
+                let mut b = 0usize;
+                while b < 16 {
+                    let next = acc + coarse[b];
+                    if next > target {
                         break;
                     }
+                    acc = next;
+                    b += 1;
                 }
-                *slot = med;
+                let base = (b.min(15)) << 4;
+                for off in 0..16 {
+                    acc += hist[base + off];
+                    if acc > target {
+                        return (base + off) as i32;
+                    }
+                }
+                255
+            }
+            row[0] = find_med(&hist, &coarse, target_rank);
+            for (x, slot) in row.iter_mut().enumerate().skip(1) {
+                let out_x = (x as i32 - 1 + m0).clamp(0, w as i32 - 1) as usize;
+                let in_x = (x as i32 + m1).clamp(0, w as i32 - 1) as usize;
+                if out_x != in_x {
+                    for &srow in &row_ptrs {
+                        let ov = srow[out_x].clamp(0, 255) as usize;
+                        hist[ov] -= 1;
+                        coarse[ov >> 4] -= 1;
+                        let iv = srow[in_x].clamp(0, 255) as usize;
+                        hist[iv] += 1;
+                        coarse[iv >> 4] += 1;
+                    }
+                }
+                *slot = find_med(&hist, &coarse, target_rank);
             }
         });
     out
@@ -357,27 +390,66 @@ fn gallery_max_min_plane(src: &[i32], w: usize, h: usize, edge_width: i32) -> Ve
     let ew = edge_width.clamp(1, 14);
     let r1 = ew / 2;
     let r0 = r1 - ew;
-    let mut out = vec![0i32; w * h];
-    out.par_chunks_exact_mut(w)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for (x, slot) in row.iter_mut().enumerate() {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    // Separable 2-pass exact H + V min/max with zero per-row heap allocations.
+    let mut h_min = vec![0i32; w * h];
+    let mut h_max = vec![0i32; w * h];
+    h_min
+        .par_chunks_exact_mut(w)
+        .zip(h_max.par_chunks_exact_mut(w))
+        .zip(src.par_chunks_exact(w))
+        .for_each(|((mn_row, mx_row), srow)| {
+            let max_x = w as i32 - 1;
+            for x in 0..w {
+                let xi = x as i32;
                 let mut mn = 255;
                 let mut mx = 0;
+                for dx in r0..=r1 {
+                    let v = srow[(xi + dx).clamp(0, max_x) as usize];
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                mn_row[x] = mn;
+                mx_row[x] = mx;
+            }
+        });
+    let mut out = vec![0i32; w * h];
+    let band_rows = (h / (rayon::current_num_threads().max(1) * 2)).max(16);
+    out.par_chunks_mut(band_rows * w)
+        .enumerate()
+        .for_each(|(band_idx, band)| {
+            let y0 = band_idx * band_rows;
+            let rows = band.len() / w;
+            let max_y = h as i32 - 1;
+            let mut col_mn = vec![255i32; w];
+            let mut col_mx = vec![0i32; w];
+            for dy_off in 0..rows {
+                let yi = (y0 + dy_off) as i32;
+                col_mn.fill(255);
+                col_mx.fill(0);
                 for dy in r0..=r1 {
-                    let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize * w;
-                    for dx in r0..=r1 {
-                        let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
-                        let v = src[yy + xx];
-                        if v < mn {
-                            mn = v;
+                    let yy = (yi + dy).clamp(0, max_y) as usize * w;
+                    let mn_s = &h_min[yy..yy + w];
+                    let mx_s = &h_max[yy..yy + w];
+                    for x in 0..w {
+                        if mn_s[x] < col_mn[x] {
+                            col_mn[x] = mn_s[x];
                         }
-                        if v > mx {
-                            mx = v;
+                        if mx_s[x] > col_mx[x] {
+                            col_mx[x] = mx_s[x];
                         }
                     }
                 }
-                *slot = mx - mn;
+                let row = &mut band[dy_off * w..(dy_off + 1) * w];
+                for x in 0..w {
+                    row[x] = col_mx[x] - col_mn[x];
+                }
             }
         });
     out
@@ -388,40 +460,130 @@ fn gallery_box_clamp(src: &[i32], w: usize, h: usize, sz: i32, lo: i32) -> Vec<i
         return src.to_vec();
     }
     let hi = lo + sz - 1;
-    let pad_l = (-lo).max(0) as usize;
-    let pad_r = hi.max(0) as usize;
-    let pad_t = (-lo).max(0) as usize;
-    let pad_b = hi.max(0) as usize;
-    let pw = w + pad_l + pad_r;
-    let ph = h + pad_t + pad_b;
-    let sw = pw + 1;
-    let mut sat = vec![0i64; (ph + 1) * sw];
-    for py in 0..ph {
-        let sy = (py as i32 - pad_t as i32).clamp(0, h as i32 - 1) as usize * w;
-        let rc = (py + 1) * sw;
-        let rp = py * sw;
-        let mut row_sum = 0i64;
-        for px in 0..pw {
-            let sx = (px as i32 - pad_l as i32).clamp(0, w as i32 - 1) as usize;
-            row_sum += src[sy + sx] as i64;
-            sat[rc + px + 1] = sat[rp + px + 1] + row_sum;
+    let area = sz * sz;
+    let max_x = w as i32 - 1;
+    let max_y = h as i32 - 1;
+    // Fast i32 separable sliding window (fits in 32-bit for all gallery filter dimensions <= 16384):
+    // 2x less memory traffic + 32-bit integer division instead of 64-bit.
+    if sz <= 64 {
+        let area_u = area as u64;
+        // Exact unsigned ceiling reciprocal: `((v as u64 * inv_area) >> 32) == v / area`
+        // for all `0 <= v < 2^32 / area` (here `area <= 4096`, exact up to `v = 1_048_576`).
+        let inv_area: u64 = (1u64 << 32).div_ceil(area_u);
+        let max_fast_v: i32 = ((1u64 << 32) / area_u).min(i32::MAX as u64) as i32;
+        #[inline(always)]
+        fn fast_div(v: i32, area: i32, inv_area: u64, max_fast_v: i32) -> i32 {
+            if v >= 0 && v < max_fast_v {
+                ((v as u64 * inv_area) >> 32) as i32
+            } else {
+                v / area
+            }
         }
+        let mut h_sum = vec![0i32; w * h];
+        h_sum
+            .par_chunks_exact_mut(w)
+            .zip(src.par_chunks_exact(w))
+            .for_each(|(drow, srow)| {
+                let mut acc = 0i32;
+                for dx in lo..=hi {
+                    acc += srow[dx.clamp(0, max_x) as usize];
+                }
+                drow[0] = acc;
+                for (x, slot) in drow.iter_mut().enumerate().skip(1) {
+                    let out_x = (x as i32 - 1 + lo).clamp(0, max_x) as usize;
+                    let in_x = (x as i32 + hi).clamp(0, max_x) as usize;
+                    acc += srow[in_x] - srow[out_x];
+                    *slot = acc;
+                }
+            });
+        let mut out = vec![0i32; w * h];
+        let band_rows = (h / rayon::current_num_threads().max(1)).max(16);
+        out.par_chunks_mut(band_rows * w)
+            .enumerate()
+            .for_each(|(band_idx, band)| {
+                let y0 = band_idx * band_rows;
+                let rows_in_band = band.len() / w;
+                if rows_in_band == 0 {
+                    return;
+                }
+                let mut acc = vec![0i32; w];
+                for dy in lo..=hi {
+                    let sy = (y0 as i32 + dy).clamp(0, max_y) as usize;
+                    let srow = &h_sum[sy * w..(sy + 1) * w];
+                    for x in 0..w {
+                        acc[x] += srow[x];
+                    }
+                }
+                for x in 0..w {
+                    band[x] = fast_div(acc[x], area, inv_area, max_fast_v);
+                }
+                for dy in 1..rows_in_band {
+                    let y = y0 + dy;
+                    let out_y = (y as i32 - 1 + lo).clamp(0, max_y) as usize;
+                    let in_y = (y as i32 + hi).clamp(0, max_y) as usize;
+                    let sub_row = &h_sum[out_y * w..(out_y + 1) * w];
+                    let add_row = &h_sum[in_y * w..(in_y + 1) * w];
+                    let drow = &mut band[dy * w..(dy + 1) * w];
+                    for x in 0..w {
+                        let v = acc[x] + add_row[x] - sub_row[x];
+                        acc[x] = v;
+                        drow[x] = fast_div(v, area, inv_area, max_fast_v);
+                    }
+                }
+            });
+        return out;
     }
-    let area = (sz * sz) as i64;
-    let szu = sz as usize;
+    let area64 = area as i64;
+    let mut h_sum = vec![0i64; w * h];
+    h_sum
+        .par_chunks_exact_mut(w)
+        .zip(src.par_chunks_exact(w))
+        .for_each(|(drow, srow)| {
+            let mut acc = 0i64;
+            for dx in lo..=hi {
+                acc += srow[dx.clamp(0, max_x) as usize] as i64;
+            }
+            drow[0] = acc;
+            for (x, slot) in drow.iter_mut().enumerate().skip(1) {
+                let out_x = (x as i32 - 1 + lo).clamp(0, max_x) as usize;
+                let in_x = (x as i32 + hi).clamp(0, max_x) as usize;
+                acc += srow[in_x] as i64 - srow[out_x] as i64;
+                *slot = acc;
+            }
+        });
     let mut out = vec![0i32; w * h];
-    out.par_chunks_exact_mut(w)
+    let band_rows = (h / rayon::current_num_threads().max(1)).max(16);
+    out.par_chunks_mut(band_rows * w)
         .enumerate()
-        .for_each(|(y, row)| {
-            let y0 = (y as i32 + pad_t as i32 + lo) as usize;
-            let y1 = y0 + szu;
-            let r0 = y0 * sw;
-            let r1 = y1 * sw;
-            for (x, slot) in row.iter_mut().enumerate() {
-                let x0 = (x as i32 + pad_l as i32 + lo) as usize;
-                let x1 = x0 + szu;
-                let sum = sat[r1 + x1] - sat[r0 + x1] - sat[r1 + x0] + sat[r0 + x0];
-                *slot = (sum / area) as i32;
+        .for_each(|(band_idx, band)| {
+            let y0 = band_idx * band_rows;
+            let rows_in_band = band.len() / w;
+            if rows_in_band == 0 {
+                return;
+            }
+            let mut acc = vec![0i64; w];
+            for dy in lo..=hi {
+                let sy = (y0 as i32 + dy).clamp(0, max_y) as usize;
+                let srow = &h_sum[sy * w..(sy + 1) * w];
+                for x in 0..w {
+                    acc[x] += srow[x];
+                }
+            }
+            for x in 0..w {
+                band[x] = (acc[x] / area64) as i32;
+            }
+            for dy in 1..rows_in_band {
+                let y = y0 + dy;
+                let out_y = (y as i32 - 1 + lo).clamp(0, max_y) as usize;
+                let in_y = (y as i32 + hi).clamp(0, max_y) as usize;
+                let sub_row = &h_sum[out_y * w..(out_y + 1) * w];
+                let add_row = &h_sum[in_y * w..(in_y + 1) * w];
+                let drow = &mut band[dy * w..(dy + 1) * w];
+                for x in 0..w {
+                    let v = acc[x] + add_row[x] - sub_row[x];
+                    acc[x] = v;
+                    drow[x] = (v / area64) as i32;
+                }
             }
         });
     out
@@ -454,18 +616,29 @@ fn gallery_box_padded_2pass(src: &[i32], w: usize, h: usize, r: i32) -> Vec<i32>
 }
 
 fn gallery_tone_surface(surface: &Surface, tones: &[i32], fg: [u8; 3], bg: [u8; 3]) -> Surface {
+    let w = surface.width() as usize;
+    let stride = w * 4;
     let src = surface.bytes();
+    if src.is_empty() || stride == 0 {
+        return surface.clone();
+    }
     let mut dst = vec![0u8; src.len()];
     let (fr, fg_c, fb) = (fg[0] as i32, fg[1] as i32, fg[2] as i32);
     let (br, bg_c, bb) = (bg[0] as i32, bg[1] as i32, bg[2] as i32);
-    dst.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
-        let t = tones[i].clamp(0, 255);
-        let inv = 255 - t;
-        px[0] = ((fr * inv + br * t + 127) / 255) as u8;
-        px[1] = ((fg_c * inv + bg_c * t + 127) / 255) as u8;
-        px[2] = ((fb * inv + bb * t + 127) / 255) as u8;
-        px[3] = src[i * 4 + 3];
-    });
+    dst.par_chunks_exact_mut(stride)
+        .zip(src.par_chunks_exact(stride))
+        .zip(tones.par_chunks_exact(w))
+        .for_each(|((drow, srow), trow)| {
+            for (x, &tv) in trow.iter().enumerate() {
+                let t = tv.clamp(0, 255);
+                let inv = 255 - t;
+                let o = x * 4;
+                drow[o] = ((fr * inv + br * t + 127) / 255) as u8;
+                drow[o + 1] = ((fg_c * inv + bg_c * t + 127) / 255) as u8;
+                drow[o + 2] = ((fb * inv + bb * t + 127) / 255) as u8;
+                drow[o + 3] = srow[o + 3];
+            }
+        });
     Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
 }
 
@@ -481,26 +654,194 @@ pub fn glowing_edges(
 ) -> Surface {
     let w = surface.width() as usize;
     let h = surface.height() as usize;
-    let eb = edge_brightness.clamp(0, 20);
-    let src = surface.bytes();
-    let planes: Vec<Vec<u8>> = (0..3usize)
-        .into_par_iter()
-        .map(|ch| {
-            let p: Vec<i32> = (0..(w * h)).map(|i| src[i * 4 + ch] as i32).collect();
-            let med = gallery_median_plane(&p, w, h, smoothness);
-            let grad = gallery_max_min_plane(&med, w, h, edge_width);
-            grad.into_iter()
-                .map(|v| ((v * eb + 1) / 2).min(255) as u8)
-                .collect()
-        })
-        .collect();
-    let mut dst = vec![0u8; src.len()];
-    for (i, px) in dst.chunks_exact_mut(4).enumerate() {
-        px[0] = planes[0][i];
-        px[1] = planes[1][i];
-        px[2] = planes[2][i];
-        px[3] = src[i * 4 + 3];
+    if w == 0 || h == 0 {
+        return surface.clone();
     }
+    let eb = edge_brightness.clamp(0, 20);
+    let sm = smoothness.clamp(1, 15);
+    let ew = edge_width.clamp(1, 14);
+    let src = surface.bytes();
+    let stride = w * 4;
+    // Stage 1: Direct packed-RGBA8 parallel Huang sliding-column median (no Vec<i32>, no nested rayon!)
+    let med: Vec<u8> = if sm <= 1 {
+        src.to_vec()
+    } else {
+        let m0 = -(sm / 2);
+        let m1 = m0 + sm - 1;
+        let target_rank = (sm * sm - 1) / 2;
+        let mut out = vec![0u8; src.len()];
+        out.par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(y, drow)| {
+                let yi = y as i32;
+                let mut row_ptrs = Vec::with_capacity(sm as usize);
+                for dy in m0..=m1 {
+                    let sy = (yi + dy).clamp(0, h as i32 - 1) as usize;
+                    row_ptrs.push(&src[sy * stride..(sy + 1) * stride]);
+                }
+                let mut h_r = [0i32; 256];
+                let mut h_g = [0i32; 256];
+                let mut h_b = [0i32; 256];
+                let mut c_r = [0i32; 16];
+                let mut c_g = [0i32; 16];
+                let mut c_b = [0i32; 16];
+                for dx in m0..=m1 {
+                    let sx = dx.clamp(0, w as i32 - 1) as usize * 4;
+                    for &srow in &row_ptrs {
+                        let vr = srow[sx] as usize;
+                        let vg = srow[sx + 1] as usize;
+                        let vb = srow[sx + 2] as usize;
+                        h_r[vr] += 1;
+                        c_r[vr >> 4] += 1;
+                        h_g[vg] += 1;
+                        c_g[vg >> 4] += 1;
+                        h_b[vb] += 1;
+                        c_b[vb >> 4] += 1;
+                    }
+                }
+                #[inline(always)]
+                fn find_med(hist: &[i32; 256], coarse: &[i32; 16], target: i32) -> u8 {
+                    let mut acc = 0i32;
+                    let mut b = 0usize;
+                    while b < 16 {
+                        let next = acc + coarse[b];
+                        if next > target {
+                            break;
+                        }
+                        acc = next;
+                        b += 1;
+                    }
+                    let base = (b.min(15)) << 4;
+                    for off in 0..16 {
+                        acc += hist[base + off];
+                        if acc > target {
+                            return (base + off) as u8;
+                        }
+                    }
+                    255
+                }
+                drow[0] = find_med(&h_r, &c_r, target_rank);
+                drow[1] = find_med(&h_g, &c_g, target_rank);
+                drow[2] = find_med(&h_b, &c_b, target_rank);
+                for x in 1..w {
+                    let out_x = (x as i32 - 1 + m0).clamp(0, w as i32 - 1) as usize * 4;
+                    let in_x = (x as i32 + m1).clamp(0, w as i32 - 1) as usize * 4;
+                    if out_x != in_x {
+                        for &srow in &row_ptrs {
+                            let or = srow[out_x] as usize;
+                            let og = srow[out_x + 1] as usize;
+                            let ob = srow[out_x + 2] as usize;
+                            h_r[or] -= 1;
+                            c_r[or >> 4] -= 1;
+                            h_g[og] -= 1;
+                            c_g[og >> 4] -= 1;
+                            h_b[ob] -= 1;
+                            c_b[ob >> 4] -= 1;
+                            let ir = srow[in_x] as usize;
+                            let ig = srow[in_x + 1] as usize;
+                            let ib = srow[in_x + 2] as usize;
+                            h_r[ir] += 1;
+                            c_r[ir >> 4] += 1;
+                            h_g[ig] += 1;
+                            c_g[ig >> 4] += 1;
+                            h_b[ib] += 1;
+                            c_b[ib >> 4] += 1;
+                        }
+                    }
+                    let d = x * 4;
+                    drow[d] = find_med(&h_r, &c_r, target_rank);
+                    drow[d + 1] = find_med(&h_g, &c_g, target_rank);
+                    drow[d + 2] = find_med(&h_b, &c_b, target_rank);
+                }
+            });
+        out
+    };
+    // Stage 2: Separable packed-RGBA8 H+V max-min + brightness scaling directly into output RGBA8
+    let r1 = ew / 2;
+    let r0 = r1 - ew;
+    let mut h_min = vec![0u8; src.len()];
+    let mut h_max = vec![0u8; src.len()];
+    h_min
+        .par_chunks_exact_mut(stride)
+        .zip(h_max.par_chunks_exact_mut(stride))
+        .zip(med.par_chunks_exact(stride))
+        .for_each(|((mn_row, mx_row), srow)| {
+            let max_x = w as i32 - 1;
+            for x in 0..w {
+                let xi = x as i32;
+                let (mut mnr, mut mng, mut mnb) = (255u8, 255u8, 255u8);
+                let (mut mxr, mut mxg, mut mxb) = (0u8, 0u8, 0u8);
+                for dx in r0..=r1 {
+                    let o = (xi + dx).clamp(0, max_x) as usize * 4;
+                    let (r, g, b) = (srow[o], srow[o + 1], srow[o + 2]);
+                    if r < mnr {
+                        mnr = r;
+                    }
+                    if r > mxr {
+                        mxr = r;
+                    }
+                    if g < mng {
+                        mng = g;
+                    }
+                    if g > mxg {
+                        mxg = g;
+                    }
+                    if b < mnb {
+                        mnb = b;
+                    }
+                    if b > mxb {
+                        mxb = b;
+                    }
+                }
+                let d = x * 4;
+                mn_row[d] = mnr;
+                mn_row[d + 1] = mng;
+                mn_row[d + 2] = mnb;
+                mx_row[d] = mxr;
+                mx_row[d + 1] = mxg;
+                mx_row[d + 2] = mxb;
+            }
+        });
+    let mut dst = vec![0u8; src.len()];
+    dst.par_chunks_exact_mut(stride)
+        .zip(src.par_chunks_exact(stride))
+        .enumerate()
+        .for_each(|(y, (drow, srow))| {
+            let yi = y as i32;
+            let max_y = h as i32 - 1;
+            for x in 0..w {
+                let d = x * 4;
+                let (mut mnr, mut mng, mut mnb) = (255u8, 255u8, 255u8);
+                let (mut mxr, mut mxg, mut mxb) = (0u8, 0u8, 0u8);
+                for dy in r0..=r1 {
+                    let off = (yi + dy).clamp(0, max_y) as usize * stride + d;
+                    let (lr, lg, lb) = (h_min[off], h_min[off + 1], h_min[off + 2]);
+                    let (hr, hg, hb) = (h_max[off], h_max[off + 1], h_max[off + 2]);
+                    if lr < mnr {
+                        mnr = lr;
+                    }
+                    if hr > mxr {
+                        mxr = hr;
+                    }
+                    if lg < mng {
+                        mng = lg;
+                    }
+                    if hg > mxg {
+                        mxg = hg;
+                    }
+                    if lb < mnb {
+                        mnb = lb;
+                    }
+                    if hb > mxb {
+                        mxb = hb;
+                    }
+                }
+                drow[d] = ((((mxr - mnr) as i32) * eb + 1) / 2).min(255) as u8;
+                drow[d + 1] = ((((mxg - mng) as i32) * eb + 1) / 2).min(255) as u8;
+                drow[d + 2] = ((((mxb - mnb) as i32) * eb + 1) / 2).min(255) as u8;
+                drow[d + 3] = srow[d + 3];
+            }
+        });
     Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
 }
 
@@ -613,38 +954,56 @@ pub fn halftone_pattern_dot(
     let ph = h + 2 * pad;
     let src = surface.bytes();
     let n = w * h;
-    let gray: Vec<i32> = (0..n)
-        .map(|i| {
-            gallery_gray_ceil(
-                src[i * 4] as i32,
-                src[i * 4 + 1] as i32,
-                src[i * 4 + 2] as i32,
-            )
-        })
-        .collect();
+    let mut gray = vec![0i32; n];
+    gray.par_chunks_exact_mut(w)
+        .zip(src.par_chunks_exact(w * 4))
+        .for_each(|(grow, srow)| {
+            for (g_slot, sp) in grow.iter_mut().zip(srow.chunks_exact(4)) {
+                *g_slot = gallery_gray_ceil(sp[0] as i32, sp[1] as i32, sp[2] as i32);
+            }
+        });
     let mut buf = vec![0i32; pw * ph];
-    for py in 0..ph {
-        let sy = (py as i32 - pad as i32).clamp(0, h as i32 - 1) as usize * w;
-        let ky = py.saturating_sub(pad) / period;
-        for px in 0..pw {
-            let sx = (px as i32 - pad as i32).clamp(0, w as i32 - 1) as usize;
-            let kx = px.saturating_sub(pad) / period;
-            let wt = if ((kx + ky) & 1) == 1 { 84 } else { 40 };
-            buf[py * pw + px] = (gray[sy + sx] * wt + 127) / 255;
-        }
-    }
+    buf.par_chunks_exact_mut(pw)
+        .enumerate()
+        .for_each(|(py, brow)| {
+            let sy = (py as i32 - pad as i32).clamp(0, h as i32 - 1) as usize * w;
+            let ky = py.saturating_sub(pad) / period;
+            let grow = &gray[sy..sy + w];
+            for (px, b_slot) in brow.iter_mut().enumerate() {
+                let sx = (px as i32 - pad as i32).clamp(0, w as i32 - 1) as usize;
+                let kx = px.saturating_sub(pad) / period;
+                let wt = if ((kx + ky) & 1) == 1 { 84 } else { 40 };
+                *b_slot = (grow[sx] * wt + 127) / 255;
+            }
+        });
     buf = gallery_box_clamp(&buf, pw, ph, bsz, b_lo);
     buf = gallery_box_clamp(&buf, pw, ph, bsz, b_lo);
     let mut vals = vec![0i32; n];
-    let mut hist = [0usize; 256];
-    for y in 0..h {
-        let sr = (y + pad) * pw + pad;
-        for x in 0..w {
-            let v = buf[sr + x].clamp(0, 255);
-            vals[y * w + x] = v;
-            hist[v as usize] += 1;
-        }
-    }
+    let hist = vals
+        .par_chunks_exact_mut(w)
+        .enumerate()
+        .fold(
+            || [0usize; 256],
+            |mut local, (y, vrow)| {
+                let sr = (y + pad) * pw + pad;
+                let brow = &buf[sr..sr + w];
+                for x in 0..w {
+                    let v = brow[x].clamp(0, 255);
+                    vrow[x] = v;
+                    local[v as usize] += 1;
+                }
+                local
+            },
+        )
+        .reduce(
+            || [0usize; 256],
+            |mut a, b| {
+                for i in 0..256 {
+                    a[i] += b[i];
+                }
+                a
+            },
+        );
     let thresh = ((n as f64) * (cntr as f64) / 100.0) as usize;
     let mut acc = 0usize;
     let mut lo = 0i32;
@@ -669,11 +1028,33 @@ pub fn halftone_pattern_dot(
         hi = (hi + 1).min(255);
     }
     let rng = (hi - lo).max(1) as f64;
-    let tones: Vec<i32> = vals
-        .into_iter()
-        .map(|v| (((v - lo) as f64 * 255.0 / rng + 0.5).floor() as i32).clamp(0, 255))
-        .collect();
-    gallery_tone_surface(surface, &tones, fg, bg)
+    let mut tone_lut = [[0u8; 3]; 256];
+    let (fr, fg_c, fb) = (fg[0] as i32, fg[1] as i32, fg[2] as i32);
+    let (br, bg_c, bb) = (bg[0] as i32, bg[1] as i32, bg[2] as i32);
+    for (v, slot) in tone_lut.iter_mut().enumerate() {
+        let t = (((v as i32 - lo) as f64 * 255.0 / rng + 0.5).floor() as i32).clamp(0, 255);
+        let inv = 255 - t;
+        *slot = [
+            ((fr * inv + br * t + 127) / 255) as u8,
+            ((fg_c * inv + bg_c * t + 127) / 255) as u8,
+            ((fb * inv + bb * t + 127) / 255) as u8,
+        ];
+    }
+    let mut dst = vec![0u8; src.len()];
+    dst.par_chunks_exact_mut(w * 4)
+        .zip(src.par_chunks_exact(w * 4))
+        .zip(vals.par_chunks_exact(w))
+        .for_each(|((drow, srow), vrow)| {
+            for x in 0..w {
+                let rgb = tone_lut[vrow[x] as usize];
+                let o = x * 4;
+                drow[o] = rgb[0];
+                drow[o + 1] = rgb[1];
+                drow[o + 2] = rgb[2];
+                drow[o + 3] = srow[o + 3];
+            }
+        });
+    Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
 }
 
 pub fn bas_relief(
@@ -808,26 +1189,25 @@ pub fn plastic_wrap(
     let ph = h + 2 * pad;
     let src = surface.bytes();
     let mut gp = vec![0i32; pw * ph];
-    for y in 0..h {
-        let py = y + pad;
-        for x in 0..w {
-            let i = (y * w + x) * 4;
-            gp[py * pw + x + pad] =
-                gallery_gray_ceil(src[i] as i32, src[i + 1] as i32, src[i + 2] as i32);
-        }
-        let lv = gp[py * pw + pad];
-        let rv = gp[py * pw + pad + w - 1];
-        for k in 0..pad {
-            gp[py * pw + k] = lv;
-            gp[py * pw + pad + w + k] = rv;
-        }
-    }
-    for k in 0..pad {
-        for x in 0..pw {
-            gp[k * pw + x] = gp[pad * pw + x];
-            gp[(pad + h + k) * pw + x] = gp[(pad + h - 1) * pw + x];
-        }
-    }
+    gp.par_chunks_exact_mut(pw)
+        .enumerate()
+        .for_each(|(py, row)| {
+            let sy = (py as i32 - pad as i32).clamp(0, h as i32 - 1) as usize;
+            let srow = &src[sy * w * 4..(sy + 1) * w * 4];
+            for x in 0..w {
+                let o = x * 4;
+                row[pad + x] =
+                    gallery_gray_ceil(srow[o] as i32, srow[o + 1] as i32, srow[o + 2] as i32);
+            }
+            let lv = row[pad];
+            let rv = row[pad + w - 1];
+            for v in &mut row[..pad] {
+                *v = lv;
+            }
+            for v in &mut row[pad + w..] {
+                *v = rv;
+            }
+        });
     let mut b = gp;
     if pre_sz > 1 {
         b = gallery_box_clamp(&b, pw, ph, pre_sz, pre_lo);
@@ -843,29 +1223,32 @@ pub fn plastic_wrap(
     let radius = (w.min(h) / 2).max(1) as i32;
     let mut ex = vec![0i32; pw * ph];
     let mut ey = vec![0i32; pw * ph];
-    for py in 0..ph {
-        let y_coord = py as i32 - pad as i32;
-        let amb_y = y_coord.max(0);
-        let row = py * pw;
-        let prev_row = py.saturating_sub(1) * pw;
-        for px in 0..pw {
-            let x_coord = px as i32 - pad as i32;
-            let amb_x = x_coord.max(0);
-            let cur = b[row + px];
-            let gx = cur - b[row + px.saturating_sub(1)];
-            let gy = cur - b[prev_row + px];
-            ex[row + px] = if gx == 0 {
-                amb_x
-            } else {
-                half_w + ((atan_q[(gx.clamp(-255, 255) + 255) as usize] - 32) * radius) / 32
-            };
-            ey[row + px] = if gy == 0 {
-                amb_y
-            } else {
-                half_h + ((atan_q[(gy.clamp(-255, 255) + 255) as usize] - 32) * radius) / 32
-            };
-        }
-    }
+    ex.par_chunks_exact_mut(pw)
+        .zip(ey.par_chunks_exact_mut(pw))
+        .enumerate()
+        .for_each(|(py, (ex_row, ey_row))| {
+            let y_coord = py as i32 - pad as i32;
+            let amb_y = y_coord.max(0);
+            let cur_row = &b[py * pw..(py + 1) * pw];
+            let prev_row = &b[py.saturating_sub(1) * pw..(py.saturating_sub(1) + 1) * pw];
+            for px in 0..pw {
+                let x_coord = px as i32 - pad as i32;
+                let amb_x = x_coord.max(0);
+                let cur = cur_row[px];
+                let gx = cur - cur_row[px.saturating_sub(1)];
+                let gy = cur - prev_row[px];
+                ex_row[px] = if gx == 0 {
+                    amb_x
+                } else {
+                    half_w + ((atan_q[(gx.clamp(-255, 255) + 255) as usize] - 32) * radius) / 32
+                };
+                ey_row[px] = if gy == 0 {
+                    amb_y
+                } else {
+                    half_h + ((atan_q[(gy.clamp(-255, 255) + 255) as usize] - 32) * radius) / 32
+                };
+            }
+        });
     if sm > 1 {
         ex = gallery_box_clamp(&ex, pw, ph, sm, sm_lo);
         ex = gallery_box_clamp(&ex, pw, ph, sm, sm_lo);

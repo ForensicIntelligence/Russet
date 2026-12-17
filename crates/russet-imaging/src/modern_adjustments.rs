@@ -359,20 +359,84 @@ pub fn auto_color_calibrated(surface: &Surface, clip_percent: f64) -> Surface {
             .converted(surface.depth(), surface.color_encoding());
     }
     let src = surface.bytes();
-    let mut hist = [[0usize; 256]; 3];
-    let mut by_luma: Vec<(f64, u8, u8, u8)> = Vec::with_capacity(n);
+    // Parallel O(N) 25,501-bin exact integer luma bucket selection (replaces O(N log N) full-image sort)
+    // and simultaneous per-channel RGB histograms.
+    let (hist, lum_hist) = src
+        .par_chunks(16_384 * 4)
+        .fold(
+            || ([[0usize; 256]; 3], vec![0u32; 25_501]),
+            |(mut h, mut lh), chunk| {
+                for px in chunk.chunks_exact(4) {
+                    let r = px[0] as usize;
+                    let g = px[1] as usize;
+                    let b = px[2] as usize;
+                    h[0][r] += 1;
+                    h[1][g] += 1;
+                    h[2][b] += 1;
+                    lh[r * 30 + g * 59 + b * 11] += 1;
+                }
+                (h, lh)
+            },
+        )
+        .reduce(
+            || ([[0usize; 256]; 3], vec![0u32; 25_501]),
+            |(mut ha, mut la), (hb, lb)| {
+                for c in 0..3 {
+                    for i in 0..256 {
+                        ha[c][i] += hb[c][i];
+                    }
+                }
+                for i in 0..25_501 {
+                    la[i] += lb[i];
+                }
+                (ha, la)
+            },
+        );
+
+    let clip_idx = (((n as f64) * clip_percent.clamp(0.0, 0.25)).floor() as usize).min(n - 1);
+    let light_rank = n.saturating_sub(1).saturating_sub(clip_idx);
+
+    let find_bucket_and_offset = |rank: usize| -> (usize, usize) {
+        let mut acc = 0usize;
+        for (b, &cnt) in lum_hist.iter().enumerate() {
+            let next = acc + cnt as usize;
+            if next > rank {
+                return (b, rank - acc);
+            }
+            acc = next;
+        }
+        (25_500, 0)
+    };
+    let (dark_b, dark_off) = find_bucket_and_offset(clip_idx);
+    let (light_b, light_off) = find_bucket_and_offset(light_rank);
+
+    // Exact IEEE-754 tie break: collect ONLY the pixels in the single target bucket (~0.01% of image)
+    // and stable-sort by exact `r*0.30 + g*0.59 + b*0.11`, guaranteeing 0-bit identity with full sort.
+    let mut dark_bucket: Vec<(f64, u8, u8, u8)> = Vec::new();
+    let mut light_bucket: Vec<(f64, u8, u8, u8)> = Vec::new();
     for px in src.chunks_exact(4) {
         let (r, g, b) = (px[0], px[1], px[2]);
-        hist[0][r as usize] += 1;
-        hist[1][g as usize] += 1;
-        hist[2][b as usize] += 1;
-        let lum = r as f64 * 0.30 + g as f64 * 0.59 + b as f64 * 0.11;
-        by_luma.push((lum, r, g, b));
+        let lum_i = (r as usize) * 30 + (g as usize) * 59 + (b as usize) * 11;
+        if lum_i == dark_b {
+            let lum = r as f64 * 0.30 + g as f64 * 0.59 + b as f64 * 0.11;
+            dark_bucket.push((lum, r, g, b));
+        }
+        if lum_i == light_b && light_b != dark_b {
+            let lum = r as f64 * 0.30 + g as f64 * 0.59 + b as f64 * 0.11;
+            light_bucket.push((lum, r, g, b));
+        }
     }
-    by_luma.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let clip_idx = (((n as f64) * clip_percent.clamp(0.0, 0.25)).floor() as usize).min(n - 1);
-    let dark = by_luma[clip_idx];
-    let light = by_luma[n.saturating_sub(1).saturating_sub(clip_idx)];
+    dark_bucket.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let d_el = dark_bucket[dark_off.min(dark_bucket.len().saturating_sub(1))];
+    let dark = (d_el.1, d_el.2, d_el.3);
+    let light = if light_b == dark_b {
+        let l_el = dark_bucket[light_off.min(dark_bucket.len().saturating_sub(1))];
+        (l_el.1, l_el.2, l_el.3)
+    } else {
+        light_bucket.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let l_el = light_bucket[light_off.min(light_bucket.len().saturating_sub(1))];
+        (l_el.1, l_el.2, l_el.3)
+    };
 
     let upper_clip = |h_arr: &[usize; 256]| -> f64 {
         let mut acc = 0usize;
@@ -389,8 +453,8 @@ pub fn auto_color_calibrated(surface: &Surface, clip_percent: f64) -> Surface {
         upper_clip(&hist[1]),
         upper_clip(&hist[2]),
     ];
-    let ib = [dark.1 as f64, dark.2 as f64, dark.3 as f64];
-    let lt = [light.1 as f64, light.2 as f64, light.3 as f64];
+    let ib = [dark.0 as f64, dark.1 as f64, dark.2 as f64];
+    let lt = [light.0 as f64, light.1 as f64, light.2 as f64];
     let mut scale = 1.0f64;
     for c in 0..3 {
         let span_c = (cmax[c] - ib[c]).max(1.0);
@@ -405,22 +469,39 @@ pub fn auto_color_calibrated(surface: &Surface, clip_percent: f64) -> Surface {
         iw_int[c] = (raw_w + 0.5).floor().max(ib[c] + 1.0);
     }
 
-    let (mut sum_r, mut sum_g, mut sum_b) = (0.0f64, 0.0f64, 0.0f64);
-    let mut mid_count = 0usize;
-    for px in src.chunks_exact(4) {
-        let sr = ((px[0] as f64 - ib[0]) / (iw[0] - ib[0])).clamp(0.0, 1.0);
-        let sg = ((px[1] as f64 - ib[1]) / (iw[1] - ib[1])).clamp(0.0, 1.0);
-        let sb = ((px[2] as f64 - ib[2]) / (iw[2] - ib[2])).clamp(0.0, 1.0);
-        let mx = sr.max(sg).max(sb);
-        let mn = sr.min(sg).min(sb);
-        let mean = (sr + sg + sb) / 3.0;
-        if (mx - mn) <= 0.40 && (0.20..=0.80).contains(&mean) {
-            sum_r += sr;
-            sum_g += sg;
-            sum_b += sb;
-            mid_count += 1;
+    // Precompute exact 256-entry stretch LUTs + parallel neutral midtone accumulation
+    let mut stretch_lut = [[0.0f64; 256]; 3];
+    for c in 0..3 {
+        let denom = iw[c] - ib[c];
+        for (v, slot) in stretch_lut[c].iter_mut().enumerate() {
+            *slot = ((v as f64 - ib[c]) / denom).clamp(0.0, 1.0);
         }
     }
+    let (sum_r, sum_g, sum_b, mid_count) = src
+        .par_chunks(16_384 * 4)
+        .map(|chunk| {
+            let (mut sr_s, mut sg_s, mut sb_s) = (0.0f64, 0.0f64, 0.0f64);
+            let mut cnt = 0usize;
+            for px in chunk.chunks_exact(4) {
+                let sr = stretch_lut[0][px[0] as usize];
+                let sg = stretch_lut[1][px[1] as usize];
+                let sb = stretch_lut[2][px[2] as usize];
+                let mx = sr.max(sg).max(sb);
+                let mn = sr.min(sg).min(sb);
+                let mean = (sr + sg + sb) / 3.0;
+                if (mx - mn) <= 0.40 && (0.20..=0.80).contains(&mean) {
+                    sr_s += sr;
+                    sg_s += sg;
+                    sb_s += sb;
+                    cnt += 1;
+                }
+            }
+            (sr_s, sg_s, sb_s, cnt)
+        })
+        .reduce(
+            || (0.0, 0.0, 0.0, 0usize),
+            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
+        );
     let mut gamma = [1.0f64; 3];
     if mid_count > 0 {
         let av = [
@@ -454,12 +535,18 @@ pub fn auto_color_calibrated(surface: &Surface, clip_percent: f64) -> Surface {
             *slot = clamp_u8((mapped * 255.0 + 0.5).floor() as i32);
         }
     }
-    let mut dst = src.to_vec();
-    dst.par_chunks_exact_mut(4).for_each(|px| {
-        px[0] = luts[0][px[0] as usize];
-        px[1] = luts[1][px[1] as usize];
-        px[2] = luts[2][px[2] as usize];
-    });
+    let stride = w * 4;
+    let mut dst = vec![0u8; src.len()];
+    dst.par_chunks_exact_mut(stride)
+        .zip(src.par_chunks_exact(stride))
+        .for_each(|(drow, srow)| {
+            for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                dp[0] = luts[0][sp[0] as usize];
+                dp[1] = luts[1][sp[1] as usize];
+                dp[2] = luts[2][sp[2] as usize];
+                dp[3] = sp[3];
+            }
+        });
     Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
 }
 

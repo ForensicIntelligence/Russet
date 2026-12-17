@@ -153,18 +153,30 @@ pub fn apply_lut_rgb8(
     g_lut: &[u8; 256],
     b_lut: &[u8; 256],
 ) -> Surface {
-    let mut out = surface.clone();
-    let map_px = |px: &mut [u8]| {
-        px[0] = r_lut[px[0] as usize];
-        px[1] = g_lut[px[1] as usize];
-        px[2] = b_lut[px[2] as usize];
-    };
-    if out.pixel_count() >= 4_096 {
-        out.bytes_mut().par_chunks_exact_mut(4).for_each(map_px);
-    } else {
-        out.bytes_mut().chunks_exact_mut(4).for_each(map_px);
+    let src = surface.bytes();
+    let stride = (surface.width() as usize) * 4;
+    if src.is_empty() || stride == 0 {
+        return surface.clone();
     }
-    out
+    let mut dst = vec![0u8; src.len()];
+    let map_row = |(drow, srow): (&mut [u8], &[u8])| {
+        for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+            dp[0] = r_lut[sp[0] as usize];
+            dp[1] = g_lut[sp[1] as usize];
+            dp[2] = b_lut[sp[2] as usize];
+            dp[3] = sp[3];
+        }
+    };
+    if surface.pixel_count() >= 4_096 {
+        dst.par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .for_each(map_row);
+    } else {
+        dst.chunks_exact_mut(stride)
+            .zip(src.chunks_exact(stride))
+            .for_each(map_row);
+    }
+    Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
 }
 
 /// Applies per-channel 4,097-entry 15-bit LUTs (+ optional master LUT) to an `RGB16` surface.
@@ -1128,10 +1140,10 @@ pub fn hue_saturation(surface: &Surface, params: &HueSaturationParams) -> Surfac
         } else {
             (255.0 * light as f64 / 100.0).round() as i32
         };
-        let mut out = surface.clone();
-        out.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
-            let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
-            let mut l = (r.max(g.max(b)) + r.min(g.min(b))) >> 1;
+        // Precompute exact 256-entry RGB LUT indexed by initial l = (max + min) >> 1
+        let mut lut = [[0u8; 3]; 256];
+        for (li, slot) in lut.iter_mut().enumerate() {
+            let mut l = li as i32;
             if light < 0 {
                 l = (l * l_scale + 127) / 255;
             } else if light > 0 {
@@ -1151,11 +1163,29 @@ pub fn hue_saturation(surface: &Surface, params: &HueSaturationParams) -> Surfac
                 4 => (up, mn, mx),
                 _ => (mx, mn, dn),
             };
-            px[0] = or as u8;
-            px[1] = og as u8;
-            px[2] = ob as u8;
-        });
-        return out;
+            *slot = [or as u8, og as u8, ob as u8];
+        }
+        let src = surface.bytes();
+        let stride = (surface.width() as usize) * 4;
+        if src.is_empty() || stride == 0 {
+            return surface.clone();
+        }
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .for_each(|(drow, srow)| {
+                for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    let (r, g, b) = (sp[0] as usize, sp[1] as usize, sp[2] as usize);
+                    let l = (r.max(g.max(b)) + r.min(g.min(b))) >> 1;
+                    let rgb = lut[l];
+                    dp[0] = rgb[0];
+                    dp[1] = rgb[1];
+                    dp[2] = rgb[2];
+                    dp[3] = sp[3];
+                }
+            });
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
     }
 
     let active_ranges: Vec<HueSatRange> = params
@@ -1296,117 +1326,170 @@ pub fn hue_saturation(surface: &Surface, params: &HueSaturationParams) -> Surfac
             }
         };
 
-        let mut out = surface.clone();
-        out.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
-            let mut r = px[0] as i32;
-            let mut g = px[1] as i32;
-            let mut b = px[2] as i32;
-            if m_light < 0 {
-                r = (r * l_scale_m + 127) / 255;
-                g = (g * l_scale_m + 127) / 255;
-                b = (b * l_scale_m + 127) / 255;
+        // Precompute exact 1530-entry hue/lightness/saturation LUTs so zero range math runs per pixel!
+        let mut light_lut = [0i32; 256];
+        for (v, slot) in light_lut.iter_mut().enumerate() {
+            let vi = v as i32;
+            *slot = if m_light < 0 {
+                (vi * l_scale_m + 127) / 255
             } else if m_light > 0 {
-                r += ((255 - r) * l_scale_m + 127) / 255;
-                g += ((255 - g) * l_scale_m + 127) / 255;
-                b += ((255 - b) * l_scale_m + 127) / 255;
-            }
-            let mut mx = r.max(g.max(b));
-            let mut mn = r.min(g.min(b));
-            let mut d0 = mx - mn;
-            if d0 == 0 {
-                px[0] = mx as u8;
-                px[1] = mx as u8;
-                px[2] = mx as u8;
-                return;
-            }
-            let half_d = d0 >> 1;
-            let (sec, f) = if mx == r {
-                if g >= b {
-                    (0, ((g - b) * 255 + half_d) / d0)
-                } else {
-                    (5, 255 - (((b - g) * 255 + half_d) / d0))
-                }
-            } else if mx == g {
-                if b >= r {
-                    (2, ((b - r) * 255 + half_d) / d0)
-                } else {
-                    (1, 255 - (((r - b) * 255 + half_d) / d0))
-                }
-            } else if r >= g {
-                (4, ((r - g) * 255 + half_d) / d0)
+                vi + ((255 - vi) * l_scale_m + 127) / 255
             } else {
-                (3, 255 - (((g - r) * 255 + half_d) / d0))
+                vi
             };
-            let h0 = sec * 255 + f;
+        }
+        let mut h_idx_lut = [0i32; 1530];
+        let mut h_sec_lut = [0u8; 1530];
+        let mut h_rem_lut = [0i32; 1530];
+        let mut r_light_lut = [0.0f64; 1530];
+        let mut sat_mult_tables: Vec<[i32; 1530]> = Vec::new();
+        let mut sat_is_pos: Vec<bool> = Vec::new();
+        for &rng in &active_ranges {
+            if rng.values.saturation != 0 {
+                let mut tbl = [256i32; 1530];
+                let is_pos = rng.values.saturation > 0;
+                if is_pos {
+                    let mult_full = if rng.values.saturation >= 100 {
+                        65_536
+                    } else {
+                        (255.0 / (1.0 - rng.values.saturation as f64 / 100.0)) as i32
+                    };
+                    for (h0, slot) in tbl.iter_mut().enumerate() {
+                        let w128 = range_weight128(rng, h0 as i32);
+                        if w128 > 0 {
+                            *slot = 256 + (((mult_full - 256) * w128 + 63) >> 7);
+                        }
+                    }
+                } else {
+                    let mult_full = 256 - ((-rng.values.saturation) * 255) / 100;
+                    for (h0, slot) in tbl.iter_mut().enumerate() {
+                        let w128 = range_weight128(rng, h0 as i32);
+                        if w128 > 0 {
+                            *slot = 256 - (((256 - mult_full) * w128 + 63) >> 7);
+                        }
+                    }
+                }
+                sat_mult_tables.push(tbl);
+                sat_is_pos.push(is_pos);
+            }
+        }
+        for h0 in 0..1530usize {
             let mut range_hue_shift = 0.0f64;
             let mut range_light = 0.0f64;
             for &rng in &active_ranges {
-                let w128 = range_weight128(rng, h0);
+                let w128 = range_weight128(rng, h0 as i32);
                 if w128 > 0 {
                     let wf = (w128 as f64) / 128.0;
                     range_hue_shift += (rng.values.hue as f64) * (1536.0 / 360.0) * wf;
                     range_light += (rng.values.lightness as f64) * wf;
                 }
             }
-            if range_light.abs() > 1e-6 {
-                let amt = (range_light.abs() / 100.0).min(1.0);
-                if range_light < 0.0 {
-                    mx = ((mx as f64) * (1.0 - amt) + (mn as f64) * amt + 0.5).floor() as i32;
-                } else {
-                    mn = ((mn as f64) * (1.0 - amt) + (mx as f64) * amt + 0.5).floor() as i32;
-                }
-                d0 = mx - mn;
-            }
+            r_light_lut[h0] = range_light;
             let h_shift = (m_hue * 1530.0 / 360.0 + range_hue_shift + 0.5).floor() as i32;
-            let h_idx = (h0 + h_shift).rem_euclid(1530);
-            let s = mx + mn;
-            let mut d = d0;
-            let max_d = s.min(510 - s);
-            if m_sat > 0 && max_d > 0 {
-                let den = (255 - m_sat_pos).max(1);
-                d = max_d.min((d * 255 + (den - 1) / 2) / den);
-            } else if m_sat < 0 {
-                d = (d * (255 - m_sat_neg) + 127) / 255;
-            }
-            for &rng in &active_ranges {
-                let w128 = range_weight128(rng, h0);
-                if w128 <= 0 || max_d <= 0 || rng.values.saturation == 0 {
-                    continue;
-                }
-                if rng.values.saturation > 0 {
-                    let mult_full = if rng.values.saturation >= 100 {
-                        65_536
+            let h_idx = (h0 as i32 + h_shift).rem_euclid(1530);
+            h_idx_lut[h0] = h_idx;
+            h_sec_lut[h0] = (h_idx / 255) as u8;
+            h_rem_lut[h0] = h_idx % 255;
+        }
+
+        let src = surface.bytes();
+        let stride = (surface.width() as usize) * 4;
+        if src.is_empty() || stride == 0 {
+            return surface.clone();
+        }
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .for_each(|(drow, srow)| {
+                for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    let r = light_lut[sp[0] as usize];
+                    let g = light_lut[sp[1] as usize];
+                    let b = light_lut[sp[2] as usize];
+                    let mut mx = r.max(g.max(b));
+                    let mut mn = r.min(g.min(b));
+                    let mut d0 = mx - mn;
+                    if d0 == 0 {
+                        dp[0] = mx as u8;
+                        dp[1] = mx as u8;
+                        dp[2] = mx as u8;
+                        dp[3] = sp[3];
+                        continue;
+                    }
+                    let half_d = d0 >> 1;
+                    let (sec, f) = if mx == r {
+                        if g >= b {
+                            (0, ((g - b) * 255 + half_d) / d0)
+                        } else {
+                            (5, 255 - (((b - g) * 255 + half_d) / d0))
+                        }
+                    } else if mx == g {
+                        if b >= r {
+                            (2, ((b - r) * 255 + half_d) / d0)
+                        } else {
+                            (1, 255 - (((r - b) * 255 + half_d) / d0))
+                        }
+                    } else if r >= g {
+                        (4, ((r - g) * 255 + half_d) / d0)
                     } else {
-                        (255.0 / (1.0 - rng.values.saturation as f64 / 100.0)) as i32
+                        (3, 255 - (((g - r) * 255 + half_d) / d0))
                     };
-                    let mult = 256 + (((mult_full - 256) * w128 + 63) >> 7);
-                    d = max_d.min((d * mult + 128) >> 8);
-                } else {
-                    let mult_full = 256 - ((-rng.values.saturation) * 255) / 100;
-                    let mult = 256 - (((256 - mult_full) * w128 + 63) >> 7);
-                    d = ((d * mult + 128) >> 8).max(0);
+                    let h0 = (sec * 255 + f) as usize;
+                    let range_light = r_light_lut[h0];
+                    if range_light.abs() > 1e-6 {
+                        let amt = (range_light.abs() / 100.0).min(1.0);
+                        if range_light < 0.0 {
+                            mx = ((mx as f64) * (1.0 - amt) + (mn as f64) * amt + 0.5).floor()
+                                as i32;
+                        } else {
+                            mn = ((mn as f64) * (1.0 - amt) + (mx as f64) * amt + 0.5).floor()
+                                as i32;
+                        }
+                        d0 = mx - mn;
+                    }
+                    let s = mx + mn;
+                    let mut d = d0;
+                    let max_d = s.min(510 - s);
+                    if m_sat > 0 && max_d > 0 {
+                        let den = (255 - m_sat_pos).max(1);
+                        d = max_d.min((d * 255 + (den - 1) / 2) / den);
+                    } else if m_sat < 0 {
+                        d = (d * (255 - m_sat_neg) + 127) / 255;
+                    }
+                    if max_d > 0 {
+                        for (tbl, &is_pos) in sat_mult_tables.iter().zip(sat_is_pos.iter()) {
+                            let mult = tbl[h0];
+                            if mult != 256 {
+                                if is_pos {
+                                    d = max_d.min((d * mult + 128) >> 8);
+                                } else {
+                                    d = ((d * mult + 128) >> 8).max(0);
+                                }
+                            }
+                        }
+                    }
+                    mx = (s + d) >> 1;
+                    mn = (s - d) >> 1;
+                    d = mx - mn;
+                    let sec2 = h_sec_lut[h0];
+                    let rem = h_rem_lut[h0];
+                    let up = mn + ((d * rem + 127) >> 8);
+                    let dn = mn + ((d * (255 - rem) + 127) >> 8);
+                    let (or, og, ob) = match sec2 {
+                        0 => (mx, up, mn),
+                        1 => (dn, mx, mn),
+                        2 => (mn, mx, up),
+                        3 => (mn, dn, mx),
+                        4 => (up, mn, mx),
+                        _ => (mx, mn, dn),
+                    };
+                    dp[0] = or as u8;
+                    dp[1] = og as u8;
+                    dp[2] = ob as u8;
+                    dp[3] = sp[3];
                 }
-            }
-            mx = (s + d) >> 1;
-            mn = (s - d) >> 1;
-            d = mx - mn;
-            let sec2 = h_idx / 255;
-            let rem = h_idx % 255;
-            let up = mn + ((d * rem + 127) >> 8);
-            let dn = mn + ((d * (255 - rem) + 127) >> 8);
-            let (or, og, ob) = match sec2 {
-                0 => (mx, up, mn),
-                1 => (dn, mx, mn),
-                2 => (mn, mx, up),
-                3 => (mn, dn, mx),
-                4 => (up, mn, mx),
-                _ => (mx, mn, dn),
-            };
-            px[0] = or as u8;
-            px[1] = og as u8;
-            px[2] = ob as u8;
-        });
-        return out;
+            });
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
     }
 
     // 16-bit Master HSL (exact 24,576-step wheel)
@@ -1667,17 +1750,31 @@ pub fn vibrance(surface: &Surface, vibrance_val: f64, saturation_val: f64) -> Su
 
 /// Photoshop 27.2.0 calibrated Desaturate (`(max + min) >> 1` on RGB8 & RGB16).
 pub fn desaturate(surface: &Surface) -> Surface {
+    if surface.depth() == PixelDepth::U8 {
+        let src = surface.bytes();
+        let stride = (surface.width() as usize) * 4;
+        if src.is_empty() || stride == 0 {
+            return surface.clone();
+        }
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .for_each(|(drow, srow)| {
+                for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    let (r, g, b) = (sp[0] as u16, sp[1] as u16, sp[2] as u16);
+                    let v = ((r.max(g.max(b)) + r.min(g.min(b))) >> 1) as u8;
+                    dp[0] = v;
+                    dp[1] = v;
+                    dp[2] = v;
+                    dp[3] = sp[3];
+                }
+            });
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
+    }
     let mut out = surface.clone();
     match surface.depth() {
-        PixelDepth::U8 => {
-            out.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
-                let (r, g, b) = (px[0] as u16, px[1] as u16, px[2] as u16);
-                let v = ((r.max(g.max(b)) + r.min(g.min(b))) >> 1) as u8;
-                px[0] = v;
-                px[1] = v;
-                px[2] = v;
-            });
-        }
+        PixelDepth::U8 => unreachable!(),
         PixelDepth::U16 => {
             for y in 0..out.height() {
                 for x in 0..out.width() {
@@ -1996,26 +2093,49 @@ pub fn channel_mixer(surface: &Surface, matrix: [[f64; 4]; 3], monochrome: bool)
     let r1 = quant(matrix[if monochrome { 0 } else { 1 }]);
     let r2 = quant(matrix[if monochrome { 0 } else { 2 }]);
 
-    let mut out = surface.clone();
-    match surface.depth() {
-        PixelDepth::U8 => {
-            out.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
-                let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
-                let or = ((r0[0] * r + r0[1] * g + r0[2] * b + r0[3] * 255 + 512) >> 10)
-                    .clamp(0, 255) as u8;
+    if surface.depth() == PixelDepth::U8 {
+        let src = surface.bytes();
+        let stride = (surface.width() as usize) * 4;
+        if src.is_empty() || stride == 0 {
+            return surface.clone();
+        }
+        let c0 = r0[3] * 255 + 512;
+        let c1 = r1[3] * 255 + 512;
+        let c2 = r2[3] * 255 + 512;
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .for_each(|(drow, srow)| {
                 if monochrome {
-                    px[0] = or;
-                    px[1] = or;
-                    px[2] = or;
+                    for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                        let (r, g, b) = (sp[0] as i32, sp[1] as i32, sp[2] as i32);
+                        let or =
+                            ((r0[0] * r + r0[1] * g + r0[2] * b + c0) >> 10).clamp(0, 255) as u8;
+                        dp[0] = or;
+                        dp[1] = or;
+                        dp[2] = or;
+                        dp[3] = sp[3];
+                    }
                 } else {
-                    px[0] = or;
-                    px[1] = ((r1[0] * r + r1[1] * g + r1[2] * b + r1[3] * 255 + 512) >> 10)
-                        .clamp(0, 255) as u8;
-                    px[2] = ((r2[0] * r + r2[1] * g + r2[2] * b + r2[3] * 255 + 512) >> 10)
-                        .clamp(0, 255) as u8;
+                    for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                        let (r, g, b) = (sp[0] as i32, sp[1] as i32, sp[2] as i32);
+                        dp[0] =
+                            ((r0[0] * r + r0[1] * g + r0[2] * b + c0) >> 10).clamp(0, 255) as u8;
+                        dp[1] =
+                            ((r1[0] * r + r1[1] * g + r1[2] * b + c1) >> 10).clamp(0, 255) as u8;
+                        dp[2] =
+                            ((r2[0] * r + r2[1] * g + r2[2] * b + c2) >> 10).clamp(0, 255) as u8;
+                        dp[3] = sp[3];
+                    }
                 }
             });
-        }
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
+    }
+
+    let mut out = surface.clone();
+    match surface.depth() {
+        PixelDepth::U8 => unreachable!(),
         PixelDepth::U16 => {
             for y in 0..out.height() {
                 for x in 0..out.width() {
@@ -2095,7 +2215,6 @@ pub fn selective_color(surface: &Surface, adjustments: [[i32; 4]; 9], relative: 
         return surface.clone();
     }
 
-    let mut out = surface.clone();
     if surface.depth() == PixelDepth::U8 {
         let mut active: Vec<(usize, [[i32; 256]; 3])> = Vec::new();
         for (r_idx, row) in adjustments.iter().enumerate() {
@@ -2140,73 +2259,86 @@ pub fn selective_color(surface: &Surface, adjustments: [[i32; 4]; 9], relative: 
             active.push((r_idx, luts));
         }
 
-        out.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
-            let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
-            let mx = r.max(g.max(b));
-            let mn = r.min(g.min(b));
-            let md = r + g + b - mx - mn;
-            let (mut dr, mut dg, mut db) = (0.0f64, 0.0f64, 0.0f64);
-            for (r_idx, luts) in &active {
-                let wt = match *r_idx {
-                    0 => {
-                        if mx == r {
-                            (mx - md) as f64
-                        } else {
-                            0.0
+        let src = surface.bytes();
+        let stride = (surface.width() as usize) * 4;
+        if src.is_empty() || stride == 0 {
+            return surface.clone();
+        }
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .for_each(|(drow, srow)| {
+                for (dp, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    let (r, g, b) = (sp[0] as i32, sp[1] as i32, sp[2] as i32);
+                    let mx = r.max(g.max(b));
+                    let mn = r.min(g.min(b));
+                    let md = r + g + b - mx - mn;
+                    let (mut dr, mut dg, mut db) = (0.0f64, 0.0f64, 0.0f64);
+                    for (r_idx, luts) in &active {
+                        let wt = match *r_idx {
+                            0 => {
+                                if mx == r {
+                                    (mx - md) as f64
+                                } else {
+                                    0.0
+                                }
+                            }
+                            1 => {
+                                if mn == b {
+                                    (md - mn) as f64
+                                } else {
+                                    0.0
+                                }
+                            }
+                            2 => {
+                                if mx == g {
+                                    (mx - md) as f64
+                                } else {
+                                    0.0
+                                }
+                            }
+                            3 => {
+                                if mn == r {
+                                    (md - mn) as f64
+                                } else {
+                                    0.0
+                                }
+                            }
+                            4 => {
+                                if mx == b {
+                                    (mx - md) as f64
+                                } else {
+                                    0.0
+                                }
+                            }
+                            5 => {
+                                if mn == g {
+                                    (md - mn) as f64
+                                } else {
+                                    0.0
+                                }
+                            }
+                            6 => ((mn as f64 - 127.5) * 2.0).max(0.0),
+                            7 => (255.0 - (mx as f64 - 127.5).abs() - (mn as f64 - 127.5).abs())
+                                .max(0.0),
+                            _ => ((127.5 - mx as f64) * 2.0).max(0.0),
+                        };
+                        if wt <= 0.0 {
+                            continue;
                         }
+                        let wf = wt / 255.0;
+                        dr += luts[0][r as usize] as f64 * wf;
+                        dg += luts[1][g as usize] as f64 * wf;
+                        db += luts[2][b as usize] as f64 * wf;
                     }
-                    1 => {
-                        if mn == b {
-                            (md - mn) as f64
-                        } else {
-                            0.0
-                        }
-                    }
-                    2 => {
-                        if mx == g {
-                            (mx - md) as f64
-                        } else {
-                            0.0
-                        }
-                    }
-                    3 => {
-                        if mn == r {
-                            (md - mn) as f64
-                        } else {
-                            0.0
-                        }
-                    }
-                    4 => {
-                        if mx == b {
-                            (mx - md) as f64
-                        } else {
-                            0.0
-                        }
-                    }
-                    5 => {
-                        if mn == g {
-                            (md - mn) as f64
-                        } else {
-                            0.0
-                        }
-                    }
-                    6 => ((mn as f64 - 127.5) * 2.0).max(0.0),
-                    7 => (255.0 - (mx as f64 - 127.5).abs() - (mn as f64 - 127.5).abs()).max(0.0),
-                    _ => ((127.5 - mx as f64) * 2.0).max(0.0),
-                };
-                if wt <= 0.0 {
-                    continue;
+                    dp[0] = ((r as f64 + dr + 0.5).floor() as i32).clamp(0, 255) as u8;
+                    dp[1] = ((g as f64 + dg + 0.5).floor() as i32).clamp(0, 255) as u8;
+                    dp[2] = ((b as f64 + db + 0.5).floor() as i32).clamp(0, 255) as u8;
+                    dp[3] = sp[3];
                 }
-                let wf = wt / 255.0;
-                dr += luts[0][r as usize] as f64 * wf;
-                dg += luts[1][g as usize] as f64 * wf;
-                db += luts[2][b as usize] as f64 * wf;
-            }
-            px[0] = ((r as f64 + dr + 0.5).floor() as i32).clamp(0, 255) as u8;
-            px[1] = ((g as f64 + dg + 0.5).floor() as i32).clamp(0, 255) as u8;
-            px[2] = ((b as f64 + db + 0.5).floor() as i32).clamp(0, 255) as u8;
-        });
-        return out;
+            });
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
     }
 
     // 16-bit & F32 fallback via exact 15-bit working grid
@@ -2246,11 +2378,29 @@ pub fn equalize(surface: &Surface) -> Surface {
         return surface.clone();
     }
     if surface.depth() == PixelDepth::U8 {
-        for px in surface.bytes().chunks_exact(4) {
-            hist[px[0] as usize] += 1;
-            hist[px[1] as usize] += 1;
-            hist[px[2] as usize] += 1;
-        }
+        hist = surface
+            .bytes()
+            .par_chunks(16_384 * 4)
+            .fold(
+                || [0u64; 256],
+                |mut local, chunk| {
+                    for px in chunk.chunks_exact(4) {
+                        local[px[0] as usize] += 1;
+                        local[px[1] as usize] += 1;
+                        local[px[2] as usize] += 1;
+                    }
+                    local
+                },
+            )
+            .reduce(
+                || [0u64; 256],
+                |mut a, b| {
+                    for i in 0..256 {
+                        a[i] += b[i];
+                    }
+                    a
+                },
+            );
     } else {
         for y in 0..surface.height() {
             for x in 0..surface.width() {

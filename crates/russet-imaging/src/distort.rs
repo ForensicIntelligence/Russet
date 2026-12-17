@@ -405,43 +405,57 @@ pub fn radial_blur_zoom(surface: &Surface, amount: f64, center_x: f64, center_y:
     let sm = amount * 0.0035;
     let samples = 21usize;
     let mut weights = [0.0f64; 21];
+    let mut t_table = [0.0f64; 21];
     let mut w_sum = 0.0;
-    for (k, slot) in weights.iter_mut().enumerate() {
+    for k in 0..samples {
         let u = -1.0 + 2.0 * (k as f64) / ((samples - 1) as f64);
         let wt = (-2.0 * u * u).exp();
-        *slot = wt;
+        weights[k] = wt;
+        t_table[k] = 1.0 + sm * u;
         w_sum += wt;
     }
     let max_x = (w - 1) as f64;
     let max_y = (h - 1) as f64;
     let src = surface.bytes();
-    let mut out = surface.clone();
-    out.bytes_mut()
-        .par_chunks_exact_mut(w * 4)
+    let mut dst = vec![0u8; src.len()];
+    dst.par_chunks_exact_mut(w * 4)
         .enumerate()
         .for_each(|(y, drow)| {
             let dy = y as f64 - cy;
+            // Hoist y-coordinate interpolation across the entire row (21 evals instead of 21 * W)
+            let mut r0_row = [0usize; 21];
+            let mut r1_row = [0usize; 21];
+            let mut fy_row = [0.0f64; 21];
+            let mut omy_row = [0.0f64; 21];
+            for k in 0..samples {
+                let sy = (cy + dy * t_table[k]).clamp(0.0, max_y);
+                let y0 = sy.floor() as usize;
+                let fy = sy - y0 as f64;
+                r0_row[k] = y0 * w;
+                r1_row[k] = (y0 + 1).min(h - 1) * w;
+                fy_row[k] = fy;
+                omy_row[k] = 1.0 - fy;
+            }
+            let cur_row = &src[y * w * 4..(y + 1) * w * 4];
             for x in 0..w {
                 let dx = x as f64 - cx;
                 let (mut ar, mut ag, mut ab) = (0.0f64, 0.0f64, 0.0f64);
-                for (k, &wt) in weights.iter().enumerate() {
-                    let u = -1.0 + 2.0 * (k as f64) / ((samples - 1) as f64);
-                    let t = 1.0 + sm * u;
-                    let sx = (cx + dx * t).clamp(0.0, max_x);
-                    let sy = (cy + dy * t).clamp(0.0, max_y);
+                for k in 0..samples {
+                    let sx = (cx + dx * t_table[k]).clamp(0.0, max_x);
                     let x0 = sx.floor() as usize;
-                    let y0 = sy.floor() as usize;
                     let fx = sx - x0 as f64;
-                    let fy = sy - y0 as f64;
                     let x1 = (x0 + 1).min(w - 1);
-                    let y1 = (y0 + 1).min(h - 1);
-                    let i00 = (y0 * w + x0) * 4;
-                    let i10 = (y0 * w + x1) * 4;
-                    let i01 = (y1 * w + x0) * 4;
-                    let i11 = (y1 * w + x1) * 4;
-                    let w00 = (1.0 - fx) * (1.0 - fy);
-                    let w10 = fx * (1.0 - fy);
-                    let w01 = (1.0 - fx) * fy;
+                    let i00 = (r0_row[k] + x0) * 4;
+                    let i10 = (r0_row[k] + x1) * 4;
+                    let i01 = (r1_row[k] + x0) * 4;
+                    let i11 = (r1_row[k] + x1) * 4;
+                    let wt = weights[k];
+                    let omx = 1.0 - fx;
+                    let omy = omy_row[k];
+                    let fy = fy_row[k];
+                    let w00 = omx * omy;
+                    let w10 = fx * omy;
+                    let w01 = omx * fy;
                     let w11 = fx * fy;
                     ar += wt
                         * (src[i00] as f64 * w00
@@ -463,8 +477,8 @@ pub fn radial_blur_zoom(surface: &Surface, amount: f64, center_x: f64, center_y:
                 drow[d] = ((ar / w_sum + 0.5).floor() as i32).clamp(0, 255) as u8;
                 drow[d + 1] = ((ag / w_sum + 0.5).floor() as i32).clamp(0, 255) as u8;
                 drow[d + 2] = ((ab / w_sum + 0.5).floor() as i32).clamp(0, 255) as u8;
-                drow[d + 3] = src[(y * w + x) * 4 + 3];
+                drow[d + 3] = cur_row[d + 3];
             }
         });
-    out
+    Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
 }

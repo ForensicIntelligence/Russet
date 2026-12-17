@@ -18,8 +18,6 @@ use russet_core::{ColorEncoding, PixelDepth, Surface};
 use std::f32::consts::{PI as PI32, TAU as TAU32};
 use std::f64::consts::PI;
 
-use crate::filters::sharpen_3x3;
-
 #[inline]
 fn clamp_u8_i32(v: i32) -> u8 {
     v.clamp(0, 255) as u8
@@ -136,9 +134,9 @@ pub fn radial_blur_spin(surface: &Surface, amount: f64, center_x: f64, center_y:
     let cy = center_y * ((h - 1) as f64);
     let max_rad = amount * 0.5 * PI / 180.0;
     let samples = 31usize;
-    let mut weights = vec![0.0f64; samples];
-    let mut cos_t = vec![0.0f64; samples];
-    let mut sin_t = vec![0.0f64; samples];
+    let mut weights = [0.0f64; 31];
+    let mut cos_t = [0.0f64; 31];
+    let mut sin_t = [0.0f64; 31];
     let mut w_sum = 0.0f64;
     for k in 0..samples {
         let u = -1.0 + 2.0 * (k as f64) / ((samples - 1) as f64);
@@ -156,28 +154,38 @@ pub fn radial_blur_spin(surface: &Surface, amount: f64, center_x: f64, center_y:
         .enumerate()
         .for_each(|(y, out_row)| {
             let dy = (y as f64) - cy;
+            let mut dy_sin = [0.0f64; 31];
+            let mut dy_cos = [0.0f64; 31];
+            for k in 0..samples {
+                dy_sin[k] = dy * sin_t[k];
+                dy_cos[k] = dy * cos_t[k];
+            }
             for x in 0..w {
                 let dx = (x as f64) - cx;
                 let mut ar = 0.0f64;
                 let mut ag = 0.0f64;
                 let mut ab = 0.0f64;
                 for k in 0..samples {
-                    let sx = (cx + dx * cos_t[k] - dy * sin_t[k]).clamp(0.0, max_x);
-                    let sy = (cy + dx * sin_t[k] + dy * cos_t[k]).clamp(0.0, max_y);
+                    let sx = (cx + dx * cos_t[k] - dy_sin[k]).clamp(0.0, max_x);
+                    let sy = (cy + dx * sin_t[k] + dy_cos[k]).clamp(0.0, max_y);
                     let x0 = sx.floor() as usize;
                     let y0 = sy.floor() as usize;
                     let fx = sx - (x0 as f64);
                     let fy = sy - (y0 as f64);
                     let x1 = (x0 + 1).min(w - 1);
                     let y1 = (y0 + 1).min(h - 1);
-                    let i00 = (y0 * w + x0) * 4;
-                    let i10 = (y0 * w + x1) * 4;
-                    let i01 = (y1 * w + x0) * 4;
-                    let i11 = (y1 * w + x1) * 4;
+                    let r0 = y0 * w;
+                    let r1 = y1 * w;
+                    let i00 = (r0 + x0) * 4;
+                    let i10 = (r0 + x1) * 4;
+                    let i01 = (r1 + x0) * 4;
+                    let i11 = (r1 + x1) * 4;
                     let wt = weights[k];
-                    let w00 = (1.0 - fx) * (1.0 - fy);
-                    let w10 = fx * (1.0 - fy);
-                    let w01 = (1.0 - fx) * fy;
+                    let omx = 1.0 - fx;
+                    let omy = 1.0 - fy;
+                    let w00 = omx * omy;
+                    let w10 = fx * omy;
+                    let w01 = omx * fy;
                     let w11 = fx * fy;
                     ar += wt
                         * (src[i00] as f64 * w00
@@ -453,14 +461,15 @@ pub fn smart_blur(
 
     if quality != SmartBlurQuality::Low && w >= 3 && h >= 3 {
         let n = w * h;
-        let mut ur = Vec::with_capacity(n);
-        let mut ug = Vec::with_capacity(n);
-        let mut ub = Vec::with_capacity(n);
-        for px in src.chunks_exact(4) {
-            ur.push(px[0] as f64);
-            ug.push(px[1] as f64);
-            ub.push(px[2] as f64);
-        }
+        // Interleaved [f64; 3] puts R/G/B in the exact same cache line (3x fewer misses across 16-64 steps!)
+        let mut cur = vec![[0.0f64; 3]; n];
+        cur.par_chunks_exact_mut(w)
+            .zip(src.par_chunks_exact(w * 4))
+            .for_each(|(crow, srow)| {
+                for (c_slot, sp) in crow.iter_mut().zip(srow.chunks_exact(4)) {
+                    *c_slot = [sp[0] as f64, sp[1] as f64, sp[2] as f64];
+                }
+            });
         let scale = if quality == SmartBlurQuality::High {
             1.78
         } else {
@@ -469,60 +478,81 @@ pub fn smart_blur(
         let steps = ((scale * radius * radius).round() as usize).clamp(1, 64);
         let dt = 0.25;
         let t_lim = threshold;
-        let mut nr = ur.clone();
-        let mut ng = ug.clone();
-        let mut nb = ub.clone();
+        let mut nxt = vec![[0.0f64; 3]; n];
+        let band_rows = ((h - 2) / (rayon::current_num_threads().max(1) * 2)).max(8);
         for _ in 0..steps {
-            for y in 1..(h - 1) {
-                let row = y * w;
-                for x in 1..(w - 1) {
-                    let i = row + x;
-                    let (cr, cg, cb) = (ur[i], ug[i], ub[i]);
-                    let (mut ar, mut ag, mut ab) = (0.0, 0.0, 0.0);
-                    for j in [i - w, i + w, i - 1, i + 1] {
-                        let (dr, dg, db) = (ur[j] - cr, ug[j] - cg, ub[j] - cb);
-                        if dr.abs().max(dg.abs()).max(db.abs()) <= t_lim {
-                            ar += dr;
-                            ag += dg;
-                            ab += db;
+            let u: &[[f64; 3]] = &cur;
+            nxt[w..(h - 1) * w]
+                .par_chunks_mut(band_rows * w)
+                .enumerate()
+                .for_each(|(band_idx, band)| {
+                    let y_start = 1 + band_idx * band_rows;
+                    let rows = band.len() / w;
+                    for dy in 0..rows {
+                        let y = y_start + dy;
+                        let r_up = &u[(y - 1) * w..y * w];
+                        let r_mid = &u[y * w..(y + 1) * w];
+                        let r_dn = &u[(y + 1) * w..(y + 2) * w];
+                        let drow = &mut band[dy * w..(dy + 1) * w];
+                        for x in 1..(w - 1) {
+                            let c = r_mid[x];
+                            let (mut ar, mut ag, mut ab) = (0.0, 0.0, 0.0);
+                            let n0 = r_up[x];
+                            let (dr0, dg0, db0) = (n0[0] - c[0], n0[1] - c[1], n0[2] - c[2]);
+                            if dr0.abs().max(dg0.abs()).max(db0.abs()) <= t_lim {
+                                ar += dr0;
+                                ag += dg0;
+                                ab += db0;
+                            }
+                            let n1 = r_dn[x];
+                            let (dr1, dg1, db1) = (n1[0] - c[0], n1[1] - c[1], n1[2] - c[2]);
+                            if dr1.abs().max(dg1.abs()).max(db1.abs()) <= t_lim {
+                                ar += dr1;
+                                ag += dg1;
+                                ab += db1;
+                            }
+                            let n2 = r_mid[x - 1];
+                            let (dr2, dg2, db2) = (n2[0] - c[0], n2[1] - c[1], n2[2] - c[2]);
+                            if dr2.abs().max(dg2.abs()).max(db2.abs()) <= t_lim {
+                                ar += dr2;
+                                ag += dg2;
+                                ab += db2;
+                            }
+                            let n3 = r_mid[x + 1];
+                            let (dr3, dg3, db3) = (n3[0] - c[0], n3[1] - c[1], n3[2] - c[2]);
+                            if dr3.abs().max(dg3.abs()).max(db3.abs()) <= t_lim {
+                                ar += dr3;
+                                ag += dg3;
+                                ab += db3;
+                            }
+                            drow[x] = [c[0] + dt * ar, c[1] + dt * ag, c[2] + dt * ab];
                         }
+                        drow[0] = drow[1];
+                        drow[w - 1] = drow[w - 2];
                     }
-                    nr[i] = cr + dt * ar;
-                    ng[i] = cg + dt * ag;
-                    nb[i] = cb + dt * ab;
-                }
-            }
-            for x in 1..(w - 1) {
-                nr[x] = nr[w + x];
-                ng[x] = ng[w + x];
-                nb[x] = nb[w + x];
-                let b_row = (h - 1) * w + x;
-                let p_row = (h - 2) * w + x;
-                nr[b_row] = nr[p_row];
-                ng[b_row] = ng[p_row];
-                nb[b_row] = nb[p_row];
-            }
-            for y in 0..h {
-                let row = y * w;
-                nr[row] = nr[row + 1];
-                ng[row] = ng[row + 1];
-                nb[row] = nb[row + 1];
-                nr[row + w - 1] = nr[row + w - 2];
-                ng[row + w - 1] = ng[row + w - 2];
-                nb[row + w - 1] = nb[row + w - 2];
-            }
-            std::mem::swap(&mut ur, &mut nr);
-            std::mem::swap(&mut ug, &mut ng);
-            std::mem::swap(&mut ub, &mut nb);
+                });
+            let last_row = (h - 1) * w;
+            let prev_row = (h - 2) * w;
+            nxt.copy_within(w..(2 * w), 0);
+            nxt.copy_within(prev_row..last_row, last_row);
+            std::mem::swap(&mut cur, &mut nxt);
         }
         let mut dst = vec![0u8; src.len()];
-        for i in 0..n {
-            let o = i * 4;
-            dst[o] = (ur[i] + 0.5).floor().clamp(0.0, 255.0) as u8;
-            dst[o + 1] = (ug[i] + 0.5).floor().clamp(0.0, 255.0) as u8;
-            dst[o + 2] = (ub[i] + 0.5).floor().clamp(0.0, 255.0) as u8;
-            dst[o + 3] = src[o + 3];
-        }
+        dst.par_chunks_exact_mut(w * 4)
+            .zip(src.par_chunks_exact(w * 4))
+            .zip(cur.par_chunks_exact(w))
+            .for_each(|((drow, srow), crow)| {
+                for ((dp, sp), c) in drow
+                    .chunks_exact_mut(4)
+                    .zip(srow.chunks_exact(4))
+                    .zip(crow.iter())
+                {
+                    dp[0] = (c[0] + 0.5).floor().clamp(0.0, 255.0) as u8;
+                    dp[1] = (c[1] + 0.5).floor().clamp(0.0, 255.0) as u8;
+                    dp[2] = (c[2] + 0.5).floor().clamp(0.0, 255.0) as u8;
+                    dp[3] = sp[3];
+                }
+            });
         return Surface::from_rgba8(surface.width(), surface.height(), dst)
             .unwrap_or_else(|_| surface.clone());
     }
@@ -662,53 +692,54 @@ pub fn despeckle(surface: &Surface) -> Surface {
         let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
         return despeckle(&u8_in).converted(surface.depth(), surface.color_encoding());
     }
-    let blurred = blur_more(surface);
+    // Fused single-pass BlurMore ([1,2,1;2,2,2;1,2,1]/14) + Sobel edge ramp [65, 255]:
+    // eliminates full intermediate Surface allocation & second memory pass.
     let src = surface.bytes();
-    let blr = blurred.bytes();
+    let stride = w * 4;
     let mut dst = vec![0u8; src.len()];
-    dst.par_chunks_exact_mut(w * 4)
+    dst.par_chunks_exact_mut(stride)
         .enumerate()
         .for_each(|(y, out_row)| {
             let ym = y.saturating_sub(1);
             let yp = (y + 1).min(h - 1);
+            let r_up = &src[ym * stride..(ym + 1) * stride];
+            let r_mid = &src[y * stride..(y + 1) * stride];
+            let r_dn = &src[yp * stride..(yp + 1) * stride];
             for x in 0..w {
-                let xm = x.saturating_sub(1);
-                let xp = (x + 1).min(w - 1);
-                let idx = |xx: usize, yy: usize| (yy * w + xx) * 4;
-                let itl = idx(xm, ym);
-                let itc = idx(x, ym);
-                let itr = idx(xp, ym);
-                let iml = idx(xm, y);
-                let ic = idx(x, y);
-                let imr = idx(xp, y);
-                let ibl = idx(xm, yp);
-                let ibc = idx(x, yp);
-                let ibr = idx(xp, yp);
-                let o = x * 4;
+                let xm = x.saturating_sub(1) * 4;
+                let xc = x * 4;
+                let xp = (x + 1).min(w - 1) * 4;
                 for c in 0..3 {
-                    let gx = -(src[itl + c] as i32) + src[itr + c] as i32 - 2 * src[iml + c] as i32
-                        + 2 * src[imr + c] as i32
-                        - src[ibl + c] as i32
-                        + src[ibr + c] as i32;
-                    let gy = -(src[itl + c] as i32) - 2 * src[itc + c] as i32 - src[itr + c] as i32
-                        + src[ibl + c] as i32
-                        + 2 * src[ibc + c] as i32
-                        + src[ibr + c] as i32;
-                    let g = ((gx * gx + gy * gy) as f64).sqrt();
-                    let t = if g <= 65.0 {
-                        0.0
-                    } else if g >= 255.0 {
-                        1.0
+                    let tl = r_up[xm + c] as i32;
+                    let tc = r_up[xc + c] as i32;
+                    let tr = r_up[xp + c] as i32;
+                    let ml = r_mid[xm + c] as i32;
+                    let mc = r_mid[xc + c] as i32;
+                    let mr = r_mid[xp + c] as i32;
+                    let bl = r_dn[xm + c] as i32;
+                    let bc = r_dn[xc + c] as i32;
+                    let br = r_dn[xp + c] as i32;
+                    let gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+                    let gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+                    let g2 = gx * gx + gy * gy;
+                    if g2 >= 65_025 {
+                        // g >= 255.0 -> t = 1.0 -> exact original pixel
+                        out_row[xc + c] = mc as u8;
                     } else {
-                        (g - 65.0) / 190.0
-                    };
-                    let v = (src[ic + c] as f64
-                        + (blr[ic + c] as f64 - src[ic + c] as f64) * (1.0 - t)
-                        + 0.5)
-                        .floor() as i32;
-                    out_row[o + c] = clamp_u8_i32(v);
+                        let sum = tl + 2 * tc + tr + 2 * ml + 2 * mc + 2 * mr + bl + 2 * bc + br;
+                        let bv = ((sum + 7) / 14).clamp(0, 255);
+                        if g2 <= 4_225 {
+                            // g <= 65.0 -> t = 0.0 -> exact blurred pixel
+                            out_row[xc + c] = bv as u8;
+                        } else {
+                            let t = ((g2 as f64).sqrt() - 65.0) / 190.0;
+                            let v = (mc as f64 + (bv as f64 - mc as f64) * (1.0 - t) + 0.5).floor()
+                                as i32;
+                            out_row[xc + c] = clamp_u8_i32(v);
+                        }
+                    }
                 }
-                out_row[o + 3] = src[ic + 3];
+                out_row[xc + 3] = r_mid[xc + 3];
             }
         });
     Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
@@ -728,52 +759,53 @@ pub fn sharpen_edges(surface: &Surface) -> Surface {
         let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
         return sharpen_edges(&u8_in).converted(surface.depth(), surface.color_encoding());
     }
-    let sharp = sharpen_3x3(surface);
+    // Fused single-pass 3x3 Sharpen + Sobel edge ramp [64, 255]:
+    // eliminates sharpen_3x3 i32 allocations & second memory pass.
     let src = surface.bytes();
-    let shp = sharp.bytes();
+    let stride = w * 4;
     let mut dst = vec![0u8; src.len()];
-    dst.par_chunks_exact_mut(w * 4)
+    dst.par_chunks_exact_mut(stride)
         .enumerate()
         .for_each(|(y, out_row)| {
             let ym = y.saturating_sub(1);
             let yp = (y + 1).min(h - 1);
+            let r_up = &src[ym * stride..(ym + 1) * stride];
+            let r_mid = &src[y * stride..(y + 1) * stride];
+            let r_dn = &src[yp * stride..(yp + 1) * stride];
             for x in 0..w {
-                let xm = x.saturating_sub(1);
-                let xp = (x + 1).min(w - 1);
-                let idx = |xx: usize, yy: usize| (yy * w + xx) * 4;
-                let itl = idx(xm, ym);
-                let itc = idx(x, ym);
-                let itr = idx(xp, ym);
-                let iml = idx(xm, y);
-                let ic = idx(x, y);
-                let imr = idx(xp, y);
-                let ibl = idx(xm, yp);
-                let ibc = idx(x, yp);
-                let ibr = idx(xp, yp);
-                let o = x * 4;
+                let xm = x.saturating_sub(1) * 4;
+                let xc = x * 4;
+                let xp = (x + 1).min(w - 1) * 4;
                 for c in 0..3 {
-                    let gx = -(src[itl + c] as i32) + src[itr + c] as i32 - 2 * src[iml + c] as i32
-                        + 2 * src[imr + c] as i32
-                        - src[ibl + c] as i32
-                        + src[ibr + c] as i32;
-                    let gy = -(src[itl + c] as i32) - 2 * src[itc + c] as i32 - src[itr + c] as i32
-                        + src[ibl + c] as i32
-                        + 2 * src[ibc + c] as i32
-                        + src[ibr + c] as i32;
-                    let g = ((gx * gx + gy * gy) as f64).sqrt() as i32;
-                    let t = if g <= 64 {
-                        0.0
-                    } else if g >= 255 {
-                        1.0
+                    let tl = r_up[xm + c] as i32;
+                    let tc = r_up[xc + c] as i32;
+                    let tr = r_up[xp + c] as i32;
+                    let ml = r_mid[xm + c] as i32;
+                    let mc = r_mid[xc + c] as i32;
+                    let mr = r_mid[xp + c] as i32;
+                    let bl = r_dn[xm + c] as i32;
+                    let bc = r_dn[xc + c] as i32;
+                    let br = r_dn[xp + c] as i32;
+                    let gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+                    let gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+                    let g2 = gx * gx + gy * gy;
+                    if g2 < 4_225 {
+                        // sqrt(g2) as i32 <= 64 -> t = 0.0 -> exact original pixel
+                        out_row[xc + c] = mc as u8;
                     } else {
-                        ((g - 64) as f64) / 191.0
-                    };
-                    let v =
-                        (src[ic + c] as f64 + (shp[ic + c] as f64 - src[ic + c] as f64) * t + 0.5)
-                            .floor() as i32;
-                    out_row[o + c] = clamp_u8_i32(v);
+                        let shp = ((8 * mc - tc - bc - ml - mr + 2) >> 2).clamp(0, 255);
+                        if g2 >= 65_025 {
+                            // g >= 255 -> t = 1.0 -> exact sharpened pixel
+                            out_row[xc + c] = shp as u8;
+                        } else {
+                            let g = (g2 as f64).sqrt() as i32;
+                            let t = ((g - 64) as f64) / 191.0;
+                            let v = (mc as f64 + (shp as f64 - mc as f64) * t + 0.5).floor() as i32;
+                            out_row[xc + c] = clamp_u8_i32(v);
+                        }
+                    }
                 }
-                out_row[o + 3] = src[ic + 3];
+                out_row[xc + 3] = r_mid[xc + 3];
             }
         });
     Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())

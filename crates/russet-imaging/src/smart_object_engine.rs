@@ -108,6 +108,95 @@ pub fn resample_affine(
         return Surface::new_with_depth(dst_w, dst_h, depth, encoding);
     };
 
+    if src.depth() == PixelDepth::U8 && depth == PixelDepth::U8 && src.color_encoding() == encoding
+    {
+        // Fast direct packed RGBA8 -> RGBA8 parallel row Catmull-Rom bicubic transform:
+        // eliminates 16MB Vec<Pixel>, 16 get_pixel_f32 calls/pixel, and single-threaded set_pixel_f32.
+        let sw = src.width() as i32;
+        let sh = src.height() as i32;
+        let swu = src.width() as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let src_bytes = src.bytes();
+        // Exact u8 -> f32 -> f64 table so arithmetic matches get_pixel_f32 bit-for-bit!
+        let mut u8_f64 = [0.0f64; 256];
+        for (v, slot) in u8_f64.iter_mut().enumerate() {
+            *slot = (v as f32 / 255.0) as f64;
+        }
+        let mut dst = vec![0u8; dw * dh * 4];
+        dst.par_chunks_exact_mut(dw * 4)
+            .enumerate()
+            .for_each(|(y, drow)| {
+                let yf = y as f64 + 0.5;
+                let max_sx = sw as f64 + 0.5;
+                let max_sy = sh as f64 + 0.5;
+                for x in 0..dw {
+                    let xf = x as f64 + 0.5;
+                    let (raw_sx, raw_sy) = inv.apply(xf, yf);
+                    let sx = raw_sx - 0.5;
+                    let sy = raw_sy - 0.5;
+                    if sx < -0.5 || sy < -0.5 || sx >= max_sx || sy >= max_sy {
+                        continue;
+                    }
+                    let ix = sx.floor() as i32;
+                    let iy = sy.floor() as i32;
+                    let fx = sx - ix as f64;
+                    let fy = sy - iy as f64;
+                    let wx = [
+                        catmull_rom(fx + 1.0),
+                        catmull_rom(fx),
+                        catmull_rom(fx - 1.0),
+                        catmull_rom(fx - 2.0),
+                    ];
+                    let px_idx = [
+                        (ix - 1).clamp(0, sw - 1) as usize * 4,
+                        ix.clamp(0, sw - 1) as usize * 4,
+                        (ix + 1).clamp(0, sw - 1) as usize * 4,
+                        (ix + 2).clamp(0, sw - 1) as usize * 4,
+                    ];
+                    let mut r = 0.0f64;
+                    let mut g = 0.0f64;
+                    let mut b = 0.0f64;
+                    let mut a = 0.0f64;
+                    let mut w_sum = 0.0f64;
+                    for dy_i in 0..4usize {
+                        let dy = dy_i as i32 - 1;
+                        let wy = catmull_rom(fy - dy as f64);
+                        let py = (iy + dy).clamp(0, sh - 1) as usize;
+                        let srow = &src_bytes[py * swu * 4..(py + 1) * swu * 4];
+                        for dx_i in 0..4usize {
+                            let w = wx[dx_i] * wy;
+                            let o = px_idx[dx_i];
+                            let pa = u8_f64[srow[o + 3] as usize];
+                            r += u8_f64[srow[o] as usize] * pa * w;
+                            g += u8_f64[srow[o + 1] as usize] * pa * w;
+                            b += u8_f64[srow[o + 2] as usize] * pa * w;
+                            a += pa * w;
+                            w_sum += w;
+                        }
+                    }
+                    if w_sum.abs() < 1e-9 || a <= 1e-6 {
+                        continue;
+                    }
+                    let out_a = (a / w_sum).clamp(0.0, 1.0);
+                    if out_a <= 1e-6 {
+                        continue;
+                    }
+                    let out_r = (r / a).clamp(0.0, 1.0) as f32;
+                    let out_g = (g / a).clamp(0.0, 1.0) as f32;
+                    let out_b = (b / a).clamp(0.0, 1.0) as f32;
+                    let out_af = out_a as f32;
+                    let d = x * 4;
+                    drow[d] = (out_r * 255.0).round() as u8;
+                    drow[d + 1] = (out_g * 255.0).round() as u8;
+                    drow[d + 2] = (out_b * 255.0).round() as u8;
+                    drow[d + 3] = (out_af * 255.0).round() as u8;
+                }
+            });
+        return Surface::from_rgba8(dst_w, dst_h, dst)
+            .unwrap_or_else(|_| Surface::new_with_depth(dst_w, dst_h, depth, encoding));
+    }
+
     let mut out = Surface::new_with_depth(dst_w, dst_h, depth, encoding);
     let w_usize = dst_w as usize;
     let pixels: Vec<Pixel> = (0..(dst_w as usize * dst_h as usize))

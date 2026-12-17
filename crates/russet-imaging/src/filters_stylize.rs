@@ -674,18 +674,8 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
     }
     let n = w * h;
     let src = surface.bytes();
-    let mut src_r = vec![0.0f64; n];
-    let mut src_g = vec![0.0f64; n];
-    let mut src_b = vec![0.0f64; n];
-    for i in 0..n {
-        src_r[i] = src[i * 4] as f64;
-        src_g[i] = src[i * 4 + 1] as f64;
-        src_b[i] = src[i * 4 + 2] as f64;
-    }
-
-    // 1. 3x3 RGB Sobel structure tensor
-    let idx =
-        |x: i32, y: i32| y.clamp(0, h as i32 - 1) as usize * w + x.clamp(0, w as i32 - 1) as usize;
+    // 1. 3x3 RGB Sobel structure tensor directly on packed RGBA8 (eliminates 6MB f64 unpack)
+    let stride = w * 4;
     let mut t_e = vec![0.0f64; n];
     let mut t_f = vec![0.0f64; n];
     let mut t_g = vec![0.0f64; n];
@@ -694,25 +684,40 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
         .zip(t_g.par_chunks_exact_mut(w))
         .enumerate()
         .for_each(|(y, ((re, rf), rg))| {
-            let yi = y as i32;
+            let ym = y.saturating_sub(1);
+            let yp = (y + 1).min(h - 1);
+            let r0 = &src[ym * stride..(ym + 1) * stride];
+            let r1 = &src[y * stride..(y + 1) * stride];
+            let r2 = &src[yp * stride..(yp + 1) * stride];
             for x in 0..w {
-                let xi = x as i32;
-                let (i00, i10, i20) = (idx(xi - 1, yi - 1), idx(xi, yi - 1), idx(xi + 1, yi - 1));
-                let (i01, i21) = (idx(xi - 1, yi), idx(xi + 1, yi));
-                let (i02, i12, i22) = (idx(xi - 1, yi + 1), idx(xi, yi + 1), idx(xi + 1, yi + 1));
+                let xm = x.saturating_sub(1) * 4;
+                let xc = x * 4;
+                let xp = (x + 1).min(w - 1) * 4;
 
-                let gx_r = (src_r[i20] + 2.0 * src_r[i21] + src_r[i22])
-                    - (src_r[i00] + 2.0 * src_r[i01] + src_r[i02]);
-                let gy_r = (src_r[i02] + 2.0 * src_r[i12] + src_r[i22])
-                    - (src_r[i00] + 2.0 * src_r[i10] + src_r[i20]);
-                let gx_g = (src_g[i20] + 2.0 * src_g[i21] + src_g[i22])
-                    - (src_g[i00] + 2.0 * src_g[i01] + src_g[i02]);
-                let gy_g = (src_g[i02] + 2.0 * src_g[i12] + src_g[i22])
-                    - (src_g[i00] + 2.0 * src_g[i10] + src_g[i20]);
-                let gx_b = (src_b[i20] + 2.0 * src_b[i21] + src_b[i22])
-                    - (src_b[i00] + 2.0 * src_b[i01] + src_b[i02]);
-                let gy_b = (src_b[i02] + 2.0 * src_b[i12] + src_b[i22])
-                    - (src_b[i00] + 2.0 * src_b[i10] + src_b[i20]);
+                let gx_r = (r0[xp] as i32 + 2 * r1[xp] as i32 + r2[xp] as i32
+                    - r0[xm] as i32
+                    - 2 * r1[xm] as i32
+                    - r2[xm] as i32) as f64;
+                let gy_r = (r2[xm] as i32 + 2 * r2[xc] as i32 + r2[xp] as i32
+                    - r0[xm] as i32
+                    - 2 * r0[xc] as i32
+                    - r0[xp] as i32) as f64;
+                let gx_g = (r0[xp + 1] as i32 + 2 * r1[xp + 1] as i32 + r2[xp + 1] as i32
+                    - r0[xm + 1] as i32
+                    - 2 * r1[xm + 1] as i32
+                    - r2[xm + 1] as i32) as f64;
+                let gy_g = (r2[xm + 1] as i32 + 2 * r2[xc + 1] as i32 + r2[xp + 1] as i32
+                    - r0[xm + 1] as i32
+                    - 2 * r0[xc + 1] as i32
+                    - r0[xp + 1] as i32) as f64;
+                let gx_b = (r0[xp + 2] as i32 + 2 * r1[xp + 2] as i32 + r2[xp + 2] as i32
+                    - r0[xm + 2] as i32
+                    - 2 * r1[xm + 2] as i32
+                    - r2[xm + 2] as i32) as f64;
+                let gy_b = (r2[xm + 2] as i32 + 2 * r2[xc + 2] as i32 + r2[xp + 2] as i32
+                    - r0[xm + 2] as i32
+                    - 2 * r0[xc + 2] as i32
+                    - r0[xp + 2] as i32) as f64;
 
                 re[x] = gx_r * gx_r + gx_g * gx_g + gx_b * gx_b;
                 rf[x] = gx_r * gy_r + gx_g * gy_g + gx_b * gy_b;
@@ -727,23 +732,51 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
         let kw: Vec<f64> = (-rt..=rt)
             .map(|k| (-((k * k) as f64) * (0.5 / (styl * styl))).exp())
             .collect();
+        let full_w: f64 = kw.iter().sum();
+        let inv_full_w = if full_w > 1e-12 { 1.0 / full_w } else { 1.0 };
+        let rtu = rt as usize;
         let blur_tensor = |arr: &mut Vec<f64>| {
             let mut tmp = vec![0.0f64; n];
             tmp.par_chunks_exact_mut(w)
                 .enumerate()
                 .for_each(|(y, row)| {
-                    let base = y * w;
-                    for x in 0..w {
+                    let srow = &arr[y * w..(y + 1) * w];
+                    let left_end = rtu.min(w);
+                    for x in 0..left_end {
                         let k_lo = (-rt).max(-(x as i32));
                         let k_hi = rt.min((w - 1 - x) as i32);
                         let mut acc = 0.0;
                         let mut ws = 0.0;
                         for k in k_lo..=k_hi {
                             let wt = kw[(k + rt) as usize];
-                            acc += wt * arr[base + (x as i32 + k) as usize];
+                            acc += wt * srow[(x as i32 + k) as usize];
                             ws += wt;
                         }
-                        row[x] = if ws > 1e-12 { acc / ws } else { arr[base + x] };
+                        row[x] = if ws > 1e-12 { acc / ws } else { srow[x] };
+                    }
+                    let mid_end = w.saturating_sub(rtu);
+                    if left_end < mid_end {
+                        for (x, slot) in row.iter_mut().enumerate().take(mid_end).skip(left_end) {
+                            let mut acc = 0.0;
+                            let base_x = x - rtu;
+                            for (ki, &wt) in kw.iter().enumerate() {
+                                acc += wt * srow[base_x + ki];
+                            }
+                            *slot = acc * inv_full_w;
+                        }
+                    }
+                    let right_start = mid_end.max(left_end);
+                    for x in right_start..w {
+                        let k_lo = (-rt).max(-(x as i32));
+                        let k_hi = rt.min((w - 1 - x) as i32);
+                        let mut acc = 0.0;
+                        let mut ws = 0.0;
+                        for k in k_lo..=k_hi {
+                            let wt = kw[(k + rt) as usize];
+                            acc += wt * srow[(x as i32 + k) as usize];
+                            ws += wt;
+                        }
+                        row[x] = if ws > 1e-12 { acc / ws } else { srow[x] };
                     }
                 });
             arr.par_chunks_exact_mut(w)
@@ -756,12 +789,17 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
                         ws += kw[(k + rt) as usize];
                     }
                     let inv_w = if ws > 1e-12 { 1.0 / ws } else { 1.0 };
-                    for x in 0..w {
-                        let mut acc = 0.0;
-                        for k in k_lo..=k_hi {
-                            acc += kw[(k + rt) as usize] * tmp[(y as i32 + k) as usize * w + x];
+                    row.fill(0.0);
+                    for k in k_lo..=k_hi {
+                        let wt = kw[(k + rt) as usize];
+                        let srow =
+                            &tmp[(y as i32 + k) as usize * w..((y as i32 + k) as usize + 1) * w];
+                        for x in 0..w {
+                            row[x] += wt * srow[x];
                         }
-                        row[x] = acc * inv_w;
+                    }
+                    for v in row.iter_mut() {
+                        *v *= inv_w;
                     }
                 });
         };
@@ -770,26 +808,20 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
         blur_tensor(&mut t_g);
     }
 
-    // 3. Tangent vector field
-    let mut vx = vec![0.0f64; n];
-    let mut vy = vec![1.0f64; n];
-    vx.par_iter_mut()
-        .zip(vy.par_iter_mut())
-        .enumerate()
-        .for_each(|(i, (ox, oy))| {
-            let (e, f, g) = (t_e[i], t_f[i], t_g[i]);
-            let l1 = 0.5 * (e + g + (e - g).hypot(2.0 * f));
-            let ux = e - l1;
-            let uy = f;
-            let nrm = ux.hypot(uy);
-            if nrm > 1e-12 {
-                *ox = ux / nrm;
-                *oy = uy / nrm;
-            } else {
-                *ox = 0.0;
-                *oy = 1.0;
-            }
-        });
+    // 3. Interleaved tangent vector field (single cache line per pixel for vx & vy!)
+    let mut v_field = vec![[0.0f64, 1.0f64]; n];
+    v_field.par_iter_mut().enumerate().for_each(|(i, slot)| {
+        let (e, f, g) = (t_e[i], t_f[i], t_g[i]);
+        let l1 = 0.5 * (e + g + (e - g).hypot(2.0 * f));
+        let ux = e - l1;
+        let uy = f;
+        let nrm = ux.hypot(uy);
+        if nrm > 1e-12 {
+            *slot = [ux / nrm, uy / nrm];
+        } else {
+            *slot = [0.0, 1.0];
+        }
+    });
 
     // 4. Non-renormalized bilinear Euler Gaussian LIC (1/256 fixed subpixel quantization)
     let clean = s.cleanliness.max(0.0);
@@ -801,89 +833,33 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
         .collect();
     let max_xf = (w - 1) as f64;
     let max_yf = (h - 1) as f64;
-    let bil = |arr: &[f64], x: f64, y: f64| -> f64 {
-        let qx = (x * 256.0 + 0.5).floor() / 256.0;
-        let qy = (y * 256.0 + 0.5).floor() / 256.0;
-        let cx = qx.clamp(0.0, max_xf);
-        let cy = qy.clamp(0.0, max_yf);
-        let x0 = cx.floor() as usize;
-        let y0 = cy.floor() as usize;
-        let x1 = (x0 + 1).min(w - 1);
-        let y1 = (y0 + 1).min(h - 1);
-        let fx = cx - x0 as f64;
-        let fy = cy - y0 as f64;
-        arr[y0 * w + x0] * (1.0 - fx) * (1.0 - fy)
-            + arr[y0 * w + x1] * fx * (1.0 - fy)
-            + arr[y1 * w + x0] * (1.0 - fx) * fy
-            + arr[y1 * w + x1] * fx * fy
-    };
+    let lighting = s.lighting;
 
-    let mut out_r = vec![0.0f64; n];
-    let mut out_g = vec![0.0f64; n];
-    let mut out_b = vec![0.0f64; n];
-    let mut bristle = if s.lighting {
+    let mut out_rgb = vec![[0.0f64; 3]; n];
+    let mut bristle = if lighting {
         vec![0.0f64; n]
     } else {
-        Vec::new()
+        vec![0.0f64; 0]
     };
 
-    out_r
-        .par_chunks_exact_mut(w)
-        .zip(out_g.par_chunks_exact_mut(w))
-        .zip(out_b.par_chunks_exact_mut(w))
-        .enumerate()
-        .for_each(|(y0, ((rr, rg), rb))| {
-            let row = y0 * w;
-            for x0 in 0..w {
-                let i0 = row + x0;
-                let mut ar = src_r[i0];
-                let mut ag = src_g[i0];
-                let mut ab = src_b[i0];
-                let mut wsum = 1.0;
-                let v0x = vx[i0];
-                let v0y = vy[i0];
-                for sgn in [1.0f64, -1.0] {
-                    let mut px = x0 as f64;
-                    let mut py = y0 as f64;
-                    let mut pvx = v0x * sgn;
-                    let mut pvy = v0y * sgn;
-                    for &wt in lic_w.iter().skip(1) {
-                        px += pvx;
-                        py += pvy;
-                        if px < 0.0 || px > max_xf || py < 0.0 || py > max_yf {
-                            break;
-                        }
-                        ar += wt * bil(&src_r, px, py);
-                        ag += wt * bil(&src_g, px, py);
-                        ab += wt * bil(&src_b, px, py);
-                        wsum += wt;
-                        let mut nvx = bil(&vx, px, py);
-                        let mut nvy = bil(&vy, px, py);
-                        if nvx * pvx + nvy * pvy < 0.0 {
-                            nvx = -nvx;
-                            nvy = -nvy;
-                        }
-                        pvx = nvx;
-                        pvy = nvy;
-                    }
-                }
-                rr[x0] = ar / wsum;
-                rg[x0] = ag / wsum;
-                rb[x0] = ab / wsum;
-            }
-        });
-
-    if s.lighting {
-        bristle
+    // Fused single-pass Euler Gaussian LIC directly reading packed RGBA8 (1MB L2-resident!)
+    // + interleaved tangent field (2 arrays instead of 5!).
+    if lighting {
+        out_rgb
             .par_chunks_exact_mut(w)
+            .zip(bristle.par_chunks_exact_mut(w))
             .enumerate()
-            .for_each(|(y0, brow)| {
+            .for_each(|(y0, (orow, brow))| {
                 let row = y0 * w;
-                for (x0, b_slot) in brow.iter_mut().enumerate() {
+                for x0 in 0..w {
                     let i0 = row + x0;
+                    let p0 = i0 * 4;
+                    let mut ar = src[p0] as f64;
+                    let mut ag = src[p0 + 1] as f64;
+                    let mut ab = src[p0 + 2] as f64;
                     let mut b_acc = hash_u32(x0 as i32, y0 as i32, 71, 0) as f64;
                     let mut wsum = 1.0;
-                    let (v0x, v0y) = (vx[i0], vy[i0]);
+                    let [v0x, v0y] = v_field[i0];
                     for sgn in [1.0f64, -1.0] {
                         let mut px = x0 as f64;
                         let mut py = y0 as f64;
@@ -895,11 +871,56 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
                             if px < 0.0 || px > max_xf || py < 0.0 || py > max_yf {
                                 break;
                             }
+                            let qx = (px * 256.0 + 0.5).floor() / 256.0;
+                            let qy = (py * 256.0 + 0.5).floor() / 256.0;
+                            let cx = qx.clamp(0.0, max_xf);
+                            let cy = qy.clamp(0.0, max_yf);
+                            let bx0 = cx.floor() as usize;
+                            let by0 = cy.floor() as usize;
+                            let bx1 = (bx0 + 1).min(w - 1);
+                            let by1 = (by0 + 1).min(h - 1);
+                            let fx = cx - bx0 as f64;
+                            let fy = cy - by0 as f64;
+                            let r0 = by0 * w;
+                            let r1 = by1 * w;
+                            let i00 = r0 + bx0;
+                            let i10 = r0 + bx1;
+                            let i01 = r1 + bx0;
+                            let i11 = r1 + bx1;
+                            let s00 = i00 * 4;
+                            let s10 = i10 * 4;
+                            let s01 = i01 * 4;
+                            let s11 = i11 * 4;
+                            let omx = 1.0 - fx;
+                            let omy = 1.0 - fy;
+                            let w00 = omx * omy;
+                            let w10 = fx * omy;
+                            let w01 = omx * fy;
+                            let w11 = fx * fy;
+                            ar += wt
+                                * (src[s00] as f64 * w00
+                                    + src[s10] as f64 * w10
+                                    + src[s01] as f64 * w01
+                                    + src[s11] as f64 * w11);
+                            ag += wt
+                                * (src[s00 + 1] as f64 * w00
+                                    + src[s10 + 1] as f64 * w10
+                                    + src[s01 + 1] as f64 * w01
+                                    + src[s11 + 1] as f64 * w11);
+                            ab += wt
+                                * (src[s00 + 2] as f64 * w00
+                                    + src[s10 + 2] as f64 * w10
+                                    + src[s01 + 2] as f64 * w01
+                                    + src[s11 + 2] as f64 * w11);
                             b_acc +=
                                 wt * hash_u32(px.round() as i32, py.round() as i32, 71, 0) as f64;
                             wsum += wt;
-                            let mut nvx = bil(&vx, px, py);
-                            let mut nvy = bil(&vy, px, py);
+                            let v00 = v_field[i00];
+                            let v10 = v_field[i10];
+                            let v01 = v_field[i01];
+                            let v11 = v_field[i11];
+                            let mut nvx = v00[0] * w00 + v10[0] * w10 + v01[0] * w01 + v11[0] * w11;
+                            let mut nvy = v00[1] * w00 + v10[1] * w10 + v01[1] * w01 + v11[1] * w11;
                             if nvx * pvx + nvy * pvy < 0.0 {
                                 nvx = -nvx;
                                 nvy = -nvy;
@@ -908,7 +929,8 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
                             pvy = nvy;
                         }
                     }
-                    *b_slot = b_acc / wsum - 0.5;
+                    orow[x0] = [ar / wsum, ag / wsum, ab / wsum];
+                    brow[x0] = b_acc / wsum - 0.5;
                 }
             });
 
@@ -922,40 +944,140 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
         let amp = s.bristle_detail / 10.0;
         let shine = s.shine / 10.0;
         let flat_spec = hz_l.powf(40.0);
-        let heights: Vec<f64> = (0..n)
-            .map(|i| {
-                ((out_r[i] + out_g[i] + out_b[i]) / (255.0 * 3.0)) * 2.0 + bristle[i] * amp * 6.0
-            })
-            .collect();
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let i = row + x;
-                let dhx =
-                    heights[idx(x as i32 + 1, y as i32)] - heights[idx(x as i32 - 1, y as i32)];
-                let dhy =
-                    heights[idx(x as i32, y as i32 + 1)] - heights[idx(x as i32, y as i32 - 1)];
-                let nx = -dhx * 0.5;
-                let ny = -dhy * 0.5;
-                let nm = (nx * nx + ny * ny + 1.0).sqrt();
-                let ndl = (nx * lx + ny * ly + lz) / nm;
-                let ndh = ((nx * hx_l + ny * hy_l + hz_l) / nm).max(0.0);
-                let shade = 1.0 + (ndl - lz) * 1.2;
-                let spec = shine * (ndh.powf(40.0) - flat_spec).max(0.0) * 0.8 * 255.0;
-                out_r[i] = out_r[i] * shade + spec;
-                out_g[i] = out_g[i] * shade + spec;
-                out_b[i] = out_b[i] * shade + spec;
-            }
-        }
+        let mut heights = vec![0.0f64; n];
+        heights
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, hrow)| {
+                let row = y * w;
+                for (x, h_slot) in hrow.iter_mut().enumerate() {
+                    let i = row + x;
+                    let c = out_rgb[i];
+                    *h_slot = ((c[0] + c[1] + c[2]) / (255.0 * 3.0)) * 2.0 + bristle[i] * amp * 6.0;
+                }
+            });
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .enumerate()
+            .for_each(|(y, (drow, srow))| {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(h - 1);
+                let r_up = &heights[ym * w..(ym + 1) * w];
+                let r_mid = &heights[y * w..(y + 1) * w];
+                let r_dn = &heights[yp * w..(yp + 1) * w];
+                let orow = &out_rgb[y * w..(y + 1) * w];
+                for x in 0..w {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(w - 1);
+                    let dhx = r_mid[xp] - r_mid[xm];
+                    let dhy = r_dn[x] - r_up[x];
+                    let nx = -dhx * 0.5;
+                    let ny = -dhy * 0.5;
+                    let nm = (nx * nx + ny * ny + 1.0).sqrt();
+                    let ndl = (nx * lx + ny * ly + lz) / nm;
+                    let ndh = ((nx * hx_l + ny * hy_l + hz_l) / nm).max(0.0);
+                    let shade = 1.0 + (ndl - lz) * 1.2;
+                    let spec = shine * (ndh.powf(40.0) - flat_spec).max(0.0) * 0.8 * 255.0;
+                    let c = orow[x];
+                    let o = x * 4;
+                    drow[o] = clamp_u8((c[0] * shade + spec + 0.5).floor() as i32);
+                    drow[o + 1] = clamp_u8((c[1] * shade + spec + 0.5).floor() as i32);
+                    drow[o + 2] = clamp_u8((c[2] * shade + spec + 0.5).floor() as i32);
+                    drow[o + 3] = srow[o + 3];
+                }
+            });
+        Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone())
+    } else {
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .enumerate()
+            .for_each(|(y0, (drow, srow))| {
+                let row = y0 * w;
+                for x0 in 0..w {
+                    let i0 = row + x0;
+                    let o = x0 * 4;
+                    let mut ar = srow[o] as f64;
+                    let mut ag = srow[o + 1] as f64;
+                    let mut ab = srow[o + 2] as f64;
+                    let mut wsum = 1.0;
+                    let [v0x, v0y] = v_field[i0];
+                    for sgn in [1.0f64, -1.0] {
+                        let mut px = x0 as f64;
+                        let mut py = y0 as f64;
+                        let mut pvx = v0x * sgn;
+                        let mut pvy = v0y * sgn;
+                        for &wt in lic_w.iter().skip(1) {
+                            px += pvx;
+                            py += pvy;
+                            if px < 0.0 || px > max_xf || py < 0.0 || py > max_yf {
+                                break;
+                            }
+                            let qx = (px * 256.0 + 0.5).floor() / 256.0;
+                            let qy = (py * 256.0 + 0.5).floor() / 256.0;
+                            let cx = qx.clamp(0.0, max_xf);
+                            let cy = qy.clamp(0.0, max_yf);
+                            let bx0 = cx.floor() as usize;
+                            let by0 = cy.floor() as usize;
+                            let bx1 = (bx0 + 1).min(w - 1);
+                            let by1 = (by0 + 1).min(h - 1);
+                            let fx = cx - bx0 as f64;
+                            let fy = cy - by0 as f64;
+                            let r0 = by0 * w;
+                            let r1 = by1 * w;
+                            let i00 = r0 + bx0;
+                            let i10 = r0 + bx1;
+                            let i01 = r1 + bx0;
+                            let i11 = r1 + bx1;
+                            let s00 = i00 * 4;
+                            let s10 = i10 * 4;
+                            let s01 = i01 * 4;
+                            let s11 = i11 * 4;
+                            let omx = 1.0 - fx;
+                            let omy = 1.0 - fy;
+                            let w00 = omx * omy;
+                            let w10 = fx * omy;
+                            let w01 = omx * fy;
+                            let w11 = fx * fy;
+                            ar += wt
+                                * (src[s00] as f64 * w00
+                                    + src[s10] as f64 * w10
+                                    + src[s01] as f64 * w01
+                                    + src[s11] as f64 * w11);
+                            ag += wt
+                                * (src[s00 + 1] as f64 * w00
+                                    + src[s10 + 1] as f64 * w10
+                                    + src[s01 + 1] as f64 * w01
+                                    + src[s11 + 1] as f64 * w11);
+                            ab += wt
+                                * (src[s00 + 2] as f64 * w00
+                                    + src[s10 + 2] as f64 * w10
+                                    + src[s01 + 2] as f64 * w01
+                                    + src[s11 + 2] as f64 * w11);
+                            wsum += wt;
+                            let v00 = v_field[i00];
+                            let v10 = v_field[i10];
+                            let v01 = v_field[i01];
+                            let v11 = v_field[i11];
+                            let mut nvx = v00[0] * w00 + v10[0] * w10 + v01[0] * w01 + v11[0] * w11;
+                            let mut nvy = v00[1] * w00 + v10[1] * w10 + v01[1] * w01 + v11[1] * w11;
+                            if nvx * pvx + nvy * pvy < 0.0 {
+                                nvx = -nvx;
+                                nvy = -nvy;
+                            }
+                            pvx = nvx;
+                            pvy = nvy;
+                        }
+                    }
+                    drow[o] = clamp_u8((ar / wsum + 0.5).floor() as i32);
+                    drow[o + 1] = clamp_u8((ag / wsum + 0.5).floor() as i32);
+                    drow[o + 2] = clamp_u8((ab / wsum + 0.5).floor() as i32);
+                    drow[o + 3] = srow[o + 3];
+                }
+            });
+        Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone())
     }
-
-    let mut dst = vec![0u8; src.len()];
-    for i in 0..n {
-        let o = i * 4;
-        dst[o] = clamp_u8((out_r[i] + 0.5).floor() as i32);
-        dst[o + 1] = clamp_u8((out_g[i] + 0.5).floor() as i32);
-        dst[o + 2] = clamp_u8((out_b[i] + 0.5).floor() as i32);
-        dst[o + 3] = src[o + 3];
-    }
-    Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
 }

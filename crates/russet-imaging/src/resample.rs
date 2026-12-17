@@ -103,7 +103,95 @@ pub fn resize(
     let h_taps = build_separable_taps(src_w, dw, method);
     let v_taps = build_separable_taps(src_h, dh, method);
 
-    if surface.depth() == PixelDepth::U8 || surface.depth() == PixelDepth::U16 {
+    if surface.depth() == PixelDepth::U8 {
+        // Direct packed RGBA8 -> RGBA8 separable H+V with flat tap storage & band-reused accumulators
+        let src_bytes = surface.bytes();
+        let src_stride = src_w * 4;
+        let dst_stride = dw * 4;
+        let mut h_buf = vec![0u8; src_h * dst_stride];
+        // Flatten h_taps into contiguous (start, len) + (sx4, wt) arrays for zero pointer chasing
+        let mut h_flat_idx = Vec::with_capacity(dw * 4);
+        let mut h_flat_w = Vec::with_capacity(dw * 4);
+        let mut h_spans = Vec::with_capacity(dw);
+        for taps in &h_taps {
+            let start = h_flat_idx.len();
+            for &(sx, wt) in taps {
+                h_flat_idx.push(sx * 4);
+                h_flat_w.push(wt);
+            }
+            h_spans.push((start, taps.len()));
+        }
+        h_buf
+            .par_chunks_exact_mut(dst_stride)
+            .zip(src_bytes.par_chunks_exact(src_stride))
+            .for_each(|(drow, srow)| {
+                for (dx, &(start, len)) in h_spans.iter().enumerate() {
+                    let (mut r, mut g, mut b, mut a) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                    for k in start..(start + len) {
+                        let si = h_flat_idx[k];
+                        let wt = h_flat_w[k];
+                        r += srow[si] as f64 * wt;
+                        g += srow[si + 1] as f64 * wt;
+                        b += srow[si + 2] as f64 * wt;
+                        a += srow[si + 3] as f64 * wt;
+                    }
+                    let d = dx * 4;
+                    drow[d] = ((r + 0.5).floor() as i32).clamp(0, 255) as u8;
+                    drow[d + 1] = ((g + 0.5).floor() as i32).clamp(0, 255) as u8;
+                    drow[d + 2] = ((b + 0.5).floor() as i32).clamp(0, 255) as u8;
+                    drow[d + 3] = ((a + 0.5).floor() as i32).clamp(0, 255) as u8;
+                }
+            });
+
+        let mut dst = vec![0u8; dh * dst_stride];
+        let band_rows = (dh / (rayon::current_num_threads().max(1) * 2)).max(8);
+        dst.par_chunks_mut(band_rows * dst_stride)
+            .enumerate()
+            .for_each(|(band_idx, band)| {
+                let y0 = band_idx * band_rows;
+                let rows = band.len() / dst_stride;
+                let mut acc = vec![0.0f64; dst_stride];
+                for dy_off in 0..rows {
+                    let dy = y0 + dy_off;
+                    let taps = &v_taps[dy];
+                    let drow = &mut band[dy_off * dst_stride..(dy_off + 1) * dst_stride];
+                    if taps.len() == 4 {
+                        // Fast zero-scratch 4-tap unrolled vertical pass (exact Bicubic upscale!)
+                        let (sy0, w0) = taps[0];
+                        let (sy1, w1) = taps[1];
+                        let (sy2, w2) = taps[2];
+                        let (sy3, w3) = taps[3];
+                        let r0 = &h_buf[sy0 * dst_stride..(sy0 + 1) * dst_stride];
+                        let r1 = &h_buf[sy1 * dst_stride..(sy1 + 1) * dst_stride];
+                        let r2 = &h_buf[sy2 * dst_stride..(sy2 + 1) * dst_stride];
+                        let r3 = &h_buf[sy3 * dst_stride..(sy3 + 1) * dst_stride];
+                        for i in 0..dst_stride {
+                            let v = r0[i] as f64 * w0
+                                + r1[i] as f64 * w1
+                                + r2[i] as f64 * w2
+                                + r3[i] as f64 * w3;
+                            drow[i] = ((v + 0.5).floor() as i32).clamp(0, 255) as u8;
+                        }
+                    } else {
+                        acc.fill(0.0);
+                        for &(sy, wt) in taps {
+                            let srow = &h_buf[sy * dst_stride..(sy + 1) * dst_stride];
+                            for i in 0..dst_stride {
+                                acc[i] += srow[i] as f64 * wt;
+                            }
+                        }
+                        for (d, &v) in drow.iter_mut().zip(acc.iter()) {
+                            *d = ((v + 0.5).floor() as i32).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            });
+        return Ok(Surface::from_rgba8(dst_w, dst_h, dst).unwrap_or_else(|_| {
+            Surface::new_with_depth(dst_w, dst_h, PixelDepth::U8, surface.color_encoding())
+        }));
+    }
+
+    if surface.depth() == PixelDepth::U16 {
         let is16 = surface.depth() == PixelDepth::U16;
         let max_val = if is16 { 32_768 } else { 255 };
         let mut src_buf = vec![0i32; src_w * src_h * 4];
