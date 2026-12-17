@@ -1675,11 +1675,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                             n += 1;
                         }
                         if let Some(d) = std::num::NonZeroU64::new(n) {
-                            let (r, g, b) = (
-                                (sr / d.get()) as u8,
-                                (sg / d.get()) as u8,
-                                (sb / d.get()) as u8,
-                            );
+                            let (r, g, b) = ((sr / d) as u8, (sg / d) as u8, (sb / d) as u8);
                             for px in s.bytes_mut().chunks_exact_mut(4) {
                                 px[0] = r;
                                 px[1] = g;

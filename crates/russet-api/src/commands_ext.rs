@@ -326,11 +326,7 @@ pub fn try_execute_extended(
                     }
                 }
                 if let Some(d) = std::num::NonZeroU64::new(cnt) {
-                    let avg = [
-                        (sum[0] / d.get()) as u8,
-                        (sum[1] / d.get()) as u8,
-                        (sum[2] / d.get()) as u8,
-                    ];
+                    let avg = [(sum[0] / d) as u8, (sum[1] / d) as u8, (sum[2] / d) as u8];
                     for px in s.bytes_mut().chunks_exact_mut(4) {
                         px[0] = avg[0];
                         px[1] = avg[1];

@@ -1802,11 +1802,7 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
                     }
                 }
                 if let Some(d) = std::num::NonZeroU64::new(cnt) {
-                    let (ar, ag, ab) = (
-                        (sr / d.get()) as u8,
-                        (sg / d.get()) as u8,
-                        (sb / d.get()) as u8,
-                    );
+                    let (ar, ag, ab) = ((sr / d) as u8, (sg / d) as u8, (sb / d) as u8);
                     for px in s.bytes_mut().chunks_exact_mut(4) {
                         px[0] = ar;
                         px[1] = ag;

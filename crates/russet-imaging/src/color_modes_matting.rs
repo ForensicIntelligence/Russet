@@ -336,9 +336,9 @@ pub fn defringe(surface: &Surface, width_px: usize) -> Surface {
                 }
                 if let Some(d) = std::num::NonZeroU64::new(cnt) {
                     let o = x * 4;
-                    out_row[o] = (sum[0] / d.get()) as u8;
-                    out_row[o + 1] = (sum[1] / d.get()) as u8;
-                    out_row[o + 2] = (sum[2] / d.get()) as u8;
+                    out_row[o] = (sum[0] / d) as u8;
+                    out_row[o + 1] = (sum[1] / d) as u8;
+                    out_row[o + 2] = (sum[2] / d) as u8;
                 }
             }
         });
