@@ -1919,6 +1919,12 @@ pub struct BrushOptions {
     pub pressure_opacity: bool,
     pub active_preset: usize,
     pub dynamics: russet_core::BrushDynamicsSpec,
+    pub dodge_range: usize, // 0=Shadows, 1=Midtones, 2=Highlights
+    pub clone_aligned: bool,
+    pub sample_all_layers: bool,
+    pub pattern_idx: usize, // 0=Checker, 1=Diagonal, 2=Weave, 3=Dots
+    pub bg_eraser_tolerance: u8,
+    pub eyedropper_sample_size: usize, // 0=Point, 1=3x3, 2=5x5, 3=11x11, 4=31x31, 5=51x51, 6=101x101
 }
 
 impl Default for BrushOptions {
@@ -1937,6 +1943,12 @@ impl Default for BrushOptions {
             pressure_opacity: false,
             active_preset: 0,
             dynamics: russet_core::BrushDynamicsSpec::default(),
+            dodge_range: 1,
+            clone_aligned: true,
+            sample_all_layers: false,
+            pattern_idx: 0,
+            bg_eraser_tolerance: 32,
+            eyedropper_sample_size: 0,
         }
     }
 }
@@ -2015,6 +2027,7 @@ pub struct ShapeToolOptions {
     pub stroke_color: [u8; 3],
     pub stroke_width: f32,
     pub polygon_sides: usize,
+    pub custom_shape_idx: usize, // 0=Starburst, 1=Arrow, 2=Heart, 3=Speech Bubble, 4=Shield
 }
 
 impl Default for ShapeToolOptions {
@@ -2025,6 +2038,7 @@ impl Default for ShapeToolOptions {
             stroke_color: [255, 255, 255],
             stroke_width: 3.0,
             polygon_sides: 5,
+            custom_shape_idx: 0,
         }
     }
 }

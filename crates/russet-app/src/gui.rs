@@ -133,11 +133,13 @@ pub struct RussetApp {
     /// Saved Alpha Channel selections (`Select > Save / Load Selection…`).
     pub saved_selections: Vec<(String, SelectionMask)>,
     /// Color Sampler persistent readout points (up to 4 targets, `ColorSampler` tool).
-    #[allow(dead_code)]
     pub color_samplers: Vec<(u32, u32)>,
     /// Perspective Crop 4-corner quad in canvas coordinates (`TL, TR, BR, BL`).
-    #[allow(dead_code)]
     pub perspective_crop_quad: Option<[(f32, f32); 4]>,
+    /// Active dragged corner index (`0..4`) for Perspective Crop tool.
+    pub perspective_crop_corner: Option<usize>,
+    /// Background color sampled at start of a `BackgroundEraser` stroke.
+    pub bg_eraser_sample_rgb: Option<[u8; 3]>,
     /// Last applied transform parameters for `Edit > Transform > Again`.
     pub last_transform_op: Option<String>,
     /// Active workspace name (`Essentials`, `Photography`, `Graphic and Web`, etc.).
@@ -499,6 +501,8 @@ impl RussetApp {
             saved_selections: Vec::new(),
             color_samplers: Vec::new(),
             perspective_crop_quad: None,
+            perspective_crop_corner: None,
+            bg_eraser_sample_rgb: None,
             last_transform_op: None,
             active_workspace_name: "Essentials".into(),
             custom_workspaces: Vec::new(),
@@ -2467,8 +2471,15 @@ impl RussetApp {
             });
         }
         let smudge_rgb = self.smudge_carry;
+        let bg_erase_rgb = self.bg_eraser_sample_rgb;
+        let bg_erase_tol = self.brush.bg_eraser_tolerance as i32;
+        let dodge_range = self.brush.dodge_range;
+        let pattern_idx = self.brush.pattern_idx;
+        let bg_col = self.bg_color;
+        self.dab_counter = self.dab_counter.wrapping_add(1);
+        let dab_seed = self.dab_counter;
 
-        // Snapshot patch for neighborhood brushes (Blur/Sharpen/Clone/Heal)
+        // Snapshot patch for neighborhood brushes (Blur/Sharpen/Clone/Heal/Remove)
         let snap = if matches!(
             tool,
             ActiveTool::BlurBrush
@@ -2481,6 +2492,73 @@ impl RussetApp {
             Some(surf.clone())
         } else {
             None
+        };
+
+        // Precompute local neighborhood mean for HealingBrush seamless luminance/color transfer
+        let heal_delta: Option<[f32; 3]> = if tool == ActiveTool::HealingBrush {
+            if let (Some(src), Some((off_x, off_y))) = (&snap, clone_off) {
+                let (mut dr, mut dg, mut db, mut sr, mut sg, mut sb, mut n) =
+                    (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let step = (rad / 4.0).max(1.0) as u32;
+                let mut py = y0;
+                while py <= y1 {
+                    let mut px = x0;
+                    while px <= x1 {
+                        let sx = (px as f32 + off_x).round() as i32;
+                        let sy = (py as f32 + off_y).round() as i32;
+                        if sx >= 0 && sy >= 0 && (sx as u32) < w && (sy as u32) < h {
+                            let dp = src.get_pixel(px, py);
+                            let sp = src.get_pixel(sx as u32, sy as u32);
+                            dr += dp[0] as f32;
+                            dg += dp[1] as f32;
+                            db += dp[2] as f32;
+                            sr += sp[0] as f32;
+                            sg += sp[1] as f32;
+                            sb += sp[2] as f32;
+                            n += 1.0;
+                        }
+                        px = px.saturating_add(step);
+                    }
+                    py = py.saturating_add(step);
+                }
+                if n > 0.0 {
+                    Some([(dr - sr) / n, (dg - sg) / n, (db - sb) / n])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Precompute 8-compass perimeter ring samples outside the brush tip for Remove Tool diffusion
+        let remove_ring: Vec<(f32, f32, [f32; 3])> = if tool == ActiveTool::Remove {
+            if let Some(src) = &snap {
+                let ring_r = rad + 3.0;
+                (0..12)
+                    .filter_map(|k| {
+                        let ang = (k as f32) * std::f32::consts::TAU / 12.0;
+                        let rx = (lx + ring_r * ang.cos()).round() as i32;
+                        let ry = (ly + ring_r * ang.sin()).round() as i32;
+                        if rx >= 0 && ry >= 0 && (rx as u32) < w && (ry as u32) < h {
+                            let p = src.get_pixel(rx as u32, ry as u32);
+                            Some((
+                                rx as f32,
+                                ry as f32,
+                                [p[0] as f32, p[1] as f32, p[2] as f32],
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
         };
 
         for y in y0..=y1 {
@@ -2524,14 +2602,38 @@ impl RussetApp {
                 }
 
                 match tool {
-                    ActiveTool::Eraser | ActiveTool::BackgroundEraser => {
+                    ActiveTool::Eraser => {
                         if !lock_trans {
                             let na = ((cur[3] as f32) * (1.0 - alpha)).round() as u8;
                             surf.set_pixel(x, y, [cur[0], cur[1], cur[2], na]);
                         }
                     }
+                    ActiveTool::BackgroundEraser => {
+                        if !lock_trans {
+                            let target = bg_erase_rgb.unwrap_or([cur[0], cur[1], cur[2]]);
+                            let dist = (cur[0] as i32 - target[0] as i32)
+                                .abs()
+                                .max((cur[1] as i32 - target[1] as i32).abs())
+                                .max((cur[2] as i32 - target[2] as i32).abs());
+                            if dist <= bg_erase_tol.max(1) {
+                                let edge_fade =
+                                    1.0 - (dist as f32 / (bg_erase_tol.max(1) as f32 + 1.0)) * 0.35;
+                                let na =
+                                    ((cur[3] as f32) * (1.0 - alpha * edge_fade)).round() as u8;
+                                surf.set_pixel(x, y, [cur[0], cur[1], cur[2], na]);
+                            }
+                        }
+                    }
                     ActiveTool::Dodge => {
-                        let k = 1.0 + 0.25 * alpha;
+                        let lum =
+                            (cur[0] as f32 * 0.299 + cur[1] as f32 * 0.587 + cur[2] as f32 * 0.114)
+                                / 255.0;
+                        let tone_w = match dodge_range {
+                            0 => (1.0 - lum).powf(1.4),                // Shadows
+                            2 => lum.powf(1.4),                        // Highlights
+                            _ => 1.0 - (2.0 * lum - 1.0).abs() * 0.65, // Midtones
+                        };
+                        let k = 1.0 + 0.32 * alpha * tone_w.max(0.15);
                         surf.set_pixel(
                             x,
                             y,
@@ -2544,7 +2646,15 @@ impl RussetApp {
                         );
                     }
                     ActiveTool::Burn => {
-                        let k = 1.0 - 0.22 * alpha;
+                        let lum =
+                            (cur[0] as f32 * 0.299 + cur[1] as f32 * 0.587 + cur[2] as f32 * 0.114)
+                                / 255.0;
+                        let tone_w = match dodge_range {
+                            0 => (1.0 - lum).powf(1.4),
+                            2 => lum.powf(1.4),
+                            _ => 1.0 - (2.0 * lum - 1.0).abs() * 0.65,
+                        };
+                        let k = 1.0 - 0.28 * alpha * tone_w.max(0.15);
                         surf.set_pixel(
                             x,
                             y,
@@ -2606,7 +2716,7 @@ impl RussetApp {
                             );
                         }
                     }
-                    ActiveTool::HistoryBrush | ActiveTool::ArtHistoryBrush => {
+                    ActiveTool::HistoryBrush => {
                         if let Some(hsrc) = &history_src {
                             if x < hsrc.width() && y < hsrc.height() {
                                 let hp = hsrc.get_pixel(x, y);
@@ -2622,6 +2732,31 @@ impl RussetApp {
                                     ],
                                 );
                             }
+                        }
+                    }
+                    ActiveTool::ArtHistoryBrush => {
+                        if let Some(hsrc) = &history_src {
+                            // Painterly tight-curl dab sampling from initial history state
+                            let phase = (dab_seed as f32) * 0.7 + d * 4.2;
+                            let curl_x = (dx * 0.35 + phase.cos() * rad * 0.28).round() as i32;
+                            let curl_y = (dy * 0.35 + phase.sin() * rad * 0.28).round() as i32;
+                            let sx = (x as i32 + curl_x).clamp(0, hsrc.width() as i32 - 1) as u32;
+                            let sy = (y as i32 + curl_y).clamp(0, hsrc.height() as i32 - 1) as u32;
+                            let hp = hsrc.get_pixel(sx, sy);
+                            // Bristle modulation across the elliptical stroke
+                            let bristle = 0.65 + 0.35 * ((dx * 0.8 - dy * 0.5).sin().abs());
+                            let t = (alpha * bristle).clamp(0.0, 1.0);
+                            let inv = 1.0 - t;
+                            surf.set_pixel(
+                                x,
+                                y,
+                                [
+                                    (hp[0] as f32 * t + cur[0] as f32 * inv).round() as u8,
+                                    (hp[1] as f32 * t + cur[1] as f32 * inv).round() as u8,
+                                    (hp[2] as f32 * t + cur[2] as f32 * inv).round() as u8,
+                                    (hp[3] as f32 * t + cur[3] as f32 * inv).round() as u8,
+                                ],
+                            );
                         }
                     }
                     ActiveTool::ColorReplacement => {
@@ -2643,14 +2778,16 @@ impl RussetApp {
                             ],
                         );
                     }
-                    ActiveTool::BlurBrush
-                    | ActiveTool::SpotHealing
-                    | ActiveTool::Remove
-                    | ActiveTool::HealingBrush => {
+                    ActiveTool::BlurBrush | ActiveTool::SpotHealing => {
                         if let Some(src) = &snap {
                             let (mut sr, mut sg, mut sb, mut n) = (0u32, 0u32, 0u32, 0u32);
-                            for oy2 in -1..=1i32 {
-                                for ox2 in -1..=1i32 {
+                            let krad = if tool == ActiveTool::SpotHealing {
+                                2
+                            } else {
+                                1
+                            };
+                            for oy2 in -krad..=krad {
+                                for ox2 in -krad..=krad {
                                     let nx = (x as i32 + ox2).clamp(0, w as i32 - 1) as u32;
                                     let ny = (y as i32 + oy2).clamp(0, h as i32 - 1) as u32;
                                     let p = src.get_pixel(nx, ny);
@@ -2672,6 +2809,92 @@ impl RussetApp {
                                 ],
                             );
                         }
+                    }
+                    ActiveTool::Remove => {
+                        // Inverse-distance weighted perimeter-ring diffusion inpainting (object removal)
+                        if !remove_ring.is_empty() {
+                            let (mut wr, mut wg, mut wb, mut wsum) =
+                                (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                            for &(rx, ry, rgb) in &remove_ring {
+                                let d2 = (x as f32 - rx).powi(2) + (y as f32 - ry).powi(2) + 1.0;
+                                let wt = 1.0 / d2;
+                                wr += rgb[0] * wt;
+                                wg += rgb[1] * wt;
+                                wb += rgb[2] * wt;
+                                wsum += wt;
+                            }
+                            if wsum > 0.0 {
+                                let ir = wr / wsum;
+                                let ig = wg / wsum;
+                                let ib = wb / wsum;
+                                let inv = 1.0 - alpha;
+                                surf.set_pixel(
+                                    x,
+                                    y,
+                                    [
+                                        (ir * alpha + cur[0] as f32 * inv).round().clamp(0.0, 255.0)
+                                            as u8,
+                                        (ig * alpha + cur[1] as f32 * inv).round().clamp(0.0, 255.0)
+                                            as u8,
+                                        (ib * alpha + cur[2] as f32 * inv).round().clamp(0.0, 255.0)
+                                            as u8,
+                                        cur[3],
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                    ActiveTool::HealingBrush => {
+                        // Luminance & color-matched seamless patch transfer from Alt-click clone source
+                        if let (Some(src), Some((off_x, off_y))) = (&snap, clone_off) {
+                            let sx = (x as f32 + off_x).round() as i32;
+                            let sy = (y as f32 + off_y).round() as i32;
+                            if sx >= 0 && sy >= 0 && (sx as u32) < w && (sy as u32) < h {
+                                let sp = src.get_pixel(sx as u32, sy as u32);
+                                let delta = heal_delta.unwrap_or([0.0, 0.0, 0.0]);
+                                let hr = (sp[0] as f32 + delta[0]).clamp(0.0, 255.0);
+                                let hg = (sp[1] as f32 + delta[1]).clamp(0.0, 255.0);
+                                let hb = (sp[2] as f32 + delta[2]).clamp(0.0, 255.0);
+                                let inv = 1.0 - alpha;
+                                surf.set_pixel(
+                                    x,
+                                    y,
+                                    [
+                                        (hr * alpha + cur[0] as f32 * inv).round() as u8,
+                                        (hg * alpha + cur[1] as f32 * inv).round() as u8,
+                                        (hb * alpha + cur[2] as f32 * inv).round() as u8,
+                                        cur[3],
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                    ActiveTool::PatternStamp => {
+                        // Seamless procedural tiled pattern in document space
+                        let gx = x.wrapping_add(ox as u32);
+                        let gy = y.wrapping_add(oy as u32);
+                        let pat_fg = match pattern_idx % 4 {
+                            0 => ((gx / 12) + (gy / 12)).is_multiple_of(2),
+                            1 => ((gx + gy) % 16) < 8,
+                            2 => (gx % 16 < 4) || (gy % 16 < 4),
+                            _ => {
+                                let px = (gx % 16) as f32 - 8.0;
+                                let py = (gy % 16) as f32 - 8.0;
+                                px * px + py * py <= 20.0
+                            }
+                        };
+                        let pc = if pat_fg { col } else { bg_col };
+                        let inv = 1.0 - alpha;
+                        surf.set_pixel(
+                            x,
+                            y,
+                            [
+                                (pc[0] as f32 * alpha + cur[0] as f32 * inv).round() as u8,
+                                (pc[1] as f32 * alpha + cur[1] as f32 * inv).round() as u8,
+                                (pc[2] as f32 * alpha + cur[2] as f32 * inv).round() as u8,
+                                cur[3].max((alpha * 255.0).round() as u8),
+                            ],
+                        );
                     }
                     ActiveTool::SharpenBrush => {
                         if let Some(src) = &snap {
@@ -3234,8 +3457,44 @@ impl RussetApp {
                             ui.toggle_value(&mut self.brush.pressure_size, "Pressure Size");
                             ui.toggle_value(&mut self.brush.pressure_opacity, "Pressure Opacity");
 
-                            if self.tool == ActiveTool::CloneStamp {
+                            if matches!(self.tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush) {
+                                ui.checkbox(&mut self.brush.clone_aligned, "Aligned");
+                                ui.checkbox(&mut self.brush.sample_all_layers, "Sample All Layers");
                                 ui.label(egui::RichText::new("Alt+Click source").weak());
+                            } else if matches!(self.tool, ActiveTool::Dodge | ActiveTool::Burn) {
+                                ui.label("Range:");
+                                egui::ComboBox::from_id_salt("dodge_burn_range")
+                                    .selected_text(match self.brush.dodge_range {
+                                        0 => "Shadows",
+                                        2 => "Highlights",
+                                        _ => "Midtones",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.brush.dodge_range, 0, "Shadows");
+                                        ui.selectable_value(&mut self.brush.dodge_range, 1, "Midtones");
+                                        ui.selectable_value(&mut self.brush.dodge_range, 2, "Highlights");
+                                    });
+                            } else if self.tool == ActiveTool::BackgroundEraser {
+                                ui.label("Tolerance:");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.brush.bg_eraser_tolerance)
+                                        .range(1..=255),
+                                );
+                            } else if self.tool == ActiveTool::PatternStamp {
+                                const PATS: [&str; 4] = [
+                                    "Checkerboard",
+                                    "Diagonal Stripes",
+                                    "Crosshatch Weave",
+                                    "Polka Dots",
+                                ];
+                                ui.label("Pattern:");
+                                egui::ComboBox::from_id_salt("pattern_stamp_idx")
+                                    .selected_text(PATS[self.brush.pattern_idx % 4])
+                                    .show_ui(ui, |ui| {
+                                        for (i, n) in PATS.iter().enumerate() {
+                                            ui.selectable_value(&mut self.brush.pattern_idx, i, *n);
+                                        }
+                                    });
                             }
                         }
 
@@ -3400,9 +3659,16 @@ impl RussetApp {
                                 .add(egui::Button::new("✓ Apply").fill(StudioTheme::ACCENT))
                                 .clicked()
                             {
-                                self.crop_to_selection_or_rect();
+                                if self.tool == ActiveTool::PerspectiveCrop
+                                    && self.perspective_crop_quad.is_some()
+                                {
+                                    self.apply_perspective_crop_quad();
+                                } else {
+                                    self.crop_to_selection_or_rect();
+                                }
                             }
                             if ui.button("✕ Cancel").clicked() {
+                                self.perspective_crop_quad = None;
                                 if let Some(tab) = self.active_tab_mut() {
                                     tab.crop_rect = None;
                                 }
@@ -3441,6 +3707,33 @@ impl RussetApp {
                                 egui::TextEdit::singleline(&mut self.type_opts.text)
                                     .desired_width(130.0),
                             );
+                            egui::ComboBox::from_id_salt("type_aa_opt")
+                                .width(76.0)
+                                .selected_text(format!("{:?}", self.type_anti_alias))
+                                .show_ui(ui, |ui| {
+                                    for aa in [
+                                        TypeAntiAliasMode::None,
+                                        TypeAntiAliasMode::Sharp,
+                                        TypeAntiAliasMode::Crisp,
+                                        TypeAntiAliasMode::Strong,
+                                        TypeAntiAliasMode::Smooth,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.type_anti_alias,
+                                            aa,
+                                            format!("{aa:?}"),
+                                        );
+                                    }
+                                });
+                            if ui.small_button("Warp Text…").clicked() {
+                                self.dialog = Some(ActiveDialog::WarpText {
+                                    style_idx: 0,
+                                    bend: 35.0,
+                                    h_distort: 0.0,
+                                    v_distort: 0.0,
+                                    vertical: false,
+                                });
+                            }
                         }
 
                         ActiveTool::Rectangle
@@ -3465,6 +3758,26 @@ impl RussetApp {
                                     egui::DragValue::new(&mut self.shape_opts.polygon_sides)
                                         .range(3..=16),
                                 );
+                            } else if self.tool == ActiveTool::CustomShape {
+                                const SHAPES: [&str; 5] = [
+                                    "Starburst",
+                                    "Arrow",
+                                    "Heart",
+                                    "Speech Bubble",
+                                    "Shield",
+                                ];
+                                ui.label("Shape:");
+                                egui::ComboBox::from_id_salt("custom_shape_opt")
+                                    .selected_text(SHAPES[self.shape_opts.custom_shape_idx % 5])
+                                    .show_ui(ui, |ui| {
+                                        for (i, n) in SHAPES.iter().enumerate() {
+                                            ui.selectable_value(
+                                                &mut self.shape_opts.custom_shape_idx,
+                                                i,
+                                                *n,
+                                            );
+                                        }
+                                    });
                             }
                         }
 
@@ -3580,7 +3893,35 @@ impl RussetApp {
                         }
 
                         ActiveTool::Eyedropper | ActiveTool::ColorSampler => {
-                            ui.label("Click canvas to sample pixel color into Foreground");
+                            const SIZES: [&str; 7] = [
+                                "Point Sample",
+                                "3 by 3 Average",
+                                "5 by 5 Average",
+                                "11 by 11 Average",
+                                "31 by 31 Average",
+                                "51 by 51 Average",
+                                "101 by 101 Average",
+                            ];
+                            ui.label("Sample Size:");
+                            egui::ComboBox::from_id_salt("eyedropper_sample_sz")
+                                .selected_text(SIZES[self.brush.eyedropper_sample_size.min(6)])
+                                .show_ui(ui, |ui| {
+                                    for (i, n) in SIZES.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut self.brush.eyedropper_sample_size,
+                                            i,
+                                            *n,
+                                        );
+                                    }
+                                });
+                            if self.tool == ActiveTool::ColorSampler {
+                                ui.label(format!("Samplers: {}/4", self.color_samplers.len()));
+                                if !self.color_samplers.is_empty()
+                                    && ui.small_button("Clear All").clicked()
+                                {
+                                    self.color_samplers.clear();
+                                }
+                            }
                         }
                         ActiveTool::Hand => {
                             ui.label("Drag to pan viewport (or 2-finger trackpad swipe / Space)");
@@ -3618,6 +3959,7 @@ impl RussetApp {
                             );
                         }
                         ActiveTool::Zoom => {
+                            ui.checkbox(&mut self.prefs.scrubby_zoom, "Scrubby Zoom");
                             ui.label("Click to zoom in • Alt+Click or Right-Click to zoom out");
                             if ui.small_button("Fit Screen").clicked() {
                                 self.fit_active_canvas();
@@ -4638,6 +4980,89 @@ impl RussetApp {
                     painter.circle_filled(p1, 3.5, StudioTheme::ACCENT);
                 }
 
+                // Artboard frames & top-left title labels (`View > Show > Artboard Names`)
+                if self.overlays.show_artboard_names {
+                    if let Some(tab) = self.tabs.get(self.active_tab) {
+                        for ab in &tab.doc.artboards {
+                            let r = egui::Rect::from_min_size(
+                                canvas_rect.min + egui::vec2(ab.x as f32 * zoom, ab.y as f32 * zoom),
+                                egui::vec2(ab.width as f32 * zoom, ab.height as f32 * zoom),
+                            );
+                            painter.rect_stroke(
+                                r,
+                                0.0,
+                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(130, 195, 255)),
+                                egui::StrokeKind::Outside,
+                            );
+                            painter.text(
+                                r.min + egui::vec2(4.0, -14.0),
+                                egui::Align2::LEFT_TOP,
+                                format!("{} ({}×{})", ab.name, ab.width, ab.height),
+                                egui::FontId::proportional(11.0),
+                                egui::Color32::from_rgb(185, 220, 255),
+                            );
+                        }
+                    }
+                }
+
+                // Persistent Color Sampler crosshair targets (#1..#4)
+                if !self.color_samplers.is_empty() {
+                    let comp_ref = self
+                        .tabs
+                        .get(self.active_tab)
+                        .and_then(|t| t.last_composite.as_ref());
+                    for (idx, &(sx, sy)) in self.color_samplers.iter().enumerate() {
+                        let pt = canvas_rect.min + egui::vec2(sx as f32 * zoom, sy as f32 * zoom);
+                        let st = egui::Stroke::new(1.3_f32, egui::Color32::from_rgb(74, 245, 255));
+                        painter.circle_stroke(pt, 6.0, st);
+                        painter.line_segment([pt - egui::vec2(9.0, 0.0), pt + egui::vec2(9.0, 0.0)], st);
+                        painter.line_segment([pt - egui::vec2(0.0, 9.0), pt + egui::vec2(0.0, 9.0)], st);
+                        let rgb_txt = comp_ref
+                            .filter(|c| sx < c.width() && sy < c.height())
+                            .map(|c| {
+                                let p = c.get_pixel(sx, sy);
+                                format!("#{} ({},{},{})", idx + 1, p[0], p[1], p[2])
+                            })
+                            .unwrap_or_else(|| format!("#{}", idx + 1));
+                        painter.text(
+                            pt + egui::vec2(9.0, -12.0),
+                            egui::Align2::LEFT_TOP,
+                            rgb_txt,
+                            egui::FontId::monospace(10.5),
+                            egui::Color32::from_rgb(110, 250, 255),
+                        );
+                    }
+                }
+
+                // Perspective Crop 4-corner mesh & draggable corner handles
+                if let Some(quad) = self.perspective_crop_quad {
+                    let pts: [egui::Pos2; 4] = [
+                        canvas_rect.min + egui::vec2(quad[0].0 * zoom, quad[0].1 * zoom),
+                        canvas_rect.min + egui::vec2(quad[1].0 * zoom, quad[1].1 * zoom),
+                        canvas_rect.min + egui::vec2(quad[2].0 * zoom, quad[2].1 * zoom),
+                        canvas_rect.min + egui::vec2(quad[3].0 * zoom, quad[3].1 * zoom),
+                    ];
+                    let edge = egui::Stroke::new(1.6_f32, StudioTheme::ACCENT);
+                    let grid = egui::Stroke::new(0.8_f32, egui::Color32::from_rgba_unmultiplied(120, 195, 255, 160));
+                    for i in 0..4 {
+                        painter.line_segment([pts[i], pts[(i + 1) % 4]], edge);
+                    }
+                    for k in 1..4 {
+                        let t = k as f32 / 4.0;
+                        let top = pts[0].lerp(pts[1], t);
+                        let bot = pts[3].lerp(pts[2], t);
+                        let left = pts[0].lerp(pts[3], t);
+                        let right = pts[1].lerp(pts[2], t);
+                        painter.line_segment([top, bot], grid);
+                        painter.line_segment([left, right], grid);
+                    }
+                    for pt in pts {
+                        let hr = egui::Rect::from_center_size(pt, egui::vec2(9.0, 9.0));
+                        painter.rect_filled(hr, 1.0, egui::Color32::WHITE);
+                        painter.rect_stroke(hr, 1.0, edge, egui::StrokeKind::Outside);
+                    }
+                }
+
                 // Live circular Brush Cursor Ring preview on canvas hover
                 if matches!(
                     self.tool,
@@ -4763,28 +5188,68 @@ impl RussetApp {
                                 }
                             }
                         }
-                        ActiveTool::Eyedropper | ActiveTool::ColorSampler => {
+                        ActiveTool::Eyedropper => {
                             if resp.clicked() || resp.dragged() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
                                     let (cx, cy) = to_canvas(pos);
+                                    let sample_sz = self.brush.eyedropper_sample_size;
                                     if let Some(tab) = self.tabs.get(self.active_tab) {
                                         if let Some(comp) = &tab.last_composite {
-                                            let ix = cx.floor() as i32;
-                                            let iy = cy.floor() as i32;
-                                            if ix >= 0
-                                                && iy >= 0
-                                                && (ix as u32) < comp.width()
-                                                && (iy as u32) < comp.height()
-                                            {
-                                                let px = comp.get_pixel(ix as u32, iy as u32);
+                                            if let Some(px) = sample_averaged_pixel(comp, cx, cy, sample_sz) {
                                                 self.fg_color = [px[0], px[1], px[2]];
                                                 self.color_hsv = rgb_to_hsv(self.fg_color);
                                                 self.status_message = format!(
-                                                    "Sampled RGB({}, {}, {}) at ({ix}, {iy})",
-                                                    px[0], px[1], px[2]
+                                                    "Eyedropper sampled RGB({}, {}, {}) at ({:.0}, {:.0})",
+                                                    px[0], px[1], px[2], cx, cy
                                                 );
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::ColorSampler => {
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    if let Some(tab) = self.tabs.get(self.active_tab) {
+                                        let ix = (cx.floor() as i32).clamp(0, tab.doc.width.saturating_sub(1) as i32) as u32;
+                                        let iy = (cy.floor() as i32).clamp(0, tab.doc.height.saturating_sub(1) as i32) as u32;
+                                        if self.color_samplers.len() >= 4 {
+                                            self.color_samplers.remove(0);
+                                        }
+                                        self.color_samplers.push((ix, iy));
+                                        let n = self.color_samplers.len();
+                                        let rgb = tab
+                                            .last_composite
+                                            .as_ref()
+                                            .map(|c| c.get_pixel(ix.min(c.width() - 1), iy.min(c.height() - 1)))
+                                            .unwrap_or([0, 0, 0, 255]);
+                                        self.vis.secondary_drawer = Some(crate::state::SecondaryDrawer::Info);
+                                        self.status_message = format!(
+                                            "Color Sampler #{n} pinned at ({ix}, {iy}) — RGB({}, {}, {}) (Right-click to remove)",
+                                            rgb[0], rgb[1], rgb[2]
+                                        );
+                                    }
+                                }
+                            } else if resp.secondary_clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    if let Some((best_i, _)) = self
+                                        .color_samplers
+                                        .iter()
+                                        .enumerate()
+                                        .min_by(|(_, a), (_, b)| {
+                                            let da = (a.0 as f32 - cx).hypot(a.1 as f32 - cy);
+                                            let db = (b.0 as f32 - cx).hypot(b.1 as f32 - cy);
+                                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                                        })
+                                    {
+                                        self.color_samplers.remove(best_i);
+                                        self.status_message = format!(
+                                            "Removed Color Sampler ({} active)",
+                                            self.color_samplers.len()
+                                        );
                                     }
                                 }
                             }
@@ -4946,6 +5411,89 @@ impl RussetApp {
                                 }
                             }
                         }
+                        ActiveTool::TypeMask => {
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let (cx, cy) = to_canvas(pos);
+                                    let text = self.type_opts.text.clone();
+                                    let family = self.type_opts.font_family.clone();
+                                    let align = self.type_opts.align;
+                                    let sz = self.type_opts.size_pt;
+                                    let mask_opt = self.tabs.get(self.active_tab).map(|tab| {
+                                        let (w, h) = (tab.doc.width, tab.doc.height);
+                                        let mut surf = rasterize_truetype_text(
+                                            w,
+                                            h,
+                                            cx.round() as i32,
+                                            cy.round() as i32,
+                                            &text,
+                                            &family,
+                                            sz,
+                                            align,
+                                            [255, 255, 255],
+                                        );
+                                        if !surf.bytes().chunks_exact(4).any(|p| p[3] > 0) {
+                                            surf = rasterize_text_surface(
+                                                w,
+                                                h,
+                                                cx.round() as i32,
+                                                cy.round() as i32,
+                                                &text,
+                                                sz,
+                                                [255, 255, 255],
+                                            );
+                                        }
+                                        let cov: Vec<u8> =
+                                            surf.bytes().chunks_exact(4).map(|p| p[3]).collect();
+                                        SelectionMask {
+                                            width: w,
+                                            height: h,
+                                            coverage: cov,
+                                        }
+                                    });
+                                    if let Some(m) = mask_opt {
+                                        self.combine_selection(m);
+                                        self.status_message =
+                                            format!("Type Mask selection created for '{text}'");
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Artboard => {
+                            if resp.drag_started() {
+                                self.drag_start = resp.interact_pointer_pos().map(to_canvas);
+                            }
+                            if resp.drag_stopped() {
+                                if let (Some((x0, y0)), Some(pos)) =
+                                    (self.drag_start.take(), resp.interact_pointer_pos())
+                                {
+                                    let (x1, y1) = to_canvas(pos);
+                                    let rx = x0.min(x1).round() as i32;
+                                    let ry = y0.min(y1).round() as i32;
+                                    let rw = (x0 - x1).abs().round().max(32.0) as u32;
+                                    let rh = (y0 - y1).abs().round().max(32.0) as u32;
+                                    if let Some(tab) = self.active_tab_mut() {
+                                        let idx = tab.doc.artboards.len() + 1;
+                                        let name = format!("Artboard {idx}");
+                                        let gid = tab.doc.add_group(name.clone(), true, None);
+                                        tab.doc.artboards.push(russet_core::Artboard {
+                                            id: gid,
+                                            name: name.clone(),
+                                            x: rx,
+                                            y: ry,
+                                            width: rw,
+                                            height: rh,
+                                            background: Pixel::WHITE,
+                                        });
+                                        tab.select_single_layer(gid, false);
+                                        tab.commit_state(format!("Create {name}"));
+                                        self.overlays.show_artboard_names = true;
+                                        self.status_message =
+                                            format!("Created {name} ({rw}×{rh} at {rx},{ry})");
+                                    }
+                                }
+                            }
+                        }
                         ActiveTool::HorizontalType | ActiveTool::VerticalType => {
                             if resp.clicked() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
@@ -5046,6 +5594,20 @@ impl RussetApp {
                                                     Some(0.42),
                                                 ),
                                             ),
+                                            ActiveTool::Line => (
+                                                "Line",
+                                                russet_core::VectorPath::line(x0, y0, x1, y1),
+                                            ),
+                                            ActiveTool::CustomShape => {
+                                                let (cname, cpath) = build_custom_shape_path(
+                                                    sopts.custom_shape_idx,
+                                                    rx0,
+                                                    ry0,
+                                                    rw,
+                                                    rh,
+                                                );
+                                                (cname, cpath)
+                                            }
                                             _ => ("Line", russet_core::VectorPath::line(x0, y0, x1, y1)),
                                         };
                                         let is_line = matches!(shape_tool, ActiveTool::Line);
@@ -5087,7 +5649,8 @@ impl RussetApp {
                                 }
                             }
                         }
-                        ActiveTool::Pen | ActiveTool::CurvaturePen | ActiveTool::FreeformPen => {
+                        ActiveTool::Pen | ActiveTool::CurvaturePen => {
+                            let is_curv = self.tool == ActiveTool::CurvaturePen;
                             if resp.clicked() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
                                     let pt = to_canvas(pos);
@@ -5103,9 +5666,32 @@ impl RussetApp {
                                         }
                                         if let Some(pi) = tab.active_path {
                                             if let Some(vp) = tab.paths.get_mut(pi) {
+                                                if is_curv && vp.points.len() >= 2 {
+                                                    // Catmull-Rom smooth midpoint curve insertion
+                                                    let p0 = vp.points[vp.points.len() - 2];
+                                                    let p1 = vp.points[vp.points.len() - 1];
+                                                    let p2 = pt;
+                                                    for step in 1..=4 {
+                                                        let t = step as f32 / 5.0;
+                                                        let omt = 1.0 - t;
+                                                        // Quadratic Bezier midpoint arc through control offset
+                                                        let ctrl = (
+                                                            p1.0 + (p2.0 - p0.0) * 0.22,
+                                                            p1.1 + (p2.1 - p0.1) * 0.22,
+                                                        );
+                                                        let sx = omt * omt * p1.0
+                                                            + 2.0 * omt * t * ctrl.0
+                                                            + t * t * p2.0;
+                                                        let sy = omt * omt * p1.1
+                                                            + 2.0 * omt * t * ctrl.1
+                                                            + t * t * p2.1;
+                                                        vp.points.push((sx, sy));
+                                                    }
+                                                }
                                                 vp.points.push(pt);
                                                 self.status_message = format!(
-                                                    "Pen anchor added ({} pts) — Right-click to close path",
+                                                    "{} anchor added ({} pts) — Right-click to close path",
+                                                    if is_curv { "Curvature Pen" } else { "Pen" },
                                                     vp.points.len()
                                                 );
                                             }
@@ -5127,15 +5713,90 @@ impl RussetApp {
                                 }
                             }
                         }
-                        ActiveTool::Lasso | ActiveTool::MagneticLasso => {
+                        ActiveTool::FreeformPen => {
                             if resp.drag_started() {
-                                self.lasso_points.clear();
                                 if let Some(pos) = resp.interact_pointer_pos() {
-                                    self.lasso_points.push(to_canvas(pos));
+                                    let pt = to_canvas(pos);
+                                    if let Some(tab) = self.active_tab_mut() {
+                                        let idx = tab.paths.len();
+                                        tab.paths.push(VectorPath {
+                                            name: format!("Freeform Path {}", idx + 1),
+                                            points: vec![pt],
+                                            closed: false,
+                                        });
+                                        tab.active_path = Some(idx);
+                                    }
                                 }
                             } else if resp.dragged() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
                                     let pt = to_canvas(pos);
+                                    if let Some(tab) = self.active_tab_mut() {
+                                        if let Some(pi) = tab.active_path {
+                                            if let Some(vp) = tab.paths.get_mut(pi) {
+                                                let add = vp
+                                                    .points
+                                                    .last()
+                                                    .map(|&(lx, ly)| (pt.0 - lx).hypot(pt.1 - ly) >= 6.0)
+                                                    .unwrap_or(true);
+                                                if add {
+                                                    vp.points.push(pt);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if resp.drag_stopped() {
+                                if let Some(tab) = self.active_tab_mut() {
+                                    if let Some(pi) = tab.active_path {
+                                        if let Some(vp) = tab.paths.get_mut(pi) {
+                                            if let (Some(&first), Some(&last)) =
+                                                (vp.points.first(), vp.points.last())
+                                            {
+                                                if vp.points.len() >= 4
+                                                    && (first.0 - last.0).hypot(first.1 - last.1) <= 18.0
+                                                {
+                                                    vp.closed = true;
+                                                }
+                                            }
+                                            self.status_message = format!(
+                                                "Freeform Pen path ({} pts{})",
+                                                vp.points.len(),
+                                                if vp.closed { ", closed" } else { "" }
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ActiveTool::Lasso | ActiveTool::MagneticLasso => {
+                            let is_magnetic = self.tool == ActiveTool::MagneticLasso;
+                            if resp.drag_started() {
+                                self.lasso_points.clear();
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let raw = to_canvas(pos);
+                                    let pt = if is_magnetic {
+                                        self.tabs
+                                            .get(self.active_tab)
+                                            .and_then(|t| t.last_composite.as_ref())
+                                            .map(|c| snap_to_sobel_edge(c, raw.0, raw.1))
+                                            .unwrap_or(raw)
+                                    } else {
+                                        raw
+                                    };
+                                    self.lasso_points.push(pt);
+                                }
+                            } else if resp.dragged() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let raw = to_canvas(pos);
+                                    let pt = if is_magnetic {
+                                        self.tabs
+                                            .get(self.active_tab)
+                                            .and_then(|t| t.last_composite.as_ref())
+                                            .map(|c| snap_to_sobel_edge(c, raw.0, raw.1))
+                                            .unwrap_or(raw)
+                                    } else {
+                                        raw
+                                    };
                                     let add = self
                                         .lasso_points
                                         .last()
@@ -5157,7 +5818,8 @@ impl RussetApp {
                                         let mask = rasterize_polygon_mask(w, h, &pts);
                                         self.combine_selection(mask);
                                         self.status_message = format!(
-                                            "Lasso selection created ({} vertices)",
+                                            "{} selection created ({} vertices)",
+                                            if is_magnetic { "Magnetic Lasso" } else { "Lasso" },
                                             pts.len()
                                         );
                                     }
@@ -5267,7 +5929,7 @@ impl RussetApp {
                                 }
                             }
                         }
-                        ActiveTool::Crop | ActiveTool::PerspectiveCrop => {
+                        ActiveTool::Crop => {
                             if resp.drag_started() {
                                 self.drag_start = resp.interact_pointer_pos().map(to_canvas);
                             }
@@ -5294,6 +5956,55 @@ impl RussetApp {
                             }
                             if resp.drag_stopped() {
                                 self.drag_start = None;
+                            }
+                        }
+                        ActiveTool::PerspectiveCrop => {
+                            if resp.drag_started() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let pt = to_canvas(pos);
+                                    let hit_r = 20.0 / zoom.max(0.1);
+                                    let corner_hit = self.perspective_crop_quad.and_then(|q| {
+                                        q.iter()
+                                            .enumerate()
+                                            .filter_map(|(i, &(qx, qy))| {
+                                                let d = (qx - pt.0).hypot(qy - pt.1);
+                                                (d <= hit_r).then_some((i, d))
+                                            })
+                                            .min_by(|a, b| {
+                                                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                                            })
+                                            .map(|(i, _)| i)
+                                    });
+                                    if let Some(ci) = corner_hit {
+                                        self.perspective_crop_corner = Some(ci);
+                                    } else {
+                                        self.perspective_crop_corner = None;
+                                        self.drag_start = Some(pt);
+                                    }
+                                }
+                            }
+                            if resp.dragged() || resp.drag_stopped() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let pt = to_canvas(pos);
+                                    if let Some(ci) = self.perspective_crop_corner {
+                                        if let Some(q) = &mut self.perspective_crop_quad {
+                                            q[ci] = pt;
+                                        }
+                                    } else if let Some((x0, y0)) = self.drag_start {
+                                        let rx0 = x0.min(pt.0).max(0.0);
+                                        let ry0 = y0.min(pt.1).max(0.0);
+                                        let rx1 = x0.max(pt.0).min(doc_w);
+                                        let ry1 = y0.max(pt.1).min(doc_h);
+                                        if (rx1 - rx0) >= 8.0 && (ry1 - ry0) >= 8.0 {
+                                            self.perspective_crop_quad =
+                                                Some([(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)]);
+                                        }
+                                    }
+                                }
+                            }
+                            if resp.drag_stopped() {
+                                self.drag_start = None;
+                                self.perspective_crop_corner = None;
                             }
                         }
                         ActiveTool::Marquee | ActiveTool::EllipticalMarquee => {
@@ -5412,21 +6123,43 @@ impl RussetApp {
                         | ActiveTool::Burn
                         | ActiveTool::Sponge => {
                             let alt = ctx.input(|i| i.modifiers.alt);
-                            if self.tool == ActiveTool::CloneStamp && alt && resp.clicked() {
+                            if matches!(self.tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush)
+                                && alt
+                                && resp.clicked()
+                            {
                                 if let Some(pos) = resp.interact_pointer_pos() {
                                     let (cx, cy) = to_canvas(pos);
                                     self.clone_source = Some((cx, cy));
-                                    self.status_message =
-                                        format!("Clone Stamp source set at ({cx:.0}, {cy:.0})");
+                                    self.status_message = format!(
+                                        "{} source set at ({cx:.0}, {cy:.0})",
+                                        self.tool.title()
+                                    );
                                 }
                             } else {
                                 if resp.drag_started() || resp.clicked() {
                                     if let Some(pos) = resp.interact_pointer_pos() {
                                         let (cx, cy) = to_canvas(pos);
-                                        if self.tool == ActiveTool::CloneStamp {
+                                        if matches!(
+                                            self.tool,
+                                            ActiveTool::CloneStamp | ActiveTool::HealingBrush
+                                        ) {
                                             if let Some((sx, sy)) = self.clone_source {
                                                 self.clone_offset = Some((sx - cx, sy - cy));
                                             }
+                                        }
+                                        if self.tool == ActiveTool::BackgroundEraser {
+                                            self.bg_eraser_sample_rgb =
+                                                self.tabs.get(self.active_tab).and_then(|t| {
+                                                    let comp = t.last_composite.as_ref()?;
+                                                    let ix = (cx.floor() as i32)
+                                                        .clamp(0, comp.width().saturating_sub(1) as i32)
+                                                        as u32;
+                                                    let iy = (cy.floor() as i32)
+                                                        .clamp(0, comp.height().saturating_sub(1) as i32)
+                                                        as u32;
+                                                    let p = comp.get_pixel(ix, iy);
+                                                    Some([p[0], p[1], p[2]])
+                                                });
                                         }
                                         self.stamp_tool_dab(cx, cy);
                                         self.stroke_active = true;
@@ -5680,7 +6413,9 @@ impl RussetApp {
                                 }
                             }
                         }
-                        _ => {}
+                        // Hand & RotateView are handled above the match before tool dispatch.
+                        // Zero wildcard `_ => {}`: compiler enforces all 65 Photoshop tools are explicitly handled!
+                        ActiveTool::Hand | ActiveTool::RotateView => {}
                     }
                 }
 
@@ -5697,7 +6432,20 @@ impl RussetApp {
                                 .inner_margin(egui::Margin::symmetric(10, 5))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        if crop_rect.is_some() {
+                                        if self.perspective_crop_quad.is_some() {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("✓ Apply Perspective Crop")
+                                                        .fill(StudioTheme::ACCENT),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.apply_perspective_crop_quad();
+                                            }
+                                            if ui.button("Cancel").clicked() {
+                                                self.perspective_crop_quad = None;
+                                            }
+                                        } else if crop_rect.is_some() {
                                             if ui
                                                 .add(
                                                     egui::Button::new("✓ Apply Crop")
@@ -6959,4 +7707,311 @@ pub fn launch_desktop(engine: ComputeEngine, cfg: LaunchConfig) -> eframe::Resul
 #[allow(dead_code)]
 fn _unused_guard(_: (&Pixel, fn(&Surface) -> Surface)) {
     let _ = equalize;
+}
+
+impl RussetApp {
+    /// Applies the 4-corner Perspective Crop quad (`TL, TR, BR, BL`) using an exact inverse homography.
+    pub fn apply_perspective_crop_quad(&mut self) {
+        let Some(quad) = self.perspective_crop_quad.take() else {
+            return;
+        };
+        let top_w = (quad[1].0 - quad[0].0).hypot(quad[1].1 - quad[0].1);
+        let bot_w = (quad[2].0 - quad[3].0).hypot(quad[2].1 - quad[3].1);
+        let left_h = (quad[3].0 - quad[0].0).hypot(quad[3].1 - quad[0].1);
+        let right_h = (quad[2].0 - quad[1].0).hypot(quad[2].1 - quad[1].1);
+        let out_w = top_w.max(bot_w).round().max(16.0) as u32;
+        let out_h = left_h.max(right_h).round().max(16.0) as u32;
+
+        let dst_rect = [
+            (0.0, 0.0),
+            (out_w as f64, 0.0),
+            (out_w as f64, out_h as f64),
+            (0.0, out_h as f64),
+        ];
+        let src_quad = [
+            (quad[0].0 as f64, quad[0].1 as f64),
+            (quad[1].0 as f64, quad[1].1 as f64),
+            (quad[2].0 as f64, quad[2].1 as f64),
+            (quad[3].0 as f64, quad[3].1 as f64),
+        ];
+        let Some(h_inv) = russet_imaging::solve_homography(dst_rect, src_quad) else {
+            self.status_message = "Perspective Crop: degenerate quad".into();
+            return;
+        };
+        if let Some(tab) = self.active_tab_mut() {
+            if let Ok(comp) = composite_document(&tab.doc) {
+                let mut out =
+                    Surface::new_with_depth(out_w, out_h, comp.depth(), comp.color_encoding());
+                let (sw, sh) = (comp.width() as f64, comp.height() as f64);
+                for y in 0..out_h {
+                    for x in 0..out_w {
+                        let xf = x as f64 + 0.5;
+                        let yf = y as f64 + 0.5;
+                        let wv = h_inv[6] * xf + h_inv[7] * yf + h_inv[8];
+                        if wv.abs() < 1e-9 {
+                            continue;
+                        }
+                        let sx = (h_inv[0] * xf + h_inv[1] * yf + h_inv[2]) / wv;
+                        let sy = (h_inv[3] * xf + h_inv[4] * yf + h_inv[5]) / wv;
+                        if sx >= 0.0 && sy >= 0.0 && sx < sw - 1.0 && sy < sh - 1.0 {
+                            let ix = sx.floor() as u32;
+                            let iy = sy.floor() as u32;
+                            let fx = (sx - ix as f64) as f32;
+                            let fy = (sy - iy as f64) as f32;
+                            let p00 = comp.get_pixel_f32(ix, iy);
+                            let p10 = comp.get_pixel_f32(ix + 1, iy);
+                            let p01 = comp.get_pixel_f32(ix, iy + 1);
+                            let p11 = comp.get_pixel_f32(ix + 1, iy + 1);
+                            let bilerp = |a: f32, b: f32, c: f32, d: f32| {
+                                (a * (1.0 - fx) + b * fx) * (1.0 - fy)
+                                    + (c * (1.0 - fx) + d * fx) * fy
+                            };
+                            out.set_pixel_f32(
+                                x,
+                                y,
+                                Pixel::new(
+                                    bilerp(p00.r, p10.r, p01.r, p11.r),
+                                    bilerp(p00.g, p10.g, p01.g, p11.g),
+                                    bilerp(p00.b, p10.b, p01.b, p11.b),
+                                    bilerp(p00.a, p10.a, p01.a, p11.a),
+                                ),
+                            );
+                        }
+                    }
+                }
+                tab.doc.width = out_w;
+                tab.doc.height = out_h;
+                tab.doc.layers.clear();
+                tab.doc.add_background_layer(out);
+                tab.commit_state("Perspective Crop");
+                self.status_message = format!("Applied Perspective Crop ({out_w}×{out_h} px)");
+            }
+        }
+    }
+}
+
+/// Samples a single pixel or N×N square average (`0=Point, 1=3×3, 2=5×5, 3=11×11, 4=31×31, 5=51×51, 6=101×101`).
+fn sample_averaged_pixel(
+    comp: &Surface,
+    cx: f32,
+    cy: f32,
+    sample_size_idx: usize,
+) -> Option<[u8; 4]> {
+    let ix = cx.floor() as i32;
+    let iy = cy.floor() as i32;
+    if ix < 0 || iy < 0 || (ix as u32) >= comp.width() || (iy as u32) >= comp.height() {
+        return None;
+    }
+    let half = match sample_size_idx {
+        0 => 0i32,
+        1 => 1,
+        2 => 2,
+        3 => 5,
+        4 => 15,
+        5 => 25,
+        _ => 50,
+    };
+    if half == 0 {
+        return Some(comp.get_pixel(ix as u32, iy as u32));
+    }
+    let (w, h) = (comp.width() as i32, comp.height() as i32);
+    let x0 = (ix - half).max(0);
+    let x1 = (ix + half).min(w - 1);
+    let y0 = (iy - half).max(0);
+    let y1 = (iy + half).min(h - 1);
+    let (mut sr, mut sg, mut sb, mut sa, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = comp.get_pixel(x as u32, y as u32);
+            sr += p[0] as u64;
+            sg += p[1] as u64;
+            sb += p[2] as u64;
+            sa += p[3] as u64;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        None
+    } else {
+        Some([
+            (sr / n) as u8,
+            (sg / n) as u8,
+            (sb / n) as u8,
+            (sa / n) as u8,
+        ])
+    }
+}
+
+/// Magnetic Lasso edge snapper: finds highest Sobel luminance gradient within a 9×9 search window.
+fn snap_to_sobel_edge(comp: &Surface, cx: f32, cy: f32) -> (f32, f32) {
+    let (w, h) = (comp.width() as i32, comp.height() as i32);
+    if w < 3 || h < 3 {
+        return (cx, cy);
+    }
+    let ix = cx.round() as i32;
+    let iy = cy.round() as i32;
+    let lum = |x: i32, y: i32| -> f32 {
+        let p = comp.get_pixel(x.clamp(0, w - 1) as u32, y.clamp(0, h - 1) as u32);
+        0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+    };
+    let mut best_mag = 18.0f32;
+    let mut best_pt = (cx, cy);
+    for dy in -4..=4 {
+        let y = (iy + dy).clamp(1, h - 2);
+        for dx in -4..=4 {
+            let x = (ix + dx).clamp(1, w - 2);
+            let gx = -lum(x - 1, y - 1) - 2.0 * lum(x - 1, y) - lum(x - 1, y + 1)
+                + lum(x + 1, y - 1)
+                + 2.0 * lum(x + 1, y)
+                + lum(x + 1, y + 1);
+            let gy = -lum(x - 1, y - 1) - 2.0 * lum(x, y - 1) - lum(x + 1, y - 1)
+                + lum(x - 1, y + 1)
+                + 2.0 * lum(x, y + 1)
+                + lum(x + 1, y + 1);
+            let mag = gx.hypot(gy);
+            if mag > best_mag {
+                best_mag = mag;
+                best_pt = (x as f32, y as f32);
+            }
+        }
+    }
+    best_pt
+}
+
+/// Builds 5 Photoshop-style Custom Vector Shapes (`Starburst`, `Arrow`, `Heart`, `Speech Bubble`, `Shield`).
+fn build_custom_shape_path(
+    idx: usize,
+    rx0: f32,
+    ry0: f32,
+    rw: f32,
+    rh: f32,
+) -> (&'static str, russet_core::VectorPath) {
+    use russet_core::{BezierKnot, SubPath, VectorPath};
+    let pt = |u: f32, v: f32| BezierKnot::corner(rx0 + u * rw, ry0 + v * rh);
+    match idx % 5 {
+        0 => (
+            "Starburst",
+            VectorPath::polygon(
+                rx0 + rw * 0.5,
+                ry0 + rh * 0.5,
+                rw * 0.5,
+                rh * 0.5,
+                12,
+                Some(0.52),
+            ),
+        ),
+        1 => (
+            "Arrow",
+            VectorPath {
+                subpaths: vec![SubPath::new(
+                    vec![
+                        pt(0.0, 0.30),
+                        pt(0.58, 0.30),
+                        pt(0.58, 0.08),
+                        pt(1.0, 0.50),
+                        pt(0.58, 0.92),
+                        pt(0.58, 0.70),
+                        pt(0.0, 0.70),
+                    ],
+                    true,
+                )],
+            },
+        ),
+        2 => {
+            let mut knots = Vec::with_capacity(32);
+            for i in 0..32 {
+                let t = (i as f32) * std::f32::consts::TAU / 32.0;
+                let hx = 16.0 * t.sin().powi(3);
+                let hy = -(13.0 * t.cos()
+                    - 5.0 * (2.0 * t).cos()
+                    - 2.0 * (3.0 * t).cos()
+                    - (4.0 * t).cos());
+                let u = (hx / 34.0) + 0.5;
+                let v = (hy / 34.0) + 0.48;
+                knots.push(pt(u, v));
+            }
+            (
+                "Heart",
+                VectorPath {
+                    subpaths: vec![SubPath::new(knots, true)],
+                },
+            )
+        }
+        3 => (
+            "Speech Bubble",
+            VectorPath {
+                subpaths: vec![SubPath::new(
+                    vec![
+                        pt(0.06, 0.06),
+                        pt(0.94, 0.06),
+                        pt(0.94, 0.74),
+                        pt(0.42, 0.74),
+                        pt(0.18, 0.98),
+                        pt(0.24, 0.74),
+                        pt(0.06, 0.74),
+                    ],
+                    true,
+                )],
+            },
+        ),
+        _ => (
+            "Shield",
+            VectorPath {
+                subpaths: vec![SubPath::new(
+                    vec![
+                        pt(0.50, 0.02),
+                        pt(0.95, 0.16),
+                        pt(0.88, 0.62),
+                        pt(0.50, 0.98),
+                        pt(0.12, 0.62),
+                        pt(0.05, 0.16),
+                    ],
+                    true,
+                )],
+            },
+        ),
+    }
+}
+
+#[cfg(test)]
+mod wave_r1b_tool_tests {
+    use super::*;
+
+    #[test]
+    fn custom_shapes_all_five_produce_valid_closed_vector_paths() {
+        for idx in 0..5 {
+            let (name, path) = build_custom_shape_path(idx, 10.0, 20.0, 100.0, 80.0);
+            assert!(!name.is_empty());
+            assert_eq!(path.subpaths.len(), 1);
+            assert!(path.subpaths[0].closed);
+            assert!(path.subpaths[0].knots.len() >= 6);
+        }
+    }
+
+    #[test]
+    fn magnetic_lasso_snaps_to_high_contrast_vertical_edge() {
+        let mut s = Surface::filled(32, 32, [0, 0, 0, 255]);
+        for y in 0..32 {
+            for x in 16..32 {
+                s.set_pixel(x, y, [255, 255, 255, 255]);
+            }
+        }
+        let snapped = snap_to_sobel_edge(&s, 13.0, 16.0);
+        assert!(
+            (snapped.0 - 15.5).abs() <= 1.0,
+            "Expected Magnetic Lasso to snap near x=15..16 edge, got {:?}",
+            snapped
+        );
+    }
+
+    #[test]
+    fn eyedropper_average_sampling_blends_neighborhood() {
+        let mut s = Surface::filled(16, 16, [0, 0, 0, 255]);
+        s.set_pixel(8, 8, [90, 180, 255, 255]);
+        let pt = sample_averaged_pixel(&s, 8.2, 8.2, 0).unwrap();
+        assert_eq!(pt, [90, 180, 255, 255]);
+        let avg3 = sample_averaged_pixel(&s, 8.2, 8.2, 1).unwrap();
+        assert_eq!(avg3[0], 10); // 90 / 9 = 10
+        assert_eq!(avg3[1], 20); // 180 / 9 = 20
+    }
 }
