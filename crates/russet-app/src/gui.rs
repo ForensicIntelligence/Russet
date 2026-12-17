@@ -7972,16 +7972,11 @@ fn sample_averaged_pixel(
             n += 1;
         }
     }
-    if n == 0 {
-        None
-    } else {
-        Some([
-            (sr / n) as u8,
-            (sg / n) as u8,
-            (sb / n) as u8,
-            (sa / n) as u8,
-        ])
-    }
+    let r = sr.checked_div(n)? as u8;
+    let g = sg.checked_div(n)? as u8;
+    let b = sb.checked_div(n)? as u8;
+    let a = sa.checked_div(n)? as u8;
+    Some([r, g, b, a])
 }
 
 /// Magnetic Lasso edge snapper: finds highest Sobel luminance gradient within a 9×9 search window.
