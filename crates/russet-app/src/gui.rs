@@ -108,6 +108,8 @@ pub struct RussetApp {
     pub frame_elliptical: bool,
     pub direct_sel_vertex: Option<usize>,
     path_drag_last: Option<(f32, f32)>,
+    pub mixer_reservoir: russet_imaging::MixerReservoir,
+    dab_counter: u64,
 }
 
 pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -449,6 +451,8 @@ impl RussetApp {
             frame_elliptical: false,
             direct_sel_vertex: None,
             path_drag_last: None,
+            mixer_reservoir: russet_imaging::MixerReservoir::loaded(Pixel::BLACK, 0.5),
+            dab_counter: 0,
         };
         if let Some(port) = cfg.api_port {
             app.start_local_api_server_with_token(port, cfg.api_token);
@@ -2116,6 +2120,44 @@ impl RussetApp {
         let rad = (self.brush.size * 0.5).max(1.0);
         let lx = cx - ox;
         let ly = cy - oy;
+        let dyn_spec = self.brush.dynamics;
+        let use_deep_dynamics = !editing_mask
+            && matches!(tool, ActiveTool::Brush | ActiveTool::MixerBrush)
+            && (tool == ActiveTool::MixerBrush
+                || dyn_spec.dual_brush_enabled
+                || dyn_spec.scatter_amount > 0.01
+                || dyn_spec.texture_enabled
+                || dyn_spec.wet_edges
+                || dyn_spec.mixer_enabled
+                || dyn_spec.symmetry != russet_core::BrushSymmetryMode::Off);
+        if use_deep_dynamics {
+            let mut spec = dyn_spec;
+            if tool == ActiveTool::MixerBrush {
+                spec.mixer_enabled = true;
+            }
+            let pcol = Pixel::new(
+                self.fg_color[0] as f32 / 255.0,
+                self.fg_color[1] as f32 / 255.0,
+                self.fg_color[2] as f32 / 255.0,
+                1.0,
+            );
+            self.dab_counter = self.dab_counter.wrapping_add(1);
+            russet_imaging::stamp_dynamic_brush_dab(
+                surf,
+                lx,
+                ly,
+                rad,
+                self.brush.hardness.clamp(0.05, 1.0),
+                (self.brush.opacity * self.brush.flow).clamp(0.01, 1.0),
+                pcol,
+                &spec,
+                None,
+                Some(&mut self.mixer_reservoir),
+                self.dab_counter,
+            );
+            tab.doc.revision += 1;
+            return;
+        }
         let w = surf.width();
         let h = surf.height();
         let x0 = ((lx - rad).floor() as i32).max(0) as u32;
@@ -4500,46 +4542,30 @@ impl RussetApp {
                                     let (cx, cy) = to_canvas(pos);
                                     let text = self.type_opts.text.clone();
                                     let family = self.type_opts.font_family.clone();
-                                    let align = self.type_opts.align;
+                                    let align = match self.type_opts.align {
+                                        TextAlign::Left => russet_core::TextAlignment::Left,
+                                        TextAlign::Center => russet_core::TextAlignment::Center,
+                                        TextAlign::Right => russet_core::TextAlignment::Right,
+                                    };
                                     let sz = self.type_opts.size_pt;
                                     let col = self.fg_color;
                                     if let Some(tab) = self.active_tab_mut() {
-                                        let mut surf = rasterize_truetype_text(
-                                            tab.doc.width,
-                                            tab.doc.height,
-                                            cx.round() as i32,
-                                            cy.round() as i32,
-                                            &text,
-                                            &family,
+                                        let mut td = russet_core::TextLayerData::new(
+                                            text.clone(),
+                                            family,
                                             sz,
-                                            align,
-                                            col,
+                                            Pixel::new(
+                                                col[0] as f32 / 255.0,
+                                                col[1] as f32 / 255.0,
+                                                col[2] as f32 / 255.0,
+                                                1.0,
+                                            ),
+                                            [cx, cy],
                                         );
-                                        if !surf.bytes().chunks_exact(4).any(|p| p[3] > 0) {
-                                            surf = rasterize_text_surface(
-                                                tab.doc.width,
-                                                tab.doc.height,
-                                                cx.round() as i32,
-                                                cy.round() as i32,
-                                                &text,
-                                                sz,
-                                                col,
-                                            );
-                                        }
-                                        let tid = tab.doc.add_raster_layer(format!("T: {text}"), surf, None);
-                                        tab.text_layers.insert(
-                                            tid,
-                                            crate::state::LiveTextMeta {
-                                                text: text.clone(),
-                                                font_family: family.clone(),
-                                                size_pt: sz,
-                                                align,
-                                                color: col,
-                                                x: cx.round() as i32,
-                                                y: cy.round() as i32,
-                                            },
-                                        );
-                                        tab.commit_state("Type Layer");
+                                        td.alignment = align;
+                                        tab.doc.add_text_layer(format!("T: {text}"), td, None);
+                                        tab.commit_state("Live Type Layer");
+                                        self.status_message = "Created live non-destructive Type Layer (edit anytime in Properties)".into();
                                     }
                                 }
                             }
@@ -4564,199 +4590,89 @@ impl RussetApp {
                                     let sopts = self.shape_opts.clone();
                                     if let Some(tab) = self.active_tab_mut() {
                                         let (w, h) = (tab.doc.width, tab.doc.height);
-                                        let mut surf = Surface::new(w, h);
                                         let rx0 = x0.min(x1).max(0.0);
                                         let ry0 = y0.min(y1).max(0.0);
                                         let rx1 = x0.max(x1).min(w as f32);
                                         let ry1 = y0.max(y1).min(h as f32);
-                                        let cx = (rx0 + rx1) * 0.5;
-                                        let cy = (ry0 + ry1) * 0.5;
-                                        let radx = ((rx1 - rx0) * 0.5).max(1.0);
-                                        let rady = ((ry1 - ry0) * 0.5).max(1.0);
+                                        let rw = (rx1 - rx0).max(2.0);
+                                        let rh = (ry1 - ry0).max(2.0);
+                                        let cx = rx0 + rw * 0.5;
+                                        let cy = ry0 + rh * 0.5;
+                                        let radx = (rw * 0.5).max(1.0);
+                                        let rady = (rh * 0.5).max(1.0);
                                         let sw = sopts.stroke_width.max(1.0);
                                         let scol = sopts.stroke_color;
 
-                                        let draw_poly =
-                                            |surf: &mut Surface, pts: &[(f32, f32)]| {
-                                                if sopts.fill_enabled {
-                                                    let mask = rasterize_polygon_mask(w, h, pts);
-                                                    for y in 0..h {
-                                                        for x in 0..w {
-                                                            if mask.coverage[(y * w + x) as usize]
-                                                                > 0
-                                                            {
-                                                                surf.set_pixel(
-                                                                    x,
-                                                                    y,
-                                                                    [
-                                                                        fill_col[0],
-                                                                        fill_col[1],
-                                                                        fill_col[2],
-                                                                        255,
-                                                                    ],
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                if sopts.stroke_enabled && pts.len() >= 2 {
-                                                    let n = pts.len();
-                                                    let r2 = (sw * 0.5).max(0.75);
-                                                    for i in 0..n {
-                                                        let (ax, ay) = pts[i];
-                                                        let (bx, by) = pts[(i + 1) % n];
-                                                        let dist = ((bx - ax).powi(2)
-                                                            + (by - ay).powi(2))
-                                                        .sqrt()
-                                                        .max(1.0);
-                                                        let steps = (dist * 1.5).ceil() as usize;
-                                                        for s in 0..=steps {
-                                                            let t = s as f32 / steps as f32;
-                                                            let px = ax + (bx - ax) * t;
-                                                            let py = ay + (by - ay) * t;
-                                                            let bx0 = ((px - r2).floor() as i32)
-                                                                .max(0)
-                                                                as u32;
-                                                            let by0 = ((py - r2).floor() as i32)
-                                                                .max(0)
-                                                                as u32;
-                                                            let bx1 = ((px + r2).ceil() as i32)
-                                                                .min(w as i32 - 1)
-                                                                as u32;
-                                                            let by1 = ((py + r2).ceil() as i32)
-                                                                .min(h as i32 - 1)
-                                                                as u32;
-                                                            for yy in by0..=by1 {
-                                                                for xx in bx0..=bx1 {
-                                                                    let d = ((xx as f32 + 0.5 - px)
-                                                                        .powi(2)
-                                                                        + (yy as f32 + 0.5 - py)
-                                                                            .powi(2))
-                                                                    .sqrt();
-                                                                    if d <= r2 {
-                                                                        surf.set_pixel(
-                                                                            xx,
-                                                                            yy,
-                                                                            [
-                                                                                scol[0], scol[1],
-                                                                                scol[2], 255,
-                                                                            ],
-                                                                        );
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            };
-
-                                        let name = match shape_tool {
+                                        let (name, vpath) = match shape_tool {
                                             ActiveTool::Rectangle => {
-                                                let pts = [
-                                                    (rx0, ry0),
-                                                    (rx1, ry0),
-                                                    (rx1, ry1),
-                                                    (rx0, ry1),
-                                                ];
-                                                draw_poly(&mut surf, &pts);
-                                                "Rectangle"
+                                                ("Rectangle", russet_core::VectorPath::rect(rx0, ry0, rw, rh))
                                             }
                                             ActiveTool::Ellipse => {
-                                                let mut pts = Vec::with_capacity(64);
-                                                for i in 0..64 {
-                                                    let a = (i as f32 / 64.0)
-                                                        * std::f32::consts::TAU;
-                                                    pts.push((
-                                                        cx + a.cos() * radx,
-                                                        cy + a.sin() * rady,
-                                                    ));
-                                                }
-                                                draw_poly(&mut surf, &pts);
-                                                "Ellipse"
+                                                ("Ellipse", russet_core::VectorPath::ellipse(rx0, ry0, rw, rh))
                                             }
-                                            ActiveTool::Triangle => {
-                                                let pts = [(cx, ry0), (rx1, ry1), (rx0, ry1)];
-                                                draw_poly(&mut surf, &pts);
-                                                "Triangle"
-                                            }
-                                            ActiveTool::Polygon => {
-                                                let sides = sopts.polygon_sides.clamp(3, 16);
-                                                let mut pts = Vec::with_capacity(sides);
-                                                for i in 0..sides {
-                                                    let a = -std::f32::consts::FRAC_PI_2
-                                                        + (i as f32 / sides as f32)
-                                                            * std::f32::consts::TAU;
-                                                    pts.push((
-                                                        cx + a.cos() * radx,
-                                                        cy + a.sin() * rady,
-                                                    ));
-                                                }
-                                                draw_poly(&mut surf, &pts);
-                                                "Polygon"
-                                            }
-                                            ActiveTool::Star => {
-                                                let spikes = sopts.polygon_sides.clamp(3, 16);
-                                                let mut pts = Vec::with_capacity(spikes * 2);
-                                                for i in 0..(spikes * 2) {
-                                                    let a = -std::f32::consts::FRAC_PI_2
-                                                        + (i as f32 / (spikes * 2) as f32)
-                                                            * std::f32::consts::TAU;
-                                                    let mul = if i % 2 == 0 { 1.0 } else { 0.42 };
-                                                    pts.push((
-                                                        cx + a.cos() * radx * mul,
-                                                        cy + a.sin() * rady * mul,
-                                                    ));
-                                                }
-                                                draw_poly(&mut surf, &pts);
-                                                "Star"
-                                            }
-                                            _ => {
-                                                // Line tool
-                                                let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2))
-                                                    .sqrt()
-                                                    .max(1.0);
-                                                let steps = (dist * 1.5).ceil() as usize;
-                                                let r2 = (sw * 0.5).max(1.0);
-                                                let lcol = if sopts.stroke_enabled {
-                                                    scol
-                                                } else {
-                                                    fill_col
-                                                };
-                                                for s in 0..=steps {
-                                                    let t = s as f32 / steps as f32;
-                                                    let px = x0 + (x1 - x0) * t;
-                                                    let py = y0 + (y1 - y0) * t;
-                                                    let bx0 =
-                                                        ((px - r2).floor() as i32).max(0) as u32;
-                                                    let by0 =
-                                                        ((py - r2).floor() as i32).max(0) as u32;
-                                                    let bx1 = ((px + r2).ceil() as i32)
-                                                        .min(w as i32 - 1)
-                                                        as u32;
-                                                    let by1 = ((py + r2).ceil() as i32)
-                                                        .min(h as i32 - 1)
-                                                        as u32;
-                                                    for yy in by0..=by1 {
-                                                        for xx in bx0..=bx1 {
-                                                            if ((xx as f32 + 0.5 - px).powi(2)
-                                                                + (yy as f32 + 0.5 - py).powi(2))
-                                                            .sqrt()
-                                                                <= r2
-                                                            {
-                                                                surf.set_pixel(
-                                                                    xx,
-                                                                    yy,
-                                                                    [lcol[0], lcol[1], lcol[2], 255],
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                "Line"
-                                            }
+                                            ActiveTool::Triangle => (
+                                                "Triangle",
+                                                russet_core::VectorPath::polygon(cx, cy, radx, rady, 3, None),
+                                            ),
+                                            ActiveTool::Polygon => (
+                                                "Polygon",
+                                                russet_core::VectorPath::polygon(
+                                                    cx,
+                                                    cy,
+                                                    radx,
+                                                    rady,
+                                                    sopts.polygon_sides.clamp(3, 16) as u32,
+                                                    None,
+                                                ),
+                                            ),
+                                            ActiveTool::Star => (
+                                                "Star",
+                                                russet_core::VectorPath::polygon(
+                                                    cx,
+                                                    cy,
+                                                    radx,
+                                                    rady,
+                                                    sopts.polygon_sides.clamp(3, 16) as u32,
+                                                    Some(0.42),
+                                                ),
+                                            ),
+                                            _ => ("Line", russet_core::VectorPath::line(x0, y0, x1, y1)),
                                         };
-                                        tab.doc.add_raster_layer(name, surf, None);
-                                        tab.commit_state(format!("Draw {name}"));
+                                        let is_line = matches!(shape_tool, ActiveTool::Line);
+                                        let fill = if sopts.fill_enabled && !is_line {
+                                            russet_core::VectorFill::Solid(Pixel::new(
+                                                fill_col[0] as f32 / 255.0,
+                                                fill_col[1] as f32 / 255.0,
+                                                fill_col[2] as f32 / 255.0,
+                                                1.0,
+                                            ))
+                                        } else {
+                                            russet_core::VectorFill::None
+                                        };
+                                        let stroke = if sopts.stroke_enabled || is_line {
+                                            let c = if sopts.stroke_enabled { scol } else { fill_col };
+                                            Some(russet_core::VectorStroke {
+                                                color: Pixel::new(
+                                                    c[0] as f32 / 255.0,
+                                                    c[1] as f32 / 255.0,
+                                                    c[2] as f32 / 255.0,
+                                                    1.0,
+                                                ),
+                                                width: sw,
+                                                ..Default::default()
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        let vdata = russet_core::VectorShapeData {
+                                            path: vpath,
+                                            fill,
+                                            stroke,
+                                            anti_alias: true,
+                                        };
+                                        tab.doc.add_vector_shape_layer(name, vdata, None);
+                                        tab.commit_state(format!("Draw Vector {name}"));
+                                        self.status_message = format!("Created live Vector Shape '{name}' (editable fill/stroke/path in Properties)");
                                     }
                                 }
                             }
@@ -5463,55 +5379,83 @@ impl RussetApp {
             });
     }
 
-    /// Converts the active raster layer into an embedded Smart Object layer.
+    /// Converts the active layer (Raster, Text, VectorShape, SolidFill) into a full nested Smart Object.
     pub fn convert_active_to_smart_object(&mut self) {
         if let Some(tab) = self.active_tab_mut() {
             let Some(aid) = tab.doc.active_layer_id else {
                 return;
             };
+            let (doc_w, doc_h, depth, enc) = (
+                tab.doc.width,
+                tab.doc.height,
+                tab.doc.depth,
+                tab.doc.color_encoding,
+            );
             if let Some(layer) = tab.doc.layer_mut(aid) {
-                let cache = match &layer.content {
-                    LayerContent::Raster(s) => Some(s.clone()),
-                    LayerContent::SmartObject { raster_cache, .. } => raster_cache.clone(),
-                    _ => None,
-                };
-                if let Some(surf) = cache {
-                    let src_name = format!("{}.psb", layer.name);
-                    layer.content = LayerContent::SmartObject {
-                        source_name: src_name,
-                        raster_cache: Some(surf),
-                    };
-                    tab.commit_state("Convert to Smart Object");
-                    self.status_message = "Converted layer to Smart Object (double-click or Layer > Smart Objects > Edit Contents)".into();
+                if matches!(layer.content, LayerContent::SmartObject(_)) {
+                    self.status_message = "Active layer is already a Smart Object".into();
+                    return;
                 }
+                let src_name = format!("{}.psb", layer.name);
+                let mut child_doc = russet_core::Document::new_with_format(
+                    src_name.clone(),
+                    doc_w,
+                    doc_h,
+                    russet_core::ColorMode::Rgb,
+                    depth,
+                    enc,
+                );
+                let cid = child_doc.alloc_layer_id();
+                let mut child_layer =
+                    russet_core::Layer::with_id(cid, layer.name.clone(), layer.content.clone());
+                child_layer.styles = layer.styles.clone();
+                child_doc.layers.push(child_layer);
+                child_doc.active_layer_id = Some(cid);
+                let rendered = composite_document(&child_doc).ok();
+                let so = russet_core::SmartObjectData::from_document(src_name, child_doc, rendered);
+                layer.content = LayerContent::SmartObject(Box::new(so));
+                tab.commit_state("Convert to Smart Object");
+                self.status_message = "Converted layer to Smart Object (non-destructive transforms, Smart Filters & nested document)".into();
             }
         }
     }
 
-    /// Opens the active Smart Object's embedded contents in a linked child document tab.
+    /// Opens the active Smart Object's full nested document contents in a linked child tab.
     pub fn edit_active_smart_object(&mut self) {
         let parent_idx = self.active_tab;
         let extracted = self.tabs.get(parent_idx).and_then(|tab| {
             let aid = tab.doc.active_layer_id?;
             let layer = tab.doc.layers.iter().find(|l| l.id == aid)?;
-            if let LayerContent::SmartObject {
-                source_name,
-                raster_cache: Some(surf),
-            } = &layer.content
-            {
-                Some((aid, source_name.clone(), (**surf).clone()))
+            if let LayerContent::SmartObject(so) = &layer.content {
+                let sub_doc = match &so.source {
+                    russet_core::SmartObjectSource::EmbeddedDocument(d) => (**d).clone(),
+                    _ => {
+                        let surf = russet_imaging::resolve_smart_object_source(
+                            so,
+                            tab.doc.depth,
+                            tab.doc.color_encoding,
+                        );
+                        let mut d = russet_core::Document::new(
+                            so.source_name.clone(),
+                            surf.width(),
+                            surf.height(),
+                        );
+                        d.add_background_layer(surf);
+                        d
+                    }
+                };
+                Some((aid, so.source_name.clone(), sub_doc))
             } else {
                 None
             }
         });
-        if let Some((aid, src_name, surf)) = extracted {
-            let mut sub_doc =
-                russet_core::Document::new(src_name.clone(), surf.width(), surf.height());
-            sub_doc.add_background_layer(surf);
+        if let Some((aid, src_name, sub_doc)) = extracted {
             let mut child = DesktopDoc::new(sub_doc, None);
             child.smart_object_parent = Some((parent_idx, aid));
             self.open_new_tab(child);
-            self.status_message = format!("Editing Smart Object '{src_name}' — use Layer > Smart Objects > Sync to Parent when done");
+            self.status_message = format!(
+                "Editing Smart Object '{src_name}' — use Layer > Smart Objects > Sync to Parent when done"
+            );
         } else {
             self.status_message =
                 "Active layer is not a Smart Object — convert it first via Layer > Smart Objects"
@@ -5519,30 +5463,451 @@ impl RussetApp {
         }
     }
 
-    /// Composites the active Smart Object child tab back into its parent document layer.
+    /// Syncs the active Smart Object child tab's full nested `Document` back into its parent layer.
     pub fn sync_smart_object_to_parent(&mut self) {
         let info = self.tabs.get(self.active_tab).and_then(|tab| {
             let (p_idx, lid) = tab.smart_object_parent?;
             let flat = composite_document(&tab.doc).ok()?;
-            Some((p_idx, lid, flat))
+            Some((p_idx, lid, tab.doc.clone(), flat))
         });
-        if let Some((p_idx, lid, flat)) = info {
+        if let Some((p_idx, lid, child_doc, flat)) = info {
             if let Some(parent) = self.tabs.get_mut(p_idx) {
                 if let Some(layer) = parent.doc.layer_mut(lid) {
-                    if let LayerContent::SmartObject { raster_cache, .. } = &mut layer.content {
-                        *raster_cache = Some(Arc::new(flat));
+                    if let LayerContent::SmartObject(so) = &mut layer.content {
+                        so.original_width = child_doc.width;
+                        so.original_height = child_doc.height;
+                        so.source =
+                            russet_core::SmartObjectSource::EmbeddedDocument(Box::new(child_doc));
+                        so.raster_cache = Some(Arc::new(flat));
                     }
                 }
                 parent.commit_state("Update Smart Object Contents");
                 self.active_tab = p_idx;
-                self.status_message = "Synced Smart Object changes back to parent document".into();
+                self.status_message =
+                    "Synced Smart Object document back to parent (Smart Filters re-evaluated)"
+                        .into();
             }
         } else {
             self.status_message = "Current tab is not a Smart Object child document".into();
         }
     }
 
-    /// Exports the active Animation Timeline frames as a multi-frame Animated GIF.
+    /// Places an external file as a Linked Smart Object (`File > Place Linked…` / `Layer > Smart Objects`).
+    pub fn place_linked_smart_object(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Images & Documents",
+                &[
+                    "png", "jpg", "jpeg", "psd", "psb", "photato", "tif", "tiff", "webp",
+                ],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        if let Ok(doc) = russet_io::open_document(&path) {
+            if let Ok(surf) = composite_document(&doc) {
+                let mtime = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Linked Smart Object")
+                    .to_string();
+                let so = russet_core::SmartObjectData::from_linked_file(
+                    name.clone(),
+                    path.to_string_lossy().into_owned(),
+                    mtime,
+                    surf,
+                );
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.doc.add_smart_object_layer(name.clone(), so, None);
+                    tab.commit_state("Place Linked Smart Object");
+                    self.status_message = format!("Placed Linked Smart Object '{name}'");
+                }
+            }
+        }
+    }
+
+    /// Relinks the active Smart Object to a new external file on disk.
+    pub fn relink_smart_object(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Images & Documents",
+                &[
+                    "png", "jpg", "jpeg", "psd", "psb", "photato", "tif", "tiff", "webp",
+                ],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        if let Ok(doc) = russet_io::open_document(&path) {
+            if let Ok(surf) = composite_document(&doc) {
+                let mtime = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let arc = Arc::new(surf);
+                if let Some(tab) = self.active_tab_mut() {
+                    if let Some(aid) = tab.doc.active_layer_id {
+                        if let Some(layer) = tab.doc.layer_mut(aid) {
+                            if let LayerContent::SmartObject(so) = &mut layer.content {
+                                so.original_width = arc.width();
+                                so.original_height = arc.height();
+                                so.source = russet_core::SmartObjectSource::LinkedFile {
+                                    path: path.to_string_lossy().into_owned(),
+                                    last_modified_unix: mtime,
+                                    cached_surface: Some(arc.clone()),
+                                };
+                                so.raster_cache = Some(arc);
+                                tab.commit_state("Relink Smart Object");
+                                self.status_message =
+                                    format!("Relinked Smart Object to {}", path.display());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reloads every modified Linked Smart Object in the active document from disk.
+    pub fn update_modified_smart_objects(&mut self) {
+        let mut updated = 0usize;
+        if let Some(tab) = self.active_tab_mut() {
+            for layer in &mut tab.doc.layers {
+                if let LayerContent::SmartObject(so) = &mut layer.content {
+                    if let russet_core::SmartObjectSource::LinkedFile {
+                        path,
+                        last_modified_unix,
+                        cached_surface,
+                    } = &mut so.source
+                    {
+                        let p = std::path::PathBuf::from(path.as_str());
+                        if let Ok(doc) = russet_io::open_document(&p) {
+                            if let Ok(surf) = composite_document(&doc) {
+                                let mtime = std::fs::metadata(&p)
+                                    .and_then(|m| m.modified())
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let arc = Arc::new(surf);
+                                so.original_width = arc.width();
+                                so.original_height = arc.height();
+                                *last_modified_unix = mtime;
+                                *cached_surface = Some(arc.clone());
+                                so.raster_cache = Some(arc);
+                                updated += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if updated > 0 {
+                tab.commit_state("Update Modified Smart Objects");
+            }
+        }
+        self.status_message = format!("Updated {updated} Linked Smart Object(s)");
+    }
+
+    /// Duplicates the active Smart Object with an independent backing copy (`New Smart Object via Copy`).
+    pub fn new_smart_object_via_copy(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let Some(aid) = tab.doc.active_layer_id else {
+                return;
+            };
+            let cloned = tab.doc.layer(aid).and_then(|l| {
+                if let LayerContent::SmartObject(so) = &l.content {
+                    Some((format!("{} copy", l.name), (**so).clone()))
+                } else {
+                    None
+                }
+            });
+            if let Some((name, so)) = cloned {
+                tab.doc.add_smart_object_layer(name, so, None);
+                tab.commit_state("New Smart Object via Copy");
+                self.status_message = "Created independent Smart Object copy".into();
+            }
+        }
+    }
+
+    /// Exports the active Smart Object's raw contents to a `.photato` or `.png` file.
+    pub fn export_smart_object_contents(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(aid) = tab.doc.active_layer_id else {
+            return;
+        };
+        let Some(layer) = tab.doc.layer(aid) else {
+            return;
+        };
+        let LayerContent::SmartObject(so) = &layer.content else {
+            self.status_message = "Active layer is not a Smart Object".into();
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Photato / PNG / PSD", &["photato", "png", "psd"])
+            .set_file_name(&so.source_name)
+            .save_file()
+        else {
+            return;
+        };
+        let ok = match &so.source {
+            russet_core::SmartObjectSource::EmbeddedDocument(child_doc) => {
+                russet_io::save_document(child_doc, &path).is_ok()
+            }
+            _ => {
+                let surf = russet_imaging::resolve_smart_object_source(
+                    so,
+                    tab.doc.depth,
+                    tab.doc.color_encoding,
+                );
+                let mut tmp =
+                    russet_core::Document::new(so.source_name.clone(), surf.width(), surf.height());
+                tmp.add_background_layer(surf);
+                russet_io::save_document(&tmp, &path).is_ok()
+            }
+        };
+        self.status_message = if ok {
+            format!("Exported Smart Object contents to {}", path.display())
+        } else {
+            "Failed to export Smart Object contents".into()
+        };
+    }
+
+    /// Attaches a live non-destructive Smart Filter to the active Smart Object layer.
+    pub fn add_smart_filter_to_active(&mut self, name: &str, command: &str, params_json: &str) {
+        if let Some(tab) = self.active_tab_mut() {
+            let Some(aid) = tab.doc.active_layer_id else {
+                return;
+            };
+            if let Some(layer) = tab.doc.layer_mut(aid) {
+                if let LayerContent::SmartObject(so) = &mut layer.content {
+                    so.add_smart_filter(name, command, params_json);
+                    tab.commit_state(format!("Add Smart Filter: {name}"));
+                    self.status_message = format!("Added live Smart Filter '{name}'");
+                    return;
+                }
+            }
+        }
+        self.status_message =
+            "Convert the active layer to a Smart Object first to attach Smart Filters".into();
+    }
+
+    /// Attaches a live editable Bézier Vector Mask to the active layer.
+    pub fn add_vector_mask_to_active(&mut self, ellipse: bool) {
+        if let Some(tab) = self.active_tab_mut() {
+            let (w, h) = (tab.doc.width as f32, tab.doc.height as f32);
+            let Some(aid) = tab.doc.active_layer_id else {
+                return;
+            };
+            if let Some(layer) = tab.doc.layer_mut(aid) {
+                let path = if ellipse {
+                    russet_core::VectorPath::ellipse(w * 0.1, h * 0.1, w * 0.8, h * 0.8)
+                } else {
+                    russet_core::VectorPath::rounded_rect(
+                        w * 0.08,
+                        h * 0.08,
+                        w * 0.84,
+                        h * 0.84,
+                        24.0,
+                    )
+                };
+                layer.vector_mask_data = Some(Arc::new(russet_core::VectorMaskData::new(path)));
+                tab.commit_state("Add Vector Mask");
+                self.status_message =
+                    "Added live Vector Mask (adjust Feather/Density/Invert in Properties)".into();
+            }
+        }
+    }
+
+    /// Converts the active `LayerContent::Text` layer into an editable `LayerContent::VectorShape`.
+    pub fn convert_active_text_to_shape(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let Some(aid) = tab.doc.active_layer_id else {
+                return;
+            };
+            if let Some(layer) = tab.doc.layer_mut(aid) {
+                if let LayerContent::Text(td) = &layer.content {
+                    let (vpath, is_outline) = russet_imaging::text_to_vector_path(td);
+                    let shape = russet_core::VectorShapeData {
+                        path: vpath,
+                        fill: if is_outline {
+                            russet_core::VectorFill::Solid(td.color)
+                        } else {
+                            russet_core::VectorFill::None
+                        },
+                        stroke: if is_outline {
+                            None
+                        } else {
+                            Some(russet_core::VectorStroke {
+                                color: td.color,
+                                width: (td.font_size_pt * 0.09).max(1.5),
+                                ..Default::default()
+                            })
+                        },
+                        anti_alias: td.anti_alias,
+                    };
+                    layer.content = LayerContent::VectorShape(Box::new(shape));
+                    tab.commit_state("Convert Type to Shape");
+                    self.status_message = "Converted Type Layer to editable Vector Shape".into();
+                }
+            }
+        }
+    }
+
+    /// Groups the active layer into a new Pass Through Layer Group (`⌘G`).
+    pub fn group_active_layer(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            if let Some(aid) = tab.doc.active_layer_id {
+                let idx = tab.doc.layers.len() + 1;
+                if tab
+                    .doc
+                    .group_layers(format!("Group {idx}"), &[aid])
+                    .is_some()
+                {
+                    tab.commit_state("Group Layers");
+                    self.status_message = "Grouped active layer".into();
+                }
+            }
+        }
+    }
+
+    /// Ungroups the active Layer Group (`⇧⌘G`).
+    pub fn ungroup_active_layer(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            if let Some(aid) = tab.doc.active_layer_id {
+                if tab.doc.ungroup_layer(aid) {
+                    tab.commit_state("Ungroup Layers");
+                    self.status_message = "Ungrouped layer group".into();
+                }
+            }
+        }
+    }
+
+    /// Runs `File > Automate > Photomerge` across all visible raster layers in the active document.
+    pub fn run_photomerge_from_layers(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let imgs: Vec<Surface> = tab
+                .doc
+                .layers
+                .iter()
+                .filter(|l| l.visible)
+                .filter_map(|l| l.raster_surface().cloned())
+                .collect();
+            if imgs.len() < 2 {
+                self.status_message = "Photomerge needs at least 2 visible raster layers".into();
+                return;
+            }
+            match russet_imaging::photomerge_panorama(&imgs) {
+                Ok(stitched) => {
+                    let mut doc = russet_core::Document::new(
+                        "Photomerge Panorama",
+                        stitched.width(),
+                        stitched.height(),
+                    );
+                    doc.add_background_layer(stitched);
+                    self.open_new_tab(DesktopDoc::new(doc, None));
+                    self.status_message = format!("Photomerge stitched {} layers", imgs.len());
+                }
+                Err(e) => self.status_message = format!("Photomerge error: {e}"),
+            }
+        }
+    }
+
+    /// Runs `File > Automate > Merge to HDR Pro` (Mertens Exposure Fusion) across visible layers.
+    pub fn run_merge_to_hdr_pro(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let imgs: Vec<Surface> = tab
+                .doc
+                .layers
+                .iter()
+                .filter(|l| l.visible)
+                .filter_map(|l| l.raster_surface().cloned())
+                .collect();
+            if imgs.len() < 2 {
+                self.status_message =
+                    "Merge to HDR Pro needs at least 2 visible raster layers".into();
+                return;
+            }
+            match russet_imaging::merge_to_hdr_pro(&imgs, 1.0, 0.25) {
+                Ok(hdr) => {
+                    tab.doc.add_raster_layer("HDR Pro Merged", hdr, None);
+                    tab.commit_state("Merge to HDR Pro");
+                    self.status_message = format!("Merged {} exposures with HDR Pro", imgs.len());
+                }
+                Err(e) => self.status_message = format!("HDR Merge error: {e}"),
+            }
+        }
+    }
+
+    /// Runs `Edit > Auto-Blend Layers > Focus Stack` across visible raster layers.
+    pub fn run_focus_stack(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let imgs: Vec<Surface> = tab
+                .doc
+                .layers
+                .iter()
+                .filter(|l| l.visible)
+                .filter_map(|l| l.raster_surface().cloned())
+                .collect();
+            if imgs.len() < 2 {
+                self.status_message = "Focus Stack needs at least 2 visible raster layers".into();
+                return;
+            }
+            match russet_imaging::focus_stack_blend(&imgs) {
+                Ok(stacked) => {
+                    tab.doc.add_raster_layer("Focus Stacked", stacked, None);
+                    tab.commit_state("Focus Stack");
+                    self.status_message = format!("Focus-stacked {} layers", imgs.len());
+                }
+                Err(e) => self.status_message = format!("Focus Stack error: {e}"),
+            }
+        }
+    }
+
+    /// Runs `File > Automate > Contact Sheet II` across all raster layers in the active document.
+    pub fn run_contact_sheet_ii(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let imgs: Vec<Surface> = tab
+                .doc
+                .layers
+                .iter()
+                .filter_map(|l| l.raster_surface().cloned())
+                .collect();
+            if imgs.is_empty() {
+                self.status_message = "Contact Sheet II needs at least 1 raster layer".into();
+                return;
+            }
+            let cols = (imgs.len() as f32).sqrt().ceil().max(1.0) as u32;
+            let rows = (imgs.len() as u32).div_ceil(cols);
+            let sheet = russet_imaging::generate_contact_sheet(
+                &imgs,
+                1600,
+                1200,
+                cols,
+                rows,
+                24,
+                [245, 245, 245, 255],
+            );
+            let mut doc =
+                russet_core::Document::new("Contact Sheet II", sheet.width(), sheet.height());
+            doc.add_background_layer(sheet);
+            self.open_new_tab(DesktopDoc::new(doc, None));
+            self.status_message = format!("Generated {cols}×{rows} Contact Sheet II");
+        }
+    }
+
+    /// Exports the active Animation Timeline frames as a true multi-frame Animated GIF.
     pub fn export_timeline_gif(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Animated GIF", &["gif"])
@@ -5565,8 +5930,7 @@ impl RussetApp {
         } else {
             tab.anim_frames.clone()
         };
-        // Save composite of current active frame (or first frame) as GIF
-        let mut exported = 0usize;
+        let mut rendered: Vec<(Surface, u32)> = Vec::with_capacity(frames.len());
         for f in &frames {
             for &(lid, vis) in &f.visibility {
                 if let Some(l) = tab.doc.layer_mut(lid) {
@@ -5574,15 +5938,7 @@ impl RussetApp {
                 }
             }
             if let Ok(comp) = composite_document(&tab.doc) {
-                if let Ok(bytes) = russet_io::encode_raster(
-                    &comp,
-                    russet_io::ImageFormat::Gif,
-                    &russet_io::RasterEncodeOptions::default(),
-                ) {
-                    if std::fs::write(&path, bytes).is_ok() {
-                        exported += 1;
-                    }
-                }
+                rendered.push((comp, f.delay_ms));
             }
         }
         for (lid, vis) in saved_vis {
@@ -5591,10 +5947,20 @@ impl RussetApp {
             }
         }
         tab.doc.revision += 1;
-        self.status_message = format!(
-            "Exported {exported} Timeline frame(s) to {}",
-            path.display()
-        );
+        let frame_count = rendered.len();
+        match russet_io::encode_animated_gif(&rendered, true)
+            .and_then(|bytes| std::fs::write(&path, bytes).map_err(Into::into))
+        {
+            Ok(()) => {
+                self.status_message = format!(
+                    "Exported {frame_count}-frame Animated GIF to {}",
+                    path.display()
+                );
+            }
+            Err(e) => {
+                self.status_message = format!("Animated GIF export failed: {e}");
+            }
+        }
     }
 
     /// Collapsible Frame Animation Timeline panel (`Window > Timeline`).

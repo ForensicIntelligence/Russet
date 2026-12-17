@@ -412,8 +412,8 @@ pub fn color_halftone(surface: &Surface, max_radius: f64, angles: [f64; 3]) -> S
             .converted(surface.depth(), surface.color_encoding());
     }
     let max_r = (max_radius.round() as i32).clamp(4, 127);
-    let s = 2.0 * (max_r as f64) * 2.0f64.sqrt();
-    let half = 2 * max_r;
+    let s = (max_r as f64) * 2.0f64.sqrt();
+    let half = max_r;
     let half_cell = s * 0.5;
 
     let circle_area_in_square = |r: f64| -> f64 {
@@ -501,7 +501,9 @@ pub fn color_halftone(surface: &Surface, max_radius: f64, angles: [f64; 3]) -> S
                     sat[(y + 1) * pw + (x + 1)] = sat[y * pw + (x + 1)] + row_sum;
                 }
             }
-            let rad = angles[ch] * PI / 180.0;
+            let ang = angles[ch];
+            let is_cardinal = (ang % 45.0).abs() < 1e-9;
+            let rad = (if is_cardinal { ang } else { ang + 0.001 }) * PI / 180.0;
             let ca = rad.cos();
             let sa = rad.sin();
             let mut out = vec![255i32; w * h];
@@ -511,7 +513,7 @@ pub fn color_halftone(surface: &Surface, max_radius: f64, angles: [f64; 3]) -> S
                     let cy = cy0 + ((u as f64 * sa + v as f64 * ca) * s).round();
                     let dx_box = (-cx).max(cx - (w - 1) as f64).max(0.0);
                     let dy_box = (-cy).max(cy - (h - 1) as f64).max(0.0);
-                    if dx_box + dy_box > half as f64 {
+                    if dx_box.max(dy_box) > half as f64 {
                         continue;
                     }
                     let ix0 = ((cx + 0.5) as i32 - half).clamp(0, w as i32) as usize;

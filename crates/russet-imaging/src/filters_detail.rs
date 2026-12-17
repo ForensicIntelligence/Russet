@@ -451,6 +451,82 @@ pub fn smart_blur(
             .unwrap_or_else(|_| surface.clone());
     }
 
+    if quality != SmartBlurQuality::Low && w >= 3 && h >= 3 {
+        let n = w * h;
+        let mut ur = Vec::with_capacity(n);
+        let mut ug = Vec::with_capacity(n);
+        let mut ub = Vec::with_capacity(n);
+        for px in src.chunks_exact(4) {
+            ur.push(px[0] as f64);
+            ug.push(px[1] as f64);
+            ub.push(px[2] as f64);
+        }
+        let scale = if quality == SmartBlurQuality::High {
+            1.78
+        } else {
+            1.25
+        };
+        let steps = ((scale * radius * radius).round() as usize).clamp(1, 64);
+        let dt = 0.25;
+        let t_lim = threshold;
+        let mut nr = ur.clone();
+        let mut ng = ug.clone();
+        let mut nb = ub.clone();
+        for _ in 0..steps {
+            for y in 1..(h - 1) {
+                let row = y * w;
+                for x in 1..(w - 1) {
+                    let i = row + x;
+                    let (cr, cg, cb) = (ur[i], ug[i], ub[i]);
+                    let (mut ar, mut ag, mut ab) = (0.0, 0.0, 0.0);
+                    for j in [i - w, i + w, i - 1, i + 1] {
+                        let (dr, dg, db) = (ur[j] - cr, ug[j] - cg, ub[j] - cb);
+                        if dr.abs().max(dg.abs()).max(db.abs()) <= t_lim {
+                            ar += dr;
+                            ag += dg;
+                            ab += db;
+                        }
+                    }
+                    nr[i] = cr + dt * ar;
+                    ng[i] = cg + dt * ag;
+                    nb[i] = cb + dt * ab;
+                }
+            }
+            for x in 1..(w - 1) {
+                nr[x] = nr[w + x];
+                ng[x] = ng[w + x];
+                nb[x] = nb[w + x];
+                let b_row = (h - 1) * w + x;
+                let p_row = (h - 2) * w + x;
+                nr[b_row] = nr[p_row];
+                ng[b_row] = ng[p_row];
+                nb[b_row] = nb[p_row];
+            }
+            for y in 0..h {
+                let row = y * w;
+                nr[row] = nr[row + 1];
+                ng[row] = ng[row + 1];
+                nb[row] = nb[row + 1];
+                nr[row + w - 1] = nr[row + w - 2];
+                ng[row + w - 1] = ng[row + w - 2];
+                nb[row + w - 1] = nb[row + w - 2];
+            }
+            std::mem::swap(&mut ur, &mut nr);
+            std::mem::swap(&mut ug, &mut ng);
+            std::mem::swap(&mut ub, &mut nb);
+        }
+        let mut dst = vec![0u8; src.len()];
+        for i in 0..n {
+            let o = i * 4;
+            dst[o] = (ur[i] + 0.5).floor().clamp(0.0, 255.0) as u8;
+            dst[o + 1] = (ug[i] + 0.5).floor().clamp(0.0, 255.0) as u8;
+            dst[o + 2] = (ub[i] + 0.5).floor().clamp(0.0, 255.0) as u8;
+            dst[o + 3] = src[o + 3];
+        }
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
+    }
+
     let in_place = quality == SmartBlurQuality::Low;
     let rad = if in_place {
         (radius * (4.0 / 3.0)).ceil().clamp(1.0, 100.0) as i32

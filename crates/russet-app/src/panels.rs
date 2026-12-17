@@ -26,8 +26,8 @@ use russet_io::{decode_aco, decode_ase, encode_aco, ColorSwatch};
 use crate::gui::{hsv_to_rgb, rgb_to_hsv, RussetApp};
 use crate::icons::{draw_align_icon, draw_lock_icon, show_fg_bg_swatch_stack, SwatchWidgetAction};
 use crate::state::{
-    ActiveDialog, BotDockTab, BrushPreset, ChannelViewMode, LayerCompEntry, LayerFilterKind,
-    MidDockTab, ScreenMode, SecondaryDrawer, StudioTheme, TopDockTab, VectorPath,
+    ActiveDialog, BotDockTab, BrushPreset, ChannelViewMode, LayerFilterKind, MidDockTab,
+    ScreenMode, SecondaryDrawer, StudioTheme, TopDockTab, VectorPath,
 };
 
 /// Smooth GPU-interpolated 2D Saturation/Brightness spectrum box (`egui::Mesh`, zero banding/blocks).
@@ -814,7 +814,361 @@ fn ui_properties_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
 
                 let mut changed = false;
 
-                // Live Non-Destructive Re-Editable Type Layer controls!
+                // Live Non-Destructive `LayerContent::Text` Typography, Alignment & Warp Inspector!
+                let mut convert_text_to_shape = false;
+                let mut rasterize_active = false;
+                if let LayerContent::Text(td) = &mut layer.content {
+                    ui.label(
+                        egui::RichText::new("Live Editable Type (TySh)")
+                            .weak()
+                            .size(10.5),
+                    );
+                    if ui.text_edit_multiline(&mut td.text).changed() {
+                        layer.name = format!("T: {}", td.text.lines().next().unwrap_or("Text"));
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Font:");
+                        changed |= ui.text_edit_singleline(&mut td.font_family).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Size:");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut td.font_size_pt)
+                                    .range(6.0..=400.0)
+                                    .suffix(" pt"),
+                            )
+                            .changed();
+                        let mut c_rgb = [
+                            (td.color.r * 255.0).round() as u8,
+                            (td.color.g * 255.0).round() as u8,
+                            (td.color.b * 255.0).round() as u8,
+                        ];
+                        if ui.color_edit_button_srgb(&mut c_rgb).changed() {
+                            td.color = russet_core::Pixel::new(
+                                c_rgb[0] as f32 / 255.0,
+                                c_rgb[1] as f32 / 255.0,
+                                c_rgb[2] as f32 / 255.0,
+                                1.0,
+                            );
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= ui.toggle_value(&mut td.bold, "B").changed();
+                        changed |= ui.toggle_value(&mut td.italic, "I").changed();
+                        changed |= ui.toggle_value(&mut td.underline, "U").changed();
+                        changed |= ui.toggle_value(&mut td.strikethrough, "S").changed();
+                        changed |= ui.toggle_value(&mut td.all_caps, "TT").changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Align:");
+                        for al in russet_core::TextAlignment::ALL {
+                            if ui
+                                .selectable_label(td.alignment == al, al.label())
+                                .clicked()
+                            {
+                                td.alignment = al;
+                                changed = true;
+                            }
+                        }
+                    });
+                    changed |= ui
+                        .add(egui::Slider::new(&mut td.tracking, -200.0..=600.0).text("Track"))
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Warp:");
+                        egui::ComboBox::from_id_salt("text_warp_style")
+                            .selected_text(td.warp.style.label())
+                            .show_ui(ui, |ui| {
+                                for ws in russet_core::TextWarpStyle::ALL {
+                                    if ui
+                                        .selectable_label(td.warp.style == ws, ws.label())
+                                        .clicked()
+                                    {
+                                        td.warp.style = ws;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    if td.warp.style != russet_core::TextWarpStyle::None {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut td.warp.bend, -100.0..=100.0).text("Bend %"),
+                            )
+                            .changed();
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Convert to Shape").clicked() {
+                            convert_text_to_shape = true;
+                        }
+                        if ui.small_button("Rasterize").clicked() {
+                            rasterize_active = true;
+                        }
+                    });
+                    ui.separator();
+                }
+
+                // Live Non-Destructive `LayerContent::VectorShape` Inspector!
+                if let LayerContent::VectorShape(vs) = &mut layer.content {
+                    ui.label(
+                        egui::RichText::new("Live Vector Shape (vmsk/vstk)")
+                            .weak()
+                            .size(10.5),
+                    );
+                    ui.horizontal(|ui| {
+                        let mut has_fill = !matches!(vs.fill, russet_core::VectorFill::None);
+                        if ui.checkbox(&mut has_fill, "Fill").changed() {
+                            vs.fill = if has_fill {
+                                russet_core::VectorFill::Solid(russet_core::Pixel::new(
+                                    0.2, 0.5, 0.9, 1.0,
+                                ))
+                            } else {
+                                russet_core::VectorFill::None
+                            };
+                            changed = true;
+                        }
+                        if let russet_core::VectorFill::Solid(px) = &mut vs.fill {
+                            let mut c = [
+                                (px.r * 255.0).round() as u8,
+                                (px.g * 255.0).round() as u8,
+                                (px.b * 255.0).round() as u8,
+                            ];
+                            if ui.color_edit_button_srgb(&mut c).changed() {
+                                *px = russet_core::Pixel::new(
+                                    c[0] as f32 / 255.0,
+                                    c[1] as f32 / 255.0,
+                                    c[2] as f32 / 255.0,
+                                    1.0,
+                                );
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut has_stroke = vs.stroke.is_some();
+                        if ui.checkbox(&mut has_stroke, "Stroke").changed() {
+                            vs.stroke = if has_stroke {
+                                Some(russet_core::VectorStroke::default())
+                            } else {
+                                None
+                            };
+                            changed = true;
+                        }
+                        if let Some(st) = &mut vs.stroke {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut st.width)
+                                        .range(0.5..=100.0)
+                                        .suffix(" px"),
+                                )
+                                .changed();
+                            let mut sc = [
+                                (st.color.r * 255.0).round() as u8,
+                                (st.color.g * 255.0).round() as u8,
+                                (st.color.b * 255.0).round() as u8,
+                            ];
+                            if ui.color_edit_button_srgb(&mut sc).changed() {
+                                st.color = russet_core::Pixel::new(
+                                    sc[0] as f32 / 255.0,
+                                    sc[1] as f32 / 255.0,
+                                    sc[2] as f32 / 255.0,
+                                    1.0,
+                                );
+                                changed = true;
+                            }
+                        }
+                    });
+                    if ui.small_button("Rasterize Shape").clicked() {
+                        rasterize_active = true;
+                    }
+                    ui.separator();
+                }
+
+                // Live Non-Destructive `LayerContent::SmartObject` + Smart Filter Stack Inspector!
+                if let LayerContent::SmartObject(so) = &mut layer.content {
+                    let link_lbl = if so.is_linked() {
+                        if so.is_link_modified() {
+                            "Linked Smart Object (Modified on disk!)"
+                        } else {
+                            "Linked Smart Object"
+                        }
+                    } else {
+                        "Embedded Smart Object"
+                    };
+                    ui.label(egui::RichText::new(link_lbl).weak().size(10.5));
+                    ui.horizontal(|ui| {
+                        let mut sx = so.transform.a as f32;
+                        let mut sy = so.transform.d as f32;
+                        ui.label("Scale:");
+                        if ui
+                            .add(egui::DragValue::new(&mut sx).speed(0.02).range(0.05..=8.0))
+                            .changed()
+                        {
+                            so.transform.a = sx as f64;
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(&mut sy).speed(0.02).range(0.05..=8.0))
+                            .changed()
+                        {
+                            so.transform.d = sy as f64;
+                            changed = true;
+                        }
+                        if ui.small_button("Reset").clicked() {
+                            so.transform = russet_core::AffineTransform::IDENTITY;
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .checkbox(&mut so.smart_filters_enabled, "Smart Filters")
+                            .changed();
+                        ui.menu_button("+ Filter", |ui| {
+                            for (lbl, cmd, js) in [
+                                ("Gaussian Blur (3px)", "gaussian_blur", r#"{"radius":3.0}"#),
+                                (
+                                    "Unsharp Mask",
+                                    "unsharp_mask",
+                                    r#"{"amount":120.0,"radius":1.5,"threshold":0}"#,
+                                ),
+                                (
+                                    "Motion Blur",
+                                    "motion_blur",
+                                    r#"{"angle":0.0,"distance":12.0}"#,
+                                ),
+                                (
+                                    "Surface Blur",
+                                    "surface_blur",
+                                    r#"{"radius":5,"threshold":15}"#,
+                                ),
+                                (
+                                    "Oil Paint",
+                                    "oil_paint",
+                                    r#"{"stylization":4.0,"cleanliness":2.0}"#,
+                                ),
+                                ("High Pass", "high_pass", r#"{"radius":4.0}"#),
+                                ("Twirl", "twirl", r#"{"angle":45.0}"#),
+                                ("Desaturate", "desaturate", "{}"),
+                            ] {
+                                if ui.button(lbl).clicked() {
+                                    so.add_smart_filter(lbl, cmd, js);
+                                    changed = true;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
+                    let mut remove_sf_idx: Option<usize> = None;
+                    for (idx, sf) in so.smart_filters.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            changed |= ui.checkbox(&mut sf.enabled, &sf.name).changed();
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut sf.opacity)
+                                        .speed(0.05)
+                                        .range(0.0..=1.0),
+                                )
+                                .changed();
+                            if ui.small_button("✕").clicked() {
+                                remove_sf_idx = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove_sf_idx {
+                        so.smart_filters.remove(i);
+                        changed = true;
+                    }
+                    ui.separator();
+                }
+
+                // Live Vector Mask Inspector!
+                let mut delete_vmask = false;
+                if let Some(vm_arc) = &mut layer.vector_mask_data {
+                    let vm = std::sync::Arc::make_mut(vm_arc);
+                    ui.label(egui::RichText::new("Vector Mask (vmsk)").weak().size(10.5));
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut vm.enabled, "Enabled").changed();
+                        changed |= ui.checkbox(&mut vm.inverted, "Invert").changed();
+                        if ui.small_button("Delete").clicked() {
+                            delete_vmask = true;
+                        }
+                    });
+                    changed |= ui
+                        .add(egui::Slider::new(&mut vm.feather, 0.0..=50.0).text("Feather"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut vm.density, 0.0..=1.0).text("Density"))
+                        .changed();
+                    ui.separator();
+                }
+                if delete_vmask {
+                    layer.vector_mask_data = None;
+                    changed = true;
+                }
+
+                // Live Non-Destructive `lfx2` Layer Styles Toggle!
+                let mut clear_styles = false;
+                if let Some(st) = &mut layer.styles {
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .checkbox(&mut st.enabled, "Live Layer Styles [fx]")
+                            .changed();
+                        if ui.small_button("Clear").clicked() {
+                            clear_styles = true;
+                        }
+                    });
+                    ui.separator();
+                }
+                if clear_styles {
+                    layer.styles = None;
+                    changed = true;
+                }
+
+                if rasterize_active {
+                    let surf = match &layer.content {
+                        LayerContent::Text(td) => Some(russet_imaging::render_text_layer(
+                            td,
+                            doc_w,
+                            doc_h,
+                            russet_core::PixelDepth::U8,
+                            russet_core::ColorEncoding::SRgb,
+                        )),
+                        LayerContent::VectorShape(vs) => Some(russet_imaging::render_vector_shape(
+                            vs,
+                            doc_w,
+                            doc_h,
+                            russet_core::PixelDepth::U8,
+                            russet_core::ColorEncoding::SRgb,
+                        )),
+                        _ => None,
+                    };
+                    if let Some(s) = surf {
+                        layer.content = LayerContent::Raster(std::sync::Arc::new(s));
+                        changed = true;
+                    }
+                }
+                if convert_text_to_shape {
+                    if let LayerContent::Text(td) = &layer.content {
+                        let (vp, is_out) = russet_imaging::text_to_vector_path(td);
+                        layer.content =
+                            LayerContent::VectorShape(Box::new(russet_core::VectorShapeData {
+                                path: vp,
+                                fill: if is_out {
+                                    russet_core::VectorFill::Solid(td.color)
+                                } else {
+                                    russet_core::VectorFill::None
+                                },
+                                stroke: None,
+                                anti_alias: td.anti_alias,
+                            }));
+                        changed = true;
+                    }
+                }
+
+                // Live Non-Destructive Re-Editable Type Layer controls (legacy cache compatibility)!
                 let mut re_render_text: Option<crate::state::LiveTextMeta> = None;
                 if let Some(tm) = tab.text_layers.get_mut(&aid) {
                     ui.label(egui::RichText::new("Live Type Layer").weak().size(10.5));
@@ -1757,11 +2111,27 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
 
         // Layer stack with live 36×24 checkerboard thumbnails + mask thumbnails!
         let mut toggle_vis: Option<LayerId> = None;
+        let mut toggle_group_expand: Option<LayerId> = None;
+        let mut toggle_sf: Option<(LayerId, usize)> = None;
         let mut select_lid: Option<(LayerId, bool)> = None;
         let filter_kind = app.vis.layer_filter_kind;
         let search = app.vis.layer_search.to_ascii_lowercase();
 
+        // Collect collapsed group IDs so their children fold cleanly in the Layers tree.
+        let collapsed_groups: std::collections::HashSet<LayerId> = tab
+            .doc
+            .layers
+            .iter()
+            .filter(|l| matches!(l.content, LayerContent::Group { .. }) && !l.group_expanded)
+            .map(|l| l.id)
+            .collect();
+
         for layer in tab.doc.layers.iter().rev() {
+            if let Some(pid) = layer.parent_id {
+                if collapsed_groups.contains(&pid) {
+                    continue;
+                }
+            }
             let kind_ok = match filter_kind {
                 LayerFilterKind::All => true,
                 LayerFilterKind::Pixel => matches!(
@@ -1794,7 +2164,13 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                             toggle_vis = Some(layer.id);
                         }
                         if layer.parent_id.is_some() {
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
+                        }
+                        if matches!(layer.content, LayerContent::Group { .. }) {
+                            let arrow = if layer.group_expanded { "▾" } else { "▸" };
+                            if ui.small_button(arrow).clicked() {
+                                toggle_group_expand = Some(layer.id);
+                            }
                         }
                         if layer.clipped {
                             ui.label("↳");
@@ -1815,6 +2191,15 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                             let badge = match &layer.content {
                                 LayerContent::Group { .. } => "[Grp]",
                                 LayerContent::Adjustment(_) => "[Adj]",
+                                LayerContent::Text(_) => "[T]",
+                                LayerContent::VectorShape(_) => "[Vec]",
+                                LayerContent::SmartObject(so) => {
+                                    if so.is_linked() {
+                                        "[SO🔗]"
+                                    } else {
+                                        "[SO]"
+                                    }
+                                }
                                 _ => "[Lyr]",
                             };
                             if ui.small_button(badge).clicked() {
@@ -1842,12 +2227,18 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                                 select_lid = Some((layer.id, true));
                             }
                         }
+                        if layer.vector_mask_data.is_some() {
+                            ui.label(egui::RichText::new("[VM]").size(9.5).weak());
+                        }
                         let resp = ui.selectable_label(false, &layer.name);
                         if resp.double_clicked() {
                             rename_req = Some(layer.name.clone());
                             select_lid = Some((layer.id, false));
                         } else if resp.clicked() {
                             select_lid = Some((layer.id, false));
+                        }
+                        if layer.styles.as_ref().is_some_and(|s| s.has_any_enabled()) {
+                            ui.label(egui::RichText::new("fx").size(10.0).strong());
                         }
                         if layer.locks.lock_all
                             || layer.locks.lock_image_pixels
@@ -1862,12 +2253,49 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
+
+            // Collapsible Smart Filter sub-rows directly beneath Smart Object layers!
+            if let LayerContent::SmartObject(so) = &layer.content {
+                for (sf_idx, sf) in so.smart_filters.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(26.0);
+                        let sf_eye = if sf.enabled && so.smart_filters_enabled {
+                            "👁"
+                        } else {
+                            "·"
+                        };
+                        if ui.small_button(sf_eye).clicked() {
+                            toggle_sf = Some((layer.id, sf_idx));
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("↳ Smart Filter: {}", sf.name))
+                                .size(10.5)
+                                .weak(),
+                        );
+                    });
+                }
+            }
         }
         if let Some(lid) = toggle_vis {
             if let Some(l) = tab.doc.layer_mut(lid) {
                 l.visible = !l.visible;
             }
             tab.commit_state("Toggle Visibility");
+        }
+        if let Some(gid) = toggle_group_expand {
+            if let Some(l) = tab.doc.layer_mut(gid) {
+                l.group_expanded = !l.group_expanded;
+            }
+        }
+        if let Some((lid, sf_idx)) = toggle_sf {
+            if let Some(l) = tab.doc.layer_mut(lid) {
+                if let LayerContent::SmartObject(so) = &mut l.content {
+                    if let Some(sf) = so.smart_filters.get_mut(sf_idx) {
+                        sf.enabled = !sf.enabled;
+                    }
+                }
+            }
+            tab.commit_state("Toggle Smart Filter");
         }
         if let Some((lid, edit_mask)) = select_lid {
             tab.doc.active_layer_id = Some(lid);
@@ -2298,6 +2726,48 @@ fn ui_brush_settings_drawer(app: &mut RussetApp, ui: &mut egui::Ui) {
     ui.add(egui::Slider::new(&mut app.brush.smoothing, 0.0..=1.0).text("Smoothing"));
     ui.checkbox(&mut app.brush.airbrush, "Airbrush Build-up");
     ui.separator();
+    ui.strong("Deep Brush Dynamics");
+    let d = &mut app.brush.dynamics;
+    ui.checkbox(&mut d.dual_brush_enabled, "Dual Brush");
+    if d.dual_brush_enabled {
+        ui.add(egui::Slider::new(&mut d.dual_size_ratio, 0.2..=1.5).text("Dual Ratio"));
+    }
+    ui.add(egui::Slider::new(&mut d.scatter_amount, 0.0..=4.0).text("Scatter Amt"));
+    if d.scatter_amount > 0.01 {
+        ui.add(egui::Slider::new(&mut d.scatter_count, 1..=12).text("Count"));
+        ui.checkbox(&mut d.scatter_both_axes, "Both Axes");
+    }
+    ui.checkbox(&mut d.texture_enabled, "Texture Grain");
+    if d.texture_enabled {
+        ui.add(egui::Slider::new(&mut d.texture_depth, 0.0..=1.0).text("Tex Depth"));
+    }
+    ui.checkbox(&mut d.wet_edges, "Wet Edges");
+    ui.checkbox(&mut d.mixer_enabled, "Mixer Brush Reservoir");
+    if d.mixer_enabled {
+        ui.add(egui::Slider::new(&mut d.mixer_wet, 0.0..=1.0).text("Wet"));
+        ui.add(egui::Slider::new(&mut d.mixer_load, 0.0..=1.0).text("Load"));
+        ui.add(egui::Slider::new(&mut d.mixer_mix, 0.0..=1.0).text("Mix"));
+        ui.add(egui::Slider::new(&mut d.mixer_flow, 0.05..=1.0).text("Flow"));
+    }
+    ui.horizontal(|ui| {
+        ui.label("Symmetry:");
+        egui::ComboBox::from_id_salt("brush_symmetry_mode")
+            .selected_text(d.symmetry.label())
+            .show_ui(ui, |ui| {
+                for m in [
+                    russet_core::BrushSymmetryMode::Off,
+                    russet_core::BrushSymmetryMode::Vertical,
+                    russet_core::BrushSymmetryMode::Horizontal,
+                    russet_core::BrushSymmetryMode::DualAxis,
+                    russet_core::BrushSymmetryMode::Diagonal,
+                    russet_core::BrushSymmetryMode::Radial(6),
+                    russet_core::BrushSymmetryMode::Mandala(8),
+                ] {
+                    ui.selectable_value(&mut d.symmetry, m, m.label());
+                }
+            });
+    });
+    ui.separator();
     ui.strong("Brush Presets");
     for (pi, p) in BrushPreset::BUILTINS.iter().enumerate() {
         if ui
@@ -2385,52 +2855,41 @@ fn ui_character_drawer(app: &mut RussetApp, ui: &mut egui::Ui) {
 
 fn ui_layer_comps_drawer(app: &mut RussetApp, ui: &mut egui::Ui) {
     if let Some(tab) = app.tabs.get_mut(app.active_tab) {
-        if ui.button("+ New Layer Comp").clicked() {
-            let n = tab.layer_comps.len() + 1;
-            let visibility = tab.doc.layers.iter().map(|l| (l.id, l.visible)).collect();
-            let offsets = tab
-                .doc
-                .layers
-                .iter()
-                .map(|l| (l.id, l.offset_x, l.offset_y))
-                .collect();
-            tab.layer_comps.push(LayerCompEntry {
-                name: format!("Layer Comp {n}"),
-                visibility,
-                offsets,
-            });
+        if ui.button("+ New Layer Comp (Persisted)").clicked() {
+            let n = tab.doc.layer_comps.len() + 1;
+            tab.doc
+                .capture_layer_comp(format!("Layer Comp {n}"), "", true, true, true);
+            tab.commit_state(format!("Capture Layer Comp {n}"));
         }
         ui.separator();
-        let mut apply_idx = None;
-        let mut del_idx = None;
-        for (i, comp) in tab.layer_comps.iter().enumerate() {
+        let mut apply_id = None;
+        let mut del_id = None;
+        for comp in &tab.doc.layer_comps {
+            let is_act = tab.doc.active_layer_comp_id == Some(comp.id);
             ui.horizontal(|ui| {
-                if ui.small_button("Apply").clicked() {
-                    apply_idx = Some(i);
+                if ui
+                    .small_button(if is_act { "●" } else { "Apply" })
+                    .clicked()
+                {
+                    apply_id = Some(comp.id);
                 }
                 ui.label(&comp.name);
                 if ui.small_button("×").clicked() {
-                    del_idx = Some(i);
+                    del_id = Some(comp.id);
                 }
             });
         }
-        if let Some(i) = apply_idx {
-            let comp = tab.layer_comps[i].clone();
-            for (lid, vis) in comp.visibility {
-                if let Some(l) = tab.doc.layer_mut(lid) {
-                    l.visible = vis;
-                }
+        if let Some(cid) = apply_id {
+            if tab.doc.apply_layer_comp(cid) {
+                tab.commit_state("Apply Layer Comp");
             }
-            for (lid, ox, oy) in comp.offsets {
-                if let Some(l) = tab.doc.layer_mut(lid) {
-                    l.offset_x = ox;
-                    l.offset_y = oy;
-                }
-            }
-            tab.commit_state(format!("Apply {}", comp.name));
         }
-        if let Some(i) = del_idx {
-            tab.layer_comps.remove(i);
+        if let Some(cid) = del_id {
+            tab.doc.layer_comps.retain(|c| c.id != cid);
+            if tab.doc.active_layer_comp_id == Some(cid) {
+                tab.doc.active_layer_comp_id = None;
+            }
+            tab.commit_state("Delete Layer Comp");
         }
     }
 }

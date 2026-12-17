@@ -4,7 +4,12 @@ use std::sync::Arc;
 
 use crate::blend_options::{LayerBlendingOptions, MaskProperties};
 use crate::color::{BlendMode, ColorEncoding, ColorMode, EngineMode, Pixel, PixelDepth};
+use crate::comps_timeline::{AnimationFrame, LayerComp, LayerCompEntry};
+use crate::layer_styles::LayerStyleSpec;
+use crate::smart_object::SmartObjectData;
 use crate::surface::{PagedSurface, Surface};
+use crate::text::TextLayerData;
+use crate::vector::{VectorMaskData, VectorPath, VectorShapeData};
 
 /// Stable unique identifier for layers, channels, and artboards within a `Document`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,24 +124,12 @@ pub enum LayerContent {
     Adjustment(AdjustmentSpec),
     /// Layer group (`pass_through = true` blends children directly onto backdrop; `false` isolates).
     Group { pass_through: bool },
-    /// Placeholder descriptor for vector shapes (rasterized in Phase 2).
-    VectorShape {
-        fill: Pixel,
-        stroke: Option<(Pixel, f32)>,
-        bounds: [f32; 4],
-    },
-    /// Placeholder descriptor for editable typography (shaped in Phase 2).
-    Text {
-        text: String,
-        font_family: String,
-        font_size_pt: f32,
-        color: Pixel,
-    },
-    /// Embedded or linked Smart Object source.
-    SmartObject {
-        source_name: String,
-        raster_cache: Option<Arc<Surface>>,
-    },
+    /// Live editable cubic Bézier vector shape layer (rendered non-destructively in compositor).
+    VectorShape(Box<VectorShapeData>),
+    /// Live editable typography layer with font shaping, alignment, warp & path-text.
+    Text(Box<TextLayerData>),
+    /// Full non-destructive Smart Object (nested document, linked file, affine transform, Smart Filters).
+    SmartObject(Box<SmartObjectData>),
 }
 
 impl LayerContent {
@@ -145,9 +138,7 @@ impl LayerContent {
         match self {
             Self::Raster(s) => s.byte_size(),
             Self::PagedRaster(p) => p.byte_size(),
-            Self::SmartObject { raster_cache, .. } => {
-                raster_cache.as_ref().map_or(0, |s| s.byte_size())
-            }
+            Self::SmartObject(so) => so.byte_size(),
             _ => 128,
         }
     }
@@ -182,6 +173,14 @@ pub struct Layer {
     pub mask_properties: MaskProperties,
     /// Optional pre-rasterized vector mask coverage (`0.0..=1.0`, canvas-sized).
     pub vector_mask: Option<Arc<Vec<f32>>>,
+    /// Optional live editable Bézier Vector Mask (matching PSD `vmsk`).
+    pub vector_mask_data: Option<Arc<VectorMaskData>>,
+    /// Optional live non-destructive `lfx2` Layer Styles stack.
+    pub styles: Option<LayerStyleSpec>,
+    /// PSD `lclr` layer color label (`0` = None, `1`..`7` = Red/Orange/Yellow/Green/Blue/Violet/Gray).
+    pub color_label: u8,
+    /// UI folder expansion state for `LayerContent::Group` (persisted to PSD `lsct`).
+    pub group_expanded: bool,
     pub blending: LayerBlendingOptions,
 }
 
@@ -209,6 +208,10 @@ impl Layer {
             mask: None,
             mask_properties: MaskProperties::default(),
             vector_mask: None,
+            vector_mask_data: None,
+            styles: None,
+            color_label: 0,
+            group_expanded: true,
             blending: LayerBlendingOptions::default(),
         }
     }
@@ -327,6 +330,14 @@ pub struct Document {
     pub alpha_channels: Vec<AlphaChannel>,
     /// Optional embedded ICC color profile bytes (v2/v4, validated by `russet-io`).
     pub icc_profile: Option<Arc<Vec<u8>>>,
+    /// Saved Layer Comps capturing Visibility, Position, and Appearance snapshots.
+    pub layer_comps: Vec<LayerComp>,
+    /// Currently active Layer Comp ID (if any).
+    pub active_layer_comp_id: Option<u64>,
+    /// Frame Animation Timeline frames (for Timeline playback & Animated GIF export).
+    pub animation_frames: Vec<AnimationFrame>,
+    /// Named vector paths / Work Path stored in the document (Paths panel + PSD Path Resources).
+    pub saved_paths: Vec<(String, VectorPath)>,
 }
 
 impl Document {
@@ -369,6 +380,10 @@ impl Document {
             selection: None,
             alpha_channels: Vec::new(),
             icc_profile: None,
+            layer_comps: Vec::new(),
+            active_layer_comp_id: None,
+            animation_frames: Vec::new(),
+            saved_paths: Vec::new(),
         }
     }
 
@@ -446,6 +461,230 @@ impl Document {
         self.active_layer_id = Some(id);
         self.revision += 1;
         id
+    }
+
+    /// Appends a live editable typography layer (`LayerContent::Text`).
+    pub fn add_text_layer(
+        &mut self,
+        name: impl Into<String>,
+        data: TextLayerData,
+        parent_id: Option<LayerId>,
+    ) -> LayerId {
+        let id = self.alloc_layer_id();
+        let mut layer = Layer::with_id(id, name, LayerContent::Text(Box::new(data)));
+        layer.parent_id = parent_id;
+        self.layers.push(layer);
+        self.active_layer_id = Some(id);
+        self.revision += 1;
+        id
+    }
+
+    /// Appends a live editable vector shape layer (`LayerContent::VectorShape`).
+    pub fn add_vector_shape_layer(
+        &mut self,
+        name: impl Into<String>,
+        data: VectorShapeData,
+        parent_id: Option<LayerId>,
+    ) -> LayerId {
+        let id = self.alloc_layer_id();
+        let mut layer = Layer::with_id(id, name, LayerContent::VectorShape(Box::new(data)));
+        layer.parent_id = parent_id;
+        self.layers.push(layer);
+        self.active_layer_id = Some(id);
+        self.revision += 1;
+        id
+    }
+
+    /// Appends a non-destructive Smart Object layer (`LayerContent::SmartObject`).
+    pub fn add_smart_object_layer(
+        &mut self,
+        name: impl Into<String>,
+        data: SmartObjectData,
+        parent_id: Option<LayerId>,
+    ) -> LayerId {
+        let id = self.alloc_layer_id();
+        let mut layer = Layer::with_id(id, name, LayerContent::SmartObject(Box::new(data)));
+        layer.parent_id = parent_id;
+        self.layers.push(layer);
+        self.active_layer_id = Some(id);
+        self.revision += 1;
+        id
+    }
+
+    /// Groups the specified layer IDs into a newly created `Pass Through` Layer Group.
+    pub fn group_layers(
+        &mut self,
+        name: impl Into<String>,
+        member_ids: &[LayerId],
+    ) -> Option<LayerId> {
+        if member_ids.is_empty() {
+            return None;
+        }
+        let parent_id = self
+            .layers
+            .iter()
+            .find(|l| member_ids.contains(&l.id))
+            .and_then(|l| l.parent_id);
+        let group_id = self.add_group(name, true, parent_id);
+        for l in &mut self.layers {
+            if member_ids.contains(&l.id) && l.id != group_id && !l.is_background {
+                l.parent_id = Some(group_id);
+            }
+        }
+        self.revision += 1;
+        Some(group_id)
+    }
+
+    /// Ungroups `group_id`, promoting all its direct children to its parent and removing the group node.
+    pub fn ungroup_layer(&mut self, group_id: LayerId) -> bool {
+        let Some(pos) = self
+            .layers
+            .iter()
+            .position(|l| l.id == group_id && matches!(l.content, LayerContent::Group { .. }))
+        else {
+            return false;
+        };
+        let grandparent = self.layers[pos].parent_id;
+        for l in &mut self.layers {
+            if l.parent_id == Some(group_id) {
+                l.parent_id = grandparent;
+            }
+        }
+        self.layers.remove(pos);
+        if self.active_layer_id == Some(group_id) {
+            self.active_layer_id = self.layers.last().map(|l| l.id);
+        }
+        self.revision += 1;
+        true
+    }
+
+    /// Captures the current document layer state into a new `LayerComp`.
+    pub fn capture_layer_comp(
+        &mut self,
+        name: impl Into<String>,
+        comment: impl Into<String>,
+        capture_visibility: bool,
+        capture_position: bool,
+        capture_appearance: bool,
+    ) -> u64 {
+        let next_id = self
+            .layer_comps
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let entries = self
+            .layers
+            .iter()
+            .map(|l| LayerCompEntry {
+                layer_id: l.id,
+                visible: l.visible,
+                offset_x: l.offset_x,
+                offset_y: l.offset_y,
+                opacity: l.opacity,
+                blend_mode: l.blend_mode,
+                styles_enabled: l.styles.as_ref().is_some_and(|s| s.enabled),
+            })
+            .collect();
+        self.layer_comps.push(LayerComp {
+            id: next_id,
+            name: name.into(),
+            comment: comment.into(),
+            capture_visibility,
+            capture_position,
+            capture_appearance,
+            entries,
+        });
+        self.active_layer_comp_id = Some(next_id);
+        self.revision += 1;
+        next_id
+    }
+
+    /// Applies a saved `LayerComp` by ID (or by name when called via Smart Objects).
+    pub fn apply_layer_comp(&mut self, comp_id: u64) -> bool {
+        let Some(comp) = self.layer_comps.iter().find(|c| c.id == comp_id).cloned() else {
+            return false;
+        };
+        for entry in &comp.entries {
+            if let Some(layer) = self.layer_mut(entry.layer_id) {
+                if comp.capture_visibility {
+                    layer.visible = entry.visible;
+                }
+                if comp.capture_position {
+                    layer.offset_x = entry.offset_x;
+                    layer.offset_y = entry.offset_y;
+                }
+                if comp.capture_appearance {
+                    layer.opacity = entry.opacity;
+                    layer.blend_mode = entry.blend_mode;
+                    if let Some(styles) = &mut layer.styles {
+                        styles.enabled = entry.styles_enabled;
+                    }
+                }
+            }
+        }
+        self.active_layer_comp_id = Some(comp_id);
+        self.revision += 1;
+        true
+    }
+
+    /// Applies a saved `LayerComp` by name.
+    pub fn apply_layer_comp_by_name(&mut self, name: &str) -> bool {
+        if let Some(id) = self
+            .layer_comps
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.id)
+        {
+            self.apply_layer_comp(id)
+        } else {
+            false
+        }
+    }
+
+    /// Captures the current layer visibility and offsets into a new `AnimationFrame`.
+    pub fn add_animation_frame(&mut self, delay_ms: u32) -> u64 {
+        let next_id = self
+            .animation_frames
+            .iter()
+            .map(|f| f.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let frame = AnimationFrame {
+            id: next_id,
+            delay_ms: delay_ms.max(10),
+            layer_visibility: self.layers.iter().map(|l| (l.id, l.visible)).collect(),
+            layer_offsets: self
+                .layers
+                .iter()
+                .map(|l| (l.id, l.offset_x, l.offset_y))
+                .collect(),
+        };
+        self.animation_frames.push(frame);
+        self.revision += 1;
+        next_id
+    }
+
+    /// Applies an `AnimationFrame` by index to the document's live layer stack.
+    pub fn apply_animation_frame(&mut self, frame_index: usize) -> bool {
+        let Some(frame) = self.animation_frames.get(frame_index).cloned() else {
+            return false;
+        };
+        for (lid, vis) in &frame.layer_visibility {
+            if let Some(l) = self.layer_mut(*lid) {
+                l.visible = *vis;
+            }
+        }
+        for (lid, ox, oy) in &frame.layer_offsets {
+            if let Some(l) = self.layer_mut(*lid) {
+                l.offset_x = *ox;
+                l.offset_y = *oy;
+            }
+        }
+        self.revision += 1;
+        true
     }
 
     pub fn layer(&self, id: LayerId) -> Option<&Layer> {

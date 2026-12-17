@@ -160,13 +160,18 @@ impl HistoryStack {
                             total += arc.byte_size();
                         }
                     }
-                    LayerContent::SmartObject {
-                        raster_cache: Some(arc),
-                        ..
-                    } => {
-                        let ptr = Arc::as_ptr(arc) as usize;
-                        if seen_ptrs.insert(ptr) {
-                            total += arc.byte_size();
+                    LayerContent::SmartObject(so) => {
+                        if let Some(arc) = &so.raster_cache {
+                            let ptr = Arc::as_ptr(arc) as usize;
+                            if seen_ptrs.insert(ptr) {
+                                total += arc.byte_size();
+                            }
+                        }
+                        if let Some(arc) = &so.filter_mask {
+                            let ptr = Arc::as_ptr(arc) as usize;
+                            if seen_ptrs.insert(ptr) {
+                                total += arc.byte_size();
+                            }
                         }
                     }
                     _ => {}

@@ -25,12 +25,12 @@ use russet_gpu::{ComputeBackend, ComputeEngine, CpuPlatformInfo};
 use russet_imaging::{
     black_and_white_calibrated, box_blur, brightness_contrast, build_levels_lut8, channel_mixer,
     color_balance, curves, dust_and_scratches, emboss, exposure, feather_mask, gradient_map,
-    hue_saturation, levels, median, polar_coordinates, radial_blur_zoom, render_layer_style,
-    resize, ripple, selective_color, zigzag, BlackWhiteWeights, ColorBalanceParams,
-    ColorBalanceTriplet, ColorOverlayStyle, CurveChannel, CurvePoint, CurvesParams,
-    DropShadowStyle, GradientStop, HueSatValues, HueSaturationParams, InnerShadowStyle,
-    LayerStyleSpec, LevelsChannel, LevelsParams, OuterGlowStyle, PolarMode, ResamplingMethod,
-    RippleSize, SphereMode, StrokePosition, StrokeStyle, ZigZagStyle,
+    hue_saturation, levels, median, polar_coordinates, radial_blur_zoom, resize, ripple,
+    selective_color, zigzag, BlackWhiteWeights, ColorBalanceParams, ColorBalanceTriplet,
+    ColorOverlayStyle, CurveChannel, CurvePoint, CurvesParams, DropShadowStyle, GradientStop,
+    HueSatValues, HueSaturationParams, InnerShadowStyle, LayerStyleSpec, LevelsChannel,
+    LevelsParams, OuterGlowStyle, PolarMode, ResamplingMethod, RippleSize, SphereMode,
+    StrokePosition, StrokeStyle, ZigZagStyle,
 };
 use russet_io::{build_icc_v2_profile, convert_surface_profile, RenderingIntent, WorkingSpace};
 
@@ -2516,15 +2516,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                                 layer.blending.blend_if = None;
                                             }
                                             if any_fx {
-                                                if let Some(s) = layer.raster_surface_mut() {
-                                                    let transparent_bg =
-                                                        Surface::new(s.width(), s.height());
-                                                    *s = render_layer_style(
-                                                        s,
-                                                        &transparent_bg,
-                                                        &spec,
-                                                    );
-                                                }
+                                                layer.styles = Some(spec);
+                                            } else {
+                                                layer.styles = None;
                                             }
                                         }
                                         tab.commit_state("Layer Style & Blending Options");

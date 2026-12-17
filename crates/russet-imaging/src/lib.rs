@@ -5,6 +5,7 @@ pub mod adjustments;
 pub mod blend;
 pub mod blend_if;
 pub mod blur_gallery;
+pub mod brush_engine;
 pub mod camera_raw;
 pub mod color_modes_matting;
 pub mod compositor;
@@ -21,7 +22,11 @@ pub mod knockout;
 pub mod layer_styles;
 pub mod liquify;
 pub mod modern_adjustments;
+pub mod pro_workflows;
 pub mod resample;
+pub mod smart_object_engine;
+pub mod text_engine;
+pub mod vector_engine;
 pub mod warp;
 
 pub use adjustments::{
@@ -44,6 +49,9 @@ pub use blend_if::{
     integer_blend_if_coverage,
 };
 pub use blur_gallery::*;
+pub use brush_engine::{
+    expand_symmetry_points, stamp_dynamic_brush_dab, MixerReservoir, SampledBrushTip,
+};
 pub use camera_raw::*;
 pub use color_modes_matting::*;
 pub use compositor::composite_document;
@@ -67,8 +75,20 @@ pub use knockout::{composite_knockout_pixel, KnockoutScope};
 pub use layer_styles::*;
 pub use liquify::*;
 pub use modern_adjustments::*;
+pub use pro_workflows::{
+    focus_stack_blend, generate_contact_sheet, merge_to_hdr_pro, photomerge_panorama,
+    refine_select_and_mask, SelectAndMaskParams,
+};
 pub use resample::{resize, ResamplingMethod};
 pub use russet_core::BlendMode;
+pub use smart_object_engine::{
+    execute_smart_filter, render_smart_object, resample_affine, resolve_smart_object_source,
+};
+pub use text_engine::{discover_system_fonts, render_text_layer, text_to_vector_path, warp_point};
+pub use vector_engine::{
+    eval_cubic, flatten_subpath, rasterize_path_coverage, rasterize_vector_mask,
+    render_vector_shape, stroke_cap_psd_key, stroke_join_psd_key,
+};
 pub use warp::*;
 
 use rayon::prelude::*;

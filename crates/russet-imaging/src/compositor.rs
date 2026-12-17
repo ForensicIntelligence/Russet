@@ -345,14 +345,45 @@ fn sample_layer_mask(layer: &Layer, x: u32, y: u32, canvas_w: u32, depth: PixelD
     cov
 }
 
-/// Renders a single leaf layer (raster, paged raster, solid fill, smart object) aligned to document canvas.
+/// Shifts a rendered canvas-sized surface by `(offset_x, offset_y)`.
+fn apply_layer_offset(src: Surface, offset_x: i32, offset_y: i32) -> Surface {
+    if offset_x == 0 && offset_y == 0 {
+        return src;
+    }
+    let w = src.width();
+    let h = src.height();
+    let mut placed = Surface::new_with_depth(w, h, src.depth(), src.color_encoding());
+    for y in 0..h {
+        let sy = y as i32 - offset_y;
+        if sy < 0 || sy >= h as i32 {
+            continue;
+        }
+        for x in 0..w {
+            let sx = x as i32 - offset_x;
+            if sx < 0 || sx >= w as i32 {
+                continue;
+            }
+            placed.set_pixel_f32(x, y, src.get_pixel_f32(sx as u32, sy as u32));
+        }
+    }
+    placed
+}
+
+/// Renders a single leaf layer (raster, paged raster, solid fill, text, vector shape, smart object)
+/// aligned to the document canvas.
 fn render_leaf_surface(doc: &Document, layer: &Layer) -> Result<Surface, &'static str> {
     let w = doc.width;
     let h = doc.height;
     let depth = doc.depth;
     let enc = doc.color_encoding;
-    let has_mask =
-        (layer.mask.is_some() && layer.mask_properties.enabled) || layer.vector_mask.is_some();
+    let live_vmask = layer
+        .vector_mask_data
+        .as_ref()
+        .filter(|vm| vm.enabled)
+        .map(|vm| crate::vector_engine::rasterize_vector_mask(vm, w, h));
+    let has_mask = (layer.mask.is_some() && layer.mask_properties.enabled)
+        || layer.vector_mask.is_some()
+        || live_vmask.is_some();
 
     let mut out = match &layer.content {
         LayerContent::Raster(surf) => {
@@ -400,23 +431,33 @@ fn render_leaf_surface(doc: &Document, layer: &Layer) -> Result<Surface, &'stati
             }
         }
         LayerContent::SolidFill(px) => Surface::filled_pixel(w, h, depth, enc, *px),
-        LayerContent::SmartObject {
-            raster_cache: Some(surf),
-            ..
-        } => {
-            if surf.depth() == depth && surf.color_encoding() == enc {
-                (**surf).clone()
-            } else {
-                surf.converted(depth, enc)
-            }
+        LayerContent::VectorShape(shape) => {
+            let rendered = crate::vector_engine::render_vector_shape(shape, w, h, depth, enc);
+            apply_layer_offset(rendered, layer.offset_x, layer.offset_y)
         }
-        _ => Surface::new_with_depth(w, h, depth, enc),
+        LayerContent::Text(text) => {
+            let rendered = crate::text_engine::render_text_layer(text, w, h, depth, enc);
+            apply_layer_offset(rendered, layer.offset_x, layer.offset_y)
+        }
+        LayerContent::SmartObject(so) => {
+            let rendered = crate::smart_object_engine::render_smart_object(so, w, h, depth, enc);
+            apply_layer_offset(rendered, layer.offset_x, layer.offset_y)
+        }
+        LayerContent::Adjustment(_) | LayerContent::Group { .. } => {
+            Surface::new_with_depth(w, h, depth, enc)
+        }
     };
 
     if has_mask {
         for y in 0..h {
+            let row = (y as usize) * (w as usize);
             for x in 0..w {
-                let mask_cov = sample_layer_mask(layer, x, y, w, depth);
+                let mut mask_cov = sample_layer_mask(layer, x, y, w, depth);
+                if let Some(ref vm) = live_vmask {
+                    if let Some(&v) = vm.get(row + x as usize) {
+                        mask_cov *= unit(v);
+                    }
+                }
                 let sp = out.get_pixel_f32(x, y);
                 let new_a = if depth == PixelDepth::F32 {
                     unit(sp.a) * mask_cov
@@ -692,8 +733,14 @@ fn blend_adjusted_onto(
     let w = target.width();
     let h = target.height();
     let depth = target.depth();
-    let has_mask =
-        (layer.mask.is_some() && layer.mask_properties.enabled) || layer.vector_mask.is_some();
+    let live_vmask = layer
+        .vector_mask_data
+        .as_ref()
+        .filter(|vm| vm.enabled)
+        .map(|vm| crate::vector_engine::rasterize_vector_mask(vm, w, h));
+    let has_mask = (layer.mask.is_some() && layer.mask_properties.enabled)
+        || layer.vector_mask.is_some()
+        || live_vmask.is_some();
 
     if !preserve_base_alpha
         && !has_mask
@@ -706,13 +753,20 @@ fn blend_adjusted_onto(
 
     let op_work = ps_opacity_working(layer.opacity, depth);
     for y in 0..h {
+        let row = (y as usize) * (w as usize);
         for x in 0..w {
             let dp = target.get_pixel_f32(x, y);
             if preserve_base_alpha && dp.a <= 0.0 {
                 continue;
             }
             let mask_alpha = if has_mask {
-                sample_layer_mask(layer, x, y, w, depth)
+                let mut m = sample_layer_mask(layer, x, y, w, depth);
+                if let Some(ref vm) = live_vmask {
+                    if let Some(&v) = vm.get(row + x as usize) {
+                        m *= unit(v);
+                    }
+                }
+                m
             } else {
                 1.0
             };
@@ -856,6 +910,18 @@ fn composite_layer_list(
                         Pixel::new(blended.r, blended.g, blended.b, bp.a),
                     );
                 }
+            }
+        }
+
+        if let Some(styles) = &base.styles {
+            if styles.has_any_enabled() {
+                let mut eff = styles.clone();
+                eff.layer_opacity = base.opacity;
+                eff.fill_opacity = base.blending.fill_opacity;
+                eff.layer_blend_mode = base.blend_mode;
+                *target = crate::layer_styles::render_layer_style(&layer_surf, target, &eff);
+                target_is_clear = false;
+                continue;
             }
         }
 

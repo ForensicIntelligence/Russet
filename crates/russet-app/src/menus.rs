@@ -188,12 +188,42 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     app.save_file_dialog(true);
                     ui.close_menu();
                 }
+                if ui.button("Export Timeline as Animated GIF…").clicked() {
+                    app.export_timeline_gif();
+                    ui.close_menu();
+                }
             });
             ui.separator();
             if ui.button("Place Embedded…").clicked() {
                 app.place_embedded_dialog();
                 ui.close_menu();
             }
+            if ui.button("Place Linked…").clicked() {
+                app.place_linked_smart_object();
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.menu_button("Automate", |ui| {
+                if ui.button("Photomerge (Panorama from Layers)").clicked() {
+                    app.run_photomerge_from_layers();
+                    ui.close_menu();
+                }
+                if ui.button("Merge to HDR Pro (Exposure Fusion)").clicked() {
+                    app.run_merge_to_hdr_pro();
+                    ui.close_menu();
+                }
+                if ui
+                    .button("Focus Stack Layers (Sharpness Pyramid)")
+                    .clicked()
+                {
+                    app.run_focus_stack();
+                    ui.close_menu();
+                }
+                if ui.button("Contact Sheet II…").clicked() {
+                    app.run_contact_sheet_ii();
+                    ui.close_menu();
+                }
+            });
             ui.separator();
             ui.menu_button("Scripts", |ui| {
                 if ui.button("Image Processor… (Batch Folder)").clicked() {
@@ -835,7 +865,95 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     app.sync_smart_object_to_parent();
                     ui.close_menu();
                 }
+                ui.separator();
+                if ui.button("New Smart Object via Copy").clicked() {
+                    app.new_smart_object_via_copy();
+                    ui.close_menu();
+                }
+                if ui.button("Place Linked…").clicked() {
+                    app.place_linked_smart_object();
+                    ui.close_menu();
+                }
+                if ui.button("Relink to File…").clicked() {
+                    app.relink_smart_object();
+                    ui.close_menu();
+                }
+                if ui.button("Update Modified Content").clicked() {
+                    app.update_modified_smart_objects();
+                    ui.close_menu();
+                }
+                if ui.button("Export Contents…").clicked() {
+                    app.export_smart_object_contents();
+                    ui.close_menu();
+                }
+                ui.separator();
+                ui.menu_button("Add Smart Filter", |ui| {
+                    for (lbl, cmd, js) in [
+                        ("Gaussian Blur (3px)", "gaussian_blur", r#"{"radius":3.0}"#),
+                        (
+                            "Unsharp Mask",
+                            "unsharp_mask",
+                            r#"{"amount":120.0,"radius":1.5,"threshold":0}"#,
+                        ),
+                        (
+                            "Motion Blur",
+                            "motion_blur",
+                            r#"{"angle":0.0,"distance":12.0}"#,
+                        ),
+                        (
+                            "Surface Blur",
+                            "surface_blur",
+                            r#"{"radius":5,"threshold":15}"#,
+                        ),
+                        (
+                            "Oil Paint",
+                            "oil_paint",
+                            r#"{"stylization":4.0,"cleanliness":2.0}"#,
+                        ),
+                        ("High Pass", "high_pass", r#"{"radius":4.0}"#),
+                    ] {
+                        if ui.button(lbl).clicked() {
+                            app.add_smart_filter_to_active(lbl, cmd, js);
+                            ui.close_menu();
+                        }
+                    }
+                });
             });
+            ui.menu_button("Vector Mask", |ui| {
+                if ui.button("Reveal Rounded Rectangle").clicked() {
+                    app.add_vector_mask_to_active(false);
+                    ui.close_menu();
+                }
+                if ui.button("Reveal Ellipse").clicked() {
+                    app.add_vector_mask_to_active(true);
+                    ui.close_menu();
+                }
+                if ui.button("Delete Vector Mask").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        if let Some(aid) = tab.doc.active_layer_id {
+                            if let Some(l) = tab.doc.layer_mut(aid) {
+                                l.vector_mask_data = None;
+                            }
+                            tab.commit_state("Delete Vector Mask");
+                        }
+                    }
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Type", |ui| {
+                if ui.button("Convert to Shape").clicked() {
+                    app.convert_active_text_to_shape();
+                    ui.close_menu();
+                }
+            });
+            if mbtn(ui, "Group Layers  (⌘G)").clicked() {
+                app.group_active_layer();
+                ui.close_menu();
+            }
+            if mbtn(ui, "Ungroup Layers  (⇧⌘G)").clicked() {
+                app.ungroup_active_layer();
+                ui.close_menu();
+            }
             ui.separator();
             ui.menu_button("Layer Style", |ui| {
                 if ui
@@ -846,15 +964,21 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("Bevel & Emboss…").clicked() {
-                    app.apply_active_layer_op("Bevel & Emboss", |_, s| {
-                        let styles = russet_imaging::LayerStyleSpec {
-                            bevel_emboss: Some(russet_imaging::BevelEmbossStyle::default()),
-                            ..Default::default()
-                        };
-                        let bg = russet_core::Surface::new(s.width(), s.height());
-                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
-                    });
+                if ui.button("Bevel & Emboss (Live)").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        if let Some(aid) = tab.doc.active_layer_id {
+                            if let Some(l) = tab.doc.layer_mut(aid) {
+                                let mut st = l.styles.clone().unwrap_or_default();
+                                st.enabled = true;
+                                st.bevel_emboss = Some(russet_imaging::BevelEmbossStyle {
+                                    enabled: true,
+                                    ..Default::default()
+                                });
+                                l.styles = Some(st);
+                            }
+                            tab.commit_state("Live Bevel & Emboss");
+                        }
+                    }
                     ui.close_menu();
                 }
                 if ui.button("Stroke…").clicked() {
@@ -865,52 +989,76 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     app.open_layer_style_dialog(false);
                     ui.close_menu();
                 }
-                if ui.button("Inner Glow…").clicked() {
-                    app.apply_active_layer_op("Inner Glow", |_, s| {
-                        let styles = russet_imaging::LayerStyleSpec {
-                            inner_glow: Some(russet_imaging::InnerGlowStyle::default()),
-                            ..Default::default()
-                        };
-                        let bg = russet_core::Surface::new(s.width(), s.height());
-                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
-                    });
+                if ui.button("Inner Glow (Live)").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        if let Some(aid) = tab.doc.active_layer_id {
+                            if let Some(l) = tab.doc.layer_mut(aid) {
+                                let mut st = l.styles.clone().unwrap_or_default();
+                                st.enabled = true;
+                                st.inner_glow = Some(russet_imaging::InnerGlowStyle {
+                                    enabled: true,
+                                    ..Default::default()
+                                });
+                                l.styles = Some(st);
+                            }
+                            tab.commit_state("Live Inner Glow");
+                        }
+                    }
                     ui.close_menu();
                 }
-                if ui.button("Satin…").clicked() {
-                    app.apply_active_layer_op("Satin", |_, s| {
-                        let styles = russet_imaging::LayerStyleSpec {
-                            satin: Some(russet_imaging::SatinStyle::default()),
-                            ..Default::default()
-                        };
-                        let bg = russet_core::Surface::new(s.width(), s.height());
-                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
-                    });
+                if ui.button("Satin (Live)").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        if let Some(aid) = tab.doc.active_layer_id {
+                            if let Some(l) = tab.doc.layer_mut(aid) {
+                                let mut st = l.styles.clone().unwrap_or_default();
+                                st.enabled = true;
+                                st.satin = Some(russet_imaging::SatinStyle {
+                                    enabled: true,
+                                    ..Default::default()
+                                });
+                                l.styles = Some(st);
+                            }
+                            tab.commit_state("Live Satin");
+                        }
+                    }
                     ui.close_menu();
                 }
                 if ui.button("Color Overlay…").clicked() {
                     app.open_layer_style_dialog(false);
                     ui.close_menu();
                 }
-                if ui.button("Gradient Overlay…").clicked() {
-                    app.apply_active_layer_op("Gradient Overlay", |_, s| {
-                        let styles = russet_imaging::LayerStyleSpec {
-                            gradient_overlay: Some(russet_imaging::GradientOverlayStyle::default()),
-                            ..Default::default()
-                        };
-                        let bg = russet_core::Surface::new(s.width(), s.height());
-                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
-                    });
+                if ui.button("Gradient Overlay (Live)").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        if let Some(aid) = tab.doc.active_layer_id {
+                            if let Some(l) = tab.doc.layer_mut(aid) {
+                                let mut st = l.styles.clone().unwrap_or_default();
+                                st.enabled = true;
+                                st.gradient_overlay = Some(russet_imaging::GradientOverlayStyle {
+                                    enabled: true,
+                                    ..Default::default()
+                                });
+                                l.styles = Some(st);
+                            }
+                            tab.commit_state("Live Gradient Overlay");
+                        }
+                    }
                     ui.close_menu();
                 }
-                if ui.button("Pattern Overlay…").clicked() {
-                    app.apply_active_layer_op("Pattern Overlay", |_, s| {
-                        let styles = russet_imaging::LayerStyleSpec {
-                            pattern_overlay: Some(russet_imaging::PatternOverlayStyle::default()),
-                            ..Default::default()
-                        };
-                        let bg = russet_core::Surface::new(s.width(), s.height());
-                        *s = russet_imaging::render_layer_style(s, &bg, &styles);
-                    });
+                if ui.button("Pattern Overlay (Live)").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        if let Some(aid) = tab.doc.active_layer_id {
+                            if let Some(l) = tab.doc.layer_mut(aid) {
+                                let mut st = l.styles.clone().unwrap_or_default();
+                                st.enabled = true;
+                                st.pattern_overlay = Some(russet_imaging::PatternOverlayStyle {
+                                    enabled: true,
+                                    ..Default::default()
+                                });
+                                l.styles = Some(st);
+                            }
+                            tab.commit_state("Live Pattern Overlay");
+                        }
+                    }
                     ui.close_menu();
                 }
                 if ui.button("Outer Glow…").clicked() {
@@ -919,6 +1067,18 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
                 if ui.button("Drop Shadow…").clicked() {
                     app.open_layer_style_dialog(false);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Clear Layer Style").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        if let Some(aid) = tab.doc.active_layer_id {
+                            if let Some(l) = tab.doc.layer_mut(aid) {
+                                l.styles = None;
+                            }
+                            tab.commit_state("Clear Layer Style");
+                        }
+                    }
                     ui.close_menu();
                 }
             });

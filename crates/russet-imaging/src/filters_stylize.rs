@@ -867,10 +867,9 @@ pub fn oil_paint(surface: &Surface, s: OilPaintParams) -> Surface {
                         pvy = nvy;
                     }
                 }
-                let inv_w = 1.0 / wsum;
-                rr[x0] = ar * inv_w;
-                rg[x0] = ag * inv_w;
-                rb[x0] = ab * inv_w;
+                rr[x0] = ar / wsum;
+                rg[x0] = ag / wsum;
+                rb[x0] = ab / wsum;
             }
         });
 

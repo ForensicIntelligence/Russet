@@ -22,6 +22,7 @@ pub mod photato;
 pub mod photato_swift;
 pub mod presets;
 pub mod psd;
+pub mod psd_tags;
 pub mod raster;
 
 use std::fs;
@@ -49,9 +50,9 @@ pub use psd::{
     PsdWriteOptions,
 };
 pub use raster::{
-    decode_exr, decode_png, decode_standard, decode_tiff, encode_exr, encode_jpeg, encode_pdf,
-    encode_png, encode_raster, encode_tiff, encode_webp, DecodedRaster, ImageFormat,
-    RasterEncodeOptions,
+    decode_exr, decode_png, decode_standard, decode_tiff, encode_animated_gif, encode_exr,
+    encode_jpeg, encode_pdf, encode_png, encode_raster, encode_tiff, encode_webp, DecodedRaster,
+    ImageFormat, RasterEncodeOptions,
 };
 
 /// Opens any supported document or raster file from disk into a `Document`.

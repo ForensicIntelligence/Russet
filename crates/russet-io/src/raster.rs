@@ -643,6 +643,42 @@ pub fn encode_webp(surface: &Surface) -> IoResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Encodes a sequence of `(Surface, delay_ms)` frames into a looping Animated GIF.
+pub fn encode_animated_gif(frames: &[(Surface, u32)], repeat_forever: bool) -> IoResult<Vec<u8>> {
+    if frames.is_empty() {
+        return Err(IoError::InvalidFormat(
+            "animated GIF requires at least one frame".into(),
+        ));
+    }
+    let w = frames[0].0.width().min(u16::MAX as u32) as u16;
+    let h = frames[0].0.height().min(u16::MAX as u32) as u16;
+    let mut out = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut out, w, h, &[])
+            .map_err(|e| IoError::InvalidFormat(format!("GIF encoder init failed: {e}")))?;
+        if repeat_forever {
+            encoder
+                .set_repeat(gif::Repeat::Infinite)
+                .map_err(|e| IoError::InvalidFormat(format!("GIF repeat failed: {e}")))?;
+        }
+        for (surf, delay_ms) in frames {
+            let s8 = if surf.depth() == PixelDepth::U8 {
+                surf.clone()
+            } else {
+                surf.converted(PixelDepth::U8, ColorEncoding::SRgb)
+            };
+            let mut rgba = s8.bytes().to_vec();
+            let mut frame = gif::Frame::from_rgba_speed(w, h, &mut rgba, 10);
+            frame.delay = ((*delay_ms).max(20) / 10).min(u16::MAX as u32) as u16;
+            frame.dispose = gif::DisposalMethod::Background;
+            encoder
+                .write_frame(&frame)
+                .map_err(|e| IoError::InvalidFormat(format!("GIF frame encode failed: {e}")))?;
+        }
+    }
+    Ok(out)
+}
+
 /// Exports a single-page PDF 1.4 document with Flate-compressed RGB8 image at exact DPI dimensions.
 pub fn encode_pdf(surface: &Surface, dpi: f32) -> IoResult<Vec<u8>> {
     let s8 = if surface.depth() == PixelDepth::U8 {

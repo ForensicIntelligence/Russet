@@ -16,17 +16,22 @@ use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 
 use russet_core::{
-    AdjustmentSpec, AlphaChannel, Artboard, BlendIfBand, BlendIfChannel, BlendIfRange,
-    BlendIfSettings, BlendMode, ChannelRestrictions, ColorEncoding, ColorMode, Document,
-    EngineMode, Guide, Layer, LayerBlendingOptions, LayerContent, LayerId, LayerKnockout,
-    LayerLocks, MaskProperties, NativeChannelPlanes, Pixel, PixelDepth, PixelStorage,
-    SelectionMask, Surface,
+    AdjustmentSpec, AlphaChannel, AnimationFrame, Artboard, BlendIfBand, BlendIfChannel,
+    BlendIfRange, BlendIfSettings, BlendMode, ChannelRestrictions, ColorEncoding, ColorMode,
+    Document, EngineMode, Guide, Layer, LayerBlendingOptions, LayerComp, LayerCompEntry,
+    LayerContent, LayerId, LayerKnockout, LayerLocks, MaskProperties, NativeChannelPlanes, Pixel,
+    PixelDepth, PixelStorage, SelectionMask, SmartObjectData, SmartObjectSource, Surface,
+    TextLayerData, VectorFill, VectorMaskData, VectorPath, VectorShapeData, VectorStroke,
 };
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{IoError, IoResult};
+use crate::psd_tags::{
+    decode_lfx2, decode_psd_path_records, decode_sold, decode_tysh, decode_vmsk, decode_vstk,
+    encode_lfx2, encode_psd_path_records, encode_sold, encode_tysh, encode_vmsk, encode_vstk,
+};
 use crate::raster::{encode_png, RasterEncodeOptions};
 
 pub const PHOTATO_ARCHIVE_VERSION: u32 = 1;
@@ -51,6 +56,44 @@ struct ArchiveManifest {
     artboards: Vec<ArtboardDto>,
     layers: Vec<LayerDto>,
     alpha_channels: Vec<AlphaChannelDto>,
+    #[serde(default)]
+    layer_comps: Vec<LayerCompDto>,
+    #[serde(default)]
+    active_layer_comp_id: Option<u64>,
+    #[serde(default)]
+    animation_frames: Vec<AnimationFrameDto>,
+    #[serde(default)]
+    saved_paths: Vec<(String, String)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LayerCompEntryDto {
+    layer_id: u64,
+    visible: bool,
+    offset_x: i32,
+    offset_y: i32,
+    opacity: f32,
+    blend_mode_key: String,
+    styles_enabled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LayerCompDto {
+    id: u64,
+    name: String,
+    comment: String,
+    capture_visibility: bool,
+    capture_position: bool,
+    capture_appearance: bool,
+    entries: Vec<LayerCompEntryDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AnimationFrameDto {
+    id: u64,
+    delay_ms: u32,
+    layer_visibility: Vec<(u64, bool)>,
+    layer_offsets: Vec<(u64, i32, i32)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -94,17 +137,35 @@ enum LayerContentDto {
         fill: [f32; 4],
         stroke: Option<([f32; 4], f32)>,
         bounds: [f32; 4],
+        #[serde(default)]
+        vmsk_blob: Option<String>,
+        #[serde(default)]
+        vstk_blob: Option<String>,
     },
     Text {
         text: String,
         font_family: String,
         font_size_pt: f32,
         color: [f32; 4],
+        #[serde(default)]
+        tysh_blob: Option<String>,
     },
     SmartObject {
         source_name: String,
         raster_cache: Option<SurfaceMetaDto>,
+        #[serde(default)]
+        sold_blob: Option<String>,
+        #[serde(default)]
+        embedded_doc_blob: Option<String>,
+        #[serde(default)]
+        filter_mask: Option<SurfaceMetaDto>,
+        #[serde(default = "default_true")]
+        filter_mask_enabled: bool,
     },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,10 +288,26 @@ struct LayerDto {
     mask_density: f32,
     mask_feather: f32,
     vector_mask_path: Option<String>,
+    #[serde(default)]
+    vector_mask_data_blob: Option<String>,
+    #[serde(default)]
+    vector_mask_feather: f32,
+    #[serde(default = "default_one_f32")]
+    vector_mask_density: f32,
+    #[serde(default)]
+    styles_blob: Option<String>,
+    #[serde(default)]
+    color_label: u8,
+    #[serde(default = "default_true")]
+    group_expanded: bool,
     fill_opacity: f32,
     knockout: Option<String>,
     restricted_channels: [bool; 3],
     blend_if: Option<[BlendIfBandDto; 4]>,
+}
+
+fn default_one_f32() -> f32 {
+    1.0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -588,43 +665,102 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
             LayerContent::Group { pass_through } => LayerContentDto::Group {
                 pass_through: *pass_through,
             },
-            LayerContent::VectorShape {
-                fill,
-                stroke,
-                bounds,
-            } => LayerContentDto::VectorShape {
-                fill: [fill.r, fill.g, fill.b, fill.a],
-                stroke: stroke.map(|(p, w)| ([p.r, p.g, p.b, p.a], w)),
-                bounds: *bounds,
-            },
-            LayerContent::Text {
-                text,
-                font_family,
-                font_size_pt,
-                color,
-            } => LayerContentDto::Text {
-                text: text.clone(),
-                font_family: font_family.clone(),
-                font_size_pt: *font_size_pt,
-                color: [color.r, color.g, color.b, color.a],
-            },
-            LayerContent::SmartObject {
-                source_name,
-                raster_cache,
-            } => {
-                let cache = if let Some(s) = raster_cache {
+            LayerContent::VectorShape(shape) => {
+                let vmsk_path = format!("layers/vshape_path_{id}.bin");
+                zip.start_file(&vmsk_path, opts)
+                    .map_err(|e| IoError::Serialization(format!("zip vshape error: {e}")))?;
+                zip.write_all(&encode_vmsk(
+                    &shape.path,
+                    doc.width,
+                    doc.height,
+                    false,
+                    false,
+                ))?;
+                let vstk_path = format!("layers/vshape_style_{id}.bin");
+                zip.start_file(&vstk_path, opts)
+                    .map_err(|e| IoError::Serialization(format!("zip vstk error: {e}")))?;
+                zip.write_all(&encode_vstk(shape))?;
+                let fill_rgba = match shape.fill {
+                    VectorFill::Solid(p) => [p.r, p.g, p.b, p.a],
+                    _ => [0.0, 0.0, 0.0, 0.0],
+                };
+                LayerContentDto::VectorShape {
+                    fill: fill_rgba,
+                    stroke: shape
+                        .stroke
+                        .as_ref()
+                        .map(|s| ([s.color.r, s.color.g, s.color.b, s.color.a], s.width)),
+                    bounds: shape.path.bounds(),
+                    vmsk_blob: Some(vmsk_path),
+                    vstk_blob: Some(vstk_path),
+                }
+            }
+            LayerContent::Text(text) => {
+                let tysh_path = format!("layers/tysh_{id}.bin");
+                zip.start_file(&tysh_path, opts)
+                    .map_err(|e| IoError::Serialization(format!("zip tysh error: {e}")))?;
+                zip.write_all(&encode_tysh(text))?;
+                LayerContentDto::Text {
+                    text: text.text.clone(),
+                    font_family: text.font_family.clone(),
+                    font_size_pt: text.font_size_pt,
+                    color: [text.color.r, text.color.g, text.color.b, text.color.a],
+                    tysh_blob: Some(tysh_path),
+                }
+            }
+            LayerContent::SmartObject(so) => {
+                let src_surf = match &so.source {
+                    SmartObjectSource::RasterSource(s) => Some(s.clone()),
+                    SmartObjectSource::LinkedFile { cached_surface, .. } => cached_surface.clone(),
+                    SmartObjectSource::EmbeddedBytes {
+                        fallback_surface, ..
+                    } => fallback_surface.clone(),
+                    SmartObjectSource::EmbeddedDocument(_) => so.raster_cache.clone(),
+                }
+                .or_else(|| so.raster_cache.clone());
+                let cache = if let Some(s) = src_surf {
                     Some(write_surface_entry(
                         &mut zip,
                         opts,
                         format!("layers/smart_{id}.bin"),
-                        s,
+                        &s,
+                    )?)
+                } else {
+                    None
+                };
+                let sold_path = format!("layers/sold_{id}.bin");
+                zip.start_file(&sold_path, opts)
+                    .map_err(|e| IoError::Serialization(format!("zip sold error: {e}")))?;
+                zip.write_all(&encode_sold(so))?;
+                let embedded_doc_blob = if let SmartObjectSource::EmbeddedDocument(child_doc) =
+                    &so.source
+                {
+                    let child_bytes = encode_photato(child_doc)?;
+                    let p = format!("layers/smart_doc_{id}.photato");
+                    zip.start_file(&p, opts)
+                        .map_err(|e| IoError::Serialization(format!("zip smart doc error: {e}")))?;
+                    zip.write_all(&child_bytes)?;
+                    Some(p)
+                } else {
+                    None
+                };
+                let filter_mask = if let Some(fm) = &so.filter_mask {
+                    Some(write_surface_entry(
+                        &mut zip,
+                        opts,
+                        format!("layers/smart_fmask_{id}.bin"),
+                        fm,
                     )?)
                 } else {
                     None
                 };
                 LayerContentDto::SmartObject {
-                    source_name: source_name.clone(),
+                    source_name: so.source_name.clone(),
                     raster_cache: cache,
+                    sold_blob: Some(sold_path),
+                    embedded_doc_blob,
+                    filter_mask,
+                    filter_mask_enabled: so.filter_mask_enabled,
                 }
             }
         };
@@ -680,6 +816,33 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
             ]
         });
 
+        let (vmask_data_blob, vmask_feather, vmask_density) =
+            if let Some(vm) = &layer.vector_mask_data {
+                let p = format!("layers/vmask_data_{id}.bin");
+                zip.start_file(&p, opts)
+                    .map_err(|e| IoError::Serialization(format!("zip vmask_data error: {e}")))?;
+                zip.write_all(&encode_vmsk(
+                    &vm.path,
+                    doc.width,
+                    doc.height,
+                    vm.inverted,
+                    !vm.enabled,
+                ))?;
+                (Some(p), vm.feather, vm.density)
+            } else {
+                (None, 0.0, 1.0)
+            };
+
+        let styles_blob = if let Some(st) = &layer.styles {
+            let p = format!("layers/lfx2_{id}.bin");
+            zip.start_file(&p, opts)
+                .map_err(|e| IoError::Serialization(format!("zip styles error: {e}")))?;
+            zip.write_all(&encode_lfx2(st))?;
+            Some(p)
+        } else {
+            None
+        };
+
         layer_dtos.push(LayerDto {
             id,
             parent_id: layer.parent_id.map(|p| p.0),
@@ -704,6 +867,12 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
             mask_density: layer.mask_properties.density,
             mask_feather: layer.mask_properties.feather,
             vector_mask_path: vmask_path,
+            vector_mask_data_blob: vmask_data_blob,
+            vector_mask_feather: vmask_feather,
+            vector_mask_density: vmask_density,
+            styles_blob,
+            color_label: layer.color_label,
+            group_expanded: layer.group_expanded,
             fill_opacity: layer.blending.fill_opacity,
             knockout: layer.blending.knockout.map(|k| match k {
                 LayerKnockout::Shallow => "shallow".into(),
@@ -765,6 +934,56 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
         }
     }
 
+    let mut saved_paths_dtos = Vec::with_capacity(doc.saved_paths.len());
+    for (idx, (pname, vpath)) in doc.saved_paths.iter().enumerate() {
+        let p = format!("paths/path_{idx}.bin");
+        zip.start_file(&p, opts)
+            .map_err(|e| IoError::Serialization(format!("zip path error: {e}")))?;
+        zip.write_all(&encode_psd_path_records(vpath, doc.width, doc.height))?;
+        saved_paths_dtos.push((pname.clone(), p));
+    }
+
+    let layer_comps_dtos: Vec<LayerCompDto> = doc
+        .layer_comps
+        .iter()
+        .map(|c| LayerCompDto {
+            id: c.id,
+            name: c.name.clone(),
+            comment: c.comment.clone(),
+            capture_visibility: c.capture_visibility,
+            capture_position: c.capture_position,
+            capture_appearance: c.capture_appearance,
+            entries: c
+                .entries
+                .iter()
+                .map(|e| LayerCompEntryDto {
+                    layer_id: e.layer_id.0,
+                    visible: e.visible,
+                    offset_x: e.offset_x,
+                    offset_y: e.offset_y,
+                    opacity: e.opacity,
+                    blend_mode_key: String::from_utf8_lossy(&e.blend_mode.psd_key()).into_owned(),
+                    styles_enabled: e.styles_enabled,
+                })
+                .collect(),
+        })
+        .collect();
+
+    let anim_frame_dtos: Vec<AnimationFrameDto> = doc
+        .animation_frames
+        .iter()
+        .map(|f| AnimationFrameDto {
+            id: f.id,
+            delay_ms: f.delay_ms,
+            layer_visibility: f.layer_visibility.iter().map(|(l, v)| (l.0, *v)).collect(),
+            layer_offsets: f
+                .layer_offsets
+                .iter()
+                .map(|(l, x, y)| (l.0, *x, *y))
+                .collect(),
+        })
+        .collect();
+
     let manifest = ArchiveManifest {
         format: "russet-photato".into(),
         version: PHOTATO_ARCHIVE_VERSION,
@@ -811,6 +1030,10 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
             .collect(),
         layers: layer_dtos,
         alpha_channels: alpha_dtos,
+        layer_comps: layer_comps_dtos,
+        active_layer_comp_id: doc.active_layer_comp_id,
+        animation_frames: anim_frame_dtos,
+        saved_paths: saved_paths_dtos,
     };
 
     let json = serde_json::to_vec_pretty(&manifest)
@@ -1054,36 +1277,100 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
                 fill,
                 stroke,
                 bounds,
-            } => LayerContent::VectorShape {
-                fill: Pixel::new(fill[0], fill[1], fill[2], fill[3]),
-                stroke: stroke.map(|(p, w)| (Pixel::new(p[0], p[1], p[2], p[3]), w)),
-                bounds,
-            },
+                vmsk_blob,
+                vstk_blob,
+            } => {
+                let path = vmsk_blob
+                    .as_deref()
+                    .and_then(|p| read_zip_bytes(&mut zip, p).ok())
+                    .and_then(|raw| decode_vmsk(&raw, doc.width, doc.height))
+                    .map(|(vp, _, _)| vp)
+                    .unwrap_or_else(|| {
+                        VectorPath::rect(bounds[0], bounds[1], bounds[2], bounds[3])
+                    });
+                let (vfill, vstroke, anti_alias) = vstk_blob
+                    .as_deref()
+                    .and_then(|p| read_zip_bytes(&mut zip, p).ok())
+                    .and_then(|raw| decode_vstk(&raw))
+                    .unwrap_or_else(|| {
+                        (
+                            VectorFill::Solid(Pixel::new(fill[0], fill[1], fill[2], fill[3])),
+                            stroke.map(|(c, w)| VectorStroke {
+                                color: Pixel::new(c[0], c[1], c[2], c[3]),
+                                width: w,
+                                ..VectorStroke::default()
+                            }),
+                            true,
+                        )
+                    });
+                LayerContent::VectorShape(Box::new(VectorShapeData {
+                    path,
+                    fill: vfill,
+                    stroke: vstroke,
+                    anti_alias,
+                }))
+            }
             LayerContentDto::Text {
                 text,
                 font_family,
                 font_size_pt,
                 color,
-            } => LayerContent::Text {
-                text,
-                font_family,
-                font_size_pt,
-                color: Pixel::new(color[0], color[1], color[2], color[3]),
-            },
+                tysh_blob,
+            } => {
+                let data = tysh_blob
+                    .as_deref()
+                    .and_then(|p| read_zip_bytes(&mut zip, p).ok())
+                    .and_then(|raw| decode_tysh(&raw))
+                    .unwrap_or_else(|| {
+                        TextLayerData::new(
+                            text,
+                            font_family,
+                            font_size_pt,
+                            Pixel::new(color[0], color[1], color[2], color[3]),
+                            [40.0, 80.0],
+                        )
+                    });
+                LayerContent::Text(Box::new(data))
+            }
             LayerContentDto::SmartObject {
                 source_name,
                 raster_cache,
+                sold_blob,
+                embedded_doc_blob,
+                filter_mask,
+                filter_mask_enabled,
             } => {
-                let cache = if let Some(meta) = raster_cache {
+                let cache_surf = if let Some(meta) = raster_cache {
                     let raw = read_zip_bytes(&mut zip, &meta.blob_path)?;
-                    Some(Arc::new(deserialize_surface_blob(&meta, &raw)?))
+                    Some(deserialize_surface_blob(&meta, &raw)?)
                 } else {
                     None
                 };
-                LayerContent::SmartObject {
-                    source_name,
-                    raster_cache: cache,
+                let mut so = if let Some(sp) = sold_blob {
+                    let raw = read_zip_bytes(&mut zip, &sp)?;
+                    let base_surf = cache_surf
+                        .clone()
+                        .unwrap_or_else(|| Surface::new(doc.width.max(1), doc.height.max(1)));
+                    decode_sold(&raw, base_surf).unwrap_or_else(|| {
+                        SmartObjectData::from_surface(source_name.clone(), Surface::new(1, 1))
+                    })
+                } else if let Some(s) = cache_surf.clone() {
+                    SmartObjectData::from_surface(source_name, s)
+                } else {
+                    SmartObjectData::from_surface(source_name, Surface::new(1, 1))
+                };
+                if let Some(ep) = embedded_doc_blob {
+                    let child_raw = read_zip_bytes(&mut zip, &ep)?;
+                    if let Ok(child_doc) = decode_photato(&child_raw) {
+                        so.source = SmartObjectSource::EmbeddedDocument(Box::new(child_doc));
+                    }
                 }
+                if let Some(fm_meta) = filter_mask {
+                    let raw = read_zip_bytes(&mut zip, &fm_meta.blob_path)?;
+                    so.filter_mask = Some(Arc::new(deserialize_surface_blob(&fm_meta, &raw)?));
+                }
+                so.filter_mask_enabled = filter_mask_enabled;
+                LayerContent::SmartObject(Box::new(so))
             }
         };
 
@@ -1144,6 +1431,27 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
         }
         let blend_mode = BlendMode::from_psd_key(key_bytes).unwrap_or(BlendMode::Normal);
 
+        let vector_mask_data = l
+            .vector_mask_data_blob
+            .as_deref()
+            .and_then(|p| read_zip_bytes(&mut zip, p).ok())
+            .and_then(|raw| decode_vmsk(&raw, doc.width, doc.height))
+            .map(|(path, inverted, disabled)| {
+                Arc::new(VectorMaskData {
+                    path,
+                    enabled: !disabled,
+                    inverted,
+                    density: l.vector_mask_density,
+                    feather: l.vector_mask_feather,
+                })
+            });
+
+        let styles = l
+            .styles_blob
+            .as_deref()
+            .and_then(|p| read_zip_bytes(&mut zip, p).ok())
+            .and_then(|raw| decode_lfx2(&raw));
+
         doc.layers.push(Layer {
             id: LayerId(l.id),
             parent_id: l.parent_id.map(LayerId),
@@ -1170,6 +1478,10 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
                 feather: l.mask_feather,
             },
             vector_mask,
+            vector_mask_data,
+            styles,
+            color_label: l.color_label,
+            group_expanded: l.group_expanded,
             blending: LayerBlendingOptions {
                 fill_opacity: l.fill_opacity,
                 knockout: match l.knockout.as_deref() {
@@ -1216,6 +1528,64 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
     if manifest.has_icc_profile {
         let icc = read_zip_bytes(&mut zip, "profile.icc")?;
         doc.icc_profile = Some(Arc::new(icc));
+    }
+
+    doc.active_layer_comp_id = manifest.active_layer_comp_id;
+    for c in manifest.layer_comps {
+        doc.layer_comps.push(LayerComp {
+            id: c.id,
+            name: c.name,
+            comment: c.comment,
+            capture_visibility: c.capture_visibility,
+            capture_position: c.capture_position,
+            capture_appearance: c.capture_appearance,
+            entries: c
+                .entries
+                .into_iter()
+                .map(|e| {
+                    let kb = e.blend_mode_key.as_bytes();
+                    let bm = if kb.len() == 4 {
+                        BlendMode::from_psd_key([kb[0], kb[1], kb[2], kb[3]])
+                            .unwrap_or(BlendMode::Normal)
+                    } else {
+                        BlendMode::Normal
+                    };
+                    LayerCompEntry {
+                        layer_id: LayerId(e.layer_id),
+                        visible: e.visible,
+                        offset_x: e.offset_x,
+                        offset_y: e.offset_y,
+                        opacity: e.opacity,
+                        blend_mode: bm,
+                        styles_enabled: e.styles_enabled,
+                    }
+                })
+                .collect(),
+        });
+    }
+    for f in manifest.animation_frames {
+        doc.animation_frames.push(AnimationFrame {
+            id: f.id,
+            delay_ms: f.delay_ms,
+            layer_visibility: f
+                .layer_visibility
+                .into_iter()
+                .map(|(l, v)| (LayerId(l), v))
+                .collect(),
+            layer_offsets: f
+                .layer_offsets
+                .into_iter()
+                .map(|(l, x, y)| (LayerId(l), x, y))
+                .collect(),
+        });
+    }
+    for (pname, pblob) in manifest.saved_paths {
+        if let Ok(raw) = read_zip_bytes(&mut zip, &pblob) {
+            let vp = decode_psd_path_records(&raw, doc.width, doc.height);
+            if !vp.is_empty() {
+                doc.saved_paths.push((pname, vp));
+            }
+        }
     }
 
     doc.sync_next_layer_id();

@@ -3,9 +3,14 @@
 
 pub mod blend_options;
 pub mod color;
+pub mod comps_timeline;
 pub mod document;
 pub mod history;
+pub mod layer_styles;
+pub mod smart_object;
 pub mod surface;
+pub mod text;
+pub mod vector;
 
 pub use blend_options::{
     BlendIfBand, BlendIfChannel, BlendIfRange, BlendIfSettings, ChannelRestrictions,
@@ -17,6 +22,9 @@ pub use color::{
     ps_working_luma_int, srgb_to_linear, unit, BlendMode, ColorEncoding, ColorMode, EngineMode,
     Pixel, PixelDepth,
 };
+pub use comps_timeline::{
+    AnimationFrame, BrushDynamicsSpec, BrushSymmetryMode, LayerComp, LayerCompEntry,
+};
 pub use document::{
     AdjustmentSpec, AlphaChannel, Artboard, Document, Guide, Layer, LayerContent, LayerId,
     LayerLocks, SelectionMask,
@@ -25,9 +33,20 @@ pub use history::{
     recommended_history_byte_limit, HistoryEntry, HistorySnapshot, HistoryStack,
     HISTORY_SCRATCH_CHUNK_BYTES, MAX_AUTO_HISTORY_BYTES, MIN_AUTO_HISTORY_BYTES,
 };
+pub use layer_styles::{
+    BevelEmbossStyle, BevelStyle, BevelTechnique, ColorOverlayStyle, DropShadowStyle,
+    GradientOverlayKind, GradientOverlayStyle, InnerGlowStyle, InnerShadowStyle, LayerStyleSpec,
+    OuterGlowStyle, PatternOverlayStyle, SatinStyle, StrokePosition, StrokeStyle,
+};
+pub use smart_object::{AffineTransform, SmartFilterEntry, SmartObjectData, SmartObjectSource};
 pub use surface::{
     NativeChannelPlanes, PagedSurface, PixelStorage, Surface, TileCoord, MAX_CANVAS_DIMENSION,
     MAX_DENSE_PIXELS, TILE_SIZE,
+};
+pub use text::{TextAlignment, TextLayerData, TextWarp, TextWarpStyle};
+pub use vector::{
+    BezierKnot, PathBooleanOp, StrokeAlign, StrokeCap, StrokeJoin, SubPath, VectorFill,
+    VectorMaskData, VectorPath, VectorShapeData, VectorStroke,
 };
 
 #[cfg(test)]

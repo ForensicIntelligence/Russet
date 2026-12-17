@@ -21,10 +21,16 @@ use flate2::Compression;
 use russet_core::{
     AdjustmentSpec, BlendIfBand, BlendIfChannel, BlendIfRange, BlendIfSettings, BlendMode,
     ColorEncoding, ColorMode, Document, Guide, Layer, LayerContent, LayerId, LayerKnockout,
-    LayerLocks, NativeChannelPlanes, Pixel, PixelDepth, PixelStorage, Surface,
+    LayerLocks, LayerStyleSpec, NativeChannelPlanes, Pixel, PixelDepth, PixelStorage, Surface,
+    TextLayerData, VectorFill, VectorMaskData, VectorPath, VectorShapeData, VectorStroke,
 };
 
 use crate::error::{IoError, IoResult};
+use crate::psd_tags::{
+    build_vector_mask, decode_lfx2, decode_psd_path_records, decode_sold, decode_tysh, decode_vmsk,
+    decode_vstk, encode_lfx2, encode_psd_path_records, encode_sold, encode_tysh, encode_vmsk,
+    encode_vstk, rasterize_non_raster_for_psd,
+};
 
 /// PSD file version selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1104,6 +1110,56 @@ fn decode_adjustment_tag(key: &[u8; 4], data: &[u8]) -> Option<AdjustmentSpec> {
         b"thrs" if data.len() >= 2 => Some(AdjustmentSpec::Threshold {
             level: u16::from_be_bytes([data[0], data[1]]).min(255) as u8,
         }),
+        b"levl" if data.len() >= 20 => Some(AdjustmentSpec::Levels {
+            in_black: f32_at(0)?,
+            in_white: f32_at(4)?,
+            gamma: f32_at(8)?,
+            out_black: f32_at(12)?,
+            out_white: f32_at(16)?,
+        }),
+        b"curv" if data.len() >= 2 => {
+            let n = u16::from_be_bytes([data[0], data[1]]) as usize;
+            let mut pts = Vec::with_capacity(n);
+            for i in 0..n {
+                let off = 2 + i * 8;
+                if off + 8 > data.len() {
+                    break;
+                }
+                pts.push((f32_at(off)?, f32_at(off + 4)?));
+            }
+            Some(AdjustmentSpec::Curves { points: pts })
+        }
+        b"hue2" if data.len() >= 13 => Some(AdjustmentSpec::HueSaturation {
+            hue: f32_at(0)?,
+            saturation: f32_at(4)?,
+            lightness: f32_at(8)?,
+            colorize: data[12] != 0,
+        }),
+        b"blnc" if data.len() >= 37 => Some(AdjustmentSpec::ColorBalance {
+            shadows: [f32_at(0)?, f32_at(4)?, f32_at(8)?],
+            midtones: [f32_at(12)?, f32_at(16)?, f32_at(20)?],
+            highlights: [f32_at(24)?, f32_at(28)?, f32_at(32)?],
+            preserve_luminosity: data[36] != 0,
+        }),
+        b"mixr" if data.len() >= 49 => Some(AdjustmentSpec::ChannelMixer {
+            red: [f32_at(0)?, f32_at(4)?, f32_at(8)?, f32_at(12)?],
+            green: [f32_at(16)?, f32_at(20)?, f32_at(24)?, f32_at(28)?],
+            blue: [f32_at(32)?, f32_at(36)?, f32_at(40)?, f32_at(44)?],
+            monochrome: data[48] != 0,
+        }),
+        b"grdm" if data.len() >= 3 => {
+            let reverse = data[0] != 0;
+            let n = u16::from_be_bytes([data[1], data[2]]) as usize;
+            let mut stops = Vec::with_capacity(n);
+            for i in 0..n {
+                let off = 3 + i * 7;
+                if off + 7 > data.len() {
+                    break;
+                }
+                stops.push((f32_at(off)?, [data[off + 4], data[off + 5], data[off + 6]]));
+            }
+            Some(AdjustmentSpec::GradientMap { stops, reverse })
+        }
         _ => None,
     }
 }
@@ -1218,6 +1274,27 @@ pub fn encode_psd(doc: &Document, opts: PsdWriteOptions) -> IoResult<Vec<u8>> {
         push_res(&mut resources, 1039, icc);
     }
 
+    // 2000..=2997: Saved Vector Paths (8.24 fixed-point path records)
+    for (idx, (pname, vpath)) in doc.saved_paths.iter().take(998).enumerate() {
+        let res_id = 2000u16 + idx as u16;
+        let payload = encode_psd_path_records(vpath, doc.width, doc.height);
+        resources.extend_from_slice(b"8BIM");
+        resources.extend_from_slice(&res_id.to_be_bytes());
+        let nb: Vec<u8> = pname.bytes().take(255).collect();
+        resources.push(nb.len() as u8);
+        resources.extend_from_slice(&nb);
+        if (1 + nb.len()).is_multiple_of(2) {
+            // already even
+        } else {
+            resources.push(0);
+        }
+        resources.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        resources.extend_from_slice(&payload);
+        if !payload.len().is_multiple_of(2) {
+            resources.push(0);
+        }
+    }
+
     out.extend_from_slice(&(resources.len() as u32).to_be_bytes());
     out.extend_from_slice(&resources);
 
@@ -1292,6 +1369,27 @@ pub fn encode_psd(doc: &Document, opts: PsdWriteOptions) -> IoResult<Vec<u8>> {
                             layer.offset_y + dense.height() as i32,
                             layer.offset_x + dense.width() as i32,
                         )
+                    }
+                    LayerContent::Text(_)
+                    | LayerContent::VectorShape(_)
+                    | LayerContent::SmartObject(_) => {
+                        if let Some(rendered) = rasterize_non_raster_for_psd(
+                            layer,
+                            doc.width,
+                            doc.height,
+                            doc.depth,
+                            doc.color_encoding,
+                        ) {
+                            (
+                                Some((*rendered).clone()),
+                                layer.offset_y,
+                                layer.offset_x,
+                                layer.offset_y + rendered.height() as i32,
+                                layer.offset_x + rendered.width() as i32,
+                            )
+                        } else {
+                            (None, 0, 0, 0, 0)
+                        }
                     }
                     _ => (None, 0, 0, 0, 0),
                 };
@@ -1454,10 +1552,11 @@ pub fn encode_psd(doc: &Document, opts: PsdWriteOptions) -> IoResult<Vec<u8>> {
                         push_tagged_block(&mut extra, b"lspf", &bits.to_be_bytes(), is_psb);
                     }
                 }
-                // 5. `lsct`: Group header
+                // 5. `lsct`: Group header (1 = open folder, 2 = closed folder)
                 if let LayerContent::Group { pass_through } = layer.content {
                     let mut lsct = Vec::with_capacity(12);
-                    lsct.extend_from_slice(&1u32.to_be_bytes()); // open folder
+                    let folder_code: u32 = if layer.group_expanded { 1 } else { 2 };
+                    lsct.extend_from_slice(&folder_code.to_be_bytes());
                     lsct.extend_from_slice(b"8BIM");
                     let gkey = if pass_through {
                         *b"pass"
@@ -1480,6 +1579,58 @@ pub fn encode_psd(doc: &Document, opts: PsdWriteOptions) -> IoResult<Vec<u8>> {
                 if let LayerContent::Adjustment(ref spec) = layer.content {
                     let (key, payload) = encode_adjustment_tag(spec);
                     push_tagged_block(&mut extra, key, &payload, is_psb);
+                }
+                // 8. `lyid`: Stable Layer ID
+                push_tagged_block(
+                    &mut extra,
+                    b"lyid",
+                    &(layer.id.0 as u32).to_be_bytes(),
+                    is_psb,
+                );
+                // 9. `lclr`: Layer Color Label (0..7)
+                if layer.color_label != 0 {
+                    let mut clr = [0u8; 8];
+                    clr[1] = layer.color_label;
+                    push_tagged_block(&mut extra, b"lclr", &clr, is_psb);
+                }
+                // 10. `clbl` & `infx`: Blending flags
+                push_tagged_block(
+                    &mut extra,
+                    b"clbl",
+                    &[u8::from(layer.blending.blend_clipped_as_group), 0, 0, 0],
+                    is_psb,
+                );
+                if layer.blending.blend_interior_as_group {
+                    push_tagged_block(&mut extra, b"infx", &[1, 0, 0, 0], is_psb);
+                }
+                // 11. `TySh`: Editable Typography layer
+                if let LayerContent::Text(ref text) = layer.content {
+                    let tysh = encode_tysh(text);
+                    push_tagged_block(&mut extra, b"TySh", &tysh, is_psb);
+                }
+                // 12. `vmsk` + `vstk`: Editable Vector Shape layer
+                if let LayerContent::VectorShape(ref shape) = layer.content {
+                    let vmsk = encode_vmsk(&shape.path, doc.width, doc.height, false, false);
+                    push_tagged_block(&mut extra, b"vmsk", &vmsk, is_psb);
+                    let vstk = encode_vstk(shape);
+                    push_tagged_block(&mut extra, b"vstk", &vstk, is_psb);
+                } else if let Some(ref vm) = layer.vector_mask_data {
+                    // Live Vector Mask attached to a non-shape layer
+                    let vmsk =
+                        encode_vmsk(&vm.path, doc.width, doc.height, vm.inverted, !vm.enabled);
+                    push_tagged_block(&mut extra, b"vmsk", &vmsk, is_psb);
+                }
+                // 13. `SoLd`: Non-destructive Smart Object + Smart Filter stack
+                if let LayerContent::SmartObject(ref so) = layer.content {
+                    let sold = encode_sold(so);
+                    push_tagged_block(&mut extra, b"SoLd", &sold, is_psb);
+                }
+                // 14. `lfx2`: Object-based Layer Effects (all 10 Layer Styles)
+                if let Some(ref styles) = layer.styles {
+                    if styles.has_any_enabled() {
+                        let lfx2 = encode_lfx2(styles);
+                        push_tagged_block(&mut extra, b"lfx2", &lfx2, is_psb);
+                    }
                 }
 
                 layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
@@ -1614,6 +1765,14 @@ struct RawLayerRecord {
     section_divider: Option<(u32, Option<[u8; 4]>)>,
     solid_fill: Option<Pixel>,
     adjustment: Option<AdjustmentSpec>,
+    text_data: Option<TextLayerData>,
+    vmsk_data: Option<(VectorPath, bool, bool)>,
+    vstk_data: Option<(VectorFill, Option<VectorStroke>, bool)>,
+    sold_raw: Option<Vec<u8>>,
+    styles: Option<LayerStyleSpec>,
+    color_label: u8,
+    blend_clipped_as_group: bool,
+    blend_interior_as_group: bool,
 }
 
 /// Decodes an Adobe Photoshop PSD (v1) or PSB (v2) file into a full layered `Document`.
@@ -1671,12 +1830,10 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
         }
         let res_id = r.read_u16()?;
         let name_len = r.read_u8()? as usize;
-        let padded_name = if name_len.is_multiple_of(2) {
-            name_len + 1
-        } else {
-            name_len
-        };
-        r.skip(padded_name)?;
+        let res_name = String::from_utf8_lossy(r.read_bytes(name_len)?).into_owned();
+        if !(1 + name_len).is_multiple_of(2) {
+            r.skip(1)?;
+        }
         let data_len = r.read_u32()? as usize;
         let data = r.read_bytes(data_len)?;
         if !data_len.is_multiple_of(2) && r.pos < res_end {
@@ -1714,6 +1871,21 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
             }
             1039 if !data.is_empty() => {
                 doc.icc_profile = Some(Arc::new(data.to_vec()));
+            }
+            1025 | 2000..=2997 if data.len() >= 26 => {
+                let vpath = decode_psd_path_records(data, width, height);
+                if !vpath.is_empty() {
+                    let label = if res_name.is_empty() {
+                        if res_id == 1025 {
+                            "Work Path".to_string()
+                        } else {
+                            format!("Path {}", res_id - 1999)
+                        }
+                    } else {
+                        res_name
+                    };
+                    doc.saved_paths.push((label, vpath));
+                }
             }
             _ => {}
         }
@@ -1803,6 +1975,14 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 let mut section_divider = None;
                 let mut solid_fill = None;
                 let mut adjustment = None;
+                let mut text_data = None;
+                let mut vmsk_data = None;
+                let mut vstk_data = None;
+                let mut sold_raw = None;
+                let mut styles = None;
+                let mut color_label = 0u8;
+                let mut blend_clipped_as_group = true;
+                let mut blend_interior_as_group = false;
 
                 while r.pos + 12 <= extra_end {
                     let sig = r.read_bytes(4)?;
@@ -1868,6 +2048,38 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                                 f32::from_be_bytes([bdata[12], bdata[13], bdata[14], bdata[15]]);
                             solid_fill = Some(Pixel::new(fr, fg, fb, fa));
                         }
+                        b"lclr" if bdata.len() >= 2 => {
+                            color_label = bdata[1].min(7);
+                        }
+                        b"clbl" if !bdata.is_empty() => {
+                            blend_clipped_as_group = bdata[0] != 0;
+                        }
+                        b"infx" if !bdata.is_empty() => {
+                            blend_interior_as_group = bdata[0] != 0;
+                        }
+                        b"TySh" => {
+                            if let Some(t) = decode_tysh(bdata) {
+                                text_data = Some(t);
+                            }
+                        }
+                        b"vmsk" | b"vsms" => {
+                            if let Some(vm) = decode_vmsk(bdata, width, height) {
+                                vmsk_data = Some(vm);
+                            }
+                        }
+                        b"vstk" => {
+                            if let Some(vs) = decode_vstk(bdata) {
+                                vstk_data = Some(vs);
+                            }
+                        }
+                        b"SoLd" | b"PlLd" => {
+                            sold_raw = Some(bdata.to_vec());
+                        }
+                        b"lfx2" => {
+                            if let Some(fx) = decode_lfx2(bdata) {
+                                styles = Some(fx);
+                            }
+                        }
                         _ => {
                             if let Some(adj) = decode_adjustment_tag(&key, bdata) {
                                 adjustment = Some(adj);
@@ -1901,6 +2113,14 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                     section_divider,
                     solid_fill,
                     adjustment,
+                    text_data,
+                    vmsk_data,
+                    vstk_data,
+                    sold_raw,
+                    styles,
+                    color_label,
+                    blend_clipped_as_group,
+                    blend_interior_as_group,
                 });
             }
 
@@ -1951,9 +2171,18 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                         layer.opacity = rec.opacity;
                         layer.clipped = rec.clipped;
                         layer.locks = rec.locks;
+                        layer.group_expanded = kind == 1;
+                        layer.color_label = rec.color_label;
+                        layer.styles = rec.styles;
                         layer.blending.fill_opacity = rec.fill_opacity;
                         layer.blending.knockout = rec.knockout;
                         layer.blending.blend_if = rec.blend_if;
+                        layer.blending.blend_clipped_as_group = rec.blend_clipped_as_group;
+                        layer.blending.blend_interior_as_group = rec.blend_interior_as_group;
+                        if let Some((vpath, inv, dis)) = rec.vmsk_data {
+                            layer.vector_mask_data =
+                                Some(Arc::new(build_vector_mask(vpath, inv, dis)));
+                        }
                         if let Some(bm) = BlendMode::from_psd_key(gkey.unwrap_or(rec.blend_key)) {
                             layer.blend_mode = bm;
                         }
@@ -1964,11 +2193,65 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 }
 
                 let id = doc.alloc_layer_id();
-                let content = if let Some(px) = rec.solid_fill {
-                    LayerContent::SolidFill(px)
+                let mut attached_vmask: Option<VectorMaskData> = None;
+                let content = if let Some(text) = rec.text_data {
+                    if let Some((vpath, inv, dis)) = rec.vmsk_data {
+                        attached_vmask = Some(build_vector_mask(vpath, inv, dis));
+                    }
+                    LayerContent::Text(Box::new(text))
+                } else if let Some((fill, stroke, anti_alias)) = rec.vstk_data {
+                    let path = rec
+                        .vmsk_data
+                        .map(|(p, _, _)| p)
+                        .unwrap_or_else(VectorPath::empty);
+                    LayerContent::VectorShape(Box::new(VectorShapeData {
+                        path,
+                        fill,
+                        stroke,
+                        anti_alias,
+                    }))
+                } else if let Some(sold_bytes) = rec.sold_raw {
+                    if let Some((vpath, inv, dis)) = rec.vmsk_data {
+                        attached_vmask = Some(build_vector_mask(vpath, inv, dis));
+                    }
+                    let lw = (rec.right - rec.left).max(0) as u32;
+                    let lh = (rec.bottom - rec.top).max(0) as u32;
+                    let surf = if lw > 0 && lh > 0 {
+                        assemble_surface_from_planes(lw, lh, color_mode, depth, &ch_map)?
+                    } else {
+                        Surface::new_with_depth(1, 1, depth, color_encoding)
+                    };
+                    if let Some(so) = decode_sold(&sold_bytes, surf.clone()) {
+                        LayerContent::SmartObject(Box::new(so))
+                    } else {
+                        LayerContent::Raster(Arc::new(surf))
+                    }
+                } else if let Some(px) = rec.solid_fill {
+                    if let Some((vpath, inv, dis)) = rec.vmsk_data {
+                        if !vpath.is_empty() {
+                            // Solid Color + Vector Mask in Photoshop is a Vector Shape layer!
+                            LayerContent::VectorShape(Box::new(VectorShapeData {
+                                path: vpath,
+                                fill: VectorFill::Solid(px),
+                                stroke: None,
+                                anti_alias: true,
+                            }))
+                        } else {
+                            attached_vmask = Some(build_vector_mask(vpath, inv, dis));
+                            LayerContent::SolidFill(px)
+                        }
+                    } else {
+                        LayerContent::SolidFill(px)
+                    }
                 } else if let Some(adj) = rec.adjustment {
+                    if let Some((vpath, inv, dis)) = rec.vmsk_data {
+                        attached_vmask = Some(build_vector_mask(vpath, inv, dis));
+                    }
                     LayerContent::Adjustment(adj)
                 } else {
+                    if let Some((vpath, inv, dis)) = rec.vmsk_data {
+                        attached_vmask = Some(build_vector_mask(vpath, inv, dis));
+                    }
                     let lw = (rec.right - rec.left).max(0) as u32;
                     let lh = (rec.bottom - rec.top).max(0) as u32;
                     let surf = if lw > 0 && lh > 0 {
@@ -1987,9 +2270,14 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 layer.offset_x = rec.left;
                 layer.offset_y = rec.top;
                 layer.locks = rec.locks;
+                layer.color_label = rec.color_label;
+                layer.styles = rec.styles;
+                layer.vector_mask_data = attached_vmask.map(Arc::new);
                 layer.blending.fill_opacity = rec.fill_opacity;
                 layer.blending.knockout = rec.knockout;
                 layer.blending.blend_if = rec.blend_if;
+                layer.blending.blend_clipped_as_group = rec.blend_clipped_as_group;
+                layer.blending.blend_interior_as_group = rec.blend_interior_as_group;
                 if let Some(bm) = BlendMode::from_psd_key(rec.blend_key) {
                     layer.blend_mode = bm;
                 }

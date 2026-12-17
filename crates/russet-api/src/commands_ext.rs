@@ -1066,6 +1066,318 @@ pub fn try_execute_extended(
             let strn = (p_f64(p, "strength", 65.0) / 100.0) as f32;
             mutate_raster(doc, layer_id, |s| *s = apply_neural_filter(s, kind, strn))?;
         }
+        // -------------------------------------------------------------------
+        // Wave 7: Live Typography, Vector Shapes/Masks, Smart Objects/Filters,
+        // Live Layer Styles, Layer Comps, Timeline & Pro Workflows
+        // -------------------------------------------------------------------
+        "text_create" => {
+            let text = p_str(p, "text", "Hello Russet").to_string();
+            let font = p_str(p, "font", "Helvetica").to_string();
+            let size = p_f64(p, "size", 48.0) as f32;
+            let rgb = p_rgb(p, "color", [0, 0, 0]);
+            let x = p_f64(p, "x", 24.0) as f32;
+            let y = p_f64(p, "y", 48.0) as f32;
+            let mut td = russet_core::TextLayerData::new(
+                text.clone(),
+                font,
+                size,
+                russet_core::Pixel::new(
+                    rgb[0] as f32 / 255.0,
+                    rgb[1] as f32 / 255.0,
+                    rgb[2] as f32 / 255.0,
+                    1.0,
+                ),
+                [x, y],
+            );
+            td.bold = p.get("bold").and_then(|v| v.as_bool()).unwrap_or(false);
+            td.italic = p.get("italic").and_then(|v| v.as_bool()).unwrap_or(false);
+            td.tracking = p_f64(p, "tracking", 0.0) as f32;
+            if let Some(ws) = p.get("warpStyle").and_then(|v| v.as_str()) {
+                td.warp.style = russet_core::TextWarpStyle::from_psd_key(ws);
+                td.warp.bend = p_f64(p, "warpBend", 50.0) as f32;
+            }
+            doc.add_text_layer(format!("T: {text}"), td, None);
+        }
+        "text_convert_to_shape" => {
+            let tid = layer_id
+                .map(russet_core::LayerId)
+                .or(doc.active_layer_id)
+                .ok_or("no active layer")?;
+            if let Some(l) = doc.layer_mut(tid) {
+                if let LayerContent::Text(td) = &l.content {
+                    let (vp, is_out) = russet_imaging::text_to_vector_path(td);
+                    l.content = LayerContent::VectorShape(Box::new(russet_core::VectorShapeData {
+                        path: vp,
+                        fill: if is_out {
+                            russet_core::VectorFill::Solid(td.color)
+                        } else {
+                            russet_core::VectorFill::None
+                        },
+                        stroke: None,
+                        anti_alias: td.anti_alias,
+                    }));
+                }
+            }
+        }
+        "vector_create_shape" => {
+            let shape_kind = p_str(p, "shape", "rect").to_ascii_lowercase();
+            let x = p_f64(p, "x", 20.0) as f32;
+            let y = p_f64(p, "y", 20.0) as f32;
+            let w = p_f64(p, "width", 120.0) as f32;
+            let h = p_f64(p, "height", 80.0) as f32;
+            let rgb = p_rgb(p, "fill", [40, 120, 230]);
+            let vpath = match shape_kind.as_str() {
+                "ellipse" | "circle" => russet_core::VectorPath::ellipse(x, y, w, h),
+                "rounded_rect" => russet_core::VectorPath::rounded_rect(
+                    x,
+                    y,
+                    w,
+                    h,
+                    p_f64(p, "radius", 16.0) as f32,
+                ),
+                "polygon" => russet_core::VectorPath::polygon(
+                    x + w * 0.5,
+                    y + h * 0.5,
+                    w * 0.5,
+                    h * 0.5,
+                    p_i32(p, "sides", 6).max(3) as u32,
+                    None,
+                ),
+                "star" => russet_core::VectorPath::polygon(
+                    x + w * 0.5,
+                    y + h * 0.5,
+                    w * 0.5,
+                    h * 0.5,
+                    p_i32(p, "sides", 5).max(3) as u32,
+                    Some(0.42),
+                ),
+                _ => russet_core::VectorPath::rect(x, y, w, h),
+            };
+            let stroke_w = p_f64(p, "strokeWidth", 0.0) as f32;
+            let srgb = p_rgb(p, "stroke", [0, 0, 0]);
+            let stroke = if stroke_w > 0.0 {
+                Some(russet_core::VectorStroke {
+                    color: russet_core::Pixel::new(
+                        srgb[0] as f32 / 255.0,
+                        srgb[1] as f32 / 255.0,
+                        srgb[2] as f32 / 255.0,
+                        1.0,
+                    ),
+                    width: stroke_w,
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
+            let data = russet_core::VectorShapeData {
+                path: vpath,
+                fill: russet_core::VectorFill::Solid(russet_core::Pixel::new(
+                    rgb[0] as f32 / 255.0,
+                    rgb[1] as f32 / 255.0,
+                    rgb[2] as f32 / 255.0,
+                    1.0,
+                )),
+                stroke,
+                anti_alias: true,
+            };
+            doc.add_vector_shape_layer(format!("Vector {shape_kind}"), data, None);
+        }
+        "vector_add_mask" => {
+            let tid = layer_id
+                .map(russet_core::LayerId)
+                .or(doc.active_layer_id)
+                .ok_or("no active layer")?;
+            let x = p_f64(p, "x", 10.0) as f32;
+            let y = p_f64(p, "y", 10.0) as f32;
+            let w = p_f64(p, "width", (doc.width as f64 - 20.0).max(8.0)) as f32;
+            let h = p_f64(p, "height", (doc.height as f64 - 20.0).max(8.0)) as f32;
+            let vpath = if p_str(p, "shape", "rect") == "ellipse" {
+                russet_core::VectorPath::ellipse(x, y, w, h)
+            } else {
+                russet_core::VectorPath::rect(x, y, w, h)
+            };
+            let mut vm = russet_core::VectorMaskData::new(vpath);
+            vm.feather = p_f64(p, "feather", 0.0) as f32;
+            vm.density = p_f64(p, "density", 1.0) as f32;
+            vm.inverted = p.get("inverted").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(l) = doc.layer_mut(tid) {
+                l.vector_mask_data = Some(Arc::new(vm));
+            }
+        }
+        "smart_object_convert" => {
+            let tid = layer_id
+                .map(russet_core::LayerId)
+                .or(doc.active_layer_id)
+                .ok_or("no active layer")?;
+            let (dw, dh, depth, enc) = (doc.width, doc.height, doc.depth, doc.color_encoding);
+            if let Some(l) = doc.layer_mut(tid) {
+                let mut child = Document::new_with_format(
+                    format!("{}.psb", l.name),
+                    dw,
+                    dh,
+                    ColorMode::Rgb,
+                    depth,
+                    enc,
+                );
+                let cid = child.alloc_layer_id();
+                child.layers.push(russet_core::Layer::with_id(
+                    cid,
+                    l.name.clone(),
+                    l.content.clone(),
+                ));
+                child.active_layer_id = Some(cid);
+                let rendered = russet_imaging::composite_document(&child).ok();
+                let so = russet_core::SmartObjectData::from_document(
+                    format!("{}.psb", l.name),
+                    child,
+                    rendered,
+                );
+                l.content = LayerContent::SmartObject(Box::new(so));
+            }
+        }
+        "smart_object_add_filter" => {
+            let tid = layer_id
+                .map(russet_core::LayerId)
+                .or(doc.active_layer_id)
+                .ok_or("no active layer")?;
+            let fname = p_str(p, "name", "Gaussian Blur").to_string();
+            let fcmd = p_str(p, "filter", "gaussian_blur").to_string();
+            let fparams = p
+                .get("params")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "{}".into());
+            if let Some(l) = doc.layer_mut(tid) {
+                if let LayerContent::SmartObject(so) = &mut l.content {
+                    so.add_smart_filter(fname, fcmd, fparams);
+                }
+            }
+        }
+        "smart_object_transform" => {
+            let tid = layer_id
+                .map(russet_core::LayerId)
+                .or(doc.active_layer_id)
+                .ok_or("no active layer")?;
+            let sx = p_f64(p, "scaleX", 1.0);
+            let sy = p_f64(p, "scaleY", 1.0);
+            let rot = p_f64(p, "rotateDeg", 0.0);
+            let tx = p_f64(p, "tx", 0.0);
+            let ty = p_f64(p, "ty", 0.0);
+            if let Some(l) = doc.layer_mut(tid) {
+                if let LayerContent::SmartObject(so) = &mut l.content {
+                    so.transform = russet_core::AffineTransform::translate(tx, ty)
+                        .concat(russet_core::AffineTransform::rotate_deg(rot))
+                        .concat(russet_core::AffineTransform::scale(sx, sy));
+                }
+            }
+        }
+        "layer_group" => {
+            let tid = layer_id
+                .map(russet_core::LayerId)
+                .or(doc.active_layer_id)
+                .ok_or("no active layer")?;
+            let gname = p_str(p, "name", "Group").to_string();
+            doc.group_layers(gname, &[tid]);
+        }
+        "layer_ungroup" => {
+            let tid = layer_id
+                .map(russet_core::LayerId)
+                .or(doc.active_layer_id)
+                .ok_or("no active layer")?;
+            doc.ungroup_layer(tid);
+        }
+        "layer_comp_capture" => {
+            let cname = p_str(p, "name", "Comp 1").to_string();
+            doc.capture_layer_comp(cname, "", true, true, true);
+        }
+        "layer_comp_apply" => {
+            let cname = p_str(p, "name", "");
+            if !cname.is_empty() {
+                doc.apply_layer_comp_by_name(cname);
+            } else {
+                let cid = p_i32(p, "id", 1).max(1) as u64;
+                doc.apply_layer_comp(cid);
+            }
+        }
+        "timeline_add_frame" => {
+            let delay = p_i32(p, "delayMs", 100).max(20) as u32;
+            doc.add_animation_frame(delay);
+        }
+        "select_and_mask" => {
+            let params = russet_imaging::SelectAndMaskParams {
+                edge_radius: p_f64(p, "edgeRadius", 2.0) as f32,
+                smooth: p_f64(p, "smooth", 2.0) as f32,
+                feather: p_f64(p, "feather", 1.0) as f32,
+                contrast: p_f64(p, "contrast", 10.0) as f32,
+                shift_edge: p_f64(p, "shiftEdge", 0.0) as f32,
+                decontaminate_colors: p
+                    .get("decontaminate")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                decontaminate_amount: p_f64(p, "decontaminateAmount", 50.0) as f32,
+            };
+            let flat = russet_imaging::composite_document(doc).map_err(|e| e.to_string())?;
+            let sel = doc
+                .selection
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| russet_core::SelectionMask::full(doc.width, doc.height));
+            let (refined, _) = russet_imaging::refine_select_and_mask(&flat, &sel, &params);
+            doc.selection = Some(Arc::new(refined));
+        }
+        "automate_photomerge" => {
+            let imgs: Vec<Surface> = doc
+                .layers
+                .iter()
+                .filter(|l| l.visible)
+                .filter_map(|l| l.raster_surface().cloned())
+                .collect();
+            let stitched = russet_imaging::photomerge_panorama(&imgs).map_err(|e| e.to_string())?;
+            doc.add_raster_layer("Photomerge Panorama", stitched, None);
+        }
+        "automate_hdr_merge" => {
+            let imgs: Vec<Surface> = doc
+                .layers
+                .iter()
+                .filter(|l| l.visible)
+                .filter_map(|l| l.raster_surface().cloned())
+                .collect();
+            let hdr = russet_imaging::merge_to_hdr_pro(
+                &imgs,
+                p_f64(p, "gamma", 1.0) as f32,
+                p_f64(p, "detail", 0.2) as f32,
+            )
+            .map_err(|e| e.to_string())?;
+            doc.add_raster_layer("HDR Pro Merged", hdr, None);
+        }
+        "automate_focus_stack" => {
+            let imgs: Vec<Surface> = doc
+                .layers
+                .iter()
+                .filter(|l| l.visible)
+                .filter_map(|l| l.raster_surface().cloned())
+                .collect();
+            let stacked = russet_imaging::focus_stack_blend(&imgs).map_err(|e| e.to_string())?;
+            doc.add_raster_layer("Focus Stacked", stacked, None);
+        }
+        "automate_contact_sheet" => {
+            let imgs: Vec<Surface> = doc
+                .layers
+                .iter()
+                .filter_map(|l| l.raster_surface().cloned())
+                .collect();
+            let cols = p_i32(p, "cols", 2).max(1) as u32;
+            let rows = p_i32(p, "rows", 2).max(1) as u32;
+            let sheet = russet_imaging::generate_contact_sheet(
+                &imgs,
+                doc.width,
+                doc.height,
+                cols,
+                rows,
+                16,
+                [255, 255, 255, 255],
+            );
+            doc.add_raster_layer("Contact Sheet II", sheet, None);
+        }
         _ => return Ok(false),
     }
     Ok(true)

@@ -3,8 +3,8 @@
 Complete engineering record of rebuilding **Photato Build 1089** in **100% pure Rust + WGSL** (zero Electron, zero WebView) across macOS, Windows, and Linux (`x86_64` & `ARM64`).
 
 - **Repository:** `https://github.com/ForensicIntelligence/Russet`
-- **Upstream Reference Baseline:** `Photato Build 1089` (`410 / 415` = `98.8%` live Adobe Photoshop `27.2.0` pixel-oracle parity)
-- **Current Codebase:** **`41,037` lines** of pure Rust + WGSL across **7 crates**, **34** automated workspace & CPU-fallback tests passing, **0** Clippy warnings (`-D warnings`).
+- **Upstream Reference Baseline:** `Photato Build 1089` (`410 / 415` = `98.8%` deterministic live Adobe Photoshop `27.2.0` pixel-oracle parity, `411 / 417` at `<= 1` step)
+- **Current Codebase (`v0.2.0`):** **`68,699` lines** of pure Rust + WGSL across **7 crates**, **77** automated workspace tests + **4** CPU-only `russet-gpu` tests (**81 total**) passing, **0** Clippy warnings (`-D warnings`).
 
 ---
 
@@ -12,14 +12,14 @@ Complete engineering record of rebuilding **Photato Build 1089** in **100% pure 
 
 | Crate | Lines (Rust + WGSL) | Role |
 |---|---:|---|
-| `crates/russet-core` | `2,206` | Multi-depth `Surface` (`U8`/`U16`/`F32`), sparse tiled `PagedSurface`, Layer Tree, Masks, History + Snapshots |
-| `crates/russet-imaging` | `7,554` | 27 PS `27.2.0` blend modes, parallel compositor, 14 Adjustments, 17 Filters/Distortions, 5 Resamplers, `lfx2` Layer Styles |
+| `crates/russet-core` | `4,147` | Multi-depth `Surface` (`U8`/`U16`/`F32`), sparse tiled `PagedSurface`, nested Layer Tree, live Editable Text, Vector Shapes & Masks, nested Smart Objects & Smart Filters, live `lfx2` Layer Styles, Layer Comps, Animation Frames, Brush Dynamics, History + Snapshots |
+| `crates/russet-imaging` | `21,942` | 27 PS `27.2.0` blend modes, live non-destructive compositor, Text Engine (`ttf-parser`), 4x4 AA Vector Engine, Smart Object/Filter Engine, Deep Brush Dynamics, Pro Workflows (Select & Mask, Photomerge, HDR Pro, Focus Stack, Contact Sheet II), all 69 Raster Filters, 47 Filter Gallery, 5 Blur Gallery, 10 Layer Styles, Liquify, 19 Warps, Camera Raw, 8 Color Modes & 6 Neural Filters |
 | `crates/russet-gpu` | `3,752` | 22 universal WGSL compute pipelines (`wgpu`), CPU/SIMD platform telemetry, vendor probes & bit-exact CPU fallback |
-| `crates/russet-io` | `5,090` | Layered PSD/PSB, bit-exact `.photato`/`.russet`, PNG 8/16, JPEG, TIFF, WebP, OpenEXR HDR, PDF 1.4, ICC CMS, `.aco`/`.ase` |
-| `crates/russet-api` | `3,823` | Authenticated loopback `/v1/*` + drop-in Adobe `/v2/*` server, live GUI sync, Actions & strict-CSP Web Studios |
+| `crates/russet-io` | `9,451` | Full layered PSD/PSB (`TySh`, `vmsk`/`vstk`, `SoLd`/`PlLd`, `lfx2`, `lsct`, `lyid`, `lclr`, `clbl`, `infx`, Saved Paths, all adjustments), bit-exact `.photato`/`.russet`, Animated GIF89a, RAW, JXL, PNG 8/16, JPEG, TIFF, WebP, OpenEXR HDR, PDF 1.4, ICC CMS, `.cube`/`.3dl`, `.aco`/`.ase`/`.abr`/`.grd`/`.pat` |
+| `crates/russet-api` | `5,870` | Authenticated loopback `/v1/*` (171 commands) + drop-in Adobe `/v2/*` server, live GUI sync, Actions & strict-CSP Web Studios |
 | `crates/russet-ai` | `1,310` | BYOK OpenRouter / OpenUncensored / Custom OpenAI client, on-device Subject/Sky segmentation, 2× Super-Res & Offline Helper |
-| `crates/russet-app` | `17,302` | Native `eframe`+`wgpu` desktop suite, Dual Global/In-App 12-menu system, Retina icons, Docks, Typography, Transform & 9 Workspaces |
-| **Total** | **`41,037`** | **100% Pure Rust + WGSL · Zero Electron · Zero WebView** |
+| `crates/russet-app` | `22,227` | Native `eframe`+`wgpu` desktop suite, Dual Global/In-App 12-menu system, 65/65 Retina tools, live Text/Vector/SmartObject/Group/Style Docks, Deep Brush Dynamics, Frame Timeline + Animated GIF export & 9 Workspaces |
+| **Total** | **`68,699`** | **100% Pure Rust + WGSL · Zero Electron · Zero WebView** |
 
 ---
 
@@ -191,13 +191,38 @@ Ported **100% of Photato Build 1089's remaining Photoshop 2026 imaging, filter, 
 
 ---
 
-## Verification Summary (Current `main` — `v0.1.4`)
+### 2026-12-17 — `v0.2.0`: Closing All 6 Non-Destructive Architecture Gaps & Build 1089 Calibration Mirror
+
+Following a brutally honest audit comparing Russet `v0.1.4` against Photato (Swift) and Adobe Photoshop `27.2.0`, we closed all 6 architectural and non-destructive workflow gaps (`+9,768` LOC, `37 -> 77` workspace tests) and mirrored the Build 1089 holdout calibrations identically into Rust:
+
+- **1. Live Editable Text (`russet-core/src/text.rs`, `russet-imaging/src/text_engine.rs`, `russet-io/src/psd_tags.rs`):**
+  - Replaced rasterized-on-commit Type tool with live `LayerContent::Text(Box<TextLayerData>)` re-rendered dynamically during compositing via `ttf-parser` outlines + deterministic Hershey fallback for headless CI.
+  - Added all 15 Photoshop `TextWarpStyle` deformations, `Type on a Path`, `Convert to Shape` (`text_to_vector_path`), and full PSD `TySh` read/write (including native Adobe UTF-16 `Txt ` and `FontSize` interop).
+- **2. Live Editable Vector Shapes, Bézier Paths & Vector Masks (`russet-core/src/vector.rs`, `russet-imaging/src/vector_engine.rs`):**
+  - Added `LayerContent::VectorShape(Box<VectorShapeData>)` and live `Layer::vector_mask_data` evaluated at 4×4 supersampled antialiasing with all 4 path boolean operations (`Combine`, `Subtract`, `Intersect`, `Exclude`), solid/linear/radial gradient fills, inside/center/outside/dashed strokes, invert/feather/density vector masks, and official Adobe 8.24 fixed-point `vmsk`/`vsms`/`vstk` + Saved Path resources (`1025`/`2000..=2997`).
+- **3. Full Non-Destructive Smart Objects & Smart Filters (`russet-core/src/smart_object.rs`, `russet-imaging/src/smart_object_engine.rs`):**
+  - Upgraded `LayerContent::SmartObject(Box<SmartObjectData>)` to support recursive `EmbeddedDocument` (opening in a linked child tab and syncing live back to the parent on save/sync), `LinkedFile` (Place Linked, Relink, Update Modified), non-destructive `AffineTransform` (Catmull-Rom bicubic re-sampling from full-resolution source), sequential `SmartFilterEntry` stacks (25+ filters with blend mode, opacity & `filter_mask`), `active_layer_comp`, and PSD `SoLd`/`PlLd` + `.photato` persistence.
+- **4. Live Non-Destructive `lfx2` Layer Styles & Collapsible Layer Groups (`russet-core/src/layer_styles.rs`, `russet-imaging/src/compositor.rs`, `russet-io/src/psd.rs`):**
+  - Moved `LayerStyleSpec` (all 10 styles) into `russet-core` and wired `Layer::styles` live in the compositor and `ActiveDialog::LayerStyle` instead of destructively baking pixels.
+  - Added collapsible Group folders (`lsct` open `1` / closed `2`), `lyid`, `lclr`, `clbl`, `infx`, plus missing PSD adjustment decoders (`levl`/`curv`/`hue2`/`blnc`/`mixr`/`grdm`).
+- **5. Pro Workflows & Deep Brush Dynamics (`russet-imaging/src/pro_workflows.rs`, `russet-imaging/src/brush_engine.rs`, `russet-io/src/raster.rs`):**
+  - Added persisted `Document::layer_comps`, true multi-frame `encode_animated_gif` (`gif`), `refine_select_and_mask`, `photomerge_panorama`, `merge_to_hdr_pro`, `focus_stack_blend`, and `generate_contact_sheet`.
+  - Added Dual Brush, Scattering, Texture Grain, Wet Edges, Mixer Brush `MixerReservoir`, 7-mode Paint Symmetry, and `.abr` `SampledBrushTip`.
+  - Wired all 18 Wave 7 `/v1` API commands (`commands_ext.rs`) and native menus/inspectors (`gui.rs`, `panels.rs`, `menus.rs`).
+- **6. Photato Build 1089 Calibration Mirror (`filters_pixelate.rs`, `filters_stylize.rs`, `filters_detail.rs`):**
+  - Fixed the 2× cell-spacing bug in `color_halftone` (`s = maxR * sqrt(2)`, `half = maxR`, Chebyshev border test, and non-cardinal `+0.001°` trig tie-break -> bit-exact on flat-128 at both `r=4` `[210, 94]` and `r=8` `[135, 194, 69, 255, 237]`, `99.32% <= 1` on `color_halftone_r4_rgb8`).
+  - Upgraded `oil_paint` final division (`ar / wsum` -> `99.46%` whole / `98.80%` aff / `99.83% <= 1`) and `smart_blur` High/Medium quality to 2D Neumann edge-gated anisotropic diffusion (`90.97% <= 1`).
+
+---
+
+## Verification Summary (Current `main` — `v0.2.0`)
 
 | Check | Status | Details |
 |---|---|---|
-| `cargo fmt --all -- --check` | PASS | 100% formatted across all 7 crates (`58,931` LOC Pure Rust + WGSL) |
+| `cargo fmt --all -- --check` | PASS | 100% formatted across all 7 crates (`68,699` LOC Pure Rust + WGSL) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** across all 7 crates & all targets |
-| `cargo test --workspace` | PASS | **37 tests** passing (incl. `full_photoshop_parity_waves_1_to_5_suite` & `toolbar_has_all_65_photoshop_tools`) |
+| `cargo test --workspace` | PASS | **77 tests** passing (core models, live Text/Vector/SmartObject/Brush/Pro engines, full PSD/PSB/GIF/`.photato` round-trip, Wave 7 API, Build 1089 parity) |
 | `cargo test -p russet-gpu --no-default-features` | PASS | **4 tests** passing (deterministic CPU fallback parity) |
+| `cargo build --release --bin russet-app` | PASS | Clean optimized native release build |
 | Combined Live Pixel-Oracle Parity Audit (Photato 1089 vs. Russet) | PASS | **83 / 83 PASS (`100.00% <= 2 LSB`)**, **78 / 83 at `MAXERR 0`**, + **67 / 67 Extended `/v1` API E2E** |
-| 3-Way Showdown (Photoshop 2026 vs. Photato 1089 vs. Russet) | PASS | **Russet `16.01×` faster than PS** (`14–1–0`) · **Photato `2.67×`** · **`99.80%–100.00% <= 2 LSB`** |
+| 3-Way Showdown (Photoshop 2026 vs. Photato 1089 vs. Russet) | PASS | **Russet `16.01×` faster than PS** (`14-1-0`) · **Photato `2.67×`** · **`99.80%-100.00% <= 2 LSB`** |

@@ -358,6 +358,7 @@ pub struct VectorPath {
     pub closed: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct LayerCompEntry {
     pub name: String,
@@ -598,6 +599,7 @@ pub struct DesktopDoc {
     pub thumbs_revision: u64,
     pub paths: Vec<VectorPath>,
     pub active_path: Option<usize>,
+    #[allow(dead_code)]
     pub layer_comps: Vec<LayerCompEntry>,
     pub selection_contour_ptr: usize,
     pub selection_contour: Vec<((f32, f32), (f32, f32))>,
@@ -853,6 +855,19 @@ impl DesktopDoc {
                             egui::TextureOptions::NEAREST,
                         ),
                     );
+                }
+                LayerContent::SmartObject(so) => {
+                    if let Some(s) = &so.raster_cache {
+                        let img = render_checker_thumb(s, 36, 24, None);
+                        self.layer_thumbs.insert(
+                            layer.id,
+                            ctx.load_texture(
+                                format!("lthumb_{}_{}", self.doc.name, layer.id.0),
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            ),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1393,6 +1408,7 @@ pub struct BrushOptions {
     pub pressure_size: bool,
     pub pressure_opacity: bool,
     pub active_preset: usize,
+    pub dynamics: russet_core::BrushDynamicsSpec,
 }
 
 impl Default for BrushOptions {
@@ -1410,6 +1426,7 @@ impl Default for BrushOptions {
             pressure_size: false,
             pressure_opacity: false,
             active_preset: 0,
+            dynamics: russet_core::BrushDynamicsSpec::default(),
         }
     }
 }
