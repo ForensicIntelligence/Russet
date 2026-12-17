@@ -6,3 +6,6 @@
 *.swo
 .vscode/
 .idea/
+
+# Local video narration portraits
+Portraits/

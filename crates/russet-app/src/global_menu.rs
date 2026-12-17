@@ -26,7 +26,7 @@ use russet_imaging::{
 
 use crate::gui::RussetApp;
 use crate::state::{
-    ActiveDialog, ActiveTool, BotDockTab, FillChoice, MidDockTab, SecondaryDrawer,
+    ActiveDialog, ActiveTool, BotDockTab, FillChoice, MidDockTab, ScreenMode, SecondaryDrawer,
     SelectionModifyKind, TopDockTab,
 };
 
@@ -245,6 +245,25 @@ fn build_native_12_menus(
     ]);
 
     // 3. Edit
+    let warp_sub = Submenu::new("Warp (16 Presets)", true);
+    let _ = warp_sub.append_items(&[
+        &mi("transform.warp.arc", "Arc"),
+        &mi("transform.warp.arc_lower", "Arc Lower"),
+        &mi("transform.warp.arc_upper", "Arc Upper"),
+        &mi("transform.warp.arch", "Arch"),
+        &mi("transform.warp.bulge", "Bulge"),
+        &mi("transform.warp.shell_lower", "Shell Lower"),
+        &mi("transform.warp.shell_upper", "Shell Upper"),
+        &mi("transform.warp.flag", "Flag"),
+        &mi("transform.warp.wave", "Wave"),
+        &mi("transform.warp.fish", "Fish"),
+        &mi("transform.warp.rise", "Rise"),
+        &mi("transform.warp.fisheye", "Fisheye"),
+        &mi("transform.warp.inflate", "Inflate"),
+        &mi("transform.warp.squeeze", "Squeeze"),
+        &mi("transform.warp.twist", "Twist"),
+        &mi("transform.warp.cylinder", "Cylinder"),
+    ]);
     let transform_sub = Submenu::new("Transform", true);
     let _ = transform_sub.append_items(&[
         &mi("image.rot180", "Rotate 180°"),
@@ -253,6 +272,10 @@ fn build_native_12_menus(
         &sep(),
         &mi("image.flip_h", "Flip Horizontal"),
         &mi("image.flip_v", "Flip Vertical"),
+        &sep(),
+        &warp_sub,
+        &mi("transform.perspective", "Perspective Tilt"),
+        &mi("transform.puppet", "Puppet Warp (Flex)"),
     ]);
     let edit_menu = Submenu::new("Edit", true);
     let _ = edit_menu.append_items(&[
@@ -261,6 +284,7 @@ fn build_native_12_menus(
         &sep(),
         &mi("edit.cut", "Cut"),
         &mi("edit.copy", "Copy"),
+        &mi("edit.copy_merged", "Copy Merged"),
         &mi("edit.paste", "Paste"),
         &mi("edit.clear", "Clear"),
         &sep(),
@@ -271,6 +295,7 @@ fn build_native_12_menus(
             "edit.gen_fill",
             "Generative Fill… (OpenRouter / OpenUncensored)",
         ),
+        &mi("edit.gen_image", "Generate Image…"),
         &mi("edit.prompt_edit", "Prompt to Edit…"),
         &sep(),
         &mi("edit.free_transform", "Free Transform"),
@@ -286,10 +311,14 @@ fn build_native_12_menus(
     // 4. Image
     let mode_sub = Submenu::new("Mode", true);
     let _ = mode_sub.append_items(&[
-        &mi("image.mode_rgb", "RGB Color"),
+        &mi("image.mode_bitmap", "Bitmap (1-bit Dither)"),
         &mi("image.mode_gray", "Grayscale"),
+        &mi("image.mode_duotone", "Duotone"),
+        &mi("image.mode_indexed", "Indexed Color…"),
+        &mi("image.mode_rgb", "RGB Color"),
         &mi("image.mode_cmyk", "CMYK Color"),
         &mi("image.mode_lab", "Lab Color"),
+        &mi("image.mode_multichannel", "Multichannel"),
         &sep(),
         &mi("image.depth_8", "8 Bits/Channel"),
         &mi("image.depth_16", "16 Bits/Channel"),
@@ -316,6 +345,16 @@ fn build_native_12_menus(
         &mi("adj.selective_color", "Selective Color…"),
         &mi("adj.color_lookup", "Color Lookup (.cube / .3dl)…"),
         &sep(),
+        &mi("adj.shadows_highlights", "Shadows/Highlights…"),
+        &mi("adj.hdr_toning", "HDR Toning…"),
+        &mi("adj.replace_color", "Replace Color…"),
+        &mi("adj.match_color", "Match Color…"),
+        &sep(),
+        &mi("adj.modern_color_vibrance", "Color & Vibrance (Modern)"),
+        &mi("adj.modern_light", "Light (Modern)"),
+        &mi("adj.modern_clarity_dehaze", "Clarity & Dehaze (Modern)"),
+        &mi("adj.modern_grain", "Grain (Modern)"),
+        &sep(),
         &mi("adj.desaturate", "Desaturate"),
         &mi("adj.equalize", "Equalize"),
     ]);
@@ -335,6 +374,7 @@ fn build_native_12_menus(
         &sep(),
         &mi("image.auto_tone", "Auto Tone"),
         &mi("image.auto_contrast", "Auto Contrast"),
+        &mi("image.auto_color", "Auto Color"),
         &sep(),
         &mi("image.size", "Image Size…"),
         &mi("image.upscale_2x", "Generative Upscale (2× Super-Res)"),
@@ -358,19 +398,58 @@ fn build_native_12_menus(
         &mi("layer.delete", "Layer"),
         &mi("layer.delete_hidden", "Hidden Layers"),
     ]);
+    let smart_sub = Submenu::new("Smart Objects", true);
+    let _ = smart_sub.append_items(&[
+        &mi("layer.smart_convert", "Convert to Smart Object"),
+        &mi("layer.smart_edit", "Edit Contents…"),
+        &mi("layer.smart_sync", "Sync Smart Object to Parent"),
+    ]);
     let style_sub = Submenu::new("Layer Style", true);
     let _ = style_sub.append_items(&[
-        &mi("layer.style", "Blending Options / Drop Shadow / Glow…"),
+        &mi("layer.style", "Blending Options / Blend If / Knockout…"),
+        &sep(),
+        &mi("layer.style_bevel", "Bevel & Emboss…"),
         &mi("edit.stroke", "Stroke…"),
+        &mi("layer.style", "Inner Shadow…"),
+        &mi("layer.style_inner_glow", "Inner Glow…"),
+        &mi("layer.style_satin", "Satin…"),
+        &mi("layer.style", "Color Overlay…"),
+        &mi("layer.style_gradient_overlay", "Gradient Overlay…"),
+        &mi("layer.style_pattern_overlay", "Pattern Overlay…"),
+        &mi("layer.style", "Outer Glow…"),
+        &mi("layer.style", "Drop Shadow…"),
     ]);
     let fill_layer_sub = Submenu::new("New Fill Layer", true);
     let _ = fill_layer_sub.append(&mi("layer.solid_fill", "Solid Color…"));
     let adj_layer_sub = Submenu::new("New Adjustment Layer", true);
     let _ = adj_layer_sub.append_items(&[
-        &mi("layer.adj_invert", "Invert"),
-        &mi("layer.adj_bw", "Black & White"),
+        &mi("layer.adj_bc", "Brightness/Contrast"),
+        &mi("layer.adj_levels", "Levels"),
+        &mi("layer.adj_curves", "Curves"),
+        &mi("layer.adj_exposure", "Exposure"),
+        &sep(),
         &mi("layer.adj_vibrance", "Vibrance"),
+        &mi("layer.adj_huesat", "Hue/Saturation"),
+        &mi("layer.adj_colorbal", "Color Balance"),
+        &mi("layer.adj_bw", "Black & White"),
         &mi("layer.adj_photofilter", "Photo Filter (Warming 85)"),
+        &mi("layer.adj_channelmixer", "Channel Mixer"),
+        &sep(),
+        &mi("layer.adj_invert", "Invert"),
+        &mi("layer.adj_posterize", "Posterize"),
+        &mi("layer.adj_threshold", "Threshold"),
+        &mi("layer.adj_gradmap", "Gradient Map"),
+        &sep(),
+        &mi("layer.adj_modern_cv", "Color & Vibrance (Modern)"),
+        &mi("layer.adj_modern_light", "Light (Modern)"),
+        &mi("layer.adj_modern_clarity", "Clarity & Dehaze (Modern)"),
+        &mi("layer.adj_modern_grain", "Grain (Modern)"),
+    ]);
+    let matting_sub = Submenu::new("Matting", true);
+    let _ = matting_sub.append_items(&[
+        &mi("layer.defringe", "Defringe (1 px)"),
+        &mi("layer.remove_black_matte", "Remove Black Matte"),
+        &mi("layer.remove_white_matte", "Remove White Matte"),
     ]);
     let mask_sub = Submenu::new("Layer Mask", true);
     let _ = mask_sub.append_items(&[
@@ -393,9 +472,12 @@ fn build_native_12_menus(
         &del_layer_sub,
         &mi("layer.rename", "Rename Layer…"),
         &sep(),
+        &smart_sub,
+        &sep(),
         &style_sub,
         &fill_layer_sub,
         &adj_layer_sub,
+        &matting_sub,
         &sep(),
         &mask_sub,
         &mi("layer.clipping_mask", "Create/Release Clipping Mask"),
@@ -441,69 +523,215 @@ fn build_native_12_menus(
         &mi("sel.quick_mask", "Toggle Quick Mask Mode"),
     ]);
 
-    // 8. Filter
+    // 8. Filter (100% parity with menus.rs: all 69 raster filters, 47 Filter Gallery, 5 Blur Gallery, 6 Neural Filters)
+    let fgal_sub = Submenu::new("Filter Gallery (All 47)", true);
+    let fgal_art = Submenu::new("Artistic (15)", true);
+    let _ = fgal_art.append_items(&[
+        &mi("filter.gallery.coloredpencil", "Colored Pencil"),
+        &mi("filter.gallery.cutout", "Cutout"),
+        &mi("filter.gallery.drybrush", "Dry Brush"),
+        &mi("filter.gallery.filmgrain", "Film Grain"),
+        &mi("filter.gallery.fresco", "Fresco"),
+        &mi("filter.gallery.neonglow", "Neon Glow"),
+        &mi("filter.gallery.paintdaubs", "Paint Daubs"),
+        &mi("filter.gallery.paletteknife", "Palette Knife"),
+        &mi("filter.gallery.plasticwrap", "Plastic Wrap"),
+        &mi("filter.gallery.posteredges", "Poster Edges"),
+        &mi("filter.gallery.roughpastels", "Rough Pastels"),
+        &mi("filter.gallery.smudgestick", "Smudge Stick"),
+        &mi("filter.gallery.sponge", "Sponge"),
+        &mi("filter.gallery.underpainting", "Underpainting"),
+        &mi("filter.gallery.watercolor", "Watercolor"),
+    ]);
+    let fgal_bs = Submenu::new("Brush Strokes (8)", true);
+    let _ = fgal_bs.append_items(&[
+        &mi("filter.gallery.accentededges", "Accented Edges"),
+        &mi("filter.gallery.angledstrokes", "Angled Strokes"),
+        &mi("filter.gallery.crosshatch", "Crosshatch"),
+        &mi("filter.gallery.darkstrokes", "Dark Strokes"),
+        &mi("filter.gallery.inkoutlines", "Ink Outlines"),
+        &mi("filter.gallery.spatter", "Spatter"),
+        &mi("filter.gallery.sprayedstrokes", "Sprayed Strokes"),
+        &mi("filter.gallery.sumie", "Sumi-e"),
+    ]);
+    let fgal_dist = Submenu::new("Distort (3)", true);
+    let _ = fgal_dist.append_items(&[
+        &mi("filter.gallery.diffuseglow", "Diffuse Glow"),
+        &mi("filter.gallery.glass", "Glass"),
+        &mi("filter.gallery.oceanripple", "Ocean Ripple"),
+    ]);
+    let fgal_sketch = Submenu::new("Sketch (14)", true);
+    let _ = fgal_sketch.append_items(&[
+        &mi("filter.gallery.basrelief", "Bas Relief"),
+        &mi("filter.gallery.chalkcharcoal", "Chalk & Charcoal"),
+        &mi("filter.gallery.charcoal", "Charcoal"),
+        &mi("filter.gallery.chrome", "Chrome"),
+        &mi("filter.gallery.contecrayon", "Conté Crayon"),
+        &mi("filter.gallery.graphicpen", "Graphic Pen"),
+        &mi("filter.gallery.halftonepattern", "Halftone Pattern"),
+        &mi("filter.gallery.notepaper", "Note Paper"),
+        &mi("filter.gallery.photocopy", "Photocopy"),
+        &mi("filter.gallery.plaster", "Plaster"),
+        &mi("filter.gallery.reticulation", "Reticulation"),
+        &mi("filter.gallery.stamp", "Stamp"),
+        &mi("filter.gallery.tornedges", "Torn Edges"),
+        &mi("filter.gallery.waterpaper", "Water Paper"),
+    ]);
+    let fgal_styl = Submenu::new("Stylize (1)", true);
+    let _ = fgal_styl.append(&mi("filter.gallery.glowingedges", "Glowing Edges"));
+    let fgal_tex = Submenu::new("Texture (6)", true);
+    let _ = fgal_tex.append_items(&[
+        &mi("filter.gallery.craquelure", "Craquelure"),
+        &mi("filter.gallery.grain", "Grain"),
+        &mi("filter.gallery.mosaictiles", "Mosaic Tiles"),
+        &mi("filter.gallery.patchwork", "Patchwork"),
+        &mi("filter.gallery.stainedglass", "Stained Glass"),
+        &mi("filter.gallery.texturizer", "Texturizer"),
+    ]);
+    let _ = fgal_sub.append_items(&[
+        &fgal_art,
+        &fgal_bs,
+        &fgal_dist,
+        &fgal_sketch,
+        &fgal_styl,
+        &fgal_tex,
+    ]);
+
+    let neural_sub = Submenu::new("Neural Filters (Local AI)", true);
+    let _ = neural_sub.append_items(&[
+        &mi("filter.neural.skin_smoothing", "Skin Smoothing"),
+        &mi("filter.neural.colorize", "Colorize"),
+        &mi("filter.neural.super_zoom", "Super Zoom (2×)"),
+        &mi("filter.neural.style_transfer", "Style Transfer"),
+        &mi("filter.neural.depth_blur", "Depth Blur"),
+        &mi("filter.neural.jpeg_removal", "JPEG Artifacts Removal"),
+    ]);
     let bgal_sub = Submenu::new("Blur Gallery", true);
     let _ = bgal_sub.append_items(&[
-        &mi("filter.tilt_shift", "Tilt-Shift…"),
+        &mi("filter.field_blur", "Field Blur"),
         &mi("filter.iris_blur", "Iris Blur…"),
+        &mi("filter.tilt_shift", "Tilt-Shift…"),
+        &mi("filter.path_blur", "Path Blur"),
+        &mi("filter.spin_blur", "Spin Blur"),
     ]);
     let blur_sub = Submenu::new("Blur", true);
     let _ = blur_sub.append_items(&[
+        &mi("filter.average", "Average"),
         &mi("filter.blur3", "Blur"),
+        &mi("filter.blur_more", "Blur More"),
         &mi("filter.box_blur", "Box Blur…"),
         &mi("filter.gaussian_blur", "Gaussian Blur…"),
+        &mi("filter.lens_blur", "Lens Blur"),
         &mi("filter.motion_blur", "Motion Blur…"),
         &mi("filter.radial_blur", "Radial Blur (Zoom)…"),
+        &mi("filter.radial_blur_spin", "Radial Blur (Spin)"),
+        &mi("filter.shape_blur", "Shape Blur (Hexagon)"),
+        &mi("filter.smart_blur", "Smart Blur"),
         &mi("filter.surface_blur", "Surface Blur…"),
     ]);
     let distort_sub = Submenu::new("Distort", true);
     let _ = distort_sub.append_items(&[
+        &mi("filter.displace", "Displace"),
         &mi("filter.pinch", "Pinch…"),
         &mi("filter.polar", "Polar Coordinates…"),
         &mi("filter.ripple", "Ripple…"),
+        &mi("filter.shear", "Shear"),
         &mi("filter.spherize", "Spherize…"),
         &mi("filter.twirl", "Twirl…"),
+        &mi("filter.wave", "Wave"),
         &mi("filter.zigzag", "ZigZag…"),
     ]);
     let noise_sub = Submenu::new("Noise", true);
     let _ = noise_sub.append_items(&[
+        &mi("filter.add_noise", "Add Noise"),
+        &mi("filter.despeckle", "Despeckle"),
         &mi("filter.dust", "Dust & Scratches…"),
         &mi("filter.median", "Median…"),
+        &mi("filter.reduce_noise", "Reduce Noise"),
     ]);
     let pix_sub = Submenu::new("Pixelate", true);
-    let _ = pix_sub.append(&mi("filter.mosaic", "Mosaic…"));
+    let _ = pix_sub.append_items(&[
+        &mi("filter.color_halftone", "Color Halftone"),
+        &mi("filter.crystallize", "Crystallize"),
+        &mi("filter.facet", "Facet"),
+        &mi("filter.fragment", "Fragment"),
+        &mi("filter.mezzotint", "Mezzotint"),
+        &mi("filter.mosaic", "Mosaic…"),
+        &mi("filter.pointillize", "Pointillize"),
+    ]);
+    let render_sub = Submenu::new("Render", true);
+    let _ = render_sub.append_items(&[
+        &mi("filter.clouds", "Clouds"),
+        &mi("filter.difference_clouds", "Difference Clouds"),
+        &mi("filter.fibers", "Fibers"),
+        &mi("filter.lens_flare", "Lens Flare"),
+        &mi("filter.lighting_effects", "Lighting Effects"),
+        &mi("filter.relight", "Relight"),
+    ]);
     let sharp_sub = Submenu::new("Sharpen", true);
     let _ = sharp_sub.append_items(&[
         &mi("filter.sharpen", "Sharpen"),
+        &mi("filter.sharpen_edges", "Sharpen Edges"),
         &mi("filter.sharpen_more", "Sharpen More"),
+        &mi("filter.smart_sharpen", "Smart Sharpen"),
         &mi("filter.usm", "Unsharp Mask…"),
     ]);
     let stylize_sub = Submenu::new("Stylize", true);
     let _ = stylize_sub.append_items(&[
+        &mi("filter.diffuse", "Diffuse"),
         &mi("filter.emboss", "Emboss…"),
+        &mi("filter.extrude", "Extrude"),
         &mi("filter.find_edges", "Find Edges"),
+        &mi("filter.oil_paint", "Oil Paint"),
         &mi("filter.solarize", "Solarize"),
+        &mi("filter.tiles", "Tiles"),
+        &mi("filter.trace_contour", "Trace Contour"),
+        &mi("filter.wind", "Wind"),
+    ]);
+    let video_sub = Submenu::new("Video", true);
+    let _ = video_sub.append_items(&[
+        &mi("filter.de_interlace", "De-Interlace"),
+        &mi("filter.ntsc_colors", "NTSC Colors"),
     ]);
     let other_sub = Submenu::new("Other", true);
-    let _ = other_sub.append(&mi("filter.high_pass", "High Pass…"));
+    let _ = other_sub.append_items(&[
+        &mi("filter.custom_filter", "Custom (Edge Enhance)"),
+        &mi("filter.high_pass", "High Pass…"),
+        &mi("filter.hsb_hsl", "HSB/HSL"),
+        &mi("filter.maximum", "Maximum (2 px)"),
+        &mi("filter.minimum", "Minimum (2 px)"),
+        &mi("filter.offset", "Offset (Wrap)"),
+    ]);
     let filter_menu = Submenu::new("Filter", true);
     let _ = filter_menu.append_items(&[
         &mi("filter.repeat", "Repeat Last Filter"),
         &sep(),
         &mi("filter.camera_raw", "Camera Raw Filter…"),
+        &fgal_sub,
+        &mi("filter.lens_correction", "Lens Correction (Auto)"),
+        &mi("filter.adaptive_wide_angle", "Adaptive Wide Angle"),
         &mi("filter.liquify", "Liquify / Warp…"),
+        &neural_sub,
         &bgal_sub,
         &sep(),
         &blur_sub,
         &distort_sub,
         &noise_sub,
         &pix_sub,
+        &render_sub,
         &sharp_sub,
         &stylize_sub,
+        &video_sub,
         &other_sub,
     ]);
 
-    // 9. View (includes Menu Bars submenu!)
+    // 9. View (includes Screen Mode, Show, Guides & Menu Bars submenus!)
+    let screen_sub = Submenu::new("Screen Mode", true);
+    let _ = screen_sub.append_items(&[
+        &mi("view.screen_standard", "Standard Screen Mode"),
+        &mi("view.screen_full_menus", "Full Screen Mode with Menu Bar"),
+        &mi("view.screen_canvas_only", "Full Screen Canvas Mode"),
+    ]);
     let view_mb_sub = Submenu::new("Menu Bars", true);
     let cg_v = CheckMenuItem::with_id(
         "window.toggle_global_menu",
@@ -531,10 +759,14 @@ fn build_native_12_menus(
         &mi("view.100", "100%"),
         &mi("view.200", "200%"),
         &sep(),
+        &screen_sub,
+        &sep(),
         &mi("view.flip_h", "Toggle Flip Horizontal"),
         &mi("view.reset_rot", "Reset View Rotation (0°)"),
+        &mi("view.sel_edges", "Toggle Selection Edges"),
         &mi("view.rulers", "Toggle Rulers"),
         &mi("view.guides", "Toggle Guides"),
+        &mi("view.lock_guides", "Lock Guides"),
         &mi("view.grid", "Toggle Grid"),
         &mi("view.new_guide", "New Guide…"),
         &mi("view.clear_guides", "Clear Guides"),
@@ -607,6 +839,10 @@ fn build_native_12_menus(
         &mi("window.toggle_options", "Toggle Options Bar"),
         &mi("window.toggle_tools", "Toggle Tools Rail"),
         &mi("window.toggle_contextual", "Toggle Contextual Task Bar"),
+        &mi(
+            "window.toggle_timeline",
+            "Toggle Timeline (Frame Animation)",
+        ),
         &sep(),
         &mi("app.settings_api", "Local HTTP API & Web Studios…"),
     ]);
@@ -685,7 +921,7 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             app.copy_to_clipboard();
             app.clear_selection_or_layer();
         }
-        "edit.copy" => app.copy_to_clipboard(),
+        "edit.copy" | "edit.copy_merged" => app.copy_to_clipboard(),
         "edit.paste" => app.paste_from_clipboard(),
         "edit.clear" => app.clear_selection_or_layer(),
         "edit.fill" => {
@@ -701,20 +937,69 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             });
         }
         "edit.stroke" => app.open_layer_style_dialog(true),
-        "edit.gen_fill" => app.open_ai_studio_dialog(CloudImageProvider::OpenRouter),
+        "edit.gen_fill" | "edit.gen_image" => {
+            app.open_ai_studio_dialog(CloudImageProvider::OpenRouter);
+        }
         "edit.prompt_edit" => app.open_ai_studio_dialog(CloudImageProvider::OpenUncensored),
         "edit.free_transform" => app.start_free_transform(),
+        "transform.perspective" => {
+            app.apply_active_layer_op("Perspective Transform", |_, s| {
+                let w = s.width() as f64;
+                let h = s.height() as f64;
+                let dst = [(w * 0.08, 0.0), (w * 0.92, 0.0), (w, h), (0.0, h)];
+                *s = russet_imaging::perspective_transform(s, dst);
+            });
+        }
+        "transform.puppet" => {
+            app.apply_active_layer_op("Puppet Warp", |_, s| {
+                let w = s.width() as f64;
+                let h = s.height() as f64;
+                let pins = [
+                    russet_imaging::PuppetPin {
+                        src_x: w * 0.2,
+                        src_y: h * 0.5,
+                        dst_x: w * 0.2,
+                        dst_y: h * 0.5,
+                        rotation_deg: 0.0,
+                    },
+                    russet_imaging::PuppetPin {
+                        src_x: w * 0.5,
+                        src_y: h * 0.5,
+                        dst_x: w * 0.5,
+                        dst_y: h * 0.44,
+                        rotation_deg: 0.0,
+                    },
+                    russet_imaging::PuppetPin {
+                        src_x: w * 0.8,
+                        src_y: h * 0.5,
+                        dst_x: w * 0.8,
+                        dst_y: h * 0.5,
+                        rotation_deg: 0.0,
+                    },
+                ];
+                *s = russet_imaging::puppet_warp(s, &pins);
+            });
+        }
 
         // Image
-        "image.mode_rgb" => app.set_document_mode(ColorMode::Rgb),
+        "image.mode_bitmap" => app.set_document_mode(ColorMode::Bitmap),
         "image.mode_gray" => app.set_document_mode(ColorMode::Grayscale),
+        "image.mode_duotone" => app.set_document_mode(ColorMode::Duotone),
+        "image.mode_indexed" => app.set_document_mode(ColorMode::Indexed),
+        "image.mode_rgb" => app.set_document_mode(ColorMode::Rgb),
         "image.mode_cmyk" => app.set_document_mode(ColorMode::Cmyk),
         "image.mode_lab" => app.set_document_mode(ColorMode::Lab),
+        "image.mode_multichannel" => app.set_document_mode(ColorMode::Multichannel),
         "image.depth_8" => app.set_document_depth(PixelDepth::U8),
         "image.depth_16" => app.set_document_depth(PixelDepth::U16),
         "image.depth_32" => app.set_document_depth(PixelDepth::F32),
         "image.auto_tone" => app.apply_active_layer_op("Auto Tone", |_, s| *s = equalize(s)),
         "image.auto_contrast" => app.apply_auto_contrast(),
+        "image.auto_color" => {
+            app.apply_active_layer_op("Auto Color", |_, s| {
+                *s = russet_imaging::auto_color_calibrated(s, 0.001);
+            });
+        }
         "image.size" => {
             if let Some(tab) = app.tabs.get(app.active_tab) {
                 let (w, h) = (tab.doc.width, tab.doc.height);
@@ -882,6 +1167,50 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             });
         }
         "adj.color_lookup" => app.apply_lut_file_dialog(),
+        "adj.shadows_highlights" => {
+            app.apply_active_layer_op("Shadows/Highlights", |_, s| {
+                *s = russet_imaging::shadows_highlights(
+                    s,
+                    russet_imaging::ShadowsHighlightsParams::default(),
+                );
+            });
+        }
+        "adj.hdr_toning" => {
+            app.apply_active_layer_op("HDR Toning", |_, s| {
+                *s = russet_imaging::hdr_toning(s, russet_imaging::HdrToningParams::default());
+            });
+        }
+        "adj.replace_color" => {
+            let target = app.fg_color;
+            app.apply_active_layer_op("Replace Color", |_, s| {
+                *s = russet_imaging::replace_color(s, target, 40.0, 30.0, 15.0, 0.0);
+            });
+        }
+        "adj.match_color" => {
+            app.apply_active_layer_op("Match Color", |_, s| {
+                *s = russet_imaging::match_color(s, None, 100.0, 100.0, 0.0, true);
+            });
+        }
+        "adj.modern_color_vibrance" => {
+            app.apply_active_layer_op("Color & Vibrance", |_, s| {
+                *s = russet_imaging::modern_color_vibrance(s, 8.0, 0.0, 20.0, 0.0);
+            });
+        }
+        "adj.modern_light" => {
+            app.apply_active_layer_op("Modern Light", |_, s| {
+                *s = russet_imaging::modern_light(s, 0.0, 12.0, 0.0, 15.0, 0.0, 0.0);
+            });
+        }
+        "adj.modern_clarity_dehaze" => {
+            app.apply_active_layer_op("Clarity & Dehaze", |_, s| {
+                *s = russet_imaging::modern_clarity_dehaze(s, 25.0, 15.0);
+            });
+        }
+        "adj.modern_grain" => {
+            app.apply_active_layer_op("Modern Grain", |_, s| {
+                *s = russet_imaging::modern_grain(s, 25.0, 25.0, 50.0, 42);
+            });
+        }
         "edit.import_preset" => app.import_adobe_preset_dialog(),
         "adj.desaturate" => app.apply_active_layer_op("Desaturate", |_, s| *s = desaturate(s)),
         "adj.equalize" => app.apply_active_layer_op("Equalize", |_, s| *s = equalize(s)),
@@ -911,7 +1240,60 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
                 app.dialog = Some(ActiveDialog::RenameLayer { name: cur });
             }
         }
+        "layer.smart_convert" => app.convert_active_to_smart_object(),
+        "layer.smart_edit" => app.edit_active_smart_object(),
+        "layer.smart_sync" => app.sync_smart_object_to_parent(),
         "layer.style" => app.open_layer_style_dialog(false),
+        "layer.style_bevel" => {
+            app.apply_active_layer_op("Bevel & Emboss", |_, s| {
+                let styles = russet_imaging::LayerStyleSpec {
+                    bevel_emboss: Some(russet_imaging::BevelEmbossStyle::default()),
+                    ..Default::default()
+                };
+                let bg = russet_core::Surface::new(s.width(), s.height());
+                *s = russet_imaging::render_layer_style(s, &bg, &styles);
+            });
+        }
+        "layer.style_inner_glow" => {
+            app.apply_active_layer_op("Inner Glow", |_, s| {
+                let styles = russet_imaging::LayerStyleSpec {
+                    inner_glow: Some(russet_imaging::InnerGlowStyle::default()),
+                    ..Default::default()
+                };
+                let bg = russet_core::Surface::new(s.width(), s.height());
+                *s = russet_imaging::render_layer_style(s, &bg, &styles);
+            });
+        }
+        "layer.style_satin" => {
+            app.apply_active_layer_op("Satin", |_, s| {
+                let styles = russet_imaging::LayerStyleSpec {
+                    satin: Some(russet_imaging::SatinStyle::default()),
+                    ..Default::default()
+                };
+                let bg = russet_core::Surface::new(s.width(), s.height());
+                *s = russet_imaging::render_layer_style(s, &bg, &styles);
+            });
+        }
+        "layer.style_gradient_overlay" => {
+            app.apply_active_layer_op("Gradient Overlay", |_, s| {
+                let styles = russet_imaging::LayerStyleSpec {
+                    gradient_overlay: Some(russet_imaging::GradientOverlayStyle::default()),
+                    ..Default::default()
+                };
+                let bg = russet_core::Surface::new(s.width(), s.height());
+                *s = russet_imaging::render_layer_style(s, &bg, &styles);
+            });
+        }
+        "layer.style_pattern_overlay" => {
+            app.apply_active_layer_op("Pattern Overlay", |_, s| {
+                let styles = russet_imaging::LayerStyleSpec {
+                    pattern_overlay: Some(russet_imaging::PatternOverlayStyle::default()),
+                    ..Default::default()
+                };
+                let bg = russet_core::Surface::new(s.width(), s.height());
+                *s = russet_imaging::render_layer_style(s, &bg, &styles);
+            });
+        }
         "layer.solid_fill" => {
             let col = app.fg_color;
             if let Some(tab) = app.active_tab_mut() {
@@ -930,6 +1312,213 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
                 tab.doc.active_layer_id = Some(id);
                 tab.commit_state("Solid Color Fill Layer");
             }
+        }
+        "layer.adj_bc" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Brightness/Contrast 1",
+                    AdjustmentSpec::BrightnessContrast {
+                        brightness: 0.0,
+                        contrast: 0.0,
+                        legacy: false,
+                    },
+                    None,
+                );
+                tab.commit_state("Brightness/Contrast Layer");
+            }
+        }
+        "layer.adj_levels" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Levels 1",
+                    AdjustmentSpec::Levels {
+                        in_black: 0.0,
+                        in_white: 255.0,
+                        gamma: 1.0,
+                        out_black: 0.0,
+                        out_white: 255.0,
+                    },
+                    None,
+                );
+                tab.commit_state("Levels Adjustment Layer");
+            }
+        }
+        "layer.adj_curves" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Curves 1",
+                    AdjustmentSpec::Curves {
+                        points: vec![(0.0, 0.0), (128.0, 128.0), (255.0, 255.0)],
+                    },
+                    None,
+                );
+                tab.commit_state("Curves Adjustment Layer");
+            }
+        }
+        "layer.adj_exposure" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Exposure 1",
+                    AdjustmentSpec::Exposure {
+                        exposure: 0.0,
+                        offset: 0.0,
+                        gamma: 1.0,
+                    },
+                    None,
+                );
+                tab.commit_state("Exposure Adjustment Layer");
+            }
+        }
+        "layer.adj_huesat" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Hue/Saturation 1",
+                    AdjustmentSpec::HueSaturation {
+                        hue: 0.0,
+                        saturation: 0.0,
+                        lightness: 0.0,
+                        colorize: false,
+                    },
+                    None,
+                );
+                tab.commit_state("Hue/Saturation Adjustment Layer");
+            }
+        }
+        "layer.adj_colorbal" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Color Balance 1",
+                    AdjustmentSpec::ColorBalance {
+                        shadows: [0.0; 3],
+                        midtones: [0.0; 3],
+                        highlights: [0.0; 3],
+                        preserve_luminosity: true,
+                    },
+                    None,
+                );
+                tab.commit_state("Color Balance Adjustment Layer");
+            }
+        }
+        "layer.adj_channelmixer" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Channel Mixer 1",
+                    AdjustmentSpec::ChannelMixer {
+                        red: [100.0, 0.0, 0.0, 0.0],
+                        green: [0.0, 100.0, 0.0, 0.0],
+                        blue: [0.0, 0.0, 100.0, 0.0],
+                        monochrome: false,
+                    },
+                    None,
+                );
+                tab.commit_state("Channel Mixer Adjustment Layer");
+            }
+        }
+        "layer.adj_posterize" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Posterize 1",
+                    AdjustmentSpec::Posterize { levels: 4 },
+                    None,
+                );
+                tab.commit_state("Posterize Adjustment Layer");
+            }
+        }
+        "layer.adj_threshold" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Threshold 1",
+                    AdjustmentSpec::Threshold { level: 128 },
+                    None,
+                );
+                tab.commit_state("Threshold Adjustment Layer");
+            }
+        }
+        "layer.adj_gradmap" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Gradient Map 1",
+                    AdjustmentSpec::GradientMap {
+                        stops: vec![(0.0, [0, 0, 0]), (1.0, [255, 255, 255])],
+                        reverse: false,
+                    },
+                    None,
+                );
+                tab.commit_state("Gradient Map Adjustment Layer");
+            }
+        }
+        "layer.adj_modern_cv" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Color & Vibrance 1",
+                    AdjustmentSpec::ModernColorVibrance {
+                        temperature: 0.0,
+                        tint: 0.0,
+                        vibrance: 20.0,
+                        saturation: 0.0,
+                    },
+                    None,
+                );
+                tab.commit_state("Color & Vibrance Layer");
+            }
+        }
+        "layer.adj_modern_light" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Light 1",
+                    AdjustmentSpec::ModernLight {
+                        exposure: 0.0,
+                        contrast: 10.0,
+                        highlights: 0.0,
+                        shadows: 0.0,
+                        whites: 0.0,
+                        blacks: 0.0,
+                    },
+                    None,
+                );
+                tab.commit_state("Light Adjustment Layer");
+            }
+        }
+        "layer.adj_modern_clarity" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Clarity & Dehaze 1",
+                    AdjustmentSpec::ModernClarityDehaze {
+                        clarity: 20.0,
+                        dehaze: 0.0,
+                    },
+                    None,
+                );
+                tab.commit_state("Clarity & Dehaze Layer");
+            }
+        }
+        "layer.adj_modern_grain" => {
+            if let Some(tab) = app.active_tab_mut() {
+                tab.doc.add_adjustment_layer(
+                    "Grain 1",
+                    AdjustmentSpec::ModernGrain {
+                        amount: 25.0,
+                        size: 25.0,
+                        roughness: 50.0,
+                        seed: 1,
+                    },
+                    None,
+                );
+                tab.commit_state("Grain Adjustment Layer");
+            }
+        }
+        "layer.defringe" => {
+            app.apply_active_layer_op("Defringe", |_, s| *s = russet_imaging::defringe(s, 1));
+        }
+        "layer.remove_black_matte" => {
+            app.apply_active_layer_op("Remove Black Matte", |_, s| {
+                *s = russet_imaging::remove_black_matte(s);
+            });
+        }
+        "layer.remove_white_matte" => {
+            app.apply_active_layer_op("Remove White Matte", |_, s| {
+                *s = russet_imaging::remove_white_matte(s);
+            });
         }
         "layer.adj_invert" => {
             if let Some(tab) = app.active_tab_mut() {
@@ -1118,9 +1707,31 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
         }
         "sel.quick_mask" => app.vis.quick_mask_mode = !app.vis.quick_mask_mode,
 
-        // Filter
+        // Filter (all 69 raster filters + 47 Filter Gallery + 5 Blur Gallery + 6 Neural Filters)
         "filter.repeat" => app.repeat_last_filter(),
         "filter.camera_raw" => app.open_camera_raw_dialog(),
+        "filter.lens_correction" => {
+            app.apply_active_layer_op("Lens Correction", |_, s| {
+                *s = russet_imaging::lens_correction(
+                    s,
+                    russet_imaging::LensCorrectionParams {
+                        distortion: -10.0,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+        "filter.adaptive_wide_angle" => {
+            app.apply_active_layer_op("Adaptive Wide Angle", |_, s| {
+                *s = russet_imaging::adaptive_wide_angle(
+                    s,
+                    russet_imaging::WideAngleCorrection::Fisheye,
+                    16.0,
+                    1.0,
+                    100.0,
+                );
+            });
+        }
         "filter.liquify" => {
             app.dialog = Some(ActiveDialog::LiquifyWarp {
                 preset: 1,
@@ -1128,6 +1739,34 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
                 center_x: 0.5,
                 center_y: 0.5,
                 radius: 0.5,
+            });
+        }
+        "filter.field_blur" => {
+            app.apply_active_layer_op("Field Blur", |_, s| {
+                *s = russet_imaging::blur_gallery(
+                    s,
+                    &russet_imaging::BlurGalleryParams::field(12.0),
+                );
+            });
+        }
+        "filter.path_blur" => {
+            app.apply_active_layer_op("Path Blur", |_, s| {
+                let mut bp = russet_imaging::BlurGalleryParams::field(0.0);
+                bp.mode = russet_imaging::BlurGalleryMode::Path;
+                bp.paths = vec![russet_imaging::MotionBlurPath {
+                    points: vec![(0.25, 0.5), (0.75, 0.5)],
+                    speed: 25.0,
+                    taper: 0.0,
+                    centered: true,
+                }];
+                *s = russet_imaging::blur_gallery(s, &bp);
+            });
+        }
+        "filter.spin_blur" => {
+            app.apply_active_layer_op("Spin Blur", |_, s| {
+                let mut bp = russet_imaging::BlurGalleryParams::field(15.0);
+                bp.mode = russet_imaging::BlurGalleryMode::Spin;
+                *s = russet_imaging::blur_gallery(s, &bp);
             });
         }
         "filter.tilt_shift" => {
@@ -1150,9 +1789,43 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
                 feather: 0.25,
             });
         }
+        "filter.average" => {
+            app.apply_active_layer_op("Average", |_, s| {
+                let bytes = s.bytes();
+                let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+                for px in bytes.chunks_exact(4) {
+                    if px[3] > 0 {
+                        sr += px[0] as u64;
+                        sg += px[1] as u64;
+                        sb += px[2] as u64;
+                        cnt += 1;
+                    }
+                }
+                if let Some(d) = std::num::NonZeroU64::new(cnt) {
+                    let (ar, ag, ab) = (
+                        (sr / d.get()) as u8,
+                        (sg / d.get()) as u8,
+                        (sb / d.get()) as u8,
+                    );
+                    for px in s.bytes_mut().chunks_exact_mut(4) {
+                        px[0] = ar;
+                        px[1] = ag;
+                        px[2] = ab;
+                    }
+                }
+            });
+        }
         "filter.blur3" => app.apply_active_layer_op("Blur", |_, s| *s = blur_3x3(s)),
+        "filter.blur_more" => {
+            app.apply_active_layer_op("Blur More", |_, s| *s = russet_imaging::blur_more(s));
+        }
         "filter.box_blur" => app.dialog = Some(ActiveDialog::BoxBlur { radius: 4 }),
         "filter.gaussian_blur" => app.dialog = Some(ActiveDialog::GaussianBlur { radius: 8.0 }),
+        "filter.lens_blur" => {
+            app.apply_active_layer_op("Lens Blur", |_, s| {
+                *s = russet_imaging::lens_blur(s, russet_imaging::LensBlurParams::default());
+            });
+        }
         "filter.motion_blur" => {
             app.dialog = Some(ActiveDialog::MotionBlur {
                 angle: 30.0,
@@ -1160,10 +1833,44 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             });
         }
         "filter.radial_blur" => app.dialog = Some(ActiveDialog::RadialBlur { amount: 20.0 }),
+        "filter.radial_blur_spin" => {
+            app.apply_active_layer_op("Radial Blur (Spin)", |_, s| {
+                *s = russet_imaging::radial_blur_spin(s, 20.0, 0.5, 0.5);
+            });
+        }
+        "filter.shape_blur" => {
+            app.apply_active_layer_op("Shape Blur", |_, s| {
+                *s = russet_imaging::shape_blur(s, 8, russet_imaging::BlurShape::Hexagon);
+            });
+        }
+        "filter.smart_blur" => {
+            app.apply_active_layer_op("Smart Blur", |_, s| {
+                *s = russet_imaging::smart_blur(
+                    s,
+                    3.0,
+                    25.0,
+                    russet_imaging::SmartBlurQuality::Low,
+                    russet_imaging::SmartBlurMode::Normal,
+                );
+            });
+        }
         "filter.surface_blur" => {
             app.dialog = Some(ActiveDialog::SurfaceBlur {
                 radius: 6,
                 threshold: 25,
+            });
+        }
+        "filter.displace" => {
+            app.apply_active_layer_op("Displace", |_, s| {
+                let copy = s.clone();
+                *s = russet_imaging::displace(
+                    s,
+                    &copy,
+                    10.0,
+                    10.0,
+                    true,
+                    russet_imaging::DistortEdge::WrapAround,
+                );
             });
         }
         "filter.pinch" => app.dialog = Some(ActiveDialog::Pinch { amount: 50.0 }),
@@ -1178,6 +1885,15 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
                 size: RippleSize::Medium,
             });
         }
+        "filter.shear" => {
+            app.apply_active_layer_op("Shear", |_, s| {
+                *s = russet_imaging::shear(
+                    s,
+                    &[(0.0, 0.0), (0.5, 0.35), (1.0, 0.0)],
+                    russet_imaging::DistortEdge::WrapAround,
+                );
+            });
+        }
         "filter.spherize" => {
             app.dialog = Some(ActiveDialog::Spherize {
                 amount: 75.0,
@@ -1185,12 +1901,25 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             });
         }
         "filter.twirl" => app.dialog = Some(ActiveDialog::Twirl { angle: 90.0 }),
+        "filter.wave" => {
+            app.apply_active_layer_op("Wave", |_, s| {
+                *s = russet_imaging::wave(s, russet_imaging::WaveParams::default());
+            });
+        }
         "filter.zigzag" => {
             app.dialog = Some(ActiveDialog::ZigZag {
                 amount: 30.0,
                 ridges: 5.0,
                 style: ZigZagStyle::PondRipples,
             });
+        }
+        "filter.add_noise" => {
+            app.apply_active_layer_op("Add Noise", |_, s| {
+                *s = russet_imaging::modern_grain(s, 25.0, 15.0, 50.0, 42);
+            });
+        }
+        "filter.despeckle" => {
+            app.apply_active_layer_op("Despeckle", |_, s| *s = russet_imaging::despeckle(s));
         }
         "filter.dust" => {
             app.dialog = Some(ActiveDialog::DustAndScratches {
@@ -1199,16 +1928,104 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             });
         }
         "filter.median" => app.dialog = Some(ActiveDialog::Median { radius: 2 }),
+        "filter.reduce_noise" => {
+            app.apply_active_layer_op("Reduce Noise", |_, s| {
+                *s = russet_imaging::reduce_noise(s, russet_imaging::ReduceNoiseParams::default());
+            });
+        }
+        "filter.color_halftone" => {
+            app.apply_active_layer_op("Color Halftone", |_, s| {
+                *s = russet_imaging::color_halftone(s, 8.0, [108.0, 162.0, 90.0]);
+            });
+        }
+        "filter.crystallize" => {
+            app.apply_active_layer_op("Crystallize", |_, s| {
+                *s = russet_imaging::crystallize(s, 10.0, 1);
+            });
+        }
+        "filter.facet" => {
+            app.apply_active_layer_op("Facet", |_, s| *s = russet_imaging::facet(s));
+        }
+        "filter.fragment" => {
+            app.apply_active_layer_op("Fragment", |_, s| *s = russet_imaging::fragment(s));
+        }
+        "filter.mezzotint" => {
+            app.apply_active_layer_op("Mezzotint", |_, s| {
+                *s = russet_imaging::mezzotint(s, russet_imaging::MezzotintPattern::FineDots, 1);
+            });
+        }
         "filter.mosaic" => app.dialog = Some(ActiveDialog::Mosaic { cell_size: 16 }),
+        "filter.pointillize" => {
+            let bg = app.bg_color;
+            app.apply_active_layer_op("Pointillize", move |_, s| {
+                *s = russet_imaging::pointillize(s, 10.0, [bg[0], bg[1], bg[2], 255], 1);
+            });
+        }
+        "filter.clouds" => {
+            let (fg, bg) = (app.fg_color, app.bg_color);
+            app.apply_active_layer_op("Clouds", move |_, s| {
+                *s = russet_imaging::clouds(s, fg, bg, 42, false);
+            });
+        }
+        "filter.difference_clouds" => {
+            let (fg, bg) = (app.fg_color, app.bg_color);
+            app.apply_active_layer_op("Difference Clouds", move |_, s| {
+                *s = russet_imaging::clouds(s, fg, bg, 42, true);
+            });
+        }
+        "filter.fibers" => {
+            let (fg, bg) = (app.fg_color, app.bg_color);
+            app.apply_active_layer_op("Fibers", move |_, s| {
+                *s = russet_imaging::fibers(s, 16.0, 4.0, fg, bg, 42);
+            });
+        }
+        "filter.lens_flare" => {
+            app.apply_active_layer_op("Lens Flare", |_, s| {
+                *s = russet_imaging::lens_flare(
+                    s,
+                    0.5,
+                    0.5,
+                    100.0,
+                    russet_imaging::LensFlareType::Zoom,
+                );
+            });
+        }
+        "filter.lighting_effects" => {
+            app.apply_active_layer_op("Lighting Effects", |_, s| {
+                *s =
+                    russet_imaging::lighting_effects(s, &russet_imaging::LightingParams::default());
+            });
+        }
+        "filter.relight" => {
+            app.apply_active_layer_op("Relight", |_, s| {
+                *s = russet_imaging::relight(s, russet_imaging::RelightParams::default());
+            });
+        }
         "filter.sharpen" => app.apply_active_layer_op("Sharpen", |_, s| *s = sharpen_3x3(s)),
+        "filter.sharpen_edges" => {
+            app.apply_active_layer_op("Sharpen Edges", |_, s| {
+                *s = russet_imaging::sharpen_edges(s);
+            });
+        }
         "filter.sharpen_more" => {
             app.apply_active_layer_op("Sharpen More", |_, s| *s = sharpen_more_3x3(s));
+        }
+        "filter.smart_sharpen" => {
+            app.apply_active_layer_op("Smart Sharpen", |_, s| {
+                *s =
+                    russet_imaging::smart_sharpen(s, russet_imaging::SmartSharpenParams::default());
+            });
         }
         "filter.usm" => {
             app.dialog = Some(ActiveDialog::UnsharpMask {
                 amount: 150.0,
                 radius: 2.0,
                 threshold: 0,
+            });
+        }
+        "filter.diffuse" => {
+            app.apply_active_layer_op("Diffuse", |_, s| {
+                *s = russet_imaging::diffuse(s, russet_imaging::DiffuseMode::Normal, 1);
             });
         }
         "filter.emboss" => {
@@ -1218,9 +2035,105 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
                 amount: 100,
             });
         }
+        "filter.extrude" => {
+            app.apply_active_layer_op("Extrude", |_, s| {
+                *s = russet_imaging::extrude(
+                    s,
+                    russet_imaging::ExtrudeType::Blocks,
+                    24,
+                    30.0,
+                    russet_imaging::ExtrudeDepthMode::Random,
+                    false,
+                    false,
+                    1,
+                );
+            });
+        }
         "filter.find_edges" => app.apply_active_layer_op("Find Edges", |_, s| *s = find_edges(s)),
+        "filter.oil_paint" => {
+            app.apply_active_layer_op("Oil Paint", |_, s| {
+                *s = russet_imaging::oil_paint(s, russet_imaging::OilPaintParams::default());
+            });
+        }
         "filter.solarize" => app.apply_active_layer_op("Solarize", |_, s| *s = solarize(s)),
+        "filter.tiles" => {
+            let (fg, bg) = (app.fg_color, app.bg_color);
+            app.apply_active_layer_op("Tiles", move |_, s| {
+                *s = russet_imaging::tiles(
+                    s,
+                    10,
+                    10.0,
+                    russet_imaging::TilesFill::Background,
+                    [fg[0], fg[1], fg[2], 255],
+                    [bg[0], bg[1], bg[2], 255],
+                    1,
+                );
+            });
+        }
+        "filter.trace_contour" => {
+            app.apply_active_layer_op("Trace Contour", |_, s| {
+                *s = russet_imaging::trace_contour(s, 128, russet_imaging::ContourEdge::Lower);
+            });
+        }
+        "filter.wind" => {
+            app.apply_active_layer_op("Wind", |_, s| {
+                *s = russet_imaging::wind(
+                    s,
+                    russet_imaging::WindMethod::Wind,
+                    russet_imaging::WindDirection::FromRight,
+                    1,
+                );
+            });
+        }
+        "filter.de_interlace" => {
+            app.apply_active_layer_op("De-Interlace", |_, s| {
+                *s = russet_imaging::de_interlace(
+                    s,
+                    russet_imaging::DeInterlaceField::Odd,
+                    russet_imaging::DeInterlaceCreation::Interpolation,
+                );
+            });
+        }
+        "filter.ntsc_colors" => {
+            app.apply_active_layer_op("NTSC Colors", |_, s| {
+                *s = russet_imaging::ntsc_colors(s);
+            });
+        }
+        "filter.custom_filter" => {
+            app.apply_active_layer_op("Custom Filter", |_, s| {
+                let k = [
+                    0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, -1, 5, -1, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0,
+                ];
+                *s = russet_imaging::custom_filter(s, &k, 1, 0);
+            });
+        }
         "filter.high_pass" => app.dialog = Some(ActiveDialog::HighPass { radius: 8.0 }),
+        "filter.hsb_hsl" => {
+            app.apply_active_layer_op("HSB/HSL", |_, s| {
+                *s = russet_imaging::hsb_hsl(
+                    s,
+                    russet_imaging::HsbHslModel::Rgb,
+                    russet_imaging::HsbHslModel::Hsl,
+                );
+            });
+        }
+        "filter.maximum" => {
+            app.apply_active_layer_op("Maximum", |_, s| {
+                *s = russet_imaging::maximum(s, 2.0, russet_imaging::PreserveShape::Roundness);
+            });
+        }
+        "filter.minimum" => {
+            app.apply_active_layer_op("Minimum", |_, s| {
+                *s = russet_imaging::minimum(s, 2.0, russet_imaging::PreserveShape::Roundness);
+            });
+        }
+        "filter.offset" => {
+            app.apply_active_layer_op("Offset", |_, s| {
+                let dx = (s.width() / 4) as i32;
+                let dy = (s.height() / 4) as i32;
+                *s = russet_imaging::offset(s, dx, dy, russet_imaging::OffsetUndefined::WrapAround);
+            });
+        }
 
         // View
         "view.zoom_in" => {
@@ -1245,10 +2158,24 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
                 tab.zoom = 2.0;
             }
         }
+        "view.screen_standard" => {
+            app.screen_mode = ScreenMode::Standard;
+            app.status_message = app.screen_mode.label().into();
+        }
+        "view.screen_full_menus" => {
+            app.screen_mode = ScreenMode::FullWithMenus;
+            app.status_message = app.screen_mode.label().into();
+        }
+        "view.screen_canvas_only" => {
+            app.screen_mode = ScreenMode::CanvasOnly;
+            app.status_message = app.screen_mode.label().into();
+        }
         "view.flip_h" => app.vis.view_flip_horizontal = !app.vis.view_flip_horizontal,
         "view.reset_rot" => app.reset_view_rotation(),
+        "view.sel_edges" => app.vis.show_selection_edges = !app.vis.show_selection_edges,
         "view.rulers" => app.vis.show_rulers = !app.vis.show_rulers,
         "view.guides" => app.vis.show_guides = !app.vis.show_guides,
+        "view.lock_guides" => app.vis.lock_guides = !app.vis.lock_guides,
         "view.grid" => app.vis.show_grid = !app.vis.show_grid,
         "view.new_guide" => {
             app.dialog = Some(ActiveDialog::NewGuide {
@@ -1359,6 +2286,7 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
         "window.toggle_options" => app.vis.show_options_bar = !app.vis.show_options_bar,
         "window.toggle_tools" => app.vis.show_tools_rail = !app.vis.show_tools_rail,
         "window.toggle_contextual" => app.vis.show_contextual_bar = !app.vis.show_contextual_bar,
+        "window.toggle_timeline" => app.vis.show_timeline = !app.vis.show_timeline,
 
         // Help
         "help.about" => app.dialog = Some(ActiveDialog::About),
@@ -1366,7 +2294,69 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             app.splash.shown_at = Instant::now();
             app.splash.visible = true;
         }
-        _ => {}
+        other => {
+            if let Some(gkey) = other.strip_prefix("filter.gallery.") {
+                if let Some(kind) = russet_imaging::GalleryFilterKind::from_name(gkey) {
+                    let (fg, bg) = (app.fg_color, app.bg_color);
+                    let label = format!("Filter Gallery: {gkey}");
+                    app.apply_active_layer_op(&label, move |_, s| {
+                        let mut eff = russet_imaging::GalleryEffect::new(kind);
+                        eff.foreground = fg;
+                        eff.background = bg;
+                        *s = russet_imaging::apply_gallery_effect(s, &eff);
+                    });
+                }
+            } else if let Some(nkey) = other.strip_prefix("filter.neural.") {
+                let kind = match nkey {
+                    "skin_smoothing" => Some(russet_imaging::NeuralFilterKind::SkinSmoothing),
+                    "colorize" => Some(russet_imaging::NeuralFilterKind::Colorize),
+                    "super_zoom" => Some(russet_imaging::NeuralFilterKind::SuperZoom),
+                    "style_transfer" => Some(russet_imaging::NeuralFilterKind::StyleTransfer),
+                    "depth_blur" => Some(russet_imaging::NeuralFilterKind::DepthBlur),
+                    "jpeg_removal" => Some(russet_imaging::NeuralFilterKind::JpegArtifactsRemoval),
+                    _ => None,
+                };
+                if let Some(k) = kind {
+                    let label = format!("Neural Filter: {nkey}");
+                    app.apply_active_layer_op(&label, move |_, s| {
+                        *s = russet_imaging::apply_neural_filter(s, k, 0.7);
+                    });
+                }
+            } else if let Some(wkey) = other.strip_prefix("transform.warp.") {
+                let style = match wkey {
+                    "arc" => Some(russet_imaging::WarpStyle::Arc),
+                    "arc_lower" => Some(russet_imaging::WarpStyle::ArcLower),
+                    "arc_upper" => Some(russet_imaging::WarpStyle::ArcUpper),
+                    "arch" => Some(russet_imaging::WarpStyle::Arch),
+                    "bulge" => Some(russet_imaging::WarpStyle::Bulge),
+                    "shell_lower" => Some(russet_imaging::WarpStyle::ShellLower),
+                    "shell_upper" => Some(russet_imaging::WarpStyle::ShellUpper),
+                    "flag" => Some(russet_imaging::WarpStyle::Flag),
+                    "wave" => Some(russet_imaging::WarpStyle::Wave),
+                    "fish" => Some(russet_imaging::WarpStyle::Fish),
+                    "rise" => Some(russet_imaging::WarpStyle::Rise),
+                    "fisheye" => Some(russet_imaging::WarpStyle::Fisheye),
+                    "inflate" => Some(russet_imaging::WarpStyle::Inflate),
+                    "squeeze" => Some(russet_imaging::WarpStyle::Squeeze),
+                    "twist" => Some(russet_imaging::WarpStyle::Twist),
+                    "cylinder" => Some(russet_imaging::WarpStyle::Cylinder),
+                    _ => None,
+                };
+                if let Some(st) = style {
+                    let label = format!("Warp: {wkey}");
+                    app.apply_active_layer_op(&label, move |_, s| {
+                        *s = russet_imaging::warp_surface(
+                            s,
+                            russet_imaging::WarpParams {
+                                style: st,
+                                bend: 35.0,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1408,5 +2398,65 @@ mod tests {
         vis.show_in_app_menu = false;
         vis.enforce_menu_invariant();
         assert!(vis.show_global_menu || vis.show_in_app_menu);
+    }
+
+    #[test]
+    fn all_47_global_menu_filter_gallery_ids_resolve() {
+        let keys = [
+            "coloredpencil",
+            "cutout",
+            "drybrush",
+            "filmgrain",
+            "fresco",
+            "neonglow",
+            "paintdaubs",
+            "paletteknife",
+            "plasticwrap",
+            "posteredges",
+            "roughpastels",
+            "smudgestick",
+            "sponge",
+            "underpainting",
+            "watercolor",
+            "accentededges",
+            "angledstrokes",
+            "crosshatch",
+            "darkstrokes",
+            "inkoutlines",
+            "spatter",
+            "sprayedstrokes",
+            "sumie",
+            "diffuseglow",
+            "glass",
+            "oceanripple",
+            "basrelief",
+            "chalkcharcoal",
+            "charcoal",
+            "chrome",
+            "contecrayon",
+            "graphicpen",
+            "halftonepattern",
+            "notepaper",
+            "photocopy",
+            "plaster",
+            "reticulation",
+            "stamp",
+            "tornedges",
+            "waterpaper",
+            "glowingedges",
+            "craquelure",
+            "grain",
+            "mosaictiles",
+            "patchwork",
+            "stainedglass",
+            "texturizer",
+        ];
+        assert_eq!(keys.len(), 47);
+        for k in keys {
+            assert!(
+                russet_imaging::GalleryFilterKind::from_name(k).is_some(),
+                "Global menu filter gallery key `{k}` failed to resolve"
+            );
+        }
     }
 }

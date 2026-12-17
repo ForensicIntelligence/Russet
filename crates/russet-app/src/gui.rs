@@ -3478,13 +3478,24 @@ impl RussetApp {
                             if qresp.on_hover_text("Edit in Quick Mask Mode (Q)").clicked() {
                                 self.vis.quick_mask_mode = !self.vis.quick_mask_mode;
                             }
-                            // Screen Mode cycle button (F)
-                            if ui
-                                .small_button("[F]")
+                            // Screen Mode vector icon button (F)
+                            ui.add_space(2.0);
+                            let (frect, fresp) = ui
+                                .allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+                            if self.screen_mode != ScreenMode::Standard || fresp.hovered() {
+                                ui.painter().rect_filled(frect, 3.0, StudioTheme::SELECTED);
+                            }
+                            crate::icons::draw_screen_mode_icon(
+                                ui.painter(),
+                                frect,
+                                self.screen_mode,
+                            );
+                            if fresp
                                 .on_hover_text(format!("{} (F)", self.screen_mode.label()))
                                 .clicked()
                             {
                                 self.screen_mode = self.screen_mode.next();
+                                self.status_message = self.screen_mode.label().into();
                             }
                         });
                     });

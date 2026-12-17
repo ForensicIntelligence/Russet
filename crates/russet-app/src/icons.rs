@@ -918,3 +918,71 @@ pub fn draw_home_icon(painter: &egui::Painter, rect: Rect) {
     let body = Rect::from_min_max(c + Vec2::new(-4.2, 0.0), c + Vec2::new(4.2, 5.5));
     painter.rect_stroke(body, 0.5, st, egui::StrokeKind::Middle);
 }
+
+/// Draws Photoshop's vector Change Screen Mode icon (`F`) at the bottom of the tool rail:
+/// - `Standard`: classic window frame with top title strip + inner canvas box
+/// - `FullWithMenus`: full display frame with top menu bar strip + corner expansion chevrons
+/// - `CanvasOnly`: borderless full-screen 4-corner expansion brackets
+pub fn draw_screen_mode_icon(painter: &egui::Painter, rect: Rect, mode: crate::state::ScreenMode) {
+    let active = mode != crate::state::ScreenMode::Standard;
+    let col = icon_color(active);
+    let dim = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150);
+    let st = Stroke::new(1.25_f32, col);
+    let c = rect.center();
+    let frame = Rect::from_center_size(c, Vec2::new(15.0, 11.5));
+
+    match mode {
+        crate::state::ScreenMode::Standard => {
+            painter.rect_stroke(frame, 1.0, st, egui::StrokeKind::Middle);
+            // Top title bar strip
+            let bar = Rect::from_min_max(
+                frame.min + Vec2::new(0.5, 0.5),
+                Pos2::new(frame.max.x - 0.5, frame.min.y + 3.2),
+            );
+            painter.rect_filled(bar, 0.0, col);
+            // Subtle inner canvas rectangle
+            let inner = Rect::from_min_max(
+                frame.min + Vec2::new(2.5, 5.0),
+                frame.max - Vec2::new(2.5, 2.0),
+            );
+            painter.rect_stroke(
+                inner,
+                0.0,
+                Stroke::new(0.9_f32, dim),
+                egui::StrokeKind::Middle,
+            );
+        }
+        crate::state::ScreenMode::FullWithMenus => {
+            painter.rect_stroke(frame, 1.0, st, egui::StrokeKind::Middle);
+            let bar = Rect::from_min_max(
+                frame.min + Vec2::new(0.5, 0.5),
+                Pos2::new(frame.max.x - 0.5, frame.min.y + 2.6),
+            );
+            painter.rect_filled(bar, 0.0, col);
+            // Diagonal expand arrow inside canvas
+            let p0 = c + Vec2::new(-3.2, 3.2);
+            let p1 = c + Vec2::new(3.2, -1.2);
+            painter.line_segment([p0, p1], Stroke::new(1.1_f32, col));
+            painter.line_segment([p1, p1 + Vec2::new(-2.8, 0.0)], Stroke::new(1.1_f32, col));
+            painter.line_segment([p1, p1 + Vec2::new(0.0, 2.5)], Stroke::new(1.1_f32, col));
+        }
+        crate::state::ScreenMode::CanvasOnly => {
+            // 4-corner full-screen brackets
+            let arm = 4.0_f32;
+            let tl = frame.left_top();
+            let tr = frame.right_top();
+            let bl = frame.left_bottom();
+            let br = frame.right_bottom();
+            for (pt, dx, dy) in [
+                (tl, arm, arm),
+                (tr, -arm, arm),
+                (bl, arm, -arm),
+                (br, -arm, -arm),
+            ] {
+                painter.line_segment([pt, pt + Vec2::new(dx, 0.0)], st);
+                painter.line_segment([pt, pt + Vec2::new(0.0, dy)], st);
+            }
+            painter.rect_filled(Rect::from_center_size(c, Vec2::new(5.5, 4.0)), 0.5, dim);
+        }
+    }
+}

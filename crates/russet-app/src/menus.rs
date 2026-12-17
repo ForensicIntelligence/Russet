@@ -22,6 +22,34 @@ use crate::state::{
     SelectionModifyKind, StudioTheme, TopDockTab,
 };
 
+/// Formats menu labels with native OS modifier symbols (`⌘`/`⌥`/`⇧` on macOS,
+/// `Ctrl+`/`Alt+`/`Shift+` on Windows and Linux).
+#[cfg(target_os = "macos")]
+#[inline]
+fn os_label(s: &str) -> std::borrow::Cow<'_, str> {
+    std::borrow::Cow::Borrowed(s)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn os_label(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('⌘') && !s.contains('⌥') && !s.contains('⇧') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.replace("⌥⇧⌘", "Alt+Shift+Ctrl+")
+            .replace("⇧⌘", "Shift+Ctrl+")
+            .replace("⌥⌘", "Alt+Ctrl+")
+            .replace('⌘', "Ctrl+")
+            .replace('⌥', "Alt+")
+            .replace('⇧', "Shift+"),
+    )
+}
+
+#[inline]
+fn mbtn(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.button(os_label(label).as_ref())
+}
+
 fn show_menu_bar_toggles(app: &mut RussetApp, ui: &mut egui::Ui) {
     let mut g = app.vis.show_global_menu;
     let can_toggle_g = !g || app.vis.show_in_app_menu;
@@ -105,7 +133,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
             });
             ui.separator();
-            if ui.button("Quit Russet  (⌘Q)").clicked() {
+            if mbtn(ui, "Quit Russet  (⌘Q)").clicked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 ui.close_menu();
             }
@@ -113,7 +141,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
 
         // 2. File
         ui.menu_button("File", |ui| {
-            if ui.button("New…  (⌘N)").clicked() {
+            if mbtn(ui, "New…  (⌘N)").clicked() {
                 app.open_new_document_dialog();
                 ui.close_menu();
             }
@@ -121,12 +149,12 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 app.new_from_clipboard();
                 ui.close_menu();
             }
-            if ui.button("Open…  (⌘O)").clicked() {
+            if mbtn(ui, "Open…  (⌘O)").clicked() {
                 app.open_file_dialog();
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Close  (⌘W)").clicked() {
+            if mbtn(ui, "Close  (⌘W)").clicked() {
                 app.close_active_tab();
                 ui.close_menu();
             }
@@ -134,15 +162,15 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 app.close_other_tabs();
                 ui.close_menu();
             }
-            if ui.button("Save  (⌘S)").clicked() {
+            if mbtn(ui, "Save  (⌘S)").clicked() {
                 app.save_file_dialog(false);
                 ui.close_menu();
             }
-            if ui.button("Save As…  (⇧⌘S)").clicked() {
+            if mbtn(ui, "Save As…  (⇧⌘S)").clicked() {
                 app.save_file_dialog(true);
                 ui.close_menu();
             }
-            if ui.button("Save a Copy…  (⌥⌘S)").clicked() {
+            if mbtn(ui, "Save a Copy…  (⌥⌘S)").clicked() {
                 app.save_file_dialog(true);
                 ui.close_menu();
             }
@@ -152,7 +180,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     app.quick_export_png();
                     ui.close_menu();
                 }
-                if ui.button("Export As…  (⌥⇧⌘W)").clicked() {
+                if mbtn(ui, "Export As…  (⌥⇧⌘W)").clicked() {
                     app.open_export_as_dialog();
                     ui.close_menu();
                 }
@@ -200,29 +228,29 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
 
         // 3. Edit
         ui.menu_button("Edit", |ui| {
-            if ui.button("Undo  (⌘Z)").clicked() {
+            if mbtn(ui, "Undo  (⌘Z)").clicked() {
                 app.undo();
                 ui.close_menu();
             }
-            if ui.button("Redo  (⇧⌘Z)").clicked() {
+            if mbtn(ui, "Redo  (⇧⌘Z)").clicked() {
                 app.redo();
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Cut  (⌘X)").clicked() {
+            if mbtn(ui, "Cut  (⌘X)").clicked() {
                 app.copy_to_clipboard();
                 app.clear_selection_or_layer();
                 ui.close_menu();
             }
-            if ui.button("Copy  (⌘C)").clicked() {
+            if mbtn(ui, "Copy  (⌘C)").clicked() {
                 app.copy_to_clipboard();
                 ui.close_menu();
             }
-            if ui.button("Copy Merged  (⇧⌘C)").clicked() {
+            if mbtn(ui, "Copy Merged  (⇧⌘C)").clicked() {
                 app.copy_to_clipboard();
                 ui.close_menu();
             }
-            if ui.button("Paste  (⌘V)").clicked() {
+            if mbtn(ui, "Paste  (⌘V)").clicked() {
                 app.paste_from_clipboard();
                 ui.close_menu();
             }
@@ -231,7 +259,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Fill…  (⇧F5)").clicked() {
+            if mbtn(ui, "Fill…  (⇧F5)").clicked() {
                 app.dialog = Some(ActiveDialog::Fill {
                     contents: FillChoice::Foreground,
                     opacity_pct: 100.0,
@@ -265,7 +293,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Free Transform  (⌘T)").clicked() {
+            if mbtn(ui, "Free Transform  (⌘T)").clicked() {
                 app.start_free_transform();
                 ui.close_menu();
             }
@@ -446,7 +474,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     });
                     ui.close_menu();
                 }
-                if ui.button("Levels…  (⌘L)").clicked() {
+                if mbtn(ui, "Levels…  (⌘L)").clicked() {
                     app.dialog = Some(ActiveDialog::Levels {
                         input_black: 0,
                         input_white: 255,
@@ -456,7 +484,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     });
                     ui.close_menu();
                 }
-                if ui.button("Curves…  (⌘M)").clicked() {
+                if mbtn(ui, "Curves…  (⌘M)").clicked() {
                     app.dialog = Some(ActiveDialog::Curves {
                         shadow_out: 64,
                         mid_out: 128,
@@ -480,7 +508,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     });
                     ui.close_menu();
                 }
-                if ui.button("Hue/Saturation…  (⌘U)").clicked() {
+                if mbtn(ui, "Hue/Saturation…  (⌘U)").clicked() {
                     app.dialog = Some(ActiveDialog::HueSaturation {
                         hue: 0,
                         saturation: 0,
@@ -489,7 +517,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     });
                     ui.close_menu();
                 }
-                if ui.button("Color Balance…  (⌘B)").clicked() {
+                if mbtn(ui, "Color Balance…  (⌘B)").clicked() {
                     app.dialog = Some(ActiveDialog::ColorBalance {
                         cyan_red: 0,
                         magenta_green: 0,
@@ -498,7 +526,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     });
                     ui.close_menu();
                 }
-                if ui.button("Black & White…  (⌥⇧⌘B)").clicked() {
+                if mbtn(ui, "Black & White…  (⌥⇧⌘B)").clicked() {
                     let d = BlackWhiteWeights::default();
                     app.dialog = Some(ActiveDialog::BlackWhite {
                         red: d.red,
@@ -536,7 +564,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("Invert  (⌘I)").clicked() {
+                if mbtn(ui, "Invert  (⌘I)").clicked() {
                     app.apply_active_layer_op("Invert", |eng, s| eng.invert(s));
                     ui.close_menu();
                 }
@@ -629,7 +657,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("Desaturate  (⇧⌘U)").clicked() {
+                if mbtn(ui, "Desaturate  (⇧⌘U)").clicked() {
                     app.apply_active_layer_op("Desaturate", |_, s| *s = desaturate(s));
                     ui.close_menu();
                 }
@@ -640,22 +668,22 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
             });
 
             ui.separator();
-            if ui.button("Auto Tone  (⇧⌘L)").clicked() {
+            if mbtn(ui, "Auto Tone  (⇧⌘L)").clicked() {
                 app.apply_active_layer_op("Auto Tone", |_, s| *s = equalize(s));
                 ui.close_menu();
             }
-            if ui.button("Auto Contrast  (⌥⇧⌘L)").clicked() {
+            if mbtn(ui, "Auto Contrast  (⌥⇧⌘L)").clicked() {
                 app.apply_auto_contrast();
                 ui.close_menu();
             }
-            if ui.button("Auto Color  (⇧⌘B)").clicked() {
+            if mbtn(ui, "Auto Color  (⇧⌘B)").clicked() {
                 app.apply_active_layer_op("Auto Color", |_, s| {
                     *s = russet_imaging::auto_color_calibrated(s, 0.001);
                 });
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Image Size…  (⌥⌘I)").clicked() {
+            if mbtn(ui, "Image Size…  (⌥⌘I)").clicked() {
                 if let Some(tab) = app.tabs.get(app.active_tab) {
                     let (w, h) = (tab.doc.width, tab.doc.height);
                     app.dialog = Some(ActiveDialog::ImageSize {
@@ -692,7 +720,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
                 ui.close_menu();
             }
-            if ui.button("Canvas Size…  (⌥⌘C)").clicked() {
+            if mbtn(ui, "Canvas Size…  (⌥⌘C)").clicked() {
                 if let Some(tab) = app.tabs.get(app.active_tab) {
                     app.dialog = Some(ActiveDialog::CanvasSize {
                         width: tab.doc.width,
@@ -750,7 +778,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
         // 5. Layer
         ui.menu_button("Layer", |ui| {
             ui.menu_button("New", |ui| {
-                if ui.button("Layer…  (⇧⌘N)").clicked() {
+                if mbtn(ui, "Layer…  (⇧⌘N)").clicked() {
                     app.add_new_raster_layer();
                     ui.close_menu();
                 }
@@ -762,7 +790,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     }
                     ui.close_menu();
                 }
-                if ui.button("Layer Via Copy  (⌘J)").clicked() {
+                if mbtn(ui, "Layer Via Copy  (⌘J)").clicked() {
                     app.duplicate_active_layer();
                     ui.close_menu();
                 }
@@ -917,6 +945,59 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
             });
             ui.menu_button("New Adjustment Layer", |ui| {
+                if ui.button("Brightness/Contrast").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Brightness/Contrast 1",
+                            AdjustmentSpec::BrightnessContrast {
+                                brightness: 0.0,
+                                contrast: 0.0,
+                                legacy: false,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Brightness/Contrast Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Exposure").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Exposure 1",
+                            AdjustmentSpec::Exposure {
+                                exposure: 0.0,
+                                offset: 0.0,
+                                gamma: 1.0,
+                            },
+                            None,
+                        );
+                        tab.commit_state("Exposure Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Posterize").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Posterize 1",
+                            AdjustmentSpec::Posterize { levels: 4 },
+                            None,
+                        );
+                        tab.commit_state("Posterize Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Threshold").clicked() {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.doc.add_adjustment_layer(
+                            "Threshold 1",
+                            AdjustmentSpec::Threshold { level: 128 },
+                            None,
+                        );
+                        tab.commit_state("Threshold Adjustment Layer");
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Invert").clicked() {
                     if let Some(tab) = app.active_tab_mut() {
                         tab.doc
@@ -1177,7 +1258,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                     ui.close_menu();
                 }
             });
-            if ui.button("Create/Release Clipping Mask  (⌥⌘G)").clicked() {
+            if mbtn(ui, "Create/Release Clipping Mask  (⌥⌘G)").clicked() {
                 if let Some(tab) = app.active_tab_mut() {
                     if let Some(aid) = tab.doc.active_layer_id {
                         if let Some(l) = tab.doc.layer_mut(aid) {
@@ -1190,25 +1271,25 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
             }
             ui.separator();
             ui.menu_button("Arrange", |ui| {
-                if ui.button("Bring to Front  (⇧⌘])").clicked() {
+                if mbtn(ui, "Bring to Front  (⇧⌘])").clicked() {
                     app.arrange_active_layer(2);
                     ui.close_menu();
                 }
-                if ui.button("Bring Forward  (⌘])").clicked() {
+                if mbtn(ui, "Bring Forward  (⌘])").clicked() {
                     app.arrange_active_layer(1);
                     ui.close_menu();
                 }
-                if ui.button("Send Backward  (⌘[)").clicked() {
+                if mbtn(ui, "Send Backward  (⌘[)").clicked() {
                     app.arrange_active_layer(-1);
                     ui.close_menu();
                 }
-                if ui.button("Send to Back  (⇧⌘[)").clicked() {
+                if mbtn(ui, "Send to Back  (⇧⌘[)").clicked() {
                     app.arrange_active_layer(-2);
                     ui.close_menu();
                 }
             });
             ui.separator();
-            if ui.button("Merge Visible  (⇧⌘E)").clicked() {
+            if mbtn(ui, "Merge Visible  (⇧⌘E)").clicked() {
                 app.flatten_active_document();
                 ui.close_menu();
             }
@@ -1252,14 +1333,14 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
 
         // 7. Select
         ui.menu_button("Select", |ui| {
-            if ui.button("All  (⌘A)").clicked() {
+            if mbtn(ui, "All  (⌘A)").clicked() {
                 if let Some(tab) = app.active_tab_mut() {
                     tab.doc.selection =
                         Some(Arc::new(SelectionMask::full(tab.doc.width, tab.doc.height)));
                 }
                 ui.close_menu();
             }
-            if ui.button("Deselect  (⌘D)").clicked() {
+            if mbtn(ui, "Deselect  (⌘D)").clicked() {
                 if let Some(tab) = app.active_tab_mut() {
                     if let Some(sel) = tab.doc.selection.take() {
                         tab.last_selection = Some((*sel).clone());
@@ -1267,7 +1348,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
                 ui.close_menu();
             }
-            if ui.button("Reselect  (⇧⌘D)").clicked() {
+            if mbtn(ui, "Reselect  (⇧⌘D)").clicked() {
                 if let Some(tab) = app.active_tab_mut() {
                     if let Some(prev) = tab.last_selection.clone() {
                         tab.doc.selection = Some(Arc::new(prev));
@@ -1275,7 +1356,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
                 ui.close_menu();
             }
-            if ui.button("Inverse  (⇧⌘I)").clicked() {
+            if mbtn(ui, "Inverse  (⇧⌘I)").clicked() {
                 app.invert_selection();
                 ui.close_menu();
             }
@@ -1289,7 +1370,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 });
                 ui.close_menu();
             }
-            if ui.button("Select and Mask…  (⌥⌘R)").clicked() {
+            if mbtn(ui, "Select and Mask…  (⌥⌘R)").clicked() {
                 app.dialog = Some(ActiveDialog::SelectAndMask {
                     smooth: 0.0,
                     feather: 0.0,
@@ -1372,7 +1453,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("Camera Raw Filter…  (⇧⌘A)").clicked() {
+            if mbtn(ui, "Camera Raw Filter…  (⇧⌘A)").clicked() {
                 app.open_camera_raw_dialog();
                 ui.close_menu();
             }
@@ -1499,7 +1580,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 });
                 ui.close_menu();
             }
-            if ui.button("Liquify / Warp…  (⇧⌘X)").clicked() {
+            if mbtn(ui, "Liquify / Warp…  (⇧⌘X)").clicked() {
                 app.dialog = Some(ActiveDialog::LiquifyWarp {
                     preset: 1,
                     strength: 35.0,
@@ -1593,8 +1674,12 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                             sb += px[2] as u64;
                             n += 1;
                         }
-                        if n > 0 {
-                            let (r, g, b) = ((sr / n) as u8, (sg / n) as u8, (sb / n) as u8);
+                        if let Some(d) = std::num::NonZeroU64::new(n) {
+                            let (r, g, b) = (
+                                (sr / d.get()) as u8,
+                                (sg / d.get()) as u8,
+                                (sb / d.get()) as u8,
+                            );
                             for px in s.bytes_mut().chunks_exact_mut(4) {
                                 px[0] = r;
                                 px[1] = g;
@@ -1750,6 +1835,12 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 }
             });
             ui.menu_button("Noise", |ui| {
+                if ui.button("Add Noise").clicked() {
+                    app.apply_active_layer_op("Add Noise", |_, s| {
+                        *s = russet_imaging::modern_grain(s, 25.0, 15.0, 50.0, 42);
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("Despeckle").clicked() {
                     app.apply_active_layer_op("Despeckle", |_, s| {
                         *s = russet_imaging::filters_detail::despeckle(s)
@@ -2094,23 +2185,23 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
 
         // 9. View
         ui.menu_button("View", |ui| {
-            if ui.button("Zoom In  (⌘+)").clicked() {
+            if mbtn(ui, "Zoom In  (⌘+)").clicked() {
                 if let Some(tab) = app.active_tab_mut() {
                     tab.zoom = (tab.zoom * 1.25).min(32.0);
                 }
                 ui.close_menu();
             }
-            if ui.button("Zoom Out  (⌘-)").clicked() {
+            if mbtn(ui, "Zoom Out  (⌘-)").clicked() {
                 if let Some(tab) = app.active_tab_mut() {
                     tab.zoom = (tab.zoom / 1.25).max(0.05);
                 }
                 ui.close_menu();
             }
-            if ui.button("Fit on Screen  (⌘0)").clicked() {
+            if mbtn(ui, "Fit on Screen  (⌘0)").clicked() {
                 app.fit_active_canvas();
                 ui.close_menu();
             }
-            if ui.button("100%  (⌘1)").clicked() {
+            if mbtn(ui, "100%  (⌘1)").clicked() {
                 if let Some(tab) = app.active_tab_mut() {
                     tab.zoom = 1.0;
                     tab.pan = egui::Vec2::ZERO;
@@ -2124,6 +2215,21 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                 ui.close_menu();
             }
             ui.separator();
+            ui.menu_button("Screen Mode", |ui| {
+                use crate::state::ScreenMode;
+                for (lbl, mode) in [
+                    ("Standard Screen Mode", ScreenMode::Standard),
+                    ("Full Screen Mode with Menu Bar", ScreenMode::FullWithMenus),
+                    ("Full Screen Canvas Mode", ScreenMode::CanvasOnly),
+                ] {
+                    if ui.selectable_label(app.screen_mode == mode, lbl).clicked() {
+                        app.screen_mode = mode;
+                        app.status_message = mode.label().into();
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.separator();
             ui.checkbox(&mut app.vis.view_flip_horizontal, "Flip Horizontal");
             if ui.button("Reset View Rotation (0°)").clicked() {
                 app.reset_view_rotation();
@@ -2132,10 +2238,10 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
             ui.separator();
             ui.menu_button("Show", |ui| {
                 ui.checkbox(&mut app.vis.show_selection_edges, "Selection Edges");
-                ui.checkbox(&mut app.vis.show_grid, "Grid  (⌘')");
-                ui.checkbox(&mut app.vis.show_guides, "Guides  (⌘;)");
+                ui.checkbox(&mut app.vis.show_grid, os_label("Grid  (⌘')").as_ref());
+                ui.checkbox(&mut app.vis.show_guides, os_label("Guides  (⌘;)").as_ref());
             });
-            ui.checkbox(&mut app.vis.show_rulers, "Rulers  (⌘R)");
+            ui.checkbox(&mut app.vis.show_rulers, os_label("Rulers  (⌘R)").as_ref());
             ui.separator();
             ui.menu_button("Guides", |ui| {
                 if ui.button("New Guide…").clicked() {
