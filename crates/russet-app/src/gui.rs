@@ -6607,7 +6607,7 @@ impl RussetApp {
                                     ui.painter().rect_stroke(
                                         rect,
                                         0.0,
-                                        egui::Stroke::new(1.0, StudioTheme::LINE),
+                                        egui::Stroke::new(1.0_f32, StudioTheme::LINE),
                                         egui::StrokeKind::Outside,
                                     );
                                 }
