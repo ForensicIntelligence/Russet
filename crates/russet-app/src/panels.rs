@@ -2188,6 +2188,13 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
         let mut ctx_merge_visible = false;
         let mut ctx_flatten = false;
         let mut footer_delete_selected = false;
+        let mut drag_delete_target: Option<LayerId> = None;
+        let mut drag_duplicate_target: Option<LayerId> = None;
+        let mut drag_reorder_target: Option<(LayerId, LayerId, bool)> = None;
+        let mut row_rects: Vec<(LayerId, egui::Rect)> = Vec::new();
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let pointer_released = ui.input(|i| i.pointer.any_released());
+        let pointer_down = ui.input(|i| i.pointer.primary_down());
 
         let filter_kind = app.vis.layer_filter_kind;
         let search = app.vis.layer_search.to_ascii_lowercase();
@@ -2312,20 +2319,31 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                         if layer_clipped {
                             ui.label("↳");
                         }
-                        // Live rendered 36×24 thumbnail over checkerboard!
+                        // Live rendered 36×24 thumbnail over checkerboard (click to select, drag to reorder/trash!)
                         if let Some(tid) = thumb_id {
                             let img_resp = ui.add(
                                 egui::Image::new(egui::load::SizedTexture::new(
                                     tid,
                                     egui::vec2(36.0, 24.0),
                                 ))
-                                .sense(egui::Sense::click()),
+                                .sense(egui::Sense::click_and_drag()),
                             );
-                            if img_resp.clicked() {
+                            if img_resp.drag_started() && inline_rename_id != Some(layer_id) {
+                                app.dragging_layer = Some(layer_id);
+                            } else if img_resp.clicked() {
                                 select_req = Some((layer_id, false, mod_shift, mod_cmd));
                             }
-                        } else if ui.small_button(badge_str).clicked() {
-                            select_req = Some((layer_id, false, mod_shift, mod_cmd));
+                        } else {
+                            let bresp = ui.add(
+                                egui::Button::new(badge_str)
+                                    .small()
+                                    .sense(egui::Sense::click_and_drag()),
+                            );
+                            if bresp.drag_started() && inline_rename_id != Some(layer_id) {
+                                app.dragging_layer = Some(layer_id);
+                            } else if bresp.clicked() {
+                                select_req = Some((layer_id, false, mod_shift, mod_cmd));
+                            }
                         }
                         // Optional live Mask thumbnail (click to edit mask directly!)
                         if let Some(mtid) = mthumb_id {
@@ -2352,16 +2370,17 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                             ui.label(egui::RichText::new("[VM]").size(9.5).weak());
                         }
 
-                        // In-place inline layer rename when double-clicked!
+                        // In-place inline layer rename when double-clicked directly on the layer name!
                         if inline_rename_id == Some(layer_id) {
                             if let Some((_, ref mut draft_text, ref mut needs_focus)) =
                                 tab.inline_rename_layer
                             {
                                 let te_id =
                                     ui.make_persistent_id(("inline_layer_rename", layer_id.0));
+                                let avail_w = ui.available_width().max(80.0);
                                 let out = egui::TextEdit::singleline(draft_text)
                                     .id(te_id)
-                                    .desired_width(120.0)
+                                    .desired_width(avail_w)
                                     .show(ui);
                                 if *needs_focus {
                                     out.response.request_focus();
@@ -2384,14 +2403,37 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                                 }
                             }
                         } else {
-                            let resp = ui.selectable_label(false, &layer_name_owned);
-                            if resp.double_clicked() {
+                            // Full remaining-width interactive label area (NO overlapping widget on top!)
+                            // Supports: single-click select, Shift/Cmd multi-select, double-click inline rename,
+                            // drag-to-trash / drag-to-duplicate / drag-to-reorder, and right-click context menu.
+                            let right_icons_w = (if layer_has_fx { 18.0 } else { 0.0 })
+                                + (if layer_locked { 18.0 } else { 0.0 });
+                            let label_w = (ui.available_width() - right_icons_w).max(48.0);
+                            let (lrect, lresp) = ui.allocate_exact_size(
+                                egui::vec2(label_w, 24.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let name_color = if is_selected {
+                                egui::Color32::WHITE
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            ui.painter().with_clip_rect(lrect).text(
+                                egui::pos2(lrect.min.x + 2.0, lrect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &layer_name_owned,
+                                egui::FontId::proportional(11.5),
+                                name_color,
+                            );
+                            if lresp.drag_started() {
+                                app.dragging_layer = Some(layer_id);
+                            } else if lresp.double_clicked() {
                                 start_inline_rename = Some((layer_id, layer_name_owned.clone()));
                                 select_req = Some((layer_id, false, false, false));
-                            } else if resp.clicked() {
+                            } else if lresp.clicked() {
                                 select_req = Some((layer_id, false, mod_shift, mod_cmd));
                             }
-                            resp.context_menu(|ui| {
+                            lresp.context_menu(|ui| {
                                 if ui.button("Rename Layer").clicked() {
                                     start_inline_rename =
                                         Some((layer_id, layer_name_owned.clone()));
@@ -2459,67 +2501,7 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                     });
                 });
 
-            // Also allow clicking or right-clicking the empty space of the layer row!
-            let row_interact = ui.interact(
-                frame_resp.response.rect,
-                ui.make_persistent_id(("layer_row_bg", layer_id.0)),
-                egui::Sense::click(),
-            );
-            if row_interact.clicked() && select_req.is_none() && inline_rename_id != Some(layer_id)
-            {
-                select_req = Some((layer_id, false, mod_shift, mod_cmd));
-            }
-            row_interact.context_menu(|ui| {
-                if ui.button("Rename Layer").clicked() {
-                    start_inline_rename = Some((layer_id, layer_name_owned.clone()));
-                    select_req = Some((layer_id, false, false, false));
-                    ui.close_menu();
-                }
-                if ui.button("Duplicate Layer").clicked() {
-                    ctx_duplicate = Some(layer_id);
-                    ui.close_menu();
-                }
-                if ui.button("Delete Layer").clicked() {
-                    ctx_delete = Some(layer_id);
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Group from Layers").clicked() {
-                    ctx_group_selected = true;
-                    ui.close_menu();
-                }
-                if ui.button("Convert to Smart Object").clicked() {
-                    ctx_convert_so = Some(layer_id);
-                    ui.close_menu();
-                }
-                if layer_can_rasterize && ui.button("Rasterize Layer").clicked() {
-                    ctx_rasterize = Some(layer_id);
-                    ui.close_menu();
-                }
-                if ui.button("Blending Options / Layer Style…").clicked() {
-                    select_req = Some((layer_id, false, false, false));
-                    open_fx = true;
-                    ui.close_menu();
-                }
-                if ui.button("Add Layer Mask").clicked() {
-                    select_req = Some((layer_id, false, false, false));
-                    add_mask = true;
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Merge Down").clicked() {
-                    ctx_merge_down = true;
-                    ui.close_menu();
-                }
-                if ui.button("Merge Visible").clicked() {
-                    ctx_merge_visible = true;
-                    ui.close_menu();
-                }
-                if ui.button("Flatten Image").clicked() {
-                    ctx_flatten = true;
-                    ui.close_menu();
-                }
-            });
+            row_rects.push((layer_id, frame_resp.response.rect));
 
             // Collapsible Smart Filter sub-rows directly beneath Smart Object layers!
             for (sf_idx, sf_name, sf_on) in smart_filters_snapshot {
@@ -2588,7 +2570,9 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
         }
 
         ui.separator();
-        // Pinned Photato Layers Footer Action Bar
+        // Pinned Photato Layers Footer Action Bar (supports drag-layer-to-trash & drag-layer-to-+)
+        let mut new_layer_rect = egui::Rect::NOTHING;
+        let mut trash_rect = egui::Rect::NOTHING;
         ui.horizontal(|ui| {
             if ui
                 .small_button("fx")
@@ -2713,7 +2697,21 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                     tab.commit_state("New Group");
                 }
             }
-            if ui.small_button("+").on_hover_text("New Layer").clicked() {
+            let plus_resp = ui
+                .small_button("+")
+                .on_hover_text("New Layer (or drag a layer here to duplicate)");
+            new_layer_rect = plus_resp.rect;
+            if let (Some(_), Some(pos)) = (app.dragging_layer, pointer_pos) {
+                if new_layer_rect.expand(4.0).contains(pos) {
+                    ui.painter().rect_stroke(
+                        new_layer_rect.expand(2.0),
+                        3.0,
+                        egui::Stroke::new(2.0, StudioTheme::ACCENT),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+            }
+            if plus_resp.clicked() {
                 let s = Surface::new_with_depth(
                     tab.doc.width,
                     tab.doc.height,
@@ -2731,45 +2729,125 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                 .clicked()
             {
                 let targets = tab.effective_selected_layer_ids();
-                if !targets.is_empty() {
-                    let mut new_ids = Vec::new();
-                    for tid in targets {
-                        if let Some(mut c) = tab.doc.layer(tid).cloned() {
-                            c.id = tab.doc.alloc_layer_id();
-                            c.name = format!("{} copy", c.name);
-                            c.is_background = false;
-                            let nid = c.id;
-                            tab.doc.layers.push(c);
-                            new_ids.push(nid);
-                        }
-                    }
-                    if let Some(&last_id) = new_ids.last() {
-                        tab.selected_layer_ids = new_ids.into_iter().collect();
-                        tab.doc.active_layer_id = Some(last_id);
-                        tab.selection_anchor_layer_id = Some(last_id);
-                        tab.commit_state("Duplicate Layer");
-                    }
-                }
+                tab.duplicate_layers_list(&targets);
             }
-            // Right-aligned Photoshop Trash Can icon button
+            // Right-aligned Photoshop Trash Can icon button (click OR drag layer here to delete!)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_del = !tab.effective_selected_layer_ids().is_empty();
                 let (trect, tresp) =
                     ui.allocate_exact_size(egui::vec2(22.0, 20.0), egui::Sense::click());
-                if tresp.hovered() && can_del {
+                trash_rect = trect;
+                let drag_hover_trash = app.dragging_layer.is_some()
+                    && pointer_pos.is_some_and(|p| trect.expand(6.0).contains(p));
+                if drag_hover_trash {
+                    ui.painter().rect_filled(
+                        trect.expand(2.0),
+                        3.0,
+                        egui::Color32::from_rgb(200, 52, 52),
+                    );
+                } else if tresp.hovered() && can_del {
                     ui.painter().rect_filled(trect, 3.0, StudioTheme::SELECTED);
                 }
-                draw_trash_icon(ui.painter(), trect, can_del);
+                draw_trash_icon(ui.painter(), trect, can_del || drag_hover_trash);
                 let tip = if tab.selected_layer_ids.len() > 1 {
-                    format!("Delete {} Selected Layers", tab.selected_layer_ids.len())
+                    format!(
+                        "Delete {} Selected Layers (or drag layer here)",
+                        tab.selected_layer_ids.len()
+                    )
                 } else {
-                    "Delete Layer".into()
+                    "Delete Layer (or drag layer here)".into()
                 };
                 if tresp.on_hover_text(tip).clicked() && can_del {
                     footer_delete_selected = true;
                 }
             });
         });
+
+        // Visual feedback and drop resolution for Photoshop-style layer drag-and-drop
+        if let Some(drag_id) = app.dragging_layer {
+            if let Some(pos) = pointer_pos {
+                // Draw horizontal blue drop-insertion line if hovering another layer row
+                let mut hovered_reorder: Option<(LayerId, bool)> = None;
+                for &(row_id, rect) in &row_rects {
+                    if row_id != drag_id && rect.contains(pos) {
+                        let place_above = pos.y < rect.center().y;
+                        let line_y = if place_above { rect.min.y } else { rect.max.y };
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(rect.min.x, line_y),
+                                egui::pos2(rect.max.x, line_y),
+                            ],
+                            egui::Stroke::new(2.0, StudioTheme::ACCENT),
+                        );
+                        hovered_reorder = Some((row_id, place_above));
+                        break;
+                    }
+                }
+                // Draw floating ghost pill near cursor so the user sees what is being dragged
+                let drag_label = if tab.selected_layer_ids.contains(&drag_id)
+                    && tab.selected_layer_ids.len() > 1
+                {
+                    format!("{} layers", tab.selected_layer_ids.len())
+                } else {
+                    tab.doc
+                        .layer(drag_id)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| "Layer".into())
+                };
+                let pill_text = if trash_rect.expand(6.0).contains(pos) {
+                    format!("Delete: {drag_label}")
+                } else if new_layer_rect.expand(4.0).contains(pos) {
+                    format!("Duplicate: {drag_label}")
+                } else {
+                    drag_label
+                };
+                let pill_bg = if trash_rect.expand(6.0).contains(pos) {
+                    egui::Color32::from_rgba_unmultiplied(195, 45, 45, 230)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(45, 48, 56, 225)
+                };
+                let overlay = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::new("russet_layer_drag_ghost"),
+                ));
+                let galley = overlay.layout_no_wrap(
+                    pill_text,
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::WHITE,
+                );
+                let pill_rect = egui::Rect::from_min_size(
+                    pos + egui::vec2(12.0, -10.0),
+                    galley.size() + egui::vec2(14.0, 8.0),
+                );
+                overlay.rect_filled(pill_rect, 4.0, pill_bg);
+                overlay.rect_stroke(
+                    pill_rect,
+                    4.0,
+                    egui::Stroke::new(1.0, StudioTheme::ACCENT),
+                    egui::StrokeKind::Outside,
+                );
+                overlay.galley(
+                    pill_rect.min + egui::vec2(7.0, 4.0),
+                    galley,
+                    egui::Color32::WHITE,
+                );
+
+                if pointer_released {
+                    if trash_rect.expand(6.0).contains(pos) {
+                        drag_delete_target = Some(drag_id);
+                    } else if new_layer_rect.expand(4.0).contains(pos) {
+                        drag_duplicate_target = Some(drag_id);
+                    } else if let Some((target_id, place_above)) = hovered_reorder {
+                        drag_reorder_target = Some((drag_id, target_id, place_above));
+                    }
+                    app.dragging_layer = None;
+                } else if !pointer_down {
+                    app.dragging_layer = None;
+                }
+            } else if pointer_released || !pointer_down {
+                app.dragging_layer = None;
+            }
+        }
 
         // Apply batch/contextual layer mutations that don't need outer `app` borrow
         if ctx_group_selected {
@@ -2827,7 +2905,7 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        if let Some(del_target) = ctx_delete {
+        if let Some(del_target) = drag_delete_target.or(ctx_delete) {
             let targets: std::collections::HashSet<LayerId> =
                 if tab.selected_layer_ids.contains(&del_target) && tab.selected_layer_ids.len() > 1
                 {
@@ -2835,39 +2913,22 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                 } else {
                     std::iter::once(del_target).collect()
                 };
-            tab.doc.layers.retain(|l| !targets.contains(&l.id));
-            if tab.doc.layers.is_empty() {
-                let empty = Surface::new_with_depth(
-                    tab.doc.width,
-                    tab.doc.height,
-                    tab.doc.depth,
-                    tab.doc.color_encoding,
-                );
-                let nid = tab.doc.add_raster_layer("Layer 0", empty, None);
-                tab.select_single_layer(nid, false);
-            } else if let Some(last_id) = tab.doc.layers.last().map(|l| l.id) {
-                tab.select_single_layer(last_id, false);
-            }
-            tab.commit_state("Delete Layer");
+            tab.delete_layers_set(&targets);
         } else if footer_delete_selected {
             let targets: std::collections::HashSet<LayerId> =
                 tab.effective_selected_layer_ids().into_iter().collect();
-            if !targets.is_empty() {
-                tab.doc.layers.retain(|l| !targets.contains(&l.id));
-                if tab.doc.layers.is_empty() {
-                    let empty = Surface::new_with_depth(
-                        tab.doc.width,
-                        tab.doc.height,
-                        tab.doc.depth,
-                        tab.doc.color_encoding,
-                    );
-                    let nid = tab.doc.add_raster_layer("Layer 0", empty, None);
-                    tab.select_single_layer(nid, false);
-                } else if let Some(last_id) = tab.doc.layers.last().map(|l| l.id) {
-                    tab.select_single_layer(last_id, false);
-                }
-                tab.commit_state("Delete Layer");
-            }
+            tab.delete_layers_set(&targets);
+        } else if let Some(dup_target) = drag_duplicate_target {
+            let targets = if tab.selected_layer_ids.contains(&dup_target)
+                && tab.selected_layer_ids.len() > 1
+            {
+                tab.effective_selected_layer_ids()
+            } else {
+                vec![dup_target]
+            };
+            tab.duplicate_layers_list(&targets);
+        } else if let Some((src_id, tgt_id, place_above)) = drag_reorder_target {
+            tab.reorder_layer_relative(src_id, tgt_id, place_above);
         }
         if let Some(so_id) = ctx_convert_so {
             tab.select_single_layer(so_id, false);

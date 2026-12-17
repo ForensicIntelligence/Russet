@@ -147,6 +147,11 @@ pub struct RussetApp {
     pub custom_workspaces: Vec<String>,
     /// Persistent extended controls for Wave R2 dialogs.
     pub dlg_ext: crate::state::DialogExtrasState,
+    /// Layer currently being dragged in the Layers panel (drag-to-trash, drag-to-duplicate, reorder).
+    pub dragging_layer: Option<LayerId>,
+    /// Timestamp when all Russet OS viewports last lost focus (prevents window-level flicker
+    /// when switching focus between a floating document window and the main workspace panels).
+    unfocused_since: Option<Instant>,
 }
 
 pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -509,6 +514,8 @@ impl RussetApp {
             active_workspace_name: "Essentials".into(),
             custom_workspaces: Vec::new(),
             dlg_ext: crate::state::DialogExtrasState::default(),
+            dragging_layer: None,
+            unfocused_since: None,
         };
         if let Some(port) = cfg.api_port {
             app.start_local_api_server_with_token(port, cfg.api_token);
@@ -1029,20 +1036,43 @@ impl RussetApp {
                     "russet", "bmp", "gif", "tga", "qoi", "hdr", "ico",
                 ],
             )
-            .pick_file();
-        if let Some(path) = picked {
+            .pick_files();
+        if let Some(paths) = picked {
             let t0 = Instant::now();
-            match open_document(&path) {
-                Ok(doc) => {
-                    let (w, h, layers) = (doc.width, doc.height, doc.layers.len());
-                    self.open_new_tab(DesktopDoc::new(doc, Some(path.clone())));
-                    self.status_message = format!(
-                        "Opened {} ({w}×{h}, {layers} layers) in {:.1} ms",
-                        path.file_name().unwrap_or_default().to_string_lossy(),
-                        t0.elapsed().as_secs_f64() * 1000.0
-                    );
+            let mut opened = 0usize;
+            let mut failed = 0usize;
+            let mut last_single_msg = String::new();
+            let mut last_err = String::new();
+            for path in paths {
+                match open_document(&path) {
+                    Ok(doc) => {
+                        let (w, h, layers) = (doc.width, doc.height, doc.layers.len());
+                        self.open_new_tab(DesktopDoc::new(doc, Some(path.clone())));
+                        opened += 1;
+                        last_single_msg = format!(
+                            "Opened {} ({w}×{h}, {layers} layers) in {:.1} ms",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        last_err = format!("{e}");
+                    }
                 }
-                Err(e) => self.status_message = format!("Open failed: {e}"),
+            }
+            if opened == 1 && failed == 0 {
+                self.status_message = last_single_msg;
+            } else if opened > 0 && failed == 0 {
+                self.status_message = format!(
+                    "Opened {opened} documents in {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            } else if opened > 0 {
+                self.status_message =
+                    format!("Opened {opened} documents ({failed} failed: {last_err})");
+            } else if failed > 0 {
+                self.status_message = format!("Open failed: {last_err}");
             }
         }
     }
@@ -1151,6 +1181,7 @@ impl RussetApp {
     pub fn float_tab(&mut self, idx: usize) {
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.floating = true;
+            tab.last_window_level = None;
             self.active_tab = idx;
             self.status_message = format!("Floated '{}' in window", tab.doc.name);
         }
@@ -1165,6 +1196,7 @@ impl RussetApp {
     pub fn float_all_tabs(&mut self) {
         for tab in &mut self.tabs {
             tab.floating = true;
+            tab.last_window_level = None;
         }
         self.status_message = "Floated all documents in windows".into();
     }
@@ -1172,6 +1204,7 @@ impl RussetApp {
     pub fn consolidate_all_tabs(&mut self) {
         for tab in &mut self.tabs {
             tab.floating = false;
+            tab.last_window_level = None;
         }
         self.status_message = "Consolidated all windows to tabs".into();
     }
@@ -1963,16 +1996,14 @@ impl RussetApp {
 
     pub fn duplicate_active_layer(&mut self) {
         if let Some(tab) = self.active_tab_mut() {
-            if let Some(lid) = tab.doc.active_layer_id {
-                if let Some(mut copy) = tab.doc.layer(lid).cloned() {
-                    copy.id = tab.doc.alloc_layer_id();
-                    copy.name = format!("{} copy", copy.name);
-                    copy.is_background = false;
-                    let nid = copy.id;
-                    tab.doc.layers.push(copy);
-                    tab.doc.active_layer_id = Some(nid);
-                    tab.commit_state("Duplicate Layer");
-                }
+            let targets = tab.effective_selected_layer_ids();
+            let created = tab.duplicate_layers_list(&targets);
+            if !created.is_empty() {
+                self.status_message = if created.len() > 1 {
+                    format!("Duplicated {} layers", created.len())
+                } else {
+                    "Duplicated layer".into()
+                };
             }
         }
     }
@@ -2235,8 +2266,13 @@ impl RussetApp {
     }
 
     pub fn fit_active_canvas(&mut self) {
-        let vp = self.last_viewport_size;
+        let fallback_vp = self.last_viewport_size;
         if let Some(tab) = self.active_tab_mut() {
+            let vp = if tab.floating {
+                tab.last_float_viewport_size.unwrap_or(fallback_vp)
+            } else {
+                fallback_vp
+            };
             let zx = (vp.x - 48.0).max(64.0) / (tab.doc.width.max(1) as f32);
             let zy = (vp.y - 48.0).max(64.0) / (tab.doc.height.max(1) as f32);
             tab.zoom = zx.min(zy).clamp(0.05, 8.0);
@@ -2973,12 +3009,26 @@ impl RussetApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() {
+        self.handle_shortcuts_inner(ctx, None, None);
+    }
+
+    fn handle_shortcuts_inner(
+        &mut self,
+        ctx: &egui::Context,
+        deferred_close: Option<&mut Option<usize>>,
+        viewport_tab_idx: Option<usize>,
+    ) {
+        if self.dialog.is_some() || self.pending_close_confirm.is_some() {
             return;
         }
-        let cmd = ctx.input(|i| i.modifiers.command);
-        let shift = ctx.input(|i| i.modifiers.shift);
-        let ctrl = ctx.input(|i| i.modifiers.ctrl);
+        let (cmd, shift, ctrl, alt) = ctx.input(|i| {
+            (
+                i.modifiers.command,
+                i.modifiers.shift,
+                i.modifiers.ctrl,
+                i.modifiers.alt,
+            )
+        });
         if cmd && ctx.input(|i| i.key_pressed(egui::Key::N)) {
             if shift {
                 self.add_new_raster_layer();
@@ -2987,8 +3037,15 @@ impl RussetApp {
             }
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::O)) {
             self.open_file_dialog();
-        } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::W)) {
-            self.close_active_tab();
+        } else if cmd && shift && alt && ctx.input(|i| i.key_pressed(egui::Key::W)) {
+            self.open_export_as_dialog();
+        } else if cmd && !shift && !alt && ctx.input(|i| i.key_pressed(egui::Key::W)) {
+            if let Some(slot) = deferred_close {
+                *slot =
+                    viewport_tab_idx.or_else(|| (!self.tabs.is_empty()).then_some(self.active_tab));
+            } else {
+                self.close_active_tab();
+            }
         } else if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save_file_dialog(true);
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::S)) {
@@ -3005,7 +3062,7 @@ impl RussetApp {
             self.duplicate_active_layer();
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::T)) {
             self.start_free_transform();
-        } else if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        } else if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             if self.free_transform.is_some() {
                 self.commit_free_transform();
             } else if self
@@ -3027,7 +3084,7 @@ impl RussetApp {
                     self.status_message = "Closed Polygon Lasso selection".into();
                 }
             }
-        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        } else if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.free_transform.is_some() {
                 self.cancel_free_transform();
             } else if !self.lasso_points.is_empty() {
@@ -3084,7 +3141,7 @@ impl RussetApp {
                 center_y: 0.5,
                 radius: 0.5,
             });
-        } else if cmd && ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::R)) {
+        } else if cmd && alt && ctx.input(|i| i.key_pressed(egui::Key::R)) {
             self.dialog = Some(ActiveDialog::SelectAndMask {
                 smooth: 0.0,
                 feather: 0.0,
@@ -3093,11 +3150,7 @@ impl RussetApp {
                 output_mode: 0,
                 orig_mask: None,
             });
-        } else if cmd && shift && ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::W)) {
-            self.open_export_as_dialog();
-        } else if cmd && !shift && ctx.input(|i| !i.modifiers.alt && i.key_pressed(egui::Key::W)) {
-            self.close_active_tab();
-        } else if cmd && !shift && ctx.input(|i| !i.modifiers.alt && i.key_pressed(egui::Key::Q)) {
+        } else if cmd && !shift && !alt && ctx.input(|i| i.key_pressed(egui::Key::Q)) {
             self.request_quit(ctx);
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::R)) {
             self.vis.show_rulers = !self.vis.show_rulers;
@@ -7434,6 +7487,10 @@ impl RussetApp {
             });
     }
     /// Renders every floated document tab in its own independent native OS window!
+    /// Keeps floated windows cleanly above the main workspace while Russet is active
+    /// (so clicking Layers/Tools panels never buries the image behind the workspace),
+    /// and routes all keyboard commands (`⌘+`, `⌘-`, `⌘0`, `⌘1`, `⌘W`, `⌘J`, `⌘Z`, etc.)
+    /// plus trackpad pinch/scroll zoom directly to the focused floating document.
     fn show_floating_document_windows(&mut self, ctx: &egui::Context) {
         let floating_indices: Vec<usize> = self
             .tabs
@@ -7442,11 +7499,49 @@ impl RussetApp {
             .filter(|(_, t)| t.floating)
             .map(|(i, _)| i)
             .collect();
+        if floating_indices.is_empty() {
+            self.unfocused_since = None;
+            return;
+        }
+
+        // Keep floating document windows above the main workspace whenever ANY Russet window
+        // has focus (with a short 150ms grace window so clicking between the floating image
+        // and the right-hand Layers panel never lets the image slip behind the workspace).
+        let any_russet_focused =
+            ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true)));
+        let modal_open = self.dialog.is_some() || self.pending_close_confirm.is_some();
+        let keep_above = if modal_open {
+            false
+        } else if any_russet_focused {
+            self.unfocused_since = None;
+            true
+        } else {
+            let since = *self.unfocused_since.get_or_insert_with(Instant::now);
+            let elapsed_ms = since.elapsed().as_millis();
+            if elapsed_ms < 150 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(
+                    (160u128.saturating_sub(elapsed_ms)) as u64,
+                ));
+                true
+            } else {
+                false
+            }
+        };
+        let desired_level = if keep_above {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+
         let mut dock_idx = None;
         let mut close_idx = None;
         let mut activate_idx = None;
+        let mut needs_root_repaint = false;
 
         for idx in floating_indices {
+            if idx >= self.tabs.len() {
+                continue;
+            }
             let (vp_id, title, win_w, win_h) = {
                 let tab = &self.tabs[idx];
                 let t = format!(
@@ -7469,15 +7564,48 @@ impl RussetApp {
                 egui::ViewportBuilder::default()
                     .with_title(title)
                     .with_inner_size([win_w, win_h])
-                    .with_min_inner_size([260.0, 200.0]),
+                    .with_min_inner_size([260.0, 200.0])
+                    .with_window_level(desired_level),
                 |vctx, _class| {
+                    // Never allow Cmd+/Cmd- to scale egui chrome inside floating windows.
+                    vctx.options_mut(|o| o.zoom_with_keyboard = false);
+                    if (vctx.zoom_factor() - 1.0).abs() > 1e-4 {
+                        vctx.set_zoom_factor(1.0);
+                    }
+                    if let Some(tab) = self.tabs.get_mut(idx) {
+                        if tab.last_window_level != Some(desired_level) {
+                            vctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                desired_level,
+                            ));
+                            tab.last_window_level = Some(desired_level);
+                        }
+                    }
+
                     if vctx.input(|i| i.viewport().close_requested()) {
                         vctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                         close_idx = Some(idx);
                     }
-                    if vctx.input(|i| i.pointer.any_pressed()) {
+
+                    let vp_focused = vctx.input(|i| i.viewport().focused == Some(true));
+                    let any_key_pressed = vctx.input(|i| {
+                        i.events
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+                    });
+                    if vp_focused || any_key_pressed || vctx.input(|i| i.pointer.any_pressed()) {
+                        self.active_tab = idx;
                         activate_idx = Some(idx);
                     }
+
+                    // Dispatch ALL keyboard shortcuts (Cmd+, Cmd-, Cmd+0, Cmd+1, Cmd+W, Cmd+J,
+                    // Cmd+Z, Cmd+S, adjustments, tool keys, Delete, etc.) directly in this floating window!
+                    if vp_focused || any_key_pressed {
+                        self.handle_shortcuts_inner(vctx, Some(&mut close_idx), Some(idx));
+                        if any_key_pressed {
+                            needs_root_repaint = true;
+                        }
+                    }
+
                     egui::TopBottomPanel::top(egui::Id::new(("float_bar", idx)))
                         .frame(
                             egui::Frame::NONE
@@ -7492,14 +7620,17 @@ impl RussetApp {
                                 if let Some(tab) = self.tabs.get_mut(idx) {
                                     if ui.small_button("−").clicked() {
                                         tab.zoom = (tab.zoom / 1.25).max(0.05);
+                                        needs_root_repaint = true;
                                     }
                                     ui.label(format!("{:.0}%", tab.zoom * 100.0));
                                     if ui.small_button("+").clicked() {
                                         tab.zoom = (tab.zoom * 1.25).min(32.0);
+                                        needs_root_repaint = true;
                                     }
                                     if ui.small_button("100%").clicked() {
                                         tab.zoom = 1.0;
                                         tab.pan = egui::Vec2::ZERO;
+                                        needs_root_repaint = true;
                                     }
                                 }
                                 ui.with_layout(
@@ -7518,6 +7649,23 @@ impl RussetApp {
                             let avail = ui.available_rect_before_wrap();
                             let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
                             if let Some(tab) = self.tabs.get_mut(idx) {
+                                tab.last_float_viewport_size = Some(avail.size());
+                                // Trackpad pinch-zoom and Cmd+scroll zoom / two-finger pan
+                                let (pinch, scroll, scroll_cmd) = vctx.input(|i| {
+                                    (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.command)
+                                });
+                                if (pinch - 1.0).abs() > 1e-4 {
+                                    tab.zoom = (tab.zoom * pinch).clamp(0.05, 32.0);
+                                    needs_root_repaint = true;
+                                } else if scroll.length_sq() > 0.0 {
+                                    if scroll_cmd {
+                                        let factor = (1.0 + scroll.y * 0.004).clamp(0.5, 2.0);
+                                        tab.zoom = (tab.zoom * factor).clamp(0.05, 32.0);
+                                    } else {
+                                        tab.pan += scroll;
+                                    }
+                                    needs_root_repaint = true;
+                                }
                                 if resp.dragged_by(egui::PointerButton::Middle)
                                     || (resp.dragged()
                                         && vctx.input(|i| i.key_down(egui::Key::Space)))
@@ -7561,12 +7709,17 @@ impl RussetApp {
         if let Some(di) = dock_idx {
             if let Some(tab) = self.tabs.get_mut(di) {
                 tab.floating = false;
+                tab.last_window_level = None;
                 self.active_tab = di;
                 self.status_message = format!("Docked '{}' back to tabs", tab.doc.name);
             }
         }
         if let Some(ci) = close_idx {
             self.request_close_tab(ci);
+            needs_root_repaint = true;
+        }
+        if needs_root_repaint {
+            ctx.request_repaint();
         }
     }
 

@@ -96,7 +96,7 @@ pub fn execute_ps_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &st
         // 2. FILE / EXPORT / AUTOMATE / SCRIPTS / IMPORT
         // -------------------------------------------------------------------
         "ps.file.open_as_smart_object" => {
-            if let Some(path) = rfd::FileDialog::new()
+            if let Some(paths) = rfd::FileDialog::new()
                 .add_filter(
                     "Images",
                     &[
@@ -104,36 +104,44 @@ pub fn execute_ps_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &st
                         "exr", "jxl",
                     ],
                 )
-                .pick_file()
+                .pick_files()
             {
-                match open_document(&path) {
-                    Ok(src_doc) => {
-                        let w = src_doc.width;
-                        let h = src_doc.height;
-                        let name = path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "Smart Object".into());
-                        let mut doc = Document::new_with_format(
-                            name.clone(),
-                            w,
-                            h,
-                            src_doc.color_mode,
-                            src_doc.depth,
-                            src_doc.color_encoding,
-                        );
-                        let comp =
-                            composite_document(&src_doc).unwrap_or_else(|_| Surface::new(w, h));
-                        let so = russet_core::SmartObjectData::from_document(
-                            format!("{name}.photato"),
-                            src_doc,
-                            Some(comp),
-                        );
-                        doc.add_smart_object_layer(name, so, None);
-                        app.open_new_tab(DesktopDoc::new(doc, None));
-                        app.status_message = "Opened file as Embedded Smart Object".into();
+                let mut opened = 0usize;
+                for path in paths {
+                    match open_document(&path) {
+                        Ok(src_doc) => {
+                            let w = src_doc.width;
+                            let h = src_doc.height;
+                            let name = path
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "Smart Object".into());
+                            let mut doc = Document::new_with_format(
+                                name.clone(),
+                                w,
+                                h,
+                                src_doc.color_mode,
+                                src_doc.depth,
+                                src_doc.color_encoding,
+                            );
+                            let comp =
+                                composite_document(&src_doc).unwrap_or_else(|_| Surface::new(w, h));
+                            let so = russet_core::SmartObjectData::from_document(
+                                format!("{name}.photato"),
+                                src_doc,
+                                Some(comp),
+                            );
+                            doc.add_smart_object_layer(name, so, None);
+                            app.open_new_tab(DesktopDoc::new(doc, None));
+                            opened += 1;
+                        }
+                        Err(e) => app.status_message = format!("Open as Smart Object failed: {e}"),
                     }
-                    Err(e) => app.status_message = format!("Open as Smart Object failed: {e}"),
+                }
+                if opened == 1 {
+                    app.status_message = "Opened file as Embedded Smart Object".into();
+                } else if opened > 1 {
+                    app.status_message = format!("Opened {opened} files as Embedded Smart Objects");
                 }
             }
             return true;

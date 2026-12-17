@@ -634,6 +634,10 @@ pub struct DesktopDoc {
     pub tab_uid: u64,
     /// Whether this document tab is currently floated in its own OS window.
     pub floating: bool,
+    /// Most recent canvas area size when floated in its own OS window (for `Cmd+0` Fit).
+    pub last_float_viewport_size: Option<egui::Vec2>,
+    /// Last `WindowLevel` sent to this floating OS viewport (avoids redundant OS commands).
+    pub last_window_level: Option<egui::WindowLevel>,
 }
 
 /// Interactive Free Transform (`⌘T`) state for scaling, rotating, and translating the active layer.
@@ -696,6 +700,8 @@ impl DesktopDoc {
             inline_rename_layer: None,
             tab_uid,
             floating: false,
+            last_float_viewport_size: None,
+            last_window_level: None,
         }
     }
 
@@ -713,6 +719,98 @@ impl DesktopDoc {
         } else {
             self.doc.active_layer_id.into_iter().collect()
         }
+    }
+
+    /// Deletes all layers in `targets` (preserving at least one blank `Layer 0` if all are removed)
+    /// and records a single Undo history step. Returns the number of layers deleted.
+    pub fn delete_layers_set(&mut self, targets: &HashSet<LayerId>) -> usize {
+        if targets.is_empty() {
+            return 0;
+        }
+        let before = self.doc.layers.len();
+        self.doc.layers.retain(|l| !targets.contains(&l.id));
+        let deleted = before.saturating_sub(self.doc.layers.len());
+        if deleted == 0 {
+            return 0;
+        }
+        if self.doc.layers.is_empty() {
+            let empty = Surface::new_with_depth(
+                self.doc.width,
+                self.doc.height,
+                self.doc.depth,
+                self.doc.color_encoding,
+            );
+            let nid = self.doc.add_raster_layer("Layer 0", empty, None);
+            self.select_single_layer(nid, false);
+        } else if let Some(last_id) = self.doc.layers.last().map(|l| l.id) {
+            self.select_single_layer(last_id, false);
+        }
+        self.commit_state(if deleted > 1 {
+            "Delete Layers"
+        } else {
+            "Delete Layer"
+        });
+        deleted
+    }
+
+    /// Duplicates every layer in `targets` (in stack order), selects the duplicates,
+    /// and records a single Undo history step. Returns the newly created layer IDs.
+    pub fn duplicate_layers_list(&mut self, targets: &[LayerId]) -> Vec<LayerId> {
+        let mut new_ids = Vec::new();
+        for &tid in targets {
+            if let Some(pos) = self.doc.layers.iter().position(|l| l.id == tid) {
+                let mut copy = self.doc.layers[pos].clone();
+                copy.id = self.doc.alloc_layer_id();
+                copy.name = format!("{} copy", copy.name);
+                copy.is_background = false;
+                let nid = copy.id;
+                self.doc.layers.insert(pos + 1, copy);
+                new_ids.push(nid);
+            }
+        }
+        if let Some(&last_id) = new_ids.last() {
+            self.selected_layer_ids = new_ids.iter().copied().collect();
+            self.doc.active_layer_id = Some(last_id);
+            self.selection_anchor_layer_id = Some(last_id);
+            self.commit_state(if new_ids.len() > 1 {
+                "Duplicate Layers"
+            } else {
+                "Duplicate Layer"
+            });
+        }
+        new_ids
+    }
+
+    /// Reorders `source` layer directly above (`place_above = true`) or below (`place_above = false`)
+    /// `target` layer in `doc.layers` (where higher indices render on top) and commits Undo.
+    pub fn reorder_layer_relative(
+        &mut self,
+        source: LayerId,
+        target: LayerId,
+        place_above: bool,
+    ) -> bool {
+        if source == target {
+            return false;
+        }
+        let Some(src_idx) = self.doc.layers.iter().position(|l| l.id == source) else {
+            return false;
+        };
+        if !self.doc.layers.iter().any(|l| l.id == target) {
+            return false;
+        }
+        let moving = self.doc.layers.remove(src_idx);
+        let Some(tgt_idx) = self.doc.layers.iter().position(|l| l.id == target) else {
+            self.doc.layers.insert(src_idx, moving);
+            return false;
+        };
+        let insert_idx = if place_above { tgt_idx + 1 } else { tgt_idx };
+        if insert_idx == src_idx {
+            self.doc.layers.insert(src_idx, moving);
+            return false;
+        }
+        self.doc.layers.insert(insert_idx, moving);
+        self.commit_state("Reorder Layer");
+        true
     }
 
     /// Single-selects a layer (updating `active_layer_id`, `selected_layer_ids`, and anchor).
@@ -2263,5 +2361,40 @@ mod tests {
         // Cmd-click l1 adds it to selection
         tab.toggle_layer_in_selection(l1);
         assert_eq!(tab.effective_selected_layer_ids().len(), 3);
+    }
+
+    #[test]
+    fn drag_to_trash_duplicate_and_reorder_layers() {
+        let mut doc = Document::new("DragLayers", 16, 16);
+        let l1 = doc.add_raster_layer("Bottom", Surface::new(16, 16), None);
+        let l2 = doc.add_raster_layer("Middle", Surface::new(16, 16), None);
+        let l3 = doc.add_raster_layer("Top", Surface::new(16, 16), None);
+        let mut tab = DesktopDoc::new(doc, None);
+
+        // Reorder Bottom directly above Top -> order becomes [l2, l3, l1]
+        assert!(tab.reorder_layer_relative(l1, l3, true));
+        let ids: Vec<LayerId> = tab.doc.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids, vec![l2, l3, l1]);
+
+        // Duplicate Middle (Cmd+J or drag onto +) inserts directly above Middle and selects copy
+        let dups = tab.duplicate_layers_list(&[l2]);
+        assert_eq!(dups.len(), 1);
+        assert_eq!(tab.doc.layers.len(), 4);
+        assert_eq!(tab.doc.layers[1].id, dups[0]);
+        assert_eq!(tab.doc.layers[1].name, "Middle copy");
+        assert_eq!(tab.doc.active_layer_id, Some(dups[0]));
+
+        // Drag Top to trash deletes only Top
+        let mut trash_set = HashSet::new();
+        trash_set.insert(l3);
+        assert_eq!(tab.delete_layers_set(&trash_set), 1);
+        assert!(!tab.doc.layers.iter().any(|l| l.id == l3));
+        assert_eq!(tab.doc.layers.len(), 3);
+
+        // Deleting all remaining layers leaves a fresh blank Layer 0
+        let all_ids: HashSet<LayerId> = tab.doc.layers.iter().map(|l| l.id).collect();
+        assert_eq!(tab.delete_layers_set(&all_ids), 3);
+        assert_eq!(tab.doc.layers.len(), 1);
+        assert_eq!(tab.doc.layers[0].name, "Layer 0");
     }
 }
