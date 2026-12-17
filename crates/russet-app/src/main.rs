@@ -6,6 +6,7 @@ mod icons;
 mod menus;
 mod panels;
 mod state;
+mod trackpad;
 mod typography;
 mod workspaces;
 
@@ -69,8 +70,39 @@ fn print_diagnostics(engine: &ComputeEngine) {
     );
 }
 
+fn print_usage() {
+    println!("Russet — Photato on Rust (v{})", env!("CARGO_PKG_VERSION"));
+    println!("Usage: russet-app [OPTIONS]");
+    println!();
+    println!("Options:");
+    println!("  -h, --help                Show this help message and exit");
+    println!("  -V, --version             Print version and exit");
+    println!("      --info                Print CPU/SIMD and GPU hardware diagnostics");
+    println!("      --bench               Run 2400x1600 (3.84 MP) GPU benchmark suite");
+    println!("      --cpu-bench           Run 2400x1600 benchmark on deterministic CPU backend");
+    println!("      --serve [PORT]        Run headless loopback /v1 + /v2 API & Web Studios");
+    println!("      --open <PATH>         Open image/PSD/PSB/Photato file on startup (repeatable)");
+    println!("      --api-port <PORT>     Start live loopback API alongside the GUI");
+    println!("      --api-token <TOKEN>   Bearer token for live loopback API");
+    println!("      --window-pos X,Y      Initial desktop window position");
+    println!("      --window-size W,H     Initial desktop window size");
+    println!("      --no-splash           Skip the startup splash screen");
+    println!("      --global-menu         Enable native OS global menu bar");
+    println!("      --no-global-menu      Disable native OS global menu bar");
+    println!("      --in-app-menu         Enable in-app menu bar");
+    println!("      --no-in-app-menu      Disable in-app menu bar");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return;
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("Russet {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let pref = if args.iter().any(|a| a == "--cpu-bench") {
         BackendPreference::CpuOnly
     } else {

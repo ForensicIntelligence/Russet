@@ -539,6 +539,7 @@ pub struct DesktopDoc {
     pub file_path: Option<PathBuf>,
     pub zoom: f32,
     pub pan: egui::Vec2,
+    pub view_rotation_rad: f32,
     pub dirty: bool,
     pub texture: Option<egui::TextureHandle>,
     pub texture_revision: u64,
@@ -583,6 +584,7 @@ impl DesktopDoc {
             file_path,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
+            view_rotation_rad: 0.0,
             dirty: false,
             texture: None,
             texture_revision: 0,
@@ -688,30 +690,60 @@ impl DesktopDoc {
         }
         self.histogram = (hr, hg, hb);
 
-        let display_bytes: std::borrow::Cow<'_, [u8]> = match self.channel_view {
-            ChannelViewMode::Rgb => std::borrow::Cow::Borrowed(s8.bytes()),
-            ChannelViewMode::Red | ChannelViewMode::Green | ChannelViewMode::Blue => {
-                let ch = match self.channel_view {
-                    ChannelViewMode::Red => 0,
-                    ChannelViewMode::Green => 1,
-                    _ => 2,
-                };
-                let mut mono = vec![0u8; s8.bytes().len()];
-                for (src, dst) in s8.bytes().chunks_exact(4).zip(mono.chunks_exact_mut(4)) {
-                    let v = src[ch];
-                    dst[0] = v;
-                    dst[1] = v;
-                    dst[2] = v;
-                    dst[3] = src[3];
-                }
-                std::borrow::Cow::Owned(mono)
-            }
-        };
+        let w_usize = s8.width() as usize;
+        let h_usize = s8.height() as usize;
+        let src_bytes = s8.bytes();
+        let has_transparency = src_bytes.chunks_exact(4).any(|p| p[3] < 255);
 
-        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-            [s8.width() as usize, s8.height() as usize],
-            &display_bytes,
-        );
+        let display_bytes: std::borrow::Cow<'_, [u8]> =
+            if self.channel_view == ChannelViewMode::Rgb && !has_transparency {
+                std::borrow::Cow::Borrowed(src_bytes)
+            } else {
+                let mut out = vec![0u8; src_bytes.len()];
+                let ch_opt = match self.channel_view {
+                    ChannelViewMode::Rgb => None,
+                    ChannelViewMode::Red => Some(0usize),
+                    ChannelViewMode::Green => Some(1usize),
+                    ChannelViewMode::Blue => Some(2usize),
+                };
+                for y in 0..h_usize {
+                    let cy = (y >> 3) & 1;
+                    let row_off = y * w_usize * 4;
+                    for x in 0..w_usize {
+                        let i = row_off + x * 4;
+                        let a = src_bytes[i + 3];
+                        let (r, g, b) = match ch_opt {
+                            None => (src_bytes[i], src_bytes[i + 1], src_bytes[i + 2]),
+                            Some(ch) => {
+                                let v = src_bytes[i + ch];
+                                (v, v, v)
+                            }
+                        };
+                        if a == 255 {
+                            out[i] = r;
+                            out[i + 1] = g;
+                            out[i + 2] = b;
+                            out[i + 3] = 255;
+                        } else {
+                            let chk = if (((x >> 3) & 1) ^ cy) == 0 {
+                                255u32
+                            } else {
+                                204u32
+                            };
+                            let a32 = a as u32;
+                            let inv = 255 - a32;
+                            out[i] = ((r as u32 * a32 + chk * inv + 127) / 255) as u8;
+                            out[i + 1] = ((g as u32 * a32 + chk * inv + 127) / 255) as u8;
+                            out[i + 2] = ((b as u32 * a32 + chk * inv + 127) / 255) as u8;
+                            out[i + 3] = 255;
+                        }
+                    }
+                }
+                std::borrow::Cow::Owned(out)
+            };
+
+        let color_img =
+            egui::ColorImage::from_rgba_unmultiplied([w_usize, h_usize], &display_bytes);
         let tex = ctx.load_texture(
             format!("russet_doc_{}", self.doc.name),
             color_img,
@@ -1151,7 +1183,7 @@ pub struct LiveServerInfo {
     pub handle: tokio::task::JoinHandle<()>,
 }
 
-/// Starter twilight canvas.
+/// Default clean blank white `Untitled-1` document (matches Photato & Photoshop defaults).
 pub fn create_starter_document() -> Document {
     let (w, h) = (1280u32, 800u32);
     let mut doc = Document::new_with_format(
@@ -1163,32 +1195,7 @@ pub fn create_starter_document() -> Document {
         ColorEncoding::SRgb,
     );
     doc.dpi = 72.0;
-
-    let mut bytes = vec![0u8; (w * h * 4) as usize];
-    let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.48;
-    for y in 0..h {
-        let ty = y as f32 / h as f32;
-        for x in 0..w {
-            let tx = x as f32 / w as f32;
-            let dx = (x as f32 - cx) / 260.0;
-            let dy = (y as f32 - cy) / 260.0;
-            let r = (dx * dx + dy * dy).sqrt();
-            let glow = (-r * r * 1.4).exp();
-            let ring = (-(r - 0.82).powi(2) * 180.0).exp();
-
-            let base_r = 22.0 + 38.0 * tx + 215.0 * glow + 240.0 * ring;
-            let base_g = 28.0 + 42.0 * (1.0 - ty) + 125.0 * glow + 160.0 * ring;
-            let base_b = 54.0 + 88.0 * (1.0 - ty) + 45.0 * glow + 50.0 * ring;
-
-            let i = ((y * w + x) * 4) as usize;
-            bytes[i] = base_r.clamp(0.0, 255.0) as u8;
-            bytes[i + 1] = base_g.clamp(0.0, 255.0) as u8;
-            bytes[i + 2] = base_b.clamp(0.0, 255.0) as u8;
-            bytes[i + 3] = 255;
-        }
-    }
-    let surf = Surface::from_rgba8(w, h, bytes).unwrap();
+    let surf = Surface::filled(w, h, [255, 255, 255, 255]);
     doc.add_background_layer(surf);
     doc
 }

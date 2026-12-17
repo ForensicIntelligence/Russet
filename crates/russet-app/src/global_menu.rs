@@ -527,6 +527,7 @@ fn build_native_12_menus(
         &mi("view.200", "200%"),
         &sep(),
         &mi("view.flip_h", "Toggle Flip Horizontal"),
+        &mi("view.reset_rot", "Reset View Rotation (0°)"),
         &mi("view.rulers", "Toggle Rulers"),
         &mi("view.guides", "Toggle Guides"),
         &mi("view.grid", "Toggle Grid"),
@@ -1238,6 +1239,7 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             }
         }
         "view.flip_h" => app.vis.view_flip_horizontal = !app.vis.view_flip_horizontal,
+        "view.reset_rot" => app.reset_view_rotation(),
         "view.rulers" => app.vis.show_rulers = !app.vis.show_rulers,
         "view.guides" => app.vis.show_guides = !app.vis.show_guides,
         "view.grid" => app.vis.show_grid = !app.vis.show_grid,

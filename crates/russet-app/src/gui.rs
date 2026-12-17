@@ -48,6 +48,9 @@ use crate::state::{
     SelectionToolOptions, ShapeToolOptions, SplashState, StudioTheme, TextAlign, TopDockTab,
     TypeToolOptions, VectorPath, WorkspaceVisibility,
 };
+use crate::trackpad::{
+    apply_anchored_zoom, canvas_to_screen, draw_canvas_quad, screen_to_canvas, TrackpadMonitor,
+};
 use crate::typography::rasterize_truetype_text;
 
 pub type FilterClosure = Arc<dyn Fn(&ComputeEngine, &mut Surface) + Send + Sync>;
@@ -100,6 +103,7 @@ pub struct RussetApp {
     pending_auto_fit: bool,
     egui_ctx: Option<egui::Context>,
     global_menu: GlobalMenuController,
+    trackpad: TrackpadMonitor,
 }
 
 pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -287,6 +291,7 @@ impl RussetApp {
             vis.show_in_app_menu,
             native_hwnd,
         );
+        let trackpad = TrackpadMonitor::new(ctx.clone());
         let engine = Arc::new(engine);
         let status_message = format!(
             "Ready • GPU: {} — {} (22 WGSL Shaders)",
@@ -435,6 +440,7 @@ impl RussetApp {
             pending_auto_fit: opened_from_cli,
             egui_ctx: Some(ctx),
             global_menu,
+            trackpad,
         };
         if let Some(port) = cfg.api_port {
             app.start_local_api_server_with_token(port, cfg.api_token);
@@ -1683,6 +1689,14 @@ impl RussetApp {
             let zy = (vp.y - 48.0).max(64.0) / (tab.doc.height.max(1) as f32);
             tab.zoom = zx.min(zy).clamp(0.05, 8.0);
             tab.pan = egui::Vec2::ZERO;
+            tab.view_rotation_rad = 0.0;
+        }
+    }
+
+    pub fn reset_view_rotation(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.view_rotation_rad = 0.0;
+            self.status_message = "Reset view rotation to 0°".into();
         }
     }
 
@@ -2345,6 +2359,8 @@ impl RussetApp {
                 self.select_tool(ActiveTool::Rectangle);
             } else if ctx.input(|i| i.key_pressed(egui::Key::H)) {
                 self.select_tool(ActiveTool::Hand);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+                self.select_tool(ActiveTool::RotateView);
             } else if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
                 self.select_tool(ActiveTool::Zoom);
             } else if ctx.input(|i| i.key_pressed(egui::Key::Q)) {
@@ -2860,7 +2876,7 @@ impl RussetApp {
                             ui.label("Click canvas to sample pixel color into Foreground");
                         }
                         ActiveTool::Hand => {
-                            ui.label("Drag to pan viewport (or hold Space in any tool)");
+                            ui.label("Drag to pan viewport (or 2-finger trackpad swipe / Space)");
                             if ui.small_button("Fit Screen").clicked() {
                                 self.fit_active_canvas();
                             }
@@ -2868,8 +2884,31 @@ impl RussetApp {
                                 if let Some(tab) = self.active_tab_mut() {
                                     tab.zoom = 1.0;
                                     tab.pan = egui::Vec2::ZERO;
+                                    tab.view_rotation_rad = 0.0;
                                 }
                             }
+                        }
+                        ActiveTool::RotateView => {
+                            if let Some(tab) = self.active_tab_mut() {
+                                let mut deg = tab.view_rotation_rad.to_degrees();
+                                ui.label("Rotation Angle:");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut deg)
+                                            .range(-180.0..=180.0)
+                                            .suffix("°"),
+                                    )
+                                    .changed()
+                                {
+                                    tab.view_rotation_rad = deg.to_radians();
+                                }
+                                if ui.small_button("Reset View (0°)").clicked() {
+                                    tab.view_rotation_rad = 0.0;
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new("Drag or 2-finger twist on trackpad").weak(),
+                            );
                         }
                         ActiveTool::Zoom => {
                             ui.label("Click to zoom in • Alt+Click or Right-Click to zoom out");
@@ -3129,12 +3168,127 @@ impl RussetApp {
                 self.last_viewport_size = avail.size();
                 let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
 
-                // Scroll-wheel zoom
-                let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-                if resp.hovered() && scroll_y.abs() > 0.5 {
-                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                        let factor = if scroll_y > 0.0 { 1.1 } else { 1.0 / 1.1 };
-                        tab.zoom = (tab.zoom * factor).clamp(0.05, 32.0);
+                // 100% Multitouch Trackpad & Touch Gestures (Pinch-to-Zoom, 2-Finger Pan, Twist Rotation, Smart Zoom)
+                let tp_native = self.trackpad.drain();
+                let anchor_pos = resp.hover_pos().unwrap_or_else(|| avail.center());
+                if resp.hovered() {
+                    let (zoom_delta, multi_touch, wheel_events) = ctx.input(|i| {
+                        let mut wheels = Vec::new();
+                        for ev in &i.events {
+                            if let egui::Event::MouseWheel {
+                                unit,
+                                delta,
+                                modifiers,
+                            } = ev
+                            {
+                                wheels.push((*unit, *delta, *modifiers));
+                            }
+                        }
+                        (i.zoom_delta(), i.multi_touch(), wheels)
+                    });
+
+                    // 1. Pinch-to-zoom (macOS PinchGesture, Windows Precision Touchpad, Linux libinput, Ctrl/Cmd+Scroll)
+                    if (zoom_delta - 1.0).abs() > 1e-4 {
+                        let z_anchor = multi_touch.map(|m| m.center_pos).unwrap_or(anchor_pos);
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            apply_anchored_zoom(
+                                &mut tab.zoom,
+                                &mut tab.pan,
+                                avail.center(),
+                                z_anchor,
+                                zoom_delta,
+                            );
+                        }
+                    }
+
+                    // 2. Multi-touch translation & twist rotation (touchscreens & raw touchpads)
+                    if let Some(mt) = multi_touch {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            tab.pan += mt.translation_delta;
+                            if mt.rotation_delta.abs() > 1e-4 {
+                                tab.view_rotation_rad = (tab.view_rotation_rad + mt.rotation_delta)
+                                    .rem_euclid(std::f32::consts::TAU);
+                                if tab.view_rotation_rad > std::f32::consts::PI {
+                                    tab.view_rotation_rad -= std::f32::consts::TAU;
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Native macOS two-finger twist rotation (NSEventMask::Rotate)
+                    if tp_native.rotation_rad.abs() > 1e-4 {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            let mut next = tab.view_rotation_rad + tp_native.rotation_rad;
+                            if next > std::f32::consts::PI {
+                                next -= std::f32::consts::TAU;
+                            } else if next < -std::f32::consts::PI {
+                                next += std::f32::consts::TAU;
+                            }
+                            // Gentle magnetic detent when crossing 0 degrees
+                            if next.abs() < 0.018 && tab.view_rotation_rad.abs() >= 0.018 {
+                                next = 0.0;
+                            }
+                            tab.view_rotation_rad = next;
+                        }
+                    }
+
+                    // 4. Native macOS two-finger double-tap Smart Zoom (toggles Fit <-> 100% under cursor)
+                    if tp_native.smart_magnify_taps > 0 {
+                        let is_near_100 = self
+                            .tabs
+                            .get(self.active_tab)
+                            .map(|t| (t.zoom - 1.0).abs() < 0.08)
+                            .unwrap_or(false);
+                        if is_near_100 {
+                            self.fit_active_canvas();
+                        } else if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            let factor = 1.0 / tab.zoom.max(0.05);
+                            apply_anchored_zoom(
+                                &mut tab.zoom,
+                                &mut tab.pan,
+                                avail.center(),
+                                anchor_pos,
+                                factor,
+                            );
+                        }
+                    }
+
+                    // 5. Trackpad 2-finger smooth inertial pan (MouseWheelUnit::Point) vs Mouse Wheel zoom (Line/Page)
+                    for (unit, delta, mods) in wheel_events {
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            match unit {
+                                egui::MouseWheelUnit::Point => {
+                                    if mods.alt {
+                                        // Option/Alt + 2-finger scroll zooms smoothly around cursor
+                                        let factor = (delta.y * 0.006).exp();
+                                        apply_anchored_zoom(
+                                            &mut tab.zoom,
+                                            &mut tab.pan,
+                                            avail.center(),
+                                            anchor_pos,
+                                            factor,
+                                        );
+                                    } else if !mods.command && !mods.ctrl {
+                                        // Native 2-finger trackpad swipe pans smoothly in 2D with OS inertia!
+                                        tab.pan += delta;
+                                    }
+                                }
+                                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                    if mods.shift {
+                                        tab.pan.x += delta.y * 42.0;
+                                    } else if !mods.command && !mods.ctrl {
+                                        let factor = (delta.y * 0.12).exp();
+                                        apply_anchored_zoom(
+                                            &mut tab.zoom,
+                                            &mut tab.pan,
+                                            avail.center(),
+                                            anchor_pos,
+                                            factor,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -3144,6 +3298,7 @@ impl RussetApp {
                     doc_h,
                     zoom,
                     pan,
+                    view_rot,
                     tex_id,
                     has_sel,
                     sel_rect_opt,
@@ -3182,6 +3337,7 @@ impl RussetApp {
                         tab.doc.height as f32,
                         tab.zoom,
                         tab.pan,
+                        tab.view_rotation_rad,
                         tid,
                         tab.doc.selection.is_some(),
                         sel_bb,
@@ -3193,52 +3349,42 @@ impl RussetApp {
                 };
 
                 let canvas_size = egui::vec2(doc_w * zoom, doc_h * zoom);
-                let canvas_rect = egui::Rect::from_center_size(avail.center() + pan, canvas_size);
+                let canvas_center = avail.center() + pan;
+                let canvas_rect = egui::Rect::from_center_size(canvas_center, canvas_size);
 
                 let painter = ui.painter_at(avail);
-                painter.rect_filled(canvas_rect, 0.0, egui::Color32::from_rgb(204, 204, 204));
-                if let Some(tid) = tex_id {
-                    let uv = if self.vis.view_flip_horizontal {
-                        egui::Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0))
-                    } else {
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
-                    };
-                    painter.image(tid, canvas_rect, uv, egui::Color32::WHITE);
-                }
-                painter.rect_stroke(
-                    canvas_rect,
-                    0.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 94, 104)),
-                    egui::StrokeKind::Outside,
+                draw_canvas_quad(
+                    &painter,
+                    tex_id,
+                    canvas_center,
+                    egui::vec2(doc_w, doc_h),
+                    zoom,
+                    view_rot,
+                    self.vis.view_flip_horizontal,
                 );
 
+                let c2s = |cx: f32, cy: f32| {
+                    canvas_to_screen(cx, cy, canvas_center, doc_w, doc_h, zoom, view_rot)
+                };
+
                 // Grid overlay (⌘')
-                if self.vis.show_grid {
-                    let step = 64.0 * zoom;
-                    if step >= 6.0 {
-                        let grid_col = egui::Color32::from_rgba_unmultiplied(180, 180, 190, 75);
-                        let mut x = canvas_rect.left();
-                        while x <= canvas_rect.right() {
-                            painter.line_segment(
-                                [
-                                    egui::pos2(x, canvas_rect.top()),
-                                    egui::pos2(x, canvas_rect.bottom()),
-                                ],
-                                egui::Stroke::new(1.0, grid_col),
-                            );
-                            x += step;
-                        }
-                        let mut y = canvas_rect.top();
-                        while y <= canvas_rect.bottom() {
-                            painter.line_segment(
-                                [
-                                    egui::pos2(canvas_rect.left(), y),
-                                    egui::pos2(canvas_rect.right(), y),
-                                ],
-                                egui::Stroke::new(1.0, grid_col),
-                            );
-                            y += step;
-                        }
+                if self.vis.show_grid && 64.0 * zoom >= 6.0 {
+                    let grid_col = egui::Color32::from_rgba_unmultiplied(180, 180, 190, 75);
+                    let mut gx = 0.0;
+                    while gx <= doc_w {
+                        painter.line_segment(
+                            [c2s(gx, 0.0), c2s(gx, doc_h)],
+                            egui::Stroke::new(1.0, grid_col),
+                        );
+                        gx += 64.0;
+                    }
+                    let mut gy = 0.0;
+                    while gy <= doc_h {
+                        painter.line_segment(
+                            [c2s(0.0, gy), c2s(doc_w, gy)],
+                            egui::Stroke::new(1.0, grid_col),
+                        );
+                        gy += 64.0;
                     }
                 }
 
@@ -3248,16 +3394,14 @@ impl RussetApp {
                     for g in &guides {
                         match *g {
                             Guide::Horizontal(py) => {
-                                let sy = canvas_rect.top() + py * zoom;
                                 painter.line_segment(
-                                    [egui::pos2(avail.left(), sy), egui::pos2(avail.right(), sy)],
+                                    [c2s(-doc_w, py), c2s(doc_w * 2.0, py)],
                                     egui::Stroke::new(1.0, guide_col),
                                 );
                             }
                             Guide::Vertical(px) => {
-                                let sx = canvas_rect.left() + px * zoom;
                                 painter.line_segment(
-                                    [egui::pos2(sx, avail.top()), egui::pos2(sx, avail.bottom())],
+                                    [c2s(px, -doc_h), c2s(px, doc_h * 2.0)],
                                     egui::Stroke::new(1.0, guide_col),
                                 );
                             }
@@ -3268,24 +3412,20 @@ impl RussetApp {
                 // Arbitrary-contour animated marching ants & Quick Mask ruby overlay
                 if has_sel && self.vis.show_selection_edges {
                     if let Some((sx0, sy0, sx1, sy1)) = sel_rect_opt {
-                        let r = egui::Rect::from_min_max(
-                            canvas_rect.min + egui::vec2(sx0 * zoom, sy0 * zoom),
-                            canvas_rect.min + egui::vec2(sx1 * zoom, sy1 * zoom),
-                        );
                         if self.vis.quick_mask_mode {
-                            painter.rect_filled(
-                                r,
-                                0.0,
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![c2s(sx0, sy0), c2s(sx1, sy0), c2s(sx1, sy1), c2s(sx0, sy1)],
                                 egui::Color32::from_rgba_unmultiplied(235, 35, 35, 90),
-                            );
+                                egui::Stroke::NONE,
+                            ));
                         }
                     }
                     if !sel_contour.is_empty() {
                         let phase = ((ctx.input(|i| i.time) * 6.0) as usize) % 2;
                         ctx.request_repaint_after(std::time::Duration::from_millis(140));
                         for (idx, &((x0, y0), (x1, y1))) in sel_contour.iter().enumerate() {
-                            let p0 = canvas_rect.min + egui::vec2(x0 * zoom, y0 * zoom);
-                            let p1 = canvas_rect.min + egui::vec2(x1 * zoom, y1 * zoom);
+                            let p0 = c2s(x0, y0);
+                            let p1 = c2s(x1, y1);
                             let col = if ((idx / 2) + phase).is_multiple_of(2) {
                                 egui::Color32::WHITE
                             } else {
@@ -3298,11 +3438,8 @@ impl RussetApp {
 
                 // Live Lasso rubber-band polyline
                 if !self.lasso_points.is_empty() {
-                    let screen_pts: Vec<egui::Pos2> = self
-                        .lasso_points
-                        .iter()
-                        .map(|&(x, y)| canvas_rect.min + egui::vec2(x * zoom, y * zoom))
-                        .collect();
+                    let screen_pts: Vec<egui::Pos2> =
+                        self.lasso_points.iter().map(|&(x, y)| c2s(x, y)).collect();
                     for w_seg in screen_pts.windows(2) {
                         painter.line_segment(
                             [w_seg[0], w_seg[1]],
@@ -3595,12 +3732,9 @@ impl RussetApp {
                     }
                 }
 
-                // Interactive tool handling on canvas
+                // Interactive tool handling on canvas (rotation-aware coordinate mapping!)
                 let to_canvas = |p: egui::Pos2| -> (f32, f32) {
-                    (
-                        (p.x - canvas_rect.left()) / zoom,
-                        (p.y - canvas_rect.top()) / zoom,
-                    )
+                    screen_to_canvas(p, canvas_center, doc_w, doc_h, zoom, view_rot)
                 };
 
                 // Live cursor RGB / CMYK / XY sampling for Info Panel
@@ -3626,6 +3760,25 @@ impl RussetApp {
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             tab.pan += resp.drag_delta();
                         }
+                    }
+                } else if self.tool == ActiveTool::RotateView {
+                    if resp.dragged() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let prev = pos - resp.drag_delta();
+                            let a0 = (prev.y - canvas_center.y).atan2(prev.x - canvas_center.x);
+                            let a1 = (pos.y - canvas_center.y).atan2(pos.x - canvas_center.x);
+                            let mut da = a1 - a0;
+                            if da > std::f32::consts::PI {
+                                da -= std::f32::consts::TAU;
+                            } else if da < -std::f32::consts::PI {
+                                da += std::f32::consts::TAU;
+                            }
+                            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                tab.view_rotation_rad += da;
+                            }
+                        }
+                    } else if resp.double_clicked() {
+                        self.reset_view_rotation();
                     }
                 } else if self.free_transform.is_some() {
                     if resp.dragged() {
@@ -4615,7 +4768,7 @@ impl RussetApp {
             });
     }
 
-    fn show_status_bar(&self, ctx: &egui::Context) {
+    fn show_status_bar(&mut self, ctx: &egui::Context) {
         let frame = egui::Frame::NONE
             .fill(StudioTheme::CHROME)
             .inner_margin(egui::Margin::symmetric(8, 3))
@@ -4624,8 +4777,22 @@ impl RussetApp {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let mut reset_rot = false;
                     if let Some(tab) = self.tabs.get(self.active_tab) {
                         ui.strong(format!("{:.0}%", tab.zoom * 100.0));
+                        if tab.view_rotation_rad.abs() > 0.005 {
+                            ui.separator();
+                            if ui
+                                .small_button(format!(
+                                    "∠ {:.1}°",
+                                    tab.view_rotation_rad.to_degrees()
+                                ))
+                                .on_hover_text("Click to reset canvas rotation to 0°")
+                                .clicked()
+                            {
+                                reset_rot = true;
+                            }
+                        }
                         ui.separator();
                         ui.label(format!(
                             "Doc: {} × {} px ({:.0} ppi)  {:?}/{:?}",
@@ -4636,6 +4803,9 @@ impl RussetApp {
                             tab.doc.depth
                         ));
                         ui.separator();
+                    }
+                    if reset_rot {
+                        self.reset_view_rotation();
                     }
                     ui.label(
                         egui::RichText::new(&self.status_message)

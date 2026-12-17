@@ -6,7 +6,22 @@
 
 [Photato](https://github.com/ForensicIntelligence/Photato) proved on macOS (Swift + Apple Metal, Build `1089`) that an open-source, subscription-free raster editor can match **Adobe Photoshop 2026 (`27.2.0`)** at **410 / 415 (`98.8%`)** live pixel-oracle parity while running **2.5× – 4.7× faster** than Photoshop itself.
 
-**Russet** rebuilds that entire Photato Build `1089` imaging engine, 22-shader GPU pipeline, PSD/PSB/EXR/ICC interchange stack, dual `/v1` + Adobe `/v2` local HTTP APIs, built-in Web Studios, Offline Workflow Guide, Cloud AI Studio, and full Photoshop-identical native desktop workspace in **41,037 lines of pure Rust + WGSL** — running natively across **macOS, Windows, and Linux on both `x86_64` and `ARM64`**.
+**Russet** rebuilds that entire Photato Build `1089` imaging engine, 22-shader GPU pipeline, PSD/PSB/EXR/ICC interchange stack, dual `/v1` + Adobe `/v2` local HTTP APIs, built-in Web Studios, Offline Workflow Guide, Cloud AI Studio, and full Photoshop-identical native desktop workspace in **~41,300 lines of pure Rust + WGSL** — running natively across **macOS, Windows, and Linux on both `x86_64` and `ARM64`**.
+
+---
+
+## Download Prebuilt Binaries
+
+Prebuilt binaries for all **6 OS/CPU targets** (with `SHA256SUMS.txt`) are published directly on the **[GitHub Releases page](https://github.com/ForensicIntelligence/Russet/releases/latest)**:
+
+| Platform | Architecture | Download Package | Notes |
+|---|---|---|---|
+| **macOS 14+** | Apple Silicon (`arm64`) | `Russet-<tag>-macos-arm64.app.zip` / `russet-macos-arm64` | Ad-hoc signed `.app` bundle (Right-click → Open on first run) |
+| **macOS 14+** | Intel (`x86_64`) | `Russet-<tag>-macos-x64.app.zip` / `russet-macos-x64` | Ad-hoc signed `.app` bundle |
+| **Windows 10/11** | `x86_64` | `Russet-<tag>-windows-x64.zip` / `russet-windows-x64.exe` | Native DirectX 12 / Vulkan GPU acceleration |
+| **Windows 10/11** | `ARM64` | `Russet-<tag>-windows-arm64.zip` / `russet-windows-arm64.exe` | Native ARM64 Windows build |
+| **Linux** | `x86_64` | `Russet-<tag>-linux-x64.tar.gz` / `russet-linux-x64` | Vulkan / OpenGL · Wayland & X11 |
+| **Linux** | `ARM64` | `Russet-<tag>-linux-arm64.tar.gz` / `russet-linux-arm64` | Vulkan / OpenGL · Wayland & X11 |
 
 ---
 
@@ -46,6 +61,7 @@ Full machine-readable benchmark receipt: [`benchmarks/photato_1089_vs_russet_res
 
 ### Native Pure-Rust Desktop GUI (`eframe` + `wgpu` — Zero Electron, Zero WebView)
 - **Dual Toggleable Menu Bars (Global OS + In-App):** Independently toggle **Global Menu Bar** (native macOS `NSApp` top screen bar / Win32 `HWND` window menu bar / Linux top global strip) and **In-App Menu Bar** under `View > Menu Bars` or `Window > Menu Bars`. Both can be active simultaneously, and a strict invariant guarantees at least one menu bar always remains active (persisted in per-OS `ui_prefs.json` + CLI overrides `--global-menu` / `--no-global-menu` / `--in-app-menu` / `--no-in-app-menu`).
+- **100% Multitouch Trackpad & Gesture Support (`trackpad.rs`):** Smooth cursor-anchored **Pinch-to-Zoom** (macOS, Windows Precision Touchpads & Linux libinput), continuous inertial **Two-Finger 2D Pan** (`MouseWheelUnit::Point`), native macOS **Two-Finger Twist Canvas Rotation** (`NSEventMask::Rotate` with gentle 0° magnetic detent + GPU-rotated canvas, grid, guides, marching ants & lasso + `RotateView (R)` tool + clickable Status Bar angle reset), native macOS **Two-Finger Double-Tap Smart Zoom** (`Fit ↔ 100%` anchored at cursor), plus `Option/Alt + 2-finger scroll` and notched mouse-wheel cursor-anchored zoom.
 - **Complete 12-Menu Photoshop/Photato Hierarchy:** `Russet`, `File`, `Edit`, `Image`, `Layer`, `Type`, `Select`, `Filter`, `View`, `Plugins`, `Window`, `Help`.
 - **Retina 2D Vector Tool Rail & Full Options Bar:** All 21 Photoshop tool groups (60+ tools), single/double-column toggle, right-click sub-tool flyouts, iconic overlapping FG/BG Swatch Stack (`D` reset / `X` swap), Quick Mask (`Q`), Brush Tip Presets popover, Selection Combine Modes (New/Add/Subtract/Intersect), 5 Gradient Styles, 6 Vector Shapes, Ruler overlay, and live circular brush cursor ring.
 - **Complete Photato Right Dock & Collapsed Secondary Icon Strip:**

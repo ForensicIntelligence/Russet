@@ -790,7 +790,11 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 } else {
                                     bg_s.converted(*depth, enc)
                                 };
-                                doc.add_background_layer(bg_s);
+                                if *background == NewDocBackground::Transparent {
+                                    doc.add_raster_layer("Layer 1", bg_s, None);
+                                } else {
+                                    doc.add_background_layer(bg_s);
+                                }
                                 if *paste_clipboard_on_create {
                                     if let Some(cb_surf) = read_clipboard_image() {
                                         let layer_surf = if *depth == PixelDepth::U8 {

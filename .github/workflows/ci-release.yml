@@ -8,6 +8,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -64,31 +67,37 @@ jobs:
             target: aarch64-apple-darwin
             bin_name: russet-app
             ext: ""
+            platform: macos
           - label: macos-x64
             os: macos-14
             target: x86_64-apple-darwin
             bin_name: russet-app
             ext: ""
+            platform: macos
           - label: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             bin_name: russet-app.exe
             ext: ".exe"
+            platform: windows
           - label: windows-arm64
             os: windows-latest
             target: aarch64-pc-windows-msvc
             bin_name: russet-app.exe
             ext: ".exe"
+            platform: windows
           - label: linux-x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin_name: russet-app
             ext: ""
+            platform: linux
           - label: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             bin_name: russet-app
             ext: ""
+            platform: linux
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux GUI system libraries
@@ -101,13 +110,74 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Build release binary (${{ matrix.target }})
         run: cargo build --release --target ${{ matrix.target }} -p russet-app
-      - name: Stage artifact
+      - name: Package downloadable release archive
         shell: bash
         run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/russet-${{ matrix.label }}${{ matrix.ext }}"
-          shasum -a 256 "dist/russet-${{ matrix.label }}${{ matrix.ext }}" > "dist/russet-${{ matrix.label }}.sha256" || sha256sum "dist/russet-${{ matrix.label }}${{ matrix.ext }}" > "dist/russet-${{ matrix.label }}.sha256"
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          cp "$BIN" "dist/russet-${{ matrix.label }}${{ matrix.ext }}"
+
+          if [[ "${{ matrix.platform }}" == "macos" ]]; then
+            APP="dist/Russet.app"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+            cp "$BIN" "$APP/Contents/MacOS/russet-app"
+            chmod +x "$APP/Contents/MacOS/russet-app"
+            cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Russet</string>
+            <key>CFBundleDisplayName</key><string>Russet — Photato on Rust</string>
+            <key>CFBundleIdentifier</key><string>ca.forensicintelligence.russet</string>
+            <key>CFBundleVersion</key><string>${TAG#v}</string>
+            <key>CFBundleShortVersionString</key><string>${TAG#v}</string>
+            <key>CFBundleExecutable</key><string>russet-app</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+            codesign --force --deep --sign - "$APP"
+            ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/Russet-${TAG}-${{ matrix.label }}.app.zip"
+            rm -rf "$APP"
+            (cd dist && shasum -a 256 "Russet-${TAG}-${{ matrix.label }}.app.zip" "russet-${{ matrix.label }}" > "SHA256SUMS-${{ matrix.label }}.txt")
+          elif [[ "${{ matrix.platform }}" == "windows" ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Force -Path 'dist/russet-${{ matrix.label }}.exe' -DestinationPath 'dist/Russet-${TAG}-${{ matrix.label }}.zip'"
+            (cd dist && sha256sum "Russet-${TAG}-${{ matrix.label }}.zip" "russet-${{ matrix.label }}.exe" > "SHA256SUMS-${{ matrix.label }}.txt")
+          else
+            chmod +x "dist/russet-${{ matrix.label }}"
+            tar -C dist -czf "dist/Russet-${TAG}-${{ matrix.label }}.tar.gz" "russet-${{ matrix.label }}"
+            (cd dist && sha256sum "Russet-${TAG}-${{ matrix.label }}.tar.gz" "russet-${{ matrix.label }}" > "SHA256SUMS-${{ matrix.label }}.txt")
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: russet-${{ matrix.label }}
           path: dist/*
+
+  # 3. Publish all 6 OS/CPU downloadable binaries directly to GitHub Releases on v* tags
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: build-matrix
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Consolidate SHA256SUMS and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat SHA256SUMS-*.txt | sort -u > SHA256SUMS.txt
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "Russet $TAG — Photato on Rust" --generate-notes
+          fi
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
+            *.zip *.tar.gz russet-macos-* russet-linux-* russet-windows-*.exe SHA256SUMS.txt

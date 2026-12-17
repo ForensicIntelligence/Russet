@@ -1162,6 +1162,10 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
             }
             ui.separator();
             ui.checkbox(&mut app.vis.view_flip_horizontal, "Flip Horizontal");
+            if ui.button("Reset View Rotation (0°)").clicked() {
+                app.reset_view_rotation();
+                ui.close_menu();
+            }
             ui.separator();
             ui.menu_button("Show", |ui| {
                 ui.checkbox(&mut app.vis.show_selection_edges, "Selection Edges");

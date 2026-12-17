@@ -116,12 +116,25 @@ Executed the full **15-operation simultaneous real-time benchmark** (`Photato Bu
 
 ---
 
+### 2026-12-16 — 100% Multitouch Trackpad Support, Clean Blank Canvas & Automated 6-Target Release Publishing (`v0.1.1`)
+
+- **Multitouch Trackpad & Canvas Rotation Engine (`trackpad.rs`):**
+  - Implemented cursor-anchored **Pinch-to-Zoom** (macOS `PinchGesture`, Windows Precision Touchpads, Linux libinput & multi-touch), smooth inertial **Two-Finger 2D Pan** (`MouseWheelUnit::Point`, cleanly separated from notched mouse wheel zoom), native macOS **Two-Finger Twist Rotation** (`NSEventMask::Rotate` local monitor with clean `Drop` unregistration & gentle 0° magnetic detent), native macOS **Two-Finger Double-Tap Smart Zoom** (`NSEventMask::SmartMagnify` toggling `Fit ↔ 100%` under cursor), `RotateView (R)` tool + Options Bar + Status Bar angle pill + `View > Reset View Rotation (0°)` in both Global and In-App menus, and full GPU-rotated canvas quad + rotated grid/guides/marching ants/lasso overlays.
+- **Clean Default Document & CLI Ergonomics:**
+  - Replaced the prototype twilight gradient starter canvas with a clean blank white `Untitled-1` (`1280×800`, `72 DPI`, `RGB/8`) document matching Photato & Photoshop defaults.
+  - Added `--help` / `-h` and `--version` / `-V` CLI flags to `russet-app`.
+- **Automated 6-Target GitHub Releases (`ci-release.yml` & `clippy.toml`):**
+  - Added workspace `clippy.toml` (`msrv = "1.87.0"`) so strict Clippy stays consistent across Rust 1.87–1.100+ runners.
+  - Added `publish-release` job to `.github/workflows/ci-release.yml` so every `v*` tag automatically packages and uploads all 6 OS/CPU binaries (`macos-arm64`, `macos-x64`, `windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`) + `SHA256SUMS.txt` directly to GitHub Releases.
+
+---
+
 ## Verification Summary (Current `main`)
 
 | Check | Status | Details |
 |---|---|---|
 | `cargo fmt --all -- --check` | PASS | 100% formatted across all 7 crates |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** |
-| `cargo test --workspace` | PASS | **30 tests** passing (core, imaging, gpu, io, api, ai, app) |
+| `cargo test --workspace` | PASS | **33 tests** passing (core, imaging, gpu, io, api, ai, app + trackpad & menu invariants) |
 | `cargo test -p russet-gpu --no-default-features` | PASS | **4 tests** passing (deterministic CPU fallback parity) |
 | Live Photato 1089 vs. Russet 15-Op Race | PASS | **14 – 1 Russet** · **`5.99×` faster** · **`100.00% <= 2 LSB`** across 15/15 ops |

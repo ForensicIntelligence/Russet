@@ -1,0 +1,2 @@
+# Keep Clippy MSRV consistent across Rust 1.87–1.100+ toolchains (avoids Rust 1.88+ as_chunks churn)
+msrv = "1.87.0"
