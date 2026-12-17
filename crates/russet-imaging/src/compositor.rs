@@ -431,6 +431,9 @@ fn render_leaf_surface(doc: &Document, layer: &Layer) -> Result<Surface, &'stati
             }
         }
         LayerContent::SolidFill(px) => Surface::filled_pixel(w, h, depth, enc, *px),
+        LayerContent::GradientFill(spec) => {
+            crate::gradients::render_gradient_fill(spec, w, h, depth, enc)
+        }
         LayerContent::VectorShape(shape) => {
             let rendered = crate::vector_engine::render_vector_shape(shape, w, h, depth, enc);
             apply_layer_offset(rendered, layer.offset_x, layer.offset_y)

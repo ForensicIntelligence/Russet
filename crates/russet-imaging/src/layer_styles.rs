@@ -395,67 +395,60 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
             max_x = w;
             max_y = h;
         }
-        let mut stops = go.stops.clone();
-        stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut lut = [[0u8; 4]; 256];
-        for (i, slot) in lut.iter_mut().enumerate() {
-            let t = i as f64 / 255.0;
-            if t <= stops[0].0 {
-                *slot = stops[0].1;
-            } else if t >= stops[stops.len() - 1].0 {
-                *slot = stops[stops.len() - 1].1;
-            } else {
-                let mut end = 1;
-                while end < stops.len() && stops[end].0 < t {
-                    end += 1;
-                }
-                let (p0, c0) = stops[end - 1];
-                let (p1, c1) = stops[end];
-                let f = ((t - p0) / (p1 - p0).max(1e-9)).clamp(0.0, 1.0);
-                for c in 0..4 {
-                    slot[c] =
-                        (c0[c] as f64 + (c1[c] as f64 - c0[c] as f64) * f + 0.5).floor() as u8;
-                }
-            }
-        }
-        let cx = (min_x + max_x) as f64 * 0.5;
-        let cy = (min_y + max_y) as f64 * 0.5;
-        let bw = (max_x - min_x) as f64;
-        let bh = (max_y - min_y) as f64;
-        let sc = (go.scale_percent / 100.0).max(0.001);
-        let rad = go.angle_degrees.to_radians();
-        let (dx, dy) = (rad.cos(), -rad.sin());
-        let half_proj = (0.5 * (bw * dx.abs() + bh * dy.abs()) * sc).max(1e-6);
-        let radius = (0.5 * bw.min(bh) * sc).max(1e-6);
+        let color_stops: Vec<russet_core::GradientColorStop> = go
+            .stops
+            .iter()
+            .map(|&(loc, rgba)| {
+                russet_core::GradientColorStop::new(loc as f32, [rgba[0], rgba[1], rgba[2]])
+            })
+            .collect();
+        let opacity_stops: Vec<russet_core::GradientOpacityStop> = go
+            .stops
+            .iter()
+            .map(|&(loc, rgba)| {
+                russet_core::GradientOpacityStop::new(loc as f32, rgba[3] as f32 / 255.0)
+            })
+            .collect();
+        let def = russet_core::GradientDefinition {
+            name: "Gradient Overlay".into(),
+            color_stops,
+            opacity_stops,
+            smoothness: 1.0,
+            method: russet_core::GradientInterpolationMethod::Classic,
+        };
+        let lut = crate::gradients::build_gradient_lut8(&def);
+        let style_kind = match go.style {
+            GradientOverlayKind::Linear => russet_core::GradientStyleKind::Linear,
+            GradientOverlayKind::Radial => russet_core::GradientStyleKind::Radial,
+            GradientOverlayKind::Angle => russet_core::GradientStyleKind::Angle,
+            GradientOverlayKind::Reflected => russet_core::GradientStyleKind::Reflected,
+            GradientOverlayKind::Diamond => russet_core::GradientStyleKind::Diamond,
+        };
         let op_work =
             ((go.opacity * spec.layer_opacity).clamp(0.0, 1.0) as f64 * 255.0 + 0.5).floor() as i32;
         let dst_bytes = canvas.bytes_mut();
         for y in 0..h {
-            let py = y as f64 - cy;
             for x in 0..w {
                 let i = y * w + x;
                 let ma = alpha_mask[i];
                 if ma <= 0 {
                     continue;
                 }
-                let px = x as f64 - cx;
-                let mut t = match go.style {
-                    GradientOverlayKind::Linear => 0.5 + (px * dx + py * dy) / (2.0 * half_proj),
-                    GradientOverlayKind::Radial => px.hypot(py) / radius,
-                    GradientOverlayKind::Angle => {
-                        let a = (-py).atan2(px);
-                        ((rad - a).rem_euclid(std::f64::consts::TAU)) / std::f64::consts::TAU
-                    }
-                    GradientOverlayKind::Reflected => (px * dx + py * dy).abs() / half_proj,
-                    GradientOverlayKind::Diamond => {
-                        ((px * dx + py * dy).abs() + (-px * dy + py * dx).abs()) / radius
-                    }
-                }
-                .clamp(0.0, 1.0);
-                if go.reverse {
-                    t = 1.0 - t;
-                }
-                let gc = lut[(t * 255.0 + 0.5).floor().clamp(0.0, 255.0) as usize];
+                let idx = crate::gradients::sample_gradient_overlay_idx(
+                    x as i32,
+                    y as i32,
+                    style_kind,
+                    go.angle_degrees,
+                    go.scale_percent,
+                    0.0,
+                    0.0,
+                    go.reverse,
+                    min_x as i32,
+                    min_y as i32,
+                    max_x as i32,
+                    max_y as i32,
+                );
+                let gc = lut[idx];
                 let sa = (((ma * gc[3] as i32 + 127) / 255) * op_work + 127) / 255;
                 if sa <= 0 {
                     continue;

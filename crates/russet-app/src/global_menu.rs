@@ -232,6 +232,7 @@ fn build_native_12_menus(
         &sep(),
         &mi("file.close", "Close"),
         &mi("file.close_others", "Close Others"),
+        &mi("file.close_all", "Close All"),
         &mi("file.save", "Save"),
         &mi("file.save_as", "Save As…"),
         &sep(),
@@ -807,8 +808,16 @@ fn build_native_12_menus(
     chk_globals.push(cg_w);
     chk_in_apps.push(ci_w);
 
+    let win_arrange_sub = Submenu::new("Arrange", true);
+    let _ = win_arrange_sub.append_items(&[
+        &mi("window.float_active", "Float in Window"),
+        &mi("window.float_all", "Float All in Windows"),
+        &mi("window.consolidate_all", "Consolidate All to Tabs"),
+    ]);
+
     let window_menu = Submenu::new("Window", true);
     let _ = window_menu.append_items(&[
+        &win_arrange_sub,
         &mi("window.reset", "Reset Essentials Workspace"),
         &sep(),
         &win_mb_sub,
@@ -888,7 +897,7 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             });
         }
         "app.settings_sysinfo" | "help.sysinfo" => app.dialog = Some(ActiveDialog::SystemInfo),
-        "app.quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        "app.quit" => app.request_quit(ctx),
 
         // File
         "file.new" => app.open_new_document_dialog(),
@@ -896,6 +905,7 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
         "file.open" => app.open_file_dialog(),
         "file.close" => app.close_active_tab(),
         "file.close_others" => app.close_other_tabs(),
+        "file.close_all" => app.close_all_tabs(),
         "file.save" => app.save_file_dialog(false),
         "file.save_as" => app.save_file_dialog(true),
         "file.quick_png" => app.quick_export_png(),
@@ -2279,6 +2289,9 @@ pub fn execute_menu_command(app: &mut RussetApp, ctx: &egui::Context, id: &str) 
             app.vis.show_right_dock = true;
             app.vis.secondary_drawer = Some(SecondaryDrawer::LayerComps);
         }
+        "window.float_active" => app.float_active_tab(),
+        "window.float_all" => app.float_all_tabs(),
+        "window.consolidate_all" => app.consolidate_all_tabs(),
         "window.toggle_options" => app.vis.show_options_bar = !app.vis.show_options_bar,
         "window.toggle_tools" => app.vis.show_tools_rail = !app.vis.show_tools_rail,
         "window.toggle_contextual" => app.vis.show_contextual_bar = !app.vis.show_contextual_bar,

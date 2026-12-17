@@ -986,3 +986,35 @@ pub fn draw_screen_mode_icon(painter: &egui::Painter, rect: Rect, mode: crate::s
         }
     }
 }
+
+/// Draws a crisp Photoshop-style vector Trash Can icon for the Layers / Channels / Paths footer.
+pub fn draw_trash_icon(painter: &egui::Painter, rect: Rect, enabled: bool) {
+    let col = if enabled {
+        Color32::from_rgb(220, 224, 232)
+    } else {
+        Color32::from_rgb(115, 118, 124)
+    };
+    let st = Stroke::new(1.25_f32, col);
+    let c = rect.center();
+    // Lid handle
+    painter.line_segment([c + Vec2::new(-2.2, -5.5), c + Vec2::new(2.2, -5.5)], st);
+    painter.line_segment([c + Vec2::new(-2.2, -5.5), c + Vec2::new(-2.2, -3.8)], st);
+    painter.line_segment([c + Vec2::new(2.2, -5.5), c + Vec2::new(2.2, -3.8)], st);
+    // Lid bar
+    painter.line_segment([c + Vec2::new(-5.5, -3.6), c + Vec2::new(5.5, -3.6)], st);
+    // Tapered bin body
+    let tl = c + Vec2::new(-4.4, -3.4);
+    let tr = c + Vec2::new(4.4, -3.4);
+    let bl = c + Vec2::new(-3.4, 5.4);
+    let br = c + Vec2::new(3.4, 5.4);
+    painter.line_segment([tl, bl], st);
+    painter.line_segment([bl, br], st);
+    painter.line_segment([br, tr], st);
+    // Interior vertical ribs
+    let rib_st = Stroke::new(1.0_f32, col);
+    painter.line_segment(
+        [c + Vec2::new(-1.5, -1.6), c + Vec2::new(-1.2, 3.6)],
+        rib_st,
+    );
+    painter.line_segment([c + Vec2::new(1.5, -1.6), c + Vec2::new(1.2, 3.6)], rib_st);
+}

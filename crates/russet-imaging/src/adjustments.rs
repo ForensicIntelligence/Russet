@@ -2236,78 +2236,16 @@ pub struct GradientStop {
     pub rgb: [u8; 3],
 }
 
-/// Photoshop 27.2.0 calibrated Gradient Map (`30/59/11` luma -> 4,097-entry LUT).
+/// Photoshop 27.2.0 calibrated Gradient Map (`30/59/11` luma -> 4,097-entry cubic Hermite
+/// Smoothness LUT on RGB8 and exact 15-bit working-grid luminance + `32_640` bucket quantization
+/// on RGB16, bit-exact with Photato `PhotoshopCalibratedWave8.gradientMap`).
 pub fn gradient_map(surface: &Surface, stops: &[GradientStop], reverse: bool) -> Surface {
     if stops.is_empty() {
         return surface.clone();
     }
-    let mut sorted = stops.to_vec();
-    sorted.sort_by(|a, b| a.location.total_cmp(&b.location));
-
-    let mut lut = [[0u8; 3]; 4097];
-    for (k, slot) in lut.iter_mut().enumerate() {
-        let t = (k as f32) / 4096.0;
-        let rgb = if t <= sorted[0].location {
-            sorted[0].rgb
-        } else if t >= sorted[sorted.len() - 1].location {
-            sorted[sorted.len() - 1].rgb
-        } else {
-            let idx = sorted
-                .windows(2)
-                .position(|w| t <= w[1].location)
-                .unwrap_or(0);
-            let a = sorted[idx];
-            let b = sorted[idx + 1];
-            let span = (b.location - a.location).max(1e-6);
-            let f = ((t - a.location) / span).clamp(0.0, 1.0);
-            [
-                ((a.rgb[0] as f32) * (1.0 - f) + (b.rgb[0] as f32) * f + 0.5).floor() as u8,
-                ((a.rgb[1] as f32) * (1.0 - f) + (b.rgb[1] as f32) * f + 0.5).floor() as u8,
-                ((a.rgb[2] as f32) * (1.0 - f) + (b.rgb[2] as f32) * f + 0.5).floor() as u8,
-            ]
-        };
-        *slot = rgb;
-    }
-
-    let mut out = surface.clone();
-    if surface.depth() == PixelDepth::U8 {
-        out.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
-            let l = (px[0] as f64 * 0.30 + px[1] as f64 * 0.59 + px[2] as f64 * 0.11) / 255.0;
-            let mut idx = ((l * 4096.0 + 0.5).floor() as i32).clamp(0, 4096) as usize;
-            if reverse {
-                idx = 4096 - idx;
-            }
-            let c = lut[idx];
-            px[0] = c[0];
-            px[1] = c[1];
-            px[2] = c[2];
-        });
-    } else {
-        for y in 0..out.height() {
-            for x in 0..out.width() {
-                let p = surface.get_pixel_f32(x, y);
-                let l =
-                    (unit(p.r) as f64 * 0.30 + unit(p.g) as f64 * 0.59 + unit(p.b) as f64 * 0.11)
-                        .clamp(0.0, 1.0);
-                let mut idx = ((l * 4096.0 + 0.5).floor() as i32).clamp(0, 4096) as usize;
-                if reverse {
-                    idx = 4096 - idx;
-                }
-                let c = lut[idx];
-                out.set_pixel_f32(
-                    x,
-                    y,
-                    Pixel::new(
-                        c[0] as f32 / 255.0,
-                        c[1] as f32 / 255.0,
-                        c[2] as f32 / 255.0,
-                        p.a,
-                    ),
-                );
-            }
-        }
-    }
-    out
+    let pairs: Vec<(f32, [u8; 3])> = stops.iter().map(|s| (s.location, s.rgb)).collect();
+    let def = russet_core::GradientDefinition::from_rgb_stops("Gradient Map", &pairs);
+    crate::gradients::gradient_map_definition(surface, &def, reverse, false)
 }
 
 /// Photoshop 27.2.0 calibrated Equalize: pooled R+G+B 256-bin histogram with half-bin midpoint CDF.

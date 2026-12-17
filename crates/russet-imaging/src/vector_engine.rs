@@ -208,20 +208,36 @@ fn sample_gradient_stops(stops: &[(f32, Pixel)], t: f32) -> Pixel {
     if stops.len() == 1 || t <= stops[0].0 {
         return stops[0].1;
     }
-    for w in stops.windows(2) {
-        let (t0, c0) = w[0];
-        let (t1, c1) = w[1];
+    if t >= stops[stops.len() - 1].0 {
+        return stops[stops.len() - 1].1;
+    }
+    for i in 0..(stops.len() - 1) {
+        let (t0, c0) = stops[i];
+        let (t1, c1) = stops[i + 1];
         if t <= t1 {
             let u = if (t1 - t0).abs() < 1e-6 {
                 0.0
             } else {
                 ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
             };
+            let prev = stops[i.saturating_sub(1)].1;
+            let next = stops[(i + 2).min(stops.len() - 1)].1;
+            let u2 = u * u;
+            let u3 = u2 * u;
+            let hermite = |x: f32, y: f32, p: f32, n: f32| -> f32 {
+                let ta = (y - p) * 0.5;
+                let tb = (n - x) * 0.5;
+                let v = (2.0 * u3 - 3.0 * u2 + 1.0) * x
+                    + (u3 - 2.0 * u2 + u) * ta
+                    + (-2.0 * u3 + 3.0 * u2) * y
+                    + (u3 - u2) * tb;
+                v.clamp(x.min(y), x.max(y))
+            };
             return Pixel::new(
-                c0.r + (c1.r - c0.r) * u,
-                c0.g + (c1.g - c0.g) * u,
-                c0.b + (c1.b - c0.b) * u,
-                c0.a + (c1.a - c0.a) * u,
+                hermite(c0.r, c1.r, prev.r, next.r),
+                hermite(c0.g, c1.g, prev.g, next.g),
+                hermite(c0.b, c1.b, prev.b, next.b),
+                hermite(c0.a, c1.a, prev.a, next.a),
             );
         }
     }

@@ -24,7 +24,9 @@ use russet_imaging::{composite_document, BlackWhiteWeights};
 use russet_io::{decode_aco, decode_ase, encode_aco, ColorSwatch};
 
 use crate::gui::{hsv_to_rgb, rgb_to_hsv, RussetApp};
-use crate::icons::{draw_align_icon, draw_lock_icon, show_fg_bg_swatch_stack, SwatchWidgetAction};
+use crate::icons::{
+    draw_align_icon, draw_lock_icon, draw_trash_icon, show_fg_bg_swatch_stack, SwatchWidgetAction,
+};
 use crate::state::{
     ActiveDialog, BotDockTab, BrushPreset, ChannelViewMode, LayerFilterKind, MidDockTab,
     ScreenMode, SecondaryDrawer, StudioTheme, TopDockTab, VectorPath,
@@ -804,6 +806,7 @@ fn ui_properties_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                     LayerContent::Raster(_) | LayerContent::PagedRaster(_) => "Pixel Layer",
                     LayerContent::Adjustment(_) => "Adjustment Layer",
                     LayerContent::SolidFill(_) => "Solid Color Fill",
+                    LayerContent::GradientFill(_) => "Gradient Fill (GdFl)",
                     LayerContent::Group { .. } => "Layer Group",
                     LayerContent::Text { .. } => "Type Layer",
                     LayerContent::VectorShape { .. } => "Shape Layer",
@@ -813,6 +816,60 @@ fn ui_properties_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                 ui.add_space(2.0);
 
                 let mut changed = false;
+
+                // Live Non-Destructive `LayerContent::GradientFill` Inspector
+                if let LayerContent::GradientFill(gf) = &mut layer.content {
+                    ui.horizontal(|ui| {
+                        ui.label("Style:");
+                        egui::ComboBox::from_id_salt("prop_grad_style")
+                            .selected_text(gf.style.label())
+                            .width(100.0)
+                            .show_ui(ui, |ui| {
+                                for st in russet_core::GradientStyleKind::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut gf.style, st, st.label())
+                                        .changed();
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Method:");
+                        egui::ComboBox::from_id_salt("prop_grad_method")
+                            .selected_text(gf.gradient.method.label())
+                            .width(100.0)
+                            .show_ui(ui, |ui| {
+                                for m in russet_core::GradientInterpolationMethod::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut gf.gradient.method, m, m.label())
+                                        .changed();
+                                }
+                            });
+                    });
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut gf.angle_degrees, -180.0..=180.0)
+                                .text("Angle")
+                                .suffix("°"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut gf.scale_percent, 10.0..=200.0)
+                                .text("Scale")
+                                .suffix("%"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut gf.gradient.smoothness, 0.0..=1.0)
+                                .text("Smoothness"),
+                        )
+                        .changed();
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut gf.reverse, "Reverse").changed();
+                        changed |= ui.checkbox(&mut gf.dither, "Dither").changed();
+                    });
+                }
 
                 // Live Non-Destructive `LayerContent::Text` Typography, Alignment & Warp Inspector!
                 let mut convert_text_to_shape = false;
@@ -1973,7 +2030,10 @@ fn ui_helper_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
 fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
     let mut open_fx = false;
     let mut add_mask = false;
-    let mut rename_req = None;
+    let mut do_convert_so = false;
+    let mut do_merge_down = false;
+    let mut do_merge_visible = false;
+    let mut do_flatten = false;
 
     // Filter & Search bar (matching Photato's `Kind ▾` filter row)
     ui.horizontal(|ui| {
@@ -2109,13 +2169,29 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
 
         ui.separator();
 
-        // Layer stack with live 36×24 checkerboard thumbnails + mask thumbnails!
+        // Layer stack with live 36×24 checkerboard thumbnails + mask thumbnails,
+        // Shift/Cmd multi-select, in-place inline rename, right-click contextual menu, & trash can!
         let mut toggle_vis: Option<LayerId> = None;
         let mut toggle_group_expand: Option<LayerId> = None;
         let mut toggle_sf: Option<(LayerId, usize)> = None;
-        let mut select_lid: Option<(LayerId, bool)> = None;
+        // (layer_id, edit_mask, shift, cmd_or_ctrl)
+        let mut select_req: Option<(LayerId, bool, bool, bool)> = None;
+        let mut start_inline_rename: Option<(LayerId, String)> = None;
+        let mut commit_inline_rename: Option<(LayerId, String)> = None;
+        let mut cancel_inline_rename = false;
+        let mut ctx_delete: Option<LayerId> = None;
+        let mut ctx_duplicate: Option<LayerId> = None;
+        let mut ctx_group_selected = false;
+        let mut ctx_convert_so: Option<LayerId> = None;
+        let mut ctx_rasterize: Option<LayerId> = None;
+        let mut ctx_merge_down = false;
+        let mut ctx_merge_visible = false;
+        let mut ctx_flatten = false;
+        let mut footer_delete_selected = false;
+
         let filter_kind = app.vis.layer_filter_kind;
         let search = app.vis.layer_search.to_ascii_lowercase();
+        let (mod_shift, mod_cmd) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
 
         // Collect collapsed group IDs so their children fold cleanly in the Layers tree.
         let collapsed_groups: std::collections::HashSet<LayerId> = tab
@@ -2126,91 +2202,136 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
             .map(|l| l.id)
             .collect();
 
-        for layer in tab.doc.layers.iter().rev() {
-            if let Some(pid) = layer.parent_id {
-                if collapsed_groups.contains(&pid) {
-                    continue;
+        // Pre-compute visual displayed order for contiguous Shift-click range selection.
+        let displayed_order: Vec<LayerId> = tab
+            .doc
+            .layers
+            .iter()
+            .rev()
+            .filter(|layer| {
+                if let Some(pid) = layer.parent_id {
+                    if collapsed_groups.contains(&pid) {
+                        return false;
+                    }
                 }
-            }
-            let kind_ok = match filter_kind {
-                LayerFilterKind::All => true,
-                LayerFilterKind::Pixel => matches!(
-                    layer.content,
-                    LayerContent::Raster(_) | LayerContent::PagedRaster(_)
-                ),
-                LayerFilterKind::Adjustment => matches!(layer.content, LayerContent::Adjustment(_)),
-                LayerFilterKind::Fill => matches!(layer.content, LayerContent::SolidFill(_)),
-                LayerFilterKind::Group => matches!(layer.content, LayerContent::Group { .. }),
-            };
-            if !kind_ok
-                || (!search.is_empty() && !layer.name.to_ascii_lowercase().contains(&search))
-            {
+                let kind_ok = match filter_kind {
+                    LayerFilterKind::All => true,
+                    LayerFilterKind::Pixel => matches!(
+                        layer.content,
+                        LayerContent::Raster(_) | LayerContent::PagedRaster(_)
+                    ),
+                    LayerFilterKind::Adjustment => {
+                        matches!(layer.content, LayerContent::Adjustment(_))
+                    }
+                    LayerFilterKind::Fill => matches!(
+                        layer.content,
+                        LayerContent::SolidFill(_) | LayerContent::GradientFill(_)
+                    ),
+                    LayerFilterKind::Group => matches!(layer.content, LayerContent::Group { .. }),
+                };
+                kind_ok && (search.is_empty() || layer.name.to_ascii_lowercase().contains(&search))
+            })
+            .map(|l| l.id)
+            .collect();
+
+        let inline_rename_id = tab.inline_rename_layer.as_ref().map(|(id, _, _)| *id);
+
+        for &layer_id in &displayed_order {
+            let Some(layer) = tab.doc.layers.iter().find(|l| l.id == layer_id) else {
                 continue;
-            }
+            };
             let is_active = Some(layer.id) == active_id;
-            let row_fill = if is_active {
+            let is_selected = is_active || tab.selected_layer_ids.contains(&layer.id);
+            let row_fill = if is_selected {
                 StudioTheme::SELECTED
             } else {
                 egui::Color32::TRANSPARENT
             };
-            egui::Frame::NONE
+            let layer_name_owned = layer.name.clone();
+            let layer_visible = layer.visible;
+            let layer_parent = layer.parent_id;
+            let layer_is_group = matches!(layer.content, LayerContent::Group { .. });
+            let layer_group_expanded = layer.group_expanded;
+            let layer_clipped = layer.clipped;
+            let layer_has_vmask = layer.vector_mask_data.is_some();
+            let layer_has_fx = layer.styles.as_ref().is_some_and(|s| s.has_any_enabled());
+            let layer_locked =
+                layer.locks.lock_all || layer.locks.lock_image_pixels || layer.locks.lock_position;
+            let layer_can_rasterize = !matches!(
+                layer.content,
+                LayerContent::Raster(_) | LayerContent::PagedRaster(_) | LayerContent::Group { .. }
+            );
+            let badge_str = match &layer.content {
+                LayerContent::Group { .. } => "[Grp]",
+                LayerContent::Adjustment(_) => "[Adj]",
+                LayerContent::GradientFill(_) => "[Grad]",
+                LayerContent::SolidFill(_) => "[Fill]",
+                LayerContent::Text(_) => "[T]",
+                LayerContent::VectorShape(_) => "[Vec]",
+                LayerContent::SmartObject(so) => {
+                    if so.is_linked() {
+                        "[SO🔗]"
+                    } else {
+                        "[SO]"
+                    }
+                }
+                _ => "[Lyr]",
+            };
+            let smart_filters_snapshot: Vec<(usize, String, bool)> =
+                if let LayerContent::SmartObject(so) = &layer.content {
+                    so.smart_filters
+                        .iter()
+                        .enumerate()
+                        .map(|(i, sf)| (i, sf.name.clone(), sf.enabled && so.smart_filters_enabled))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let thumb_id = tab.layer_thumbs.get(&layer_id).map(|t| t.id());
+            let mthumb_id = tab.mask_thumbs.get(&layer_id).map(|t| t.id());
+
+            let frame_resp = egui::Frame::NONE
                 .fill(row_fill)
                 .corner_radius(3.0)
                 .inner_margin(egui::Margin::symmetric(3, 2))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let eye = if layer.visible { "👁" } else { "·" };
+                        let eye = if layer_visible { "👁" } else { "·" };
                         if ui.small_button(eye).clicked() {
-                            toggle_vis = Some(layer.id);
+                            toggle_vis = Some(layer_id);
                         }
-                        if layer.parent_id.is_some() {
+                        if layer_parent.is_some() {
                             ui.add_space(12.0);
                         }
-                        if matches!(layer.content, LayerContent::Group { .. }) {
-                            let arrow = if layer.group_expanded { "▾" } else { "▸" };
+                        if layer_is_group {
+                            let arrow = if layer_group_expanded { "▾" } else { "▸" };
                             if ui.small_button(arrow).clicked() {
-                                toggle_group_expand = Some(layer.id);
+                                toggle_group_expand = Some(layer_id);
                             }
                         }
-                        if layer.clipped {
+                        if layer_clipped {
                             ui.label("↳");
                         }
                         // Live rendered 36×24 thumbnail over checkerboard!
-                        if let Some(tex) = tab.layer_thumbs.get(&layer.id) {
+                        if let Some(tid) = thumb_id {
                             let img_resp = ui.add(
                                 egui::Image::new(egui::load::SizedTexture::new(
-                                    tex.id(),
+                                    tid,
                                     egui::vec2(36.0, 24.0),
                                 ))
                                 .sense(egui::Sense::click()),
                             );
                             if img_resp.clicked() {
-                                select_lid = Some((layer.id, false));
+                                select_req = Some((layer_id, false, mod_shift, mod_cmd));
                             }
-                        } else {
-                            let badge = match &layer.content {
-                                LayerContent::Group { .. } => "[Grp]",
-                                LayerContent::Adjustment(_) => "[Adj]",
-                                LayerContent::Text(_) => "[T]",
-                                LayerContent::VectorShape(_) => "[Vec]",
-                                LayerContent::SmartObject(so) => {
-                                    if so.is_linked() {
-                                        "[SO🔗]"
-                                    } else {
-                                        "[SO]"
-                                    }
-                                }
-                                _ => "[Lyr]",
-                            };
-                            if ui.small_button(badge).clicked() {
-                                select_lid = Some((layer.id, false));
-                            }
+                        } else if ui.small_button(badge_str).clicked() {
+                            select_req = Some((layer_id, false, mod_shift, mod_cmd));
                         }
                         // Optional live Mask thumbnail (click to edit mask directly!)
-                        if let Some(mtex) = tab.mask_thumbs.get(&layer.id) {
+                        if let Some(mtid) = mthumb_id {
                             let mresp = ui.add(
                                 egui::Image::new(egui::load::SizedTexture::new(
-                                    mtex.id(),
+                                    mtid,
                                     egui::vec2(30.0, 24.0),
                                 ))
                                 .sense(egui::Sense::click()),
@@ -2224,26 +2345,110 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                                 );
                             }
                             if mresp.on_hover_text("Click to target Layer Mask").clicked() {
-                                select_lid = Some((layer.id, true));
+                                select_req = Some((layer_id, true, false, false));
                             }
                         }
-                        if layer.vector_mask_data.is_some() {
+                        if layer_has_vmask {
                             ui.label(egui::RichText::new("[VM]").size(9.5).weak());
                         }
-                        let resp = ui.selectable_label(false, &layer.name);
-                        if resp.double_clicked() {
-                            rename_req = Some(layer.name.clone());
-                            select_lid = Some((layer.id, false));
-                        } else if resp.clicked() {
-                            select_lid = Some((layer.id, false));
+
+                        // In-place inline layer rename when double-clicked!
+                        if inline_rename_id == Some(layer_id) {
+                            if let Some((_, ref mut draft_text, ref mut needs_focus)) =
+                                tab.inline_rename_layer
+                            {
+                                let te_id =
+                                    ui.make_persistent_id(("inline_layer_rename", layer_id.0));
+                                let out = egui::TextEdit::singleline(draft_text)
+                                    .id(te_id)
+                                    .desired_width(120.0)
+                                    .show(ui);
+                                if *needs_focus {
+                                    out.response.request_focus();
+                                    let mut state = out.state;
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(0),
+                                            egui::text::CCursor::new(draft_text.chars().count()),
+                                        ),
+                                    ));
+                                    state.store(ui.ctx(), te_id);
+                                    *needs_focus = false;
+                                }
+                                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if esc {
+                                    cancel_inline_rename = true;
+                                } else if enter || out.response.lost_focus() {
+                                    commit_inline_rename = Some((layer_id, draft_text.clone()));
+                                }
+                            }
+                        } else {
+                            let resp = ui.selectable_label(false, &layer_name_owned);
+                            if resp.double_clicked() {
+                                start_inline_rename = Some((layer_id, layer_name_owned.clone()));
+                                select_req = Some((layer_id, false, false, false));
+                            } else if resp.clicked() {
+                                select_req = Some((layer_id, false, mod_shift, mod_cmd));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Rename Layer").clicked() {
+                                    start_inline_rename =
+                                        Some((layer_id, layer_name_owned.clone()));
+                                    select_req = Some((layer_id, false, false, false));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Duplicate Layer").clicked() {
+                                    ctx_duplicate = Some(layer_id);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Delete Layer").clicked() {
+                                    ctx_delete = Some(layer_id);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Group from Layers").clicked() {
+                                    ctx_group_selected = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Convert to Smart Object").clicked() {
+                                    ctx_convert_so = Some(layer_id);
+                                    ui.close_menu();
+                                }
+                                if layer_can_rasterize && ui.button("Rasterize Layer").clicked() {
+                                    ctx_rasterize = Some(layer_id);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Blending Options / Layer Style…").clicked() {
+                                    select_req = Some((layer_id, false, false, false));
+                                    open_fx = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Add Layer Mask").clicked() {
+                                    select_req = Some((layer_id, false, false, false));
+                                    add_mask = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Merge Down").clicked() {
+                                    ctx_merge_down = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Merge Visible").clicked() {
+                                    ctx_merge_visible = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Flatten Image").clicked() {
+                                    ctx_flatten = true;
+                                    ui.close_menu();
+                                }
+                            });
                         }
-                        if layer.styles.as_ref().is_some_and(|s| s.has_any_enabled()) {
+
+                        if layer_has_fx {
                             ui.label(egui::RichText::new("fx").size(10.0).strong());
                         }
-                        if layer.locks.lock_all
-                            || layer.locks.lock_image_pixels
-                            || layer.locks.lock_position
-                        {
+                        if layer_locked {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2254,28 +2459,103 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                     });
                 });
 
+            // Also allow clicking or right-clicking the empty space of the layer row!
+            let row_interact = ui.interact(
+                frame_resp.response.rect,
+                ui.make_persistent_id(("layer_row_bg", layer_id.0)),
+                egui::Sense::click(),
+            );
+            if row_interact.clicked() && select_req.is_none() && inline_rename_id != Some(layer_id)
+            {
+                select_req = Some((layer_id, false, mod_shift, mod_cmd));
+            }
+            row_interact.context_menu(|ui| {
+                if ui.button("Rename Layer").clicked() {
+                    start_inline_rename = Some((layer_id, layer_name_owned.clone()));
+                    select_req = Some((layer_id, false, false, false));
+                    ui.close_menu();
+                }
+                if ui.button("Duplicate Layer").clicked() {
+                    ctx_duplicate = Some(layer_id);
+                    ui.close_menu();
+                }
+                if ui.button("Delete Layer").clicked() {
+                    ctx_delete = Some(layer_id);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Group from Layers").clicked() {
+                    ctx_group_selected = true;
+                    ui.close_menu();
+                }
+                if ui.button("Convert to Smart Object").clicked() {
+                    ctx_convert_so = Some(layer_id);
+                    ui.close_menu();
+                }
+                if layer_can_rasterize && ui.button("Rasterize Layer").clicked() {
+                    ctx_rasterize = Some(layer_id);
+                    ui.close_menu();
+                }
+                if ui.button("Blending Options / Layer Style…").clicked() {
+                    select_req = Some((layer_id, false, false, false));
+                    open_fx = true;
+                    ui.close_menu();
+                }
+                if ui.button("Add Layer Mask").clicked() {
+                    select_req = Some((layer_id, false, false, false));
+                    add_mask = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Merge Down").clicked() {
+                    ctx_merge_down = true;
+                    ui.close_menu();
+                }
+                if ui.button("Merge Visible").clicked() {
+                    ctx_merge_visible = true;
+                    ui.close_menu();
+                }
+                if ui.button("Flatten Image").clicked() {
+                    ctx_flatten = true;
+                    ui.close_menu();
+                }
+            });
+
             // Collapsible Smart Filter sub-rows directly beneath Smart Object layers!
-            if let LayerContent::SmartObject(so) = &layer.content {
-                for (sf_idx, sf) in so.smart_filters.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(26.0);
-                        let sf_eye = if sf.enabled && so.smart_filters_enabled {
-                            "👁"
-                        } else {
-                            "·"
-                        };
-                        if ui.small_button(sf_eye).clicked() {
-                            toggle_sf = Some((layer.id, sf_idx));
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("↳ Smart Filter: {}", sf.name))
-                                .size(10.5)
-                                .weak(),
-                        );
-                    });
+            for (sf_idx, sf_name, sf_on) in smart_filters_snapshot {
+                ui.horizontal(|ui| {
+                    ui.add_space(26.0);
+                    let sf_eye = if sf_on { "👁" } else { "·" };
+                    if ui.small_button(sf_eye).clicked() {
+                        toggle_sf = Some((layer_id, sf_idx));
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("↳ Smart Filter: {sf_name}"))
+                            .size(10.5)
+                            .weak(),
+                    );
+                });
+            }
+        }
+
+        if cancel_inline_rename {
+            tab.inline_rename_layer = None;
+        } else if let Some((rid, raw_name)) = commit_inline_rename {
+            tab.inline_rename_layer = None;
+            let trimmed = raw_name.trim().to_string();
+            if !trimmed.is_empty() {
+                if let Some(l) = tab.doc.layer_mut(rid) {
+                    if l.name != trimmed {
+                        l.name = trimmed;
+                        tab.commit_state("Rename Layer");
+                    }
                 }
             }
         }
+        if let Some((rid, cur)) = start_inline_rename {
+            tab.inline_rename_layer = Some((rid, cur, true));
+        }
+
         if let Some(lid) = toggle_vis {
             if let Some(l) = tab.doc.layer_mut(lid) {
                 l.visible = !l.visible;
@@ -2297,9 +2577,14 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
             }
             tab.commit_state("Toggle Smart Filter");
         }
-        if let Some((lid, edit_mask)) = select_lid {
-            tab.doc.active_layer_id = Some(lid);
-            tab.editing_mask = edit_mask;
+        if let Some((lid, edit_mask, shift, cmd)) = select_req {
+            if shift {
+                tab.select_layer_range(lid, &displayed_order);
+            } else if cmd {
+                tab.toggle_layer_in_selection(lid);
+            } else {
+                tab.select_single_layer(lid, edit_mask);
+            }
         }
 
         ui.separator();
@@ -2320,14 +2605,56 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                 add_mask = true;
             }
             ui.menu_button("Adj", |ui| {
+                if ui.button("Solid Color Fill…").clicked() {
+                    let col = app.fg_color;
+                    let id = tab.doc.alloc_layer_id();
+                    let layer = russet_core::Layer::with_id(
+                        id,
+                        "Color Fill",
+                        LayerContent::SolidFill(Pixel::new(
+                            col[0] as f32 / 255.0,
+                            col[1] as f32 / 255.0,
+                            col[2] as f32 / 255.0,
+                            1.0,
+                        )),
+                    );
+                    tab.doc.layers.push(layer);
+                    tab.select_single_layer(id, false);
+                    tab.commit_state("Solid Color Fill Layer");
+                    ui.close_menu();
+                }
+                if ui.button("Gradient Fill…").clicked() {
+                    let (fg, bg) = (app.fg_color, app.bg_color);
+                    let id = tab.doc.alloc_layer_id();
+                    let spec = russet_core::GradientFillSpec {
+                        gradient: russet_core::GradientDefinition::two_color(
+                            "Foreground to Background",
+                            fg,
+                            bg,
+                        ),
+                        ..Default::default()
+                    };
+                    let layer = russet_core::Layer::with_id(
+                        id,
+                        "Gradient Fill 1",
+                        LayerContent::GradientFill(Box::new(spec)),
+                    );
+                    tab.doc.layers.push(layer);
+                    tab.select_single_layer(id, false);
+                    tab.commit_state("Gradient Fill Layer");
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Invert").clicked() {
-                    tab.doc
+                    let id = tab
+                        .doc
                         .add_adjustment_layer("Invert 1", AdjustmentSpec::Invert, None);
+                    tab.select_single_layer(id, false);
                     tab.commit_state("Invert Adj Layer");
                     ui.close_menu();
                 }
                 if ui.button("Brightness/Contrast").clicked() {
-                    tab.doc.add_adjustment_layer(
+                    let id = tab.doc.add_adjustment_layer(
                         "Brightness/Contrast 1",
                         AdjustmentSpec::BrightnessContrast {
                             brightness: 15.0,
@@ -2336,11 +2663,12 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                         },
                         None,
                     );
+                    tab.select_single_layer(id, false);
                     tab.commit_state("Brightness/Contrast Adj Layer");
                     ui.close_menu();
                 }
                 if ui.button("Vibrance").clicked() {
-                    tab.doc.add_adjustment_layer(
+                    let id = tab.doc.add_adjustment_layer(
                         "Vibrance 1",
                         AdjustmentSpec::Vibrance {
                             vibrance: 35.0,
@@ -2348,12 +2676,13 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                         },
                         None,
                     );
+                    tab.select_single_layer(id, false);
                     tab.commit_state("Vibrance Adj Layer");
                     ui.close_menu();
                 }
                 if ui.button("Black & White").clicked() {
                     let d = BlackWhiteWeights::default();
-                    tab.doc.add_adjustment_layer(
+                    let id = tab.doc.add_adjustment_layer(
                         "Black & White 1",
                         AdjustmentSpec::BlackWhite {
                             red: d.red,
@@ -2365,14 +2694,24 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                         },
                         None,
                     );
+                    tab.select_single_layer(id, false);
                     tab.commit_state("B&W Adj Layer");
                     ui.close_menu();
                 }
             });
-            if ui.small_button("Grp").on_hover_text("New Group").clicked() {
-                let idx = tab.doc.layers.len() + 1;
-                tab.doc.add_group(format!("Group {idx}"), true, None);
-                tab.commit_state("New Group");
+            if ui
+                .small_button("Grp")
+                .on_hover_text("New Group (Shift-click groups selected layers)")
+                .clicked()
+            {
+                if ui.input(|i| i.modifiers.shift) || tab.selected_layer_ids.len() > 1 {
+                    ctx_group_selected = true;
+                } else {
+                    let idx = tab.doc.layers.len() + 1;
+                    let id = tab.doc.add_group(format!("Group {idx}"), true, None);
+                    tab.select_single_layer(id, false);
+                    tab.commit_state("New Group");
+                }
             }
             if ui.small_button("+").on_hover_text("New Layer").clicked() {
                 let s = Surface::new_with_depth(
@@ -2382,43 +2721,174 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                     tab.doc.color_encoding,
                 );
                 let idx = tab.doc.layers.len() + 1;
-                tab.doc.add_raster_layer(format!("Layer {idx}"), s, None);
+                let id = tab.doc.add_raster_layer(format!("Layer {idx}"), s, None);
+                tab.select_single_layer(id, false);
                 tab.commit_state("New Layer");
             }
             if ui
                 .small_button("Dup")
-                .on_hover_text("Duplicate Layer")
+                .on_hover_text("Duplicate Selected Layer(s)")
                 .clicked()
             {
-                if let Some(aid) = active_id {
-                    if let Some(mut c) = tab.doc.layer(aid).cloned() {
-                        c.id = tab.doc.alloc_layer_id();
-                        c.name = format!("{} copy", c.name);
-                        c.is_background = false;
-                        let nid = c.id;
-                        tab.doc.layers.push(c);
-                        tab.doc.active_layer_id = Some(nid);
+                let targets = tab.effective_selected_layer_ids();
+                if !targets.is_empty() {
+                    let mut new_ids = Vec::new();
+                    for tid in targets {
+                        if let Some(mut c) = tab.doc.layer(tid).cloned() {
+                            c.id = tab.doc.alloc_layer_id();
+                            c.name = format!("{} copy", c.name);
+                            c.is_background = false;
+                            let nid = c.id;
+                            tab.doc.layers.push(c);
+                            new_ids.push(nid);
+                        }
+                    }
+                    if let Some(&last_id) = new_ids.last() {
+                        tab.selected_layer_ids = new_ids.into_iter().collect();
+                        tab.doc.active_layer_id = Some(last_id);
+                        tab.selection_anchor_layer_id = Some(last_id);
                         tab.commit_state("Duplicate Layer");
                     }
                 }
             }
-            if ui
-                .small_button("Del")
-                .on_hover_text("Delete Layer")
-                .clicked()
-                && tab.doc.layers.len() > 1
-            {
-                if let Some(aid) = active_id {
-                    tab.doc.layers.retain(|l| l.id != aid);
-                    tab.doc.active_layer_id = tab.doc.layers.last().map(|l| l.id);
-                    tab.commit_state("Delete Layer");
+            // Right-aligned Photoshop Trash Can icon button
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_del = !tab.effective_selected_layer_ids().is_empty();
+                let (trect, tresp) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 20.0), egui::Sense::click());
+                if tresp.hovered() && can_del {
+                    ui.painter().rect_filled(trect, 3.0, StudioTheme::SELECTED);
+                }
+                draw_trash_icon(ui.painter(), trect, can_del);
+                let tip = if tab.selected_layer_ids.len() > 1 {
+                    format!("Delete {} Selected Layers", tab.selected_layer_ids.len())
+                } else {
+                    "Delete Layer".into()
+                };
+                if tresp.on_hover_text(tip).clicked() && can_del {
+                    footer_delete_selected = true;
+                }
+            });
+        });
+
+        // Apply batch/contextual layer mutations that don't need outer `app` borrow
+        if ctx_group_selected {
+            let targets = tab.effective_selected_layer_ids();
+            let idx = tab.doc.layers.len() + 1;
+            let gid = tab.doc.add_group(format!("Group {idx}"), true, None);
+            for tid in targets {
+                if tid != gid {
+                    if let Some(l) = tab.doc.layer_mut(tid) {
+                        l.parent_id = Some(gid);
+                    }
                 }
             }
-        });
+            tab.select_single_layer(gid, false);
+            tab.commit_state("Group from Layers");
+        }
+        if let Some(did) = ctx_duplicate {
+            if let Some(mut c) = tab.doc.layer(did).cloned() {
+                c.id = tab.doc.alloc_layer_id();
+                c.name = format!("{} copy", c.name);
+                c.is_background = false;
+                let nid = c.id;
+                tab.doc.layers.push(c);
+                tab.select_single_layer(nid, false);
+                tab.commit_state("Duplicate Layer");
+            }
+        }
+        if let Some(rid) = ctx_rasterize {
+            let (dw, dh, dd, de) = (
+                tab.doc.width,
+                tab.doc.height,
+                tab.doc.depth,
+                tab.doc.color_encoding,
+            );
+            if let Some(l) = tab.doc.layer_mut(rid) {
+                let surf = match &l.content {
+                    LayerContent::GradientFill(spec) => {
+                        Some(russet_imaging::render_gradient_fill(spec, dw, dh, dd, de))
+                    }
+                    LayerContent::SolidFill(px) => Some(Surface::filled_pixel(dw, dh, dd, de, *px)),
+                    LayerContent::Text(td) => {
+                        Some(russet_imaging::render_text_layer(td, dw, dh, dd, de))
+                    }
+                    LayerContent::VectorShape(vs) => {
+                        Some(russet_imaging::render_vector_shape(vs, dw, dh, dd, de))
+                    }
+                    LayerContent::SmartObject(so) => {
+                        so.raster_cache.as_ref().map(|arc| (**arc).clone())
+                    }
+                    _ => None,
+                };
+                if let Some(s) = surf {
+                    l.content = LayerContent::Raster(Arc::new(s));
+                    tab.commit_state("Rasterize Layer");
+                }
+            }
+        }
+        if let Some(del_target) = ctx_delete {
+            let targets: std::collections::HashSet<LayerId> =
+                if tab.selected_layer_ids.contains(&del_target) && tab.selected_layer_ids.len() > 1
+                {
+                    tab.selected_layer_ids.clone()
+                } else {
+                    std::iter::once(del_target).collect()
+                };
+            tab.doc.layers.retain(|l| !targets.contains(&l.id));
+            if tab.doc.layers.is_empty() {
+                let empty = Surface::new_with_depth(
+                    tab.doc.width,
+                    tab.doc.height,
+                    tab.doc.depth,
+                    tab.doc.color_encoding,
+                );
+                let nid = tab.doc.add_raster_layer("Layer 0", empty, None);
+                tab.select_single_layer(nid, false);
+            } else if let Some(last_id) = tab.doc.layers.last().map(|l| l.id) {
+                tab.select_single_layer(last_id, false);
+            }
+            tab.commit_state("Delete Layer");
+        } else if footer_delete_selected {
+            let targets: std::collections::HashSet<LayerId> =
+                tab.effective_selected_layer_ids().into_iter().collect();
+            if !targets.is_empty() {
+                tab.doc.layers.retain(|l| !targets.contains(&l.id));
+                if tab.doc.layers.is_empty() {
+                    let empty = Surface::new_with_depth(
+                        tab.doc.width,
+                        tab.doc.height,
+                        tab.doc.depth,
+                        tab.doc.color_encoding,
+                    );
+                    let nid = tab.doc.add_raster_layer("Layer 0", empty, None);
+                    tab.select_single_layer(nid, false);
+                } else if let Some(last_id) = tab.doc.layers.last().map(|l| l.id) {
+                    tab.select_single_layer(last_id, false);
+                }
+                tab.commit_state("Delete Layer");
+            }
+        }
+        if let Some(so_id) = ctx_convert_so {
+            tab.select_single_layer(so_id, false);
+            do_convert_so = true;
+        }
+        do_merge_down = ctx_merge_down;
+        do_merge_visible = ctx_merge_visible;
+        do_flatten = ctx_flatten;
     }
 
-    if let Some(cur_name) = rename_req {
-        app.dialog = Some(ActiveDialog::RenameLayer { name: cur_name });
+    if do_convert_so {
+        app.convert_active_to_smart_object();
+    }
+    if do_merge_down {
+        app.merge_down_active();
+    }
+    if do_merge_visible {
+        app.merge_visible_active();
+    }
+    if do_flatten {
+        app.flatten_active_document();
     }
     if add_mask {
         app.add_layer_mask(false, false);

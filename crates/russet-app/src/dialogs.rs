@@ -2747,10 +2747,23 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                     .collapsible(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
+                        let mut commit = false;
                         ui.horizontal(|ui| {
                             ui.label("Layer Name:");
-                            ui.text_edit_singleline(name);
+                            let resp = ui.text_edit_singleline(name);
+                            if !resp.has_focus() {
+                                resp.request_focus();
+                            }
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                commit = true;
+                            }
                         });
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            commit = true;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep_open = false;
+                        }
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button("Cancel").clicked() {
@@ -2760,20 +2773,23 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
                                 .clicked()
                             {
-                                let new_name = name.trim().to_string();
-                                if !new_name.is_empty() {
-                                    if let Some(tab) = app.active_tab_mut() {
-                                        if let Some(aid) = tab.doc.active_layer_id {
-                                            if let Some(l) = tab.doc.layer_mut(aid) {
-                                                l.name = new_name;
-                                            }
-                                            tab.commit_state("Rename Layer");
-                                        }
-                                    }
-                                }
-                                keep_open = false;
+                                commit = true;
                             }
                         });
+                        if commit {
+                            let new_name = name.trim().to_string();
+                            if !new_name.is_empty() {
+                                if let Some(tab) = app.active_tab_mut() {
+                                    if let Some(aid) = tab.doc.active_layer_id {
+                                        if let Some(l) = tab.doc.layer_mut(aid) {
+                                            l.name = new_name;
+                                        }
+                                        tab.commit_state("Rename Layer");
+                                    }
+                                }
+                            }
+                            keep_open = false;
+                        }
                     });
             }
 

@@ -6,9 +6,21 @@
 //! - Full dialog state for all calibrated Adjustments, Filters, Distortions, Layer Styles,
 //!   Color Profiles, Guides, Selection Modify, AI Studio, Local API Server, and About/Splash.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static NEXT_TAB_UID: AtomicU64 = AtomicU64::new(1);
+
+/// Pending close or quit confirmation when unsaved (`dirty`) documents exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingCloseAction {
+    CloseTab(usize),
+    CloseOthers(usize),
+    CloseAll,
+    Quit,
+}
 
 use eframe::egui;
 use russet_ai::{CloudImageProvider, EditPlan};
@@ -612,6 +624,16 @@ pub struct DesktopDoc {
     pub anim_playing: bool,
     pub anim_last_tick: f64,
     pub smart_object_parent: Option<(usize, LayerId)>,
+    /// Multi-layer selection (supports Shift-click contiguous range & Cmd/Ctrl-click toggle).
+    pub selected_layer_ids: HashSet<LayerId>,
+    /// Anchor layer for Shift-click range selection.
+    pub selection_anchor_layer_id: Option<LayerId>,
+    /// Inline in-place layer rename state: `(layer_id, draft_text, needs_focus)`.
+    pub inline_rename_layer: Option<(LayerId, String, bool)>,
+    /// Unique stable identifier for floating native OS windows (`egui::ViewportId`).
+    pub tab_uid: u64,
+    /// Whether this document tab is currently floated in its own OS window.
+    pub floating: bool,
 }
 
 /// Interactive Free Transform (`⌘T`) state for scaling, rotating, and translating the active layer.
@@ -630,7 +652,10 @@ pub struct FreeTransformState {
 
 impl DesktopDoc {
     pub fn new(doc: Document, file_path: Option<PathBuf>) -> Self {
+        let initial_selected: HashSet<LayerId> = doc.active_layer_id.into_iter().collect();
+        let initial_anchor = doc.active_layer_id;
         let history = HistoryStack::new("Open / New Document", doc.clone());
+        let tab_uid = NEXT_TAB_UID.fetch_add(1, Ordering::Relaxed);
         Self {
             doc,
             history,
@@ -666,7 +691,91 @@ impl DesktopDoc {
             anim_playing: false,
             anim_last_tick: 0.0,
             smart_object_parent: None,
+            selected_layer_ids: initial_selected,
+            selection_anchor_layer_id: initial_anchor,
+            inline_rename_layer: None,
+            tab_uid,
+            floating: false,
         }
+    }
+
+    /// Returns all currently selected layer IDs (falling back to `active_layer_id` if empty).
+    pub fn effective_selected_layer_ids(&self) -> Vec<LayerId> {
+        let valid: Vec<LayerId> = self
+            .doc
+            .layers
+            .iter()
+            .filter(|l| self.selected_layer_ids.contains(&l.id))
+            .map(|l| l.id)
+            .collect();
+        if !valid.is_empty() {
+            valid
+        } else {
+            self.doc.active_layer_id.into_iter().collect()
+        }
+    }
+
+    /// Single-selects a layer (updating `active_layer_id`, `selected_layer_ids`, and anchor).
+    pub fn select_single_layer(&mut self, id: LayerId, edit_mask: bool) {
+        self.doc.active_layer_id = Some(id);
+        self.selected_layer_ids.clear();
+        self.selected_layer_ids.insert(id);
+        self.selection_anchor_layer_id = Some(id);
+        self.editing_mask = edit_mask;
+    }
+
+    /// Shift-click contiguous range selection along the provided displayed layer order.
+    pub fn select_layer_range(&mut self, target: LayerId, displayed_order: &[LayerId]) {
+        let anchor = self
+            .selection_anchor_layer_id
+            .or(self.doc.active_layer_id)
+            .unwrap_or(target);
+        if let (Some(a_idx), Some(t_idx)) = (
+            displayed_order.iter().position(|&id| id == anchor),
+            displayed_order.iter().position(|&id| id == target),
+        ) {
+            let (lo, hi) = if a_idx <= t_idx {
+                (a_idx, t_idx)
+            } else {
+                (t_idx, a_idx)
+            };
+            self.selected_layer_ids.clear();
+            for &id in &displayed_order[lo..=hi] {
+                self.selected_layer_ids.insert(id);
+            }
+            self.doc.active_layer_id = Some(target);
+            self.editing_mask = false;
+        } else {
+            self.select_single_layer(target, false);
+        }
+    }
+
+    /// Cmd/Ctrl-click toggles an individual layer inside the multi-selection.
+    pub fn toggle_layer_in_selection(&mut self, target: LayerId) {
+        if self.selected_layer_ids.is_empty() {
+            if let Some(aid) = self.doc.active_layer_id {
+                self.selected_layer_ids.insert(aid);
+            }
+        }
+        if self.selected_layer_ids.contains(&target) {
+            if self.selected_layer_ids.len() > 1 {
+                self.selected_layer_ids.remove(&target);
+                if self.doc.active_layer_id == Some(target) {
+                    self.doc.active_layer_id = self
+                        .doc
+                        .layers
+                        .iter()
+                        .rev()
+                        .find(|l| self.selected_layer_ids.contains(&l.id))
+                        .map(|l| l.id);
+                }
+            }
+        } else {
+            self.selected_layer_ids.insert(target);
+            self.doc.active_layer_id = Some(target);
+            self.selection_anchor_layer_id = Some(target);
+        }
+        self.editing_mask = false;
     }
 
     /// Rebuilds the cached boundary segments for arbitrary-shape marching ants when selection changes.
@@ -1258,7 +1367,8 @@ pub struct LiveServerInfo {
     pub handle: tokio::task::JoinHandle<()>,
 }
 
-/// Default clean blank white `Untitled-1` document (matches Photato & Photoshop defaults).
+/// Helper to create a clean transparent `Untitled-1` document when explicitly requested.
+#[allow(dead_code)]
 pub fn create_starter_document() -> Document {
     let (w, h) = (1280u32, 800u32);
     let mut doc = Document::new_with_format(
@@ -1270,8 +1380,8 @@ pub fn create_starter_document() -> Document {
         ColorEncoding::SRgb,
     );
     doc.dpi = 72.0;
-    let surf = Surface::filled(w, h, [255, 255, 255, 255]);
-    doc.add_background_layer(surf);
+    let surf = Surface::new(w, h);
+    doc.add_raster_layer("Layer 0", surf, None);
     doc
 }
 
@@ -1472,16 +1582,28 @@ pub enum GradientStyle {
 #[derive(Debug, Clone)]
 pub struct GradientToolOptions {
     pub style: GradientStyle,
+    pub method: russet_core::GradientInterpolationMethod,
+    pub smoothness: f32,
+    pub blend_mode: BlendMode,
     pub reverse: bool,
+    pub dither: bool,
+    pub transparency: bool,
     pub opacity: f32,
+    pub foreground_to_transparent: bool,
 }
 
 impl Default for GradientToolOptions {
     fn default() -> Self {
         Self {
             style: GradientStyle::Linear,
+            method: russet_core::GradientInterpolationMethod::Classic,
+            smoothness: 1.0,
+            blend_mode: BlendMode::Normal,
             reverse: false,
+            dither: true,
+            transparency: true,
             opacity: 1.0,
+            foreground_to_transparent: false,
         }
     }
 }
@@ -1636,5 +1758,38 @@ mod tests {
             total, 65,
             "Russet toolbar must cover all 65 Photoshop/Photato tools"
         );
+    }
+
+    #[test]
+    fn shift_and_cmd_click_multi_layer_selection() {
+        let mut doc = Document::new("MultiSelect", 32, 32);
+        let l1 = doc.add_raster_layer("L1", Surface::new(32, 32), None);
+        let l2 = doc.add_raster_layer("L2", Surface::new(32, 32), None);
+        let l3 = doc.add_raster_layer("L3", Surface::new(32, 32), None);
+        let l4 = doc.add_raster_layer("L4", Surface::new(32, 32), None);
+        let mut tab = DesktopDoc::new(doc, None);
+        // Displayed order in Layers panel is top-to-bottom: [l4, l3, l2, l1]
+        let order = [l4, l3, l2, l1];
+
+        tab.select_single_layer(l4, false);
+        assert_eq!(tab.effective_selected_layer_ids(), vec![l4]);
+
+        // Shift-click l2 selects contiguous [l2, l3, l4]
+        tab.select_layer_range(l2, &order);
+        let sel = tab.effective_selected_layer_ids();
+        assert_eq!(sel.len(), 3);
+        assert!(sel.contains(&l4) && sel.contains(&l3) && sel.contains(&l2));
+        assert!(!sel.contains(&l1));
+
+        // Cmd-click l3 toggles it out of selection
+        tab.toggle_layer_in_selection(l3);
+        let sel2 = tab.effective_selected_layer_ids();
+        assert_eq!(sel2.len(), 2);
+        assert!(sel2.contains(&l4) && sel2.contains(&l2));
+        assert!(!sel2.contains(&l3));
+
+        // Cmd-click l1 adds it to selection
+        tab.toggle_layer_in_selection(l1);
+        assert_eq!(tab.effective_selected_layer_ids().len(), 3);
     }
 }

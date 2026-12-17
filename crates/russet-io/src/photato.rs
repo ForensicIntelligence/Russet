@@ -126,9 +126,27 @@ struct SurfaceMetaDto {
 }
 
 #[derive(Serialize, Deserialize)]
+struct GradientFillDto {
+    name: String,
+    style: String,
+    method: String,
+    smoothness: f32,
+    angle_degrees: f32,
+    scale_percent: f32,
+    offset_x: f32,
+    offset_y: f32,
+    reverse: bool,
+    dither: bool,
+    align_with_layer: bool,
+    color_stops: Vec<(f32, f32, [u8; 3])>,
+    opacity_stops: Vec<(f32, f32, f32)>,
+}
+
+#[derive(Serialize, Deserialize)]
 enum LayerContentDto {
     Raster(SurfaceMetaDto),
     SolidFill([f32; 4]),
+    GradientFill(GradientFillDto),
     Adjustment(AdjustmentDto),
     Group {
         pass_through: bool,
@@ -510,6 +528,31 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
                 LayerContentDto::Raster(meta)
             }
             LayerContent::SolidFill(px) => LayerContentDto::SolidFill([px.r, px.g, px.b, px.a]),
+            LayerContent::GradientFill(gf) => LayerContentDto::GradientFill(GradientFillDto {
+                name: gf.gradient.name.clone(),
+                style: gf.style.label().to_string(),
+                method: gf.gradient.method.label().to_string(),
+                smoothness: gf.gradient.smoothness,
+                angle_degrees: gf.angle_degrees,
+                scale_percent: gf.scale_percent,
+                offset_x: gf.offset_x,
+                offset_y: gf.offset_y,
+                reverse: gf.reverse,
+                dither: gf.dither,
+                align_with_layer: gf.align_with_layer,
+                color_stops: gf
+                    .gradient
+                    .color_stops
+                    .iter()
+                    .map(|s| (s.location, s.midpoint, s.rgb))
+                    .collect(),
+                opacity_stops: gf
+                    .gradient
+                    .opacity_stops
+                    .iter()
+                    .map(|s| (s.location, s.midpoint, s.opacity))
+                    .collect(),
+            }),
             LayerContent::Adjustment(spec) => LayerContentDto::Adjustment(match spec {
                 AdjustmentSpec::Invert => AdjustmentDto::Invert,
                 AdjustmentSpec::BlackWhite {
@@ -1127,6 +1170,51 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
             }
             LayerContentDto::SolidFill(p) => {
                 LayerContent::SolidFill(Pixel::new(p[0], p[1], p[2], p[3]))
+            }
+            LayerContentDto::GradientFill(g) => {
+                let style = match g.style.as_str() {
+                    "Radial" => russet_core::GradientStyleKind::Radial,
+                    "Angle" => russet_core::GradientStyleKind::Angle,
+                    "Reflected" => russet_core::GradientStyleKind::Reflected,
+                    "Diamond" => russet_core::GradientStyleKind::Diamond,
+                    _ => russet_core::GradientStyleKind::Linear,
+                };
+                let method = match g.method.as_str() {
+                    "Perceptual" => russet_core::GradientInterpolationMethod::Perceptual,
+                    "Linear" => russet_core::GradientInterpolationMethod::Linear,
+                    _ => russet_core::GradientInterpolationMethod::Classic,
+                };
+                LayerContent::GradientFill(Box::new(russet_core::GradientFillSpec {
+                    gradient: russet_core::GradientDefinition {
+                        name: g.name,
+                        color_stops: g
+                            .color_stops
+                            .into_iter()
+                            .map(|(loc, mid, rgb)| {
+                                russet_core::GradientColorStop::with_midpoint(loc, mid, rgb)
+                            })
+                            .collect(),
+                        opacity_stops: g
+                            .opacity_stops
+                            .into_iter()
+                            .map(|(loc, mid, op)| russet_core::GradientOpacityStop {
+                                location: loc.clamp(0.0, 1.0),
+                                midpoint: mid.clamp(0.05, 0.95),
+                                opacity: op.clamp(0.0, 1.0),
+                            })
+                            .collect(),
+                        smoothness: g.smoothness,
+                        method,
+                    },
+                    style,
+                    angle_degrees: g.angle_degrees,
+                    scale_percent: g.scale_percent,
+                    offset_x: g.offset_x,
+                    offset_y: g.offset_y,
+                    reverse: g.reverse,
+                    dither: g.dither,
+                    align_with_layer: g.align_with_layer,
+                }))
             }
             LayerContentDto::Adjustment(a) => LayerContent::Adjustment(match a {
                 AdjustmentDto::Invert => AdjustmentSpec::Invert,

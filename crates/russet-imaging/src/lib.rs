@@ -18,6 +18,7 @@ pub mod filters_other_video;
 pub mod filters_pixelate;
 pub mod filters_render;
 pub mod filters_stylize;
+pub mod gradients;
 pub mod knockout;
 pub mod layer_styles;
 pub mod liquify;
@@ -71,6 +72,11 @@ pub use filters_other_video::*;
 pub use filters_pixelate::*;
 pub use filters_render::*;
 pub use filters_stylize::*;
+pub use gradients::{
+    build_gradient_lut15, build_gradient_lut8, gradient_map_definition, gradient_tool_parameter,
+    paint_gradient_tool, ps_atan2_index_4096, render_gradient_fill, sample_gradient_overlay_idx,
+    GradientToolStroke,
+};
 pub use knockout::{composite_knockout_pixel, KnockoutScope};
 pub use layer_styles::*;
 pub use liquify::*;

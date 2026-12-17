@@ -4,7 +4,7 @@ Complete engineering record of rebuilding **Photato Build 1089** in **100% pure 
 
 - **Repository:** `https://github.com/ForensicIntelligence/Russet`
 - **Upstream Reference Baseline:** `Photato Build 1089` (`410 / 415` = `98.8%` deterministic live Adobe Photoshop `27.2.0` pixel-oracle parity, `411 / 417` at `<= 1` step)
-- **Current Codebase (`v0.2.0`):** **`68,699` lines** of pure Rust + WGSL across **7 crates**, **77** automated workspace tests + **4** CPU-only `russet-gpu` tests (**81 total**) passing, **0** Clippy warnings (`-D warnings`).
+- **Current Codebase (`v0.2.1`):** **86** automated workspace tests + **4** CPU-only `russet-gpu` tests (**90 total**) passing, **0** Clippy warnings (`-D warnings`).
 
 ---
 
@@ -215,13 +215,30 @@ Following a brutally honest audit comparing Russet `v0.1.4` against Photato (Swi
 
 ---
 
-## Verification Summary (Current `main` — `v0.2.0`)
+### 2026-12-17 — `v0.2.1`: Calibrated Photoshop 27.2.0 Gradient Engine (All 4 Forms & 5 Styles) + All 8 Beta-Tester UX Fixes
+
+- **Unified Photoshop `27.2.0` Calibrated Gradient Engine (`russet-core/src/gradient.rs`, `russet-imaging/src/gradients.rs`, `adjustments.rs`, `layer_styles.rs`, `compositor.rs`, `vector_engine.rs`, `russet-io/src/photato.rs`):**
+  - Added exact 4,097-entry cubic Hermite Smoothness (`Intr = 4096`) LUTs for RGB8 and RGB16 15-bit working-grid (`ClassicRGB16Gradient` `32_640` bucket quantization), Perceptual (Oklab) and Linear (linear-sRGB) interpolation methods, custom `5%..95%` midpoints, independent opacity stops, Photoshop's 512-entry octant `ps_atan2_index_4096` Angle LUT, and Bayer dither.
+  - Wired across all 4 gradient forms: **Gradient Tool** (`paint_gradient_tool` with `1/len²` radial, selection masks, blend modes, opacity, FG-to-Transparent, reverse, dither, transparency toggle), live non-destructive **Gradient Fill Layer** (`LayerContent::GradientFill` + live Properties inspector + `.photato` persistence), live **`lfx2` Gradient Overlay** (`sample_gradient_overlay_idx`), **Gradient Map** (RGB8 & RGB16 `(4915*r + 9667*g + 1802*b + 65536) >> 17`), and Vector Shape gradient fills. Added 8 permanent parity tests in `crates/russet-imaging/tests/gradient_parity.rs`.
+- **All 8 Beta-Tester Desktop UX Fixes (`russet-app/src/gui.rs`, `panels.rs`, `state.rs`, `dialogs.rs`, `icons.rs`, `menus.rs`, `global_menu.rs`):**
+  1. **Dark empty launch workspace:** Removed automatic blinding-white default canvas on launch; Russet now launches into a clean dark Photoshop-style workspace (`New Document…`, `Open…`, `New from Clipboard`) with Transparent default for New Document.
+  2. **Float tabs in native windows:** Added `Window > Arrange > Float in Window`, `Float All in Windows`, `Consolidate All to Tabs` (both in-app and native OS menus), right-click tab context menus, and real independent native OS floating windows (`show_viewport_immediate`).
+  3. **Delete layers + Trash Can + Contextual Menu:** Added crisp vector Trash Can icon in Layers footer, full right-click contextual menu on every layer row (`Rename`, `Duplicate`, `Delete`, `Group`, `Smart Object`, `Rasterize`, `Layer Style`, `Mask`, `Merge Down/Visible`, `Flatten`), and `Delete`/`Backspace` shortcut.
+  4. **Canvas-only `Cmd+`/`Cmd-` zoom:** Disabled egui's built-in `zoom_with_keyboard` and locked UI `zoom_factor` to `1.0` so `Cmd+`/`Cmd-`/`Cmd+0` zoom ONLY the image, never the UI chrome.
+  5. **In-place layer rename & Enter=OK:** Double-clicking a layer name edits inline right inside the row (auto-focused + select-all, `Enter` or blur commits, `Escape` cancels); `ActiveDialog::RenameLayer` also commits on `Enter` and cancels on `Escape`.
+  6. **Shift-click & Cmd/Ctrl-click multi-layer selection:** Added `selected_layer_ids` + `selection_anchor_layer_id` supporting contiguous visual-order Shift-click range selection, Cmd/Ctrl-click toggling, and batch Delete/Duplicate/Group (verified in `shift_and_cmd_click_multi_layer_selection`).
+  7. **`Cmd+W` & always-visible tab `×`:** Every document tab now shows a clickable `×` close button (including single open documents) and `Cmd+W` / `File > Close` closes the active image cleanly to the dark workspace.
+  8. **Prompt to save unsaved edits on close/quit:** Intercepts `CloseRequested`, `Cmd+Q`, `File > Quit`, `Cmd+W`, and tab `×` on dirty documents with a modal `Save` (`Enter`) / `Don't Save` / `Cancel` (`Escape`) dialog.
+
+---
+
+## Verification Summary (Current `main` — `v0.2.1`)
 
 | Check | Status | Details |
 |---|---|---|
-| `cargo fmt --all -- --check` | PASS | 100% formatted across all 7 crates (`68,699` LOC Pure Rust + WGSL) |
+| `cargo fmt --all -- --check` | PASS | 100% formatted across all 7 crates |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** across all 7 crates & all targets |
-| `cargo test --workspace` | PASS | **77 tests** passing (core models, live Text/Vector/SmartObject/Brush/Pro engines, full PSD/PSB/GIF/`.photato` round-trip, Wave 7 API, Build 1089 parity) |
+| `cargo test --workspace` | PASS | **86 tests** passing (including `+8` calibrated gradient parity tests & Shift/Cmd multi-layer selection test) |
 | `cargo test -p russet-gpu --no-default-features` | PASS | **4 tests** passing (deterministic CPU fallback parity) |
 | `cargo build --release --bin russet-app` | PASS | Clean optimized native release build |
 | Combined Live Pixel-Oracle Parity Audit (Photato 1089 vs. Russet) | PASS | **83 / 83 PASS (`100.00% <= 2 LSB`)**, **78 / 83 at `MAXERR 0`**, + **67 / 67 Extended `/v1` API E2E** |

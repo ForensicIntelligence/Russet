@@ -5,6 +5,7 @@ pub mod blend_options;
 pub mod color;
 pub mod comps_timeline;
 pub mod document;
+pub mod gradient;
 pub mod history;
 pub mod layer_styles;
 pub mod smart_object;
@@ -28,6 +29,10 @@ pub use comps_timeline::{
 pub use document::{
     AdjustmentSpec, AlphaChannel, Artboard, Document, Guide, Layer, LayerContent, LayerId,
     LayerLocks, SelectionMask,
+};
+pub use gradient::{
+    GradientColorStop, GradientDefinition, GradientFillSpec, GradientInterpolationMethod,
+    GradientOpacityStop, GradientStyleKind,
 };
 pub use history::{
     recommended_history_byte_limit, HistoryEntry, HistorySnapshot, HistoryStack,

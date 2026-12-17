@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::blend_options::{LayerBlendingOptions, MaskProperties};
 use crate::color::{BlendMode, ColorEncoding, ColorMode, EngineMode, Pixel, PixelDepth};
 use crate::comps_timeline::{AnimationFrame, LayerComp, LayerCompEntry};
+use crate::gradient::GradientFillSpec;
 use crate::layer_styles::LayerStyleSpec;
 use crate::smart_object::SmartObjectData;
 use crate::surface::{PagedSurface, Surface};
@@ -120,6 +121,8 @@ pub enum LayerContent {
     PagedRaster(Arc<PagedSurface>),
     /// Solid color fill layer.
     SolidFill(Pixel),
+    /// Non-destructive calibrated Photoshop Gradient Fill layer (`GdFl`).
+    GradientFill(Box<GradientFillSpec>),
     /// Non-destructive adjustment layer.
     Adjustment(AdjustmentSpec),
     /// Layer group (`pass_through = true` blends children directly onto backdrop; `false` isolates).

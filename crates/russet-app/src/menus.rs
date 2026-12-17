@@ -134,7 +134,7 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
             });
             ui.separator();
             if mbtn(ui, "Quit Russet  (⌘Q)").clicked() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                app.request_quit(ctx);
                 ui.close_menu();
             }
         });
@@ -160,6 +160,10 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
             }
             if ui.button("Close Others").clicked() {
                 app.close_other_tabs();
+                ui.close_menu();
+            }
+            if ui.button("Close All").clicked() {
+                app.close_all_tabs();
                 ui.close_menu();
             }
             if mbtn(ui, "Save  (⌘S)").clicked() {
@@ -1098,9 +1102,34 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
                             )),
                         );
                         tab.doc.layers.push(layer);
-                        tab.doc.active_layer_id = Some(id);
+                        tab.select_single_layer(id, false);
                         tab.commit_state("Solid Color Fill Layer");
                     }
+                    ui.close_menu();
+                }
+                if ui.button("Gradient…").clicked() {
+                    let (fg, bg) = (app.fg_color, app.bg_color);
+                    if let Some(tab) = app.active_tab_mut() {
+                        let id = tab.doc.alloc_layer_id();
+                        let spec = russet_core::GradientFillSpec {
+                            gradient: russet_core::GradientDefinition::two_color(
+                                "Foreground to Background",
+                                fg,
+                                bg,
+                            ),
+                            ..Default::default()
+                        };
+                        let layer = russet_core::Layer::with_id(
+                            id,
+                            "Gradient Fill 1",
+                            LayerContent::GradientFill(Box::new(spec)),
+                        );
+                        tab.doc.layers.push(layer);
+                        tab.select_single_layer(id, false);
+                        tab.commit_state("Gradient Fill Layer");
+                    }
+                    app.vis.show_right_dock = true;
+                    app.vis.mid_tab = MidDockTab::Properties;
                     ui.close_menu();
                 }
             });
@@ -2442,6 +2471,30 @@ fn show_12_menu_contents(app: &mut RussetApp, ctx: &egui::Context, ui: &mut egui
 
         // 11. Window
         ui.menu_button("Window", |ui| {
+            ui.menu_button("Arrange", |ui| {
+                let has_tab = !app.tabs.is_empty();
+                if ui
+                    .add_enabled(has_tab, egui::Button::new("Float in Window"))
+                    .clicked()
+                {
+                    app.float_active_tab();
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(has_tab, egui::Button::new("Float All in Windows"))
+                    .clicked()
+                {
+                    app.float_all_tabs();
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(has_tab, egui::Button::new("Consolidate All to Tabs"))
+                    .clicked()
+                {
+                    app.consolidate_all_tabs();
+                    ui.close_menu();
+                }
+            });
             ui.menu_button("Workspace", |ui| {
                 if ui.button("Reset Essentials").clicked() {
                     let (gm, im) = (app.vis.show_global_menu, app.vis.show_in_app_menu);

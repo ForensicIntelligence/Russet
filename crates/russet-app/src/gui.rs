@@ -40,11 +40,11 @@ use crate::icons::{
 use crate::menus::show_photoshop_menu_bar;
 use crate::panels::{rasterize_polygon_mask, show_photato_right_dock};
 use crate::state::{
-    create_starter_document, read_clipboard_image, write_clipboard_image, ActionsPanelState,
-    ActiveDialog, ActiveTool, AssistantPanelState, BrushOptions, BrushPreset, CropAspectPreset,
-    CropToolOptions, DesktopDoc, FillChoice, FreeTransformState, GradientStyle,
-    GradientToolOptions, LaunchConfig, LiveServerInfo, MenuBarPrefs, MidDockTab, MoveToolOptions,
-    NewDocBackground, RulerState, ScreenMode, SelectionCombineMode, SelectionModifyKind,
+    read_clipboard_image, write_clipboard_image, ActionsPanelState, ActiveDialog, ActiveTool,
+    AssistantPanelState, BrushOptions, BrushPreset, CropAspectPreset, CropToolOptions, DesktopDoc,
+    FillChoice, FreeTransformState, GradientStyle, GradientToolOptions, LaunchConfig,
+    LiveServerInfo, MenuBarPrefs, MidDockTab, MoveToolOptions, NewDocBackground,
+    PendingCloseAction, RulerState, ScreenMode, SelectionCombineMode, SelectionModifyKind,
     SelectionToolOptions, ShapeToolOptions, SplashState, StudioTheme, TextAlign, TopDockTab,
     TypeToolOptions, VectorPath, WorkspaceVisibility,
 };
@@ -110,6 +110,10 @@ pub struct RussetApp {
     path_drag_last: Option<(f32, f32)>,
     pub mixer_reservoir: russet_imaging::MixerReservoir,
     dab_counter: u64,
+    /// Pending save-changes confirmation modal for closing dirty tab(s) or quitting.
+    pub pending_close_confirm: Option<PendingCloseAction>,
+    /// Set once user confirms Quit (or no dirty docs exist) so OS close proceeds cleanly.
+    allow_close_now: bool,
 }
 
 pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -312,10 +316,9 @@ impl RussetApp {
             }
         }
         let opened_from_cli = !tabs.is_empty();
-        if tabs.is_empty() {
-            tabs.push(DesktopDoc::new(create_starter_document(), None));
-        }
-        let active_tab = tabs.len() - 1;
+        // Start in a clean Photoshop-style dark workspace when no files were passed on CLI
+        // (never flash a blinding solid-white document on launch!).
+        let active_tab = tabs.len().saturating_sub(1);
         let mut actions = ActionsPanelState {
             current_name: "Custom Action 1".into(),
             ..Default::default()
@@ -453,6 +456,8 @@ impl RussetApp {
             path_drag_last: None,
             mixer_reservoir: russet_imaging::MixerReservoir::loaded(Pixel::BLACK, 0.5),
             dab_counter: 0,
+            pending_close_confirm: None,
+            allow_close_now: false,
         };
         if let Some(port) = cfg.api_port {
             app.start_local_api_server_with_token(port, cfg.api_token);
@@ -943,7 +948,7 @@ impl RussetApp {
             height: h,
             dpi: 72.0,
             depth: PixelDepth::U8,
-            background: NewDocBackground::White,
+            background: NewDocBackground::Transparent,
             custom_bg: self.bg_color,
             clipboard_dims: cb_dims,
             paste_clipboard_on_create: paste_cb,
@@ -1021,20 +1026,162 @@ impl RussetApp {
         }
     }
 
+    pub fn request_close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].dirty {
+            self.pending_close_confirm = Some(PendingCloseAction::CloseTab(idx));
+        } else {
+            self.force_close_tab(idx);
+        }
+    }
+
+    pub fn force_close_tab(&mut self, idx: usize) {
+        if idx < self.tabs.len() {
+            self.tabs.remove(idx);
+            if self.tabs.is_empty() {
+                self.active_tab = 0;
+            } else if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            } else if idx < self.active_tab {
+                self.active_tab = self.active_tab.saturating_sub(1);
+            }
+            self.status_message = "Closed document".into();
+        }
+    }
+
     pub fn close_active_tab(&mut self) {
-        if self.tabs.len() > 1 {
-            self.tabs.remove(self.active_tab);
-            self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        if !self.tabs.is_empty() {
+            self.request_close_tab(self.active_tab);
         }
     }
 
     pub fn close_other_tabs(&mut self) {
-        if self.tabs.len() > 1 {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let any_dirty = self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != self.active_tab && t.dirty);
+        if any_dirty {
+            self.pending_close_confirm = Some(PendingCloseAction::CloseOthers(self.active_tab));
+        } else {
             let keep = self.tabs.remove(self.active_tab);
             self.tabs.clear();
             self.tabs.push(keep);
             self.active_tab = 0;
         }
+    }
+
+    pub fn close_all_tabs(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        if self.tabs.iter().any(|t| t.dirty) {
+            self.pending_close_confirm = Some(PendingCloseAction::CloseAll);
+        } else {
+            self.tabs.clear();
+            self.active_tab = 0;
+        }
+    }
+
+    pub fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.tabs.iter().any(|t| t.dirty) {
+            self.pending_close_confirm = Some(PendingCloseAction::Quit);
+        } else {
+            self.allow_close_now = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    pub fn float_tab(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.floating = true;
+            self.active_tab = idx;
+            self.status_message = format!("Floated '{}' in window", tab.doc.name);
+        }
+    }
+
+    pub fn float_active_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            self.float_tab(self.active_tab);
+        }
+    }
+
+    pub fn float_all_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            tab.floating = true;
+        }
+        self.status_message = "Floated all documents in windows".into();
+    }
+
+    pub fn consolidate_all_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            tab.floating = false;
+        }
+        self.status_message = "Consolidated all windows to tabs".into();
+    }
+
+    pub fn duplicate_tab(&mut self, idx: usize) {
+        if let Some(src) = self.tabs.get(idx) {
+            let mut doc = src.doc.clone();
+            doc.name = format!("{} copy", doc.name);
+            let mut copy = DesktopDoc::new(doc, None);
+            copy.dirty = true;
+            self.open_new_tab(copy);
+            self.status_message = "Duplicated document".into();
+        }
+    }
+
+    /// Saves a specific tab by index; returns `true` if saved cleanly (not canceled).
+    pub fn save_tab_by_index(&mut self, idx: usize, save_as: bool) -> bool {
+        let Some(existing_path) =
+            self.tabs
+                .get(idx)
+                .map(|t| if save_as { None } else { t.file_path.clone() })
+        else {
+            return false;
+        };
+        let path = existing_path.or_else(|| {
+            let default_name = self
+                .tabs
+                .get(idx)
+                .map(|t| format!("{}.photato", t.doc.name))
+                .unwrap_or_else(|| "Untitled.photato".into());
+            rfd::FileDialog::new()
+                .set_file_name(&default_name)
+                .add_filter("Photato Native", &["photato"])
+                .add_filter("Photoshop PSD", &["psd"])
+                .add_filter("Photoshop PSB", &["psb"])
+                .add_filter("PNG Image", &["png"])
+                .add_filter("JPEG Image", &["jpg", "jpeg"])
+                .add_filter("TIFF Image", &["tif", "tiff"])
+                .add_filter("WebP Image", &["webp"])
+                .save_file()
+        });
+        if let Some(path) = path {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                match save_document(&tab.doc, &path) {
+                    Ok(()) => {
+                        tab.file_path = Some(path.clone());
+                        tab.dirty = false;
+                        self.status_message = format!(
+                            "Saved {}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        return true;
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Save error: {e}");
+                        return false;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn save_file_dialog(&mut self, save_as: bool) {
@@ -1781,13 +1928,35 @@ impl RussetApp {
 
     pub fn delete_active_layer(&mut self) {
         if let Some(tab) = self.active_tab_mut() {
-            if tab.doc.layers.len() > 1 {
-                if let Some(aid) = tab.doc.active_layer_id {
-                    tab.doc.layers.retain(|l| l.id != aid);
-                    tab.doc.active_layer_id = tab.doc.layers.last().map(|l| l.id);
-                    tab.commit_state("Delete Layer");
-                }
+            let targets: std::collections::HashSet<LayerId> =
+                tab.effective_selected_layer_ids().into_iter().collect();
+            if targets.is_empty() {
+                return;
             }
+            let count = targets.len();
+            tab.doc.layers.retain(|l| !targets.contains(&l.id));
+            if tab.doc.layers.is_empty() {
+                let empty = Surface::new_with_depth(
+                    tab.doc.width,
+                    tab.doc.height,
+                    tab.doc.depth,
+                    tab.doc.color_encoding,
+                );
+                let nid = tab.doc.add_raster_layer("Layer 0", empty, None);
+                tab.select_single_layer(nid, false);
+            } else if let Some(last_id) = tab.doc.layers.last().map(|l| l.id) {
+                tab.select_single_layer(last_id, false);
+            }
+            tab.commit_state(if count > 1 {
+                format!("Delete {count} Layers")
+            } else {
+                "Delete Layer".into()
+            });
+            self.status_message = if count > 1 {
+                format!("Deleted {count} layers")
+            } else {
+                "Deleted layer".into()
+            };
         }
     }
 
@@ -1904,6 +2073,53 @@ impl RussetApp {
                 let item = tab.doc.layers.remove(pos);
                 tab.doc.layers.insert(target, item);
                 tab.commit_state("Arrange Layer");
+            }
+        }
+    }
+
+    pub fn merge_down_active(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            let Some(aid) = tab.doc.active_layer_id else {
+                return;
+            };
+            let Some(idx) = tab.doc.layers.iter().position(|l| l.id == aid) else {
+                return;
+            };
+            if idx == 0 {
+                return;
+            }
+            let lower = tab.doc.layers[idx - 1].clone();
+            let upper = tab.doc.layers[idx].clone();
+            let mut sub = russet_core::Document::new_with_format(
+                "merge",
+                tab.doc.width,
+                tab.doc.height,
+                tab.doc.color_mode,
+                tab.doc.depth,
+                tab.doc.color_encoding,
+            );
+            sub.layers = vec![lower, upper];
+            if let Ok(merged) = composite_document(&sub) {
+                tab.doc.layers[idx - 1].content = LayerContent::Raster(Arc::new(merged));
+                tab.doc.layers[idx - 1].opacity = 1.0;
+                tab.doc.layers[idx - 1].blend_mode = BlendMode::Normal;
+                let kept_id = tab.doc.layers[idx - 1].id;
+                tab.doc.layers.remove(idx);
+                tab.select_single_layer(kept_id, false);
+                tab.commit_state("Merge Down");
+                self.status_message = "Merged layer down".into();
+            }
+        }
+    }
+
+    pub fn merge_visible_active(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            if let Ok(merged) = composite_document(&tab.doc) {
+                tab.doc.layers.retain(|l| !l.visible);
+                let id = tab.doc.add_raster_layer("Merged Visible", merged, None);
+                tab.select_single_layer(id, false);
+                tab.commit_state("Merge Visible");
+                self.status_message = "Merged visible layers".into();
             }
         }
     }
@@ -2609,6 +2825,10 @@ impl RussetApp {
             });
         } else if cmd && shift && ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::W)) {
             self.open_export_as_dialog();
+        } else if cmd && !shift && ctx.input(|i| !i.modifiers.alt && i.key_pressed(egui::Key::W)) {
+            self.close_active_tab();
+        } else if cmd && !shift && ctx.input(|i| !i.modifiers.alt && i.key_pressed(egui::Key::Q)) {
+            self.request_quit(ctx);
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::R)) {
             self.vis.show_rulers = !self.vis.show_rulers;
         } else if cmd && ctx.input(|i| i.key_pressed(egui::Key::Semicolon)) {
@@ -2702,6 +2922,18 @@ impl RussetApp {
                 self.brush.size = (self.brush.size - 4.0).max(1.0);
             } else if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
                 self.brush.size = (self.brush.size + 4.0).min(300.0);
+            } else if ctx
+                .input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            {
+                let has_sel = self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(|t| t.doc.selection.is_some());
+                if has_sel {
+                    self.clear_selection_or_layer();
+                } else {
+                    self.delete_active_layer();
+                }
             }
         }
     }
@@ -3072,7 +3304,22 @@ impl RussetApp {
                             ] {
                                 ui.selectable_value(&mut self.grad_opts.style, st, lbl);
                             }
+                            ui.separator();
+                            egui::ComboBox::from_id_salt("grad_method_opt")
+                                .selected_text(self.grad_opts.method.label())
+                                .width(84.0)
+                                .show_ui(ui, |ui| {
+                                    for m in russet_core::GradientInterpolationMethod::ALL {
+                                        ui.selectable_value(&mut self.grad_opts.method, m, m.label());
+                                    }
+                                });
+                            ui.checkbox(
+                                &mut self.grad_opts.foreground_to_transparent,
+                                "FG→Transp",
+                            );
                             ui.checkbox(&mut self.grad_opts.reverse, "Reverse");
+                            ui.checkbox(&mut self.grad_opts.dither, "Dither");
+                            ui.checkbox(&mut self.grad_opts.transparency, "Transparency");
                             let mut op = (self.grad_opts.opacity * 100.0).round();
                             ui.label("Opacity:");
                             if ui
@@ -3549,47 +3796,195 @@ impl RussetApp {
             .frame(egui::Frame::NONE.fill(StudioTheme::CANVAS_BG))
             .show(ctx, |ui| {
                 // Document Tabs Bar (Photato format: "Name @ 100% (ActiveLayer, RGB/8) *")
-                egui::Frame::NONE
-                    .fill(StudioTheme::TAB)
-                    .inner_margin(egui::Margin::symmetric(6, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let mut close_idx = None;
-                            for (idx, tab) in self.tabs.iter().enumerate() {
-                                let layer_name = tab
-                                    .doc
-                                    .active_layer_id
-                                    .and_then(|id| tab.doc.layer(id))
-                                    .map(|l| l.name.as_str())
-                                    .unwrap_or("Layer");
-                                let depth_str = match tab.doc.depth {
-                                    PixelDepth::U8 => "8",
-                                    PixelDepth::U16 => "16",
-                                    PixelDepth::F32 => "32",
-                                };
-                                let title = format!(
-                                    "{} @ {:.0}% ({}, {:?}/{}){}",
-                                    tab.doc.name,
-                                    tab.zoom * 100.0,
-                                    layer_name,
-                                    tab.doc.color_mode,
-                                    depth_str,
-                                    if tab.dirty { " *" } else { "" }
-                                );
-                                if ui.selectable_label(idx == self.active_tab, title).clicked() {
-                                    self.active_tab = idx;
+                let docked_indices: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| !t.floating)
+                    .map(|(i, _)| i)
+                    .collect();
+                if !docked_indices.is_empty() {
+                    egui::Frame::NONE
+                        .fill(StudioTheme::TAB)
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut close_idx = None;
+                                let mut close_others_idx = None;
+                                let mut close_all_req = false;
+                                let mut float_idx = None;
+                                let mut float_all_req = false;
+                                let mut consolidate_req = false;
+                                let mut duplicate_idx = None;
+                                let has_any_floating = self.tabs.iter().any(|t| t.floating);
+
+                                for &idx in &docked_indices {
+                                    let tab = &self.tabs[idx];
+                                    let layer_name = tab
+                                        .doc
+                                        .active_layer_id
+                                        .and_then(|id| tab.doc.layer(id))
+                                        .map(|l| l.name.as_str())
+                                        .unwrap_or("Layer");
+                                    let depth_str = match tab.doc.depth {
+                                        PixelDepth::U8 => "8",
+                                        PixelDepth::U16 => "16",
+                                        PixelDepth::F32 => "32",
+                                    };
+                                    let title = format!(
+                                        "{} @ {:.0}% ({}, {:?}/{}){}",
+                                        tab.doc.name,
+                                        tab.zoom * 100.0,
+                                        layer_name,
+                                        tab.doc.color_mode,
+                                        depth_str,
+                                        if tab.dirty { " *" } else { "" }
+                                    );
+                                    let is_active = idx == self.active_tab;
+                                    let tab_resp = ui.selectable_label(is_active, title);
+                                    if tab_resp.clicked() {
+                                        self.active_tab = idx;
+                                    }
+                                    tab_resp.context_menu(|ui| {
+                                        if ui.button("Float in Window").clicked() {
+                                            float_idx = Some(idx);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Float All in Windows").clicked() {
+                                            float_all_req = true;
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                has_any_floating,
+                                                egui::Button::new("Consolidate All to Tabs"),
+                                            )
+                                            .clicked()
+                                        {
+                                            consolidate_req = true;
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Duplicate Document").clicked() {
+                                            duplicate_idx = Some(idx);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Close  (⌘W)").clicked() {
+                                            close_idx = Some(idx);
+                                            ui.close_menu();
+                                        }
+                                        if self.tabs.len() > 1 && ui.button("Close Others").clicked() {
+                                            close_others_idx = Some(idx);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Close All").clicked() {
+                                            close_all_req = true;
+                                            ui.close_menu();
+                                        }
+                                    });
+                                    // Always show a clickable `×` close button on EVERY tab!
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Close Document (⌘W)")
+                                        .clicked()
+                                    {
+                                        close_idx = Some(idx);
+                                    }
                                 }
-                                if self.tabs.len() > 1 && ui.small_button("×").clicked() {
-                                    close_idx = Some(idx);
+                                if let Some(fi) = float_idx {
+                                    self.float_tab(fi);
+                                } else if float_all_req {
+                                    self.float_all_tabs();
+                                } else if consolidate_req {
+                                    self.consolidate_all_tabs();
+                                } else if let Some(di) = duplicate_idx {
+                                    self.duplicate_tab(di);
+                                } else if let Some(ci) = close_idx {
+                                    self.request_close_tab(ci);
+                                } else if let Some(keep_i) = close_others_idx {
+                                    self.active_tab = keep_i;
+                                    self.close_other_tabs();
+                                } else if close_all_req {
+                                    self.close_all_tabs();
                                 }
-                            }
-                            if let Some(ci) = close_idx {
-                                self.tabs.remove(ci);
-                                self.active_tab =
-                                    self.active_tab.min(self.tabs.len().saturating_sub(1));
-                            }
+                            });
                         });
-                    });
+                }
+
+                // If no docked document is open (clean dark startup workspace or all tabs floated),
+                // render the Photoshop-style dark empty home workspace instead of a blinding white canvas!
+                let active_is_docked = self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(|t| !t.floating);
+                if !active_is_docked {
+                    if let Some(&first_docked) = docked_indices.first() {
+                        self.active_tab = first_docked;
+                    } else {
+                        let avail = ui.available_rect_before_wrap();
+                        self.last_viewport_size = avail.size();
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(avail), |ui| {
+                            ui.centered_and_justified(|ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space((avail.height() * 0.28).max(24.0));
+                                    ui.label(
+                                        egui::RichText::new("Russet")
+                                            .size(32.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(232, 235, 242)),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Photato on Rust · Native Cross-Platform Image Editor",
+                                        )
+                                        .size(13.0)
+                                        .color(egui::Color32::from_rgb(168, 172, 180)),
+                                    );
+                                    ui.add_space(18.0);
+                                    ui.horizontal(|ui| {
+                                        let total_w = if self.tabs.is_empty() { 340.0 } else { 490.0 };
+                                        let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+                                        ui.add_space(pad);
+                                        if ui
+                                            .add(
+                                                egui::Button::new("  New Document…  ")
+                                                    .fill(StudioTheme::ACCENT),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.open_new_document_dialog();
+                                        }
+                                        ui.add_space(8.0);
+                                        if ui.button("  Open…  ").clicked() {
+                                            self.open_file_dialog();
+                                        }
+                                        ui.add_space(8.0);
+                                        if ui.button("  New from Clipboard  ").clicked() {
+                                            self.new_from_clipboard();
+                                        }
+                                        if !self.tabs.is_empty() {
+                                            ui.add_space(8.0);
+                                            if ui.button("  Consolidate All to Tabs  ").clicked() {
+                                                self.consolidate_all_tabs();
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "⌘N New  ·  ⌘O Open  ·  Drag & drop PSD / PSB / PNG / JPEG / TIFF / EXR / .photato",
+                                        )
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(132, 136, 144)),
+                                    );
+                                });
+                            });
+                        });
+                        return;
+                    }
+                }
 
                 let avail = ui.available_rect_before_wrap();
                 self.last_viewport_size = avail.size();
@@ -4444,82 +4839,53 @@ impl RussetApp {
                                     (self.drag_start.take(), resp.interact_pointer_pos())
                                 {
                                     let (x1, y1) = to_canvas(pos);
-                                    let (fg, bg) = if self.grad_opts.reverse {
-                                        (self.bg_color, self.fg_color)
-                                    } else {
-                                        (self.fg_color, self.bg_color)
+                                    let (fg, bg) = (self.fg_color, self.bg_color);
+                                    let style_kind = match self.grad_opts.style {
+                                        GradientStyle::Linear => russet_core::GradientStyleKind::Linear,
+                                        GradientStyle::Radial => russet_core::GradientStyleKind::Radial,
+                                        GradientStyle::Angle => russet_core::GradientStyleKind::Angle,
+                                        GradientStyle::Reflected => russet_core::GradientStyleKind::Reflected,
+                                        GradientStyle::Diamond => russet_core::GradientStyleKind::Diamond,
                                     };
-                                    let style = self.grad_opts.style;
-                                    let g_op = self.grad_opts.opacity.clamp(0.01, 1.0);
+                                    let mut def = if self.grad_opts.foreground_to_transparent {
+                                        russet_core::GradientDefinition::foreground_to_transparent(
+                                            "FG to Transparent",
+                                            fg,
+                                        )
+                                    } else {
+                                        russet_core::GradientDefinition::two_color(
+                                            "FG to BG",
+                                            fg,
+                                            bg,
+                                        )
+                                    };
+                                    def.method = self.grad_opts.method;
+                                    def.smoothness = self.grad_opts.smoothness;
+                                    let stroke = russet_imaging::GradientToolStroke {
+                                        gradient: def,
+                                        style: style_kind,
+                                        start: (x0 as f64, y0 as f64),
+                                        end: (x1 as f64, y1 as f64),
+                                        reverse: self.grad_opts.reverse,
+                                        dither: self.grad_opts.dither,
+                                        transparency: self.grad_opts.transparency,
+                                        opacity: self.grad_opts.opacity.clamp(0.01, 1.0),
+                                        blend_mode: self.grad_opts.blend_mode,
+                                        preserve_transparency: false,
+                                    };
+                                    let sel = self
+                                        .tabs
+                                        .get(self.active_tab)
+                                        .and_then(|t| t.doc.selection.clone());
+                                    let style_lbl = style_kind.label();
                                     self.apply_active_layer_op(
-                                        format!("Gradient ({style:?})"),
+                                        format!("Gradient ({style_lbl})"),
                                         move |_, s| {
-                                            if s.depth() == PixelDepth::U8 {
-                                                let dx = x1 - x0;
-                                                let dy = y1 - y0;
-                                                let len = (dx * dx + dy * dy).sqrt().max(1.0);
-                                                let len2 = len * len;
-                                                let (w, h) = (s.width(), s.height());
-                                                let base_ang = dy.atan2(dx);
-                                                for y in 0..h {
-                                                    for x in 0..w {
-                                                        let rx = x as f32 - x0;
-                                                        let ry = y as f32 - y0;
-                                                        let t = match style {
-                                                            GradientStyle::Linear => {
-                                                                ((rx * dx + ry * dy) / len2)
-                                                                    .clamp(0.0, 1.0)
-                                                            }
-                                                            GradientStyle::Radial => {
-                                                                ((rx * rx + ry * ry).sqrt() / len)
-                                                                    .clamp(0.0, 1.0)
-                                                            }
-                                                            GradientStyle::Reflected => {
-                                                                (((rx * dx + ry * dy) / len2).abs())
-                                                                    .clamp(0.0, 1.0)
-                                                            }
-                                                            GradientStyle::Angle => ((ry
-                                                                .atan2(rx)
-                                                                - base_ang)
-                                                                .rem_euclid(std::f32::consts::TAU)
-                                                                / std::f32::consts::TAU)
-                                                                .clamp(0.0, 1.0),
-                                                            GradientStyle::Diamond => {
-                                                                let u = (rx * dx + ry * dy) / len2;
-                                                                let v = (-rx * dy + ry * dx) / len2;
-                                                                (u.abs() + v.abs()).clamp(0.0, 1.0)
-                                                            }
-                                                        };
-                                                        let gr = fg[0] as f32 * (1.0 - t)
-                                                            + bg[0] as f32 * t;
-                                                        let gg = fg[1] as f32 * (1.0 - t)
-                                                            + bg[1] as f32 * t;
-                                                        let gb = fg[2] as f32 * (1.0 - t)
-                                                            + bg[2] as f32 * t;
-                                                        let cur = s.get_pixel(x, y);
-                                                        let inv = 1.0 - g_op;
-                                                        s.set_pixel(
-                                                            x,
-                                                            y,
-                                                            [
-                                                                (gr * g_op + cur[0] as f32 * inv)
-                                                                    .round()
-                                                                    as u8,
-                                                                (gg * g_op + cur[1] as f32 * inv)
-                                                                    .round()
-                                                                    as u8,
-                                                                (gb * g_op + cur[2] as f32 * inv)
-                                                                    .round()
-                                                                    as u8,
-                                                                (255.0 * g_op + cur[3] as f32 * inv)
-                                                                    .min(255.0)
-                                                                    .round()
-                                                                    as u8,
-                                                            ],
-                                                        );
-                                                    }
-                                                }
-                                            }
+                                            russet_imaging::paint_gradient_tool(
+                                                s,
+                                                &stroke,
+                                                sel.as_deref(),
+                                            );
                                         },
                                     );
                                 }
@@ -6131,10 +6497,337 @@ impl RussetApp {
                 });
             });
     }
+    /// Renders every floated document tab in its own independent native OS window!
+    fn show_floating_document_windows(&mut self, ctx: &egui::Context) {
+        let floating_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.floating)
+            .map(|(i, _)| i)
+            .collect();
+        let mut dock_idx = None;
+        let mut close_idx = None;
+        let mut activate_idx = None;
+
+        for idx in floating_indices {
+            let (vp_id, title, win_w, win_h) = {
+                let tab = &self.tabs[idx];
+                let t = format!(
+                    "{} @ {:.0}%{}",
+                    tab.doc.name,
+                    tab.zoom * 100.0,
+                    if tab.dirty { " *" } else { "" }
+                );
+                let w = ((tab.doc.width as f32 * tab.zoom) + 64.0).clamp(360.0, 1180.0);
+                let h = ((tab.doc.height as f32 * tab.zoom) + 96.0).clamp(280.0, 820.0);
+                (
+                    egui::ViewportId::from_hash_of(("russet_floating_tab", tab.tab_uid)),
+                    t,
+                    w,
+                    h,
+                )
+            };
+            ctx.show_viewport_immediate(
+                vp_id,
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([win_w, win_h])
+                    .with_min_inner_size([260.0, 200.0]),
+                |vctx, _class| {
+                    if vctx.input(|i| i.viewport().close_requested()) {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        close_idx = Some(idx);
+                    }
+                    if vctx.input(|i| i.pointer.any_pressed()) {
+                        activate_idx = Some(idx);
+                    }
+                    egui::TopBottomPanel::top(egui::Id::new(("float_bar", idx)))
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(StudioTheme::CHROME)
+                                .inner_margin(egui::Margin::symmetric(8, 3)),
+                        )
+                        .show(vctx, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Dock to Tabs").clicked() {
+                                    dock_idx = Some(idx);
+                                }
+                                if let Some(tab) = self.tabs.get_mut(idx) {
+                                    if ui.small_button("−").clicked() {
+                                        tab.zoom = (tab.zoom / 1.25).max(0.05);
+                                    }
+                                    ui.label(format!("{:.0}%", tab.zoom * 100.0));
+                                    if ui.small_button("+").clicked() {
+                                        tab.zoom = (tab.zoom * 1.25).min(32.0);
+                                    }
+                                    if ui.small_button("100%").clicked() {
+                                        tab.zoom = 1.0;
+                                        tab.pan = egui::Vec2::ZERO;
+                                    }
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Close ×").clicked() {
+                                            close_idx = Some(idx);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(StudioTheme::CANVAS_BG))
+                        .show(vctx, |ui| {
+                            let avail = ui.available_rect_before_wrap();
+                            let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
+                            if let Some(tab) = self.tabs.get_mut(idx) {
+                                if resp.dragged_by(egui::PointerButton::Middle)
+                                    || (resp.dragged()
+                                        && vctx.input(|i| i.key_down(egui::Key::Space)))
+                                {
+                                    tab.pan += resp.drag_delta();
+                                }
+                                let (dw, dh) = (tab.doc.width as f32, tab.doc.height as f32);
+                                let zoom = tab.zoom;
+                                let pan = tab.pan;
+                                if let Some(tex) = tab.ensure_texture(vctx) {
+                                    let sz = egui::vec2(dw * zoom, dh * zoom);
+                                    let rect =
+                                        egui::Rect::from_center_size(avail.center() + pan, sz);
+                                    ui.painter().image(
+                                        tex.id(),
+                                        rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        0.0,
+                                        egui::Stroke::new(1.0, StudioTheme::LINE),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                }
+                            }
+                        });
+                },
+            );
+        }
+
+        if let Some(ai) = activate_idx {
+            if ai < self.tabs.len() {
+                self.active_tab = ai;
+            }
+        }
+        if let Some(di) = dock_idx {
+            if let Some(tab) = self.tabs.get_mut(di) {
+                tab.floating = false;
+                self.active_tab = di;
+                self.status_message = format!("Docked '{}' back to tabs", tab.doc.name);
+            }
+        }
+        if let Some(ci) = close_idx {
+            self.request_close_tab(ci);
+        }
+    }
+
+    /// Modal Save / Don't Save / Cancel prompt when closing dirty documents or quitting.
+    fn show_close_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_close_confirm else {
+            return;
+        };
+        let dirty_indices: Vec<usize> = match action {
+            PendingCloseAction::CloseTab(idx) => {
+                if self.tabs.get(idx).is_some_and(|t| t.dirty) {
+                    vec![idx]
+                } else {
+                    Vec::new()
+                }
+            }
+            PendingCloseAction::CloseOthers(keep) => self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|&(i, t)| i != keep && t.dirty)
+                .map(|(i, _)| i)
+                .collect(),
+            PendingCloseAction::CloseAll | PendingCloseAction::Quit => self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.dirty)
+                .map(|(i, _)| i)
+                .collect(),
+        };
+
+        if dirty_indices.is_empty() {
+            self.pending_close_confirm = None;
+            match action {
+                PendingCloseAction::CloseTab(idx) => self.force_close_tab(idx),
+                PendingCloseAction::CloseOthers(keep) => {
+                    if keep < self.tabs.len() {
+                        let kept = self.tabs.remove(keep);
+                        self.tabs.clear();
+                        self.tabs.push(kept);
+                        self.active_tab = 0;
+                    }
+                }
+                PendingCloseAction::CloseAll => {
+                    self.tabs.clear();
+                    self.active_tab = 0;
+                }
+                PendingCloseAction::Quit => {
+                    self.allow_close_now = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            return;
+        }
+
+        let first_idx = dirty_indices[0];
+        let doc_name = self
+            .tabs
+            .get(first_idx)
+            .map(|t| t.doc.name.clone())
+            .unwrap_or_else(|| "Untitled".into());
+        let extra = dirty_indices.len().saturating_sub(1);
+
+        let mut do_save = false;
+        let mut do_dont_save = false;
+        let mut do_cancel = false;
+
+        egui::Window::new("Save Changes?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let heading = if extra > 0 {
+                    format!(
+                        "Save changes to \"{doc_name}\" (+ {extra} other unsaved document{}) before {}?",
+                        if extra == 1 { "" } else { "s" },
+                        if matches!(action, PendingCloseAction::Quit) {
+                            "quitting"
+                        } else {
+                            "closing"
+                        }
+                    )
+                } else {
+                    format!(
+                        "Save changes to \"{doc_name}\" before {}?",
+                        if matches!(action, PendingCloseAction::Quit) {
+                            "quitting"
+                        } else {
+                            "closing"
+                        }
+                    )
+                };
+                ui.label(egui::RichText::new(heading).strong());
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Your edits will be lost if you don't save them.")
+                        .weak()
+                        .size(11.5),
+                );
+                ui.add_space(10.0);
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    do_cancel = true;
+                } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_save = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Don't Save").clicked() {
+                        do_dont_save = true;
+                    }
+                    ui.add_space(16.0);
+                    if ui.button("Cancel").clicked() {
+                        do_cancel = true;
+                    }
+                    if ui
+                        .add(egui::Button::new("Save").fill(StudioTheme::ACCENT))
+                        .clicked()
+                    {
+                        do_save = true;
+                    }
+                });
+            });
+
+        if do_cancel {
+            self.pending_close_confirm = None;
+        } else if do_dont_save {
+            self.pending_close_confirm = None;
+            match action {
+                PendingCloseAction::CloseTab(idx) => self.force_close_tab(idx),
+                PendingCloseAction::CloseOthers(keep) => {
+                    if keep < self.tabs.len() {
+                        let kept = self.tabs.remove(keep);
+                        self.tabs.clear();
+                        self.tabs.push(kept);
+                        self.active_tab = 0;
+                    }
+                }
+                PendingCloseAction::CloseAll => {
+                    self.tabs.clear();
+                    self.active_tab = 0;
+                }
+                PendingCloseAction::Quit => {
+                    self.allow_close_now = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        } else if do_save {
+            let mut all_saved = true;
+            for idx in dirty_indices {
+                if !self.save_tab_by_index(idx, false) {
+                    all_saved = false;
+                    break;
+                }
+            }
+            if all_saved {
+                self.pending_close_confirm = None;
+                match action {
+                    PendingCloseAction::CloseTab(idx) => self.force_close_tab(idx),
+                    PendingCloseAction::CloseOthers(keep) => {
+                        if keep < self.tabs.len() {
+                            let kept = self.tabs.remove(keep);
+                            self.tabs.clear();
+                            self.tabs.push(kept);
+                            self.active_tab = 0;
+                        }
+                    }
+                    PendingCloseAction::CloseAll => {
+                        self.tabs.clear();
+                        self.active_tab = 0;
+                    }
+                    PendingCloseAction::Quit => {
+                        self.allow_close_now = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for RussetApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Ensure egui NEVER hijacks Cmd+/Cmd-/Cmd+0 to scale the UI chrome instead of the image!
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        if (ctx.zoom_factor() - 1.0).abs() > 1e-4 {
+            ctx.set_zoom_factor(1.0);
+        }
+
+        // Intercept OS window close / Cmd+Q to prompt for unsaved edits before quitting!
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close_now
+            && self.tabs.iter().any(|t| t.dirty)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_close_confirm = Some(PendingCloseAction::Quit);
+        }
+
         for cmd_id in self.global_menu.drain_events() {
             execute_menu_command(self, ctx, &cmd_id);
         }
@@ -6147,6 +6840,7 @@ impl eframe::App for RussetApp {
         self.show_tools_panel(ctx);
         show_photato_right_dock(self, ctx);
         self.show_canvas_workspace(ctx);
+        self.show_floating_document_windows(ctx);
         if self.pending_auto_fit && self.last_viewport_size.x > 100.0 {
             let vp = self.last_viewport_size;
             for tab in &mut self.tabs {
@@ -6159,12 +6853,15 @@ impl eframe::App for RussetApp {
             ctx.request_repaint();
         }
         show_active_dialog(self, ctx);
+        self.show_close_confirm_dialog(ctx);
         show_splash_if_visible(self, ctx);
     }
 }
 
 /// Applies exact Photato Build 1089 / Photoshop 2026 StudioTheme neutral dark chrome to `egui`.
 fn apply_studio_theme(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    ctx.set_zoom_factor(1.0);
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = StudioTheme::PANEL;
     visuals.panel_fill = StudioTheme::CHROME;
