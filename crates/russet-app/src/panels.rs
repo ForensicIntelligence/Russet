@@ -2706,7 +2706,7 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                     ui.painter().rect_stroke(
                         new_layer_rect.expand(2.0),
                         3.0,
-                        egui::Stroke::new(2.0, StudioTheme::ACCENT),
+                        egui::Stroke::new(2.0_f32, StudioTheme::ACCENT),
                         egui::StrokeKind::Outside,
                     );
                 }
@@ -2777,7 +2777,7 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                                 egui::pos2(rect.min.x, line_y),
                                 egui::pos2(rect.max.x, line_y),
                             ],
-                            egui::Stroke::new(2.0, StudioTheme::ACCENT),
+                            egui::Stroke::new(2.0_f32, StudioTheme::ACCENT),
                         );
                         hovered_reorder = Some((row_id, place_above));
                         break;
@@ -2823,7 +2823,7 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                 overlay.rect_stroke(
                     pill_rect,
                     4.0,
-                    egui::Stroke::new(1.0, StudioTheme::ACCENT),
+                    egui::Stroke::new(1.0_f32, StudioTheme::ACCENT),
                     egui::StrokeKind::Outside,
                 );
                 overlay.galley(
