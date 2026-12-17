@@ -20,7 +20,8 @@ use russet_core::{
     linear_to_srgb, ps_normalized_from_working, ps_opacity_working, ps_u16_from_working,
     ps_working_from_u16, srgb_to_linear, unit, BlendMode, ColorEncoding, GradientColorStop,
     GradientDefinition, GradientFillSpec, GradientInterpolationMethod, GradientOpacityStop,
-    GradientStyleKind, Pixel, PixelDepth, SelectionMask, Surface,
+    GradientStyleKind, NoiseColorModel, NoiseGradientSpec, Pixel, PixelDepth, SelectionMask,
+    Surface,
 };
 
 use crate::blend::{blend_integer_rgb, blend_linear_hdr_pixel};
@@ -229,11 +230,146 @@ fn eval_opacity_lut(stops: &[GradientOpacityStop], smoothness: f64, max_scale: f
     out
 }
 
+fn noise_hash_unit(seed: u32, channel: u32, idx: i32) -> f64 {
+    let mut x = seed
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(channel.wrapping_mul(0x85EB_CA77))
+        .wrapping_add((idx as u32).wrapping_mul(0xC2B2_AE3D));
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2C1B_3C6D);
+    x ^= x >> 12;
+    x = x.wrapping_mul(0x297A_2D39);
+    x ^= x >> 15;
+    (x as f64) / (u32::MAX as f64)
+}
+
+/// Evaluates deterministic 1D cosine-interpolated multi-octave Photoshop Noise Gradient channel.
+fn eval_noise_channel_1d(t: f64, roughness: f64, seed: u32, channel: u32) -> f64 {
+    let r = roughness.clamp(0.0, 100.0) / 100.0;
+    let base_freq = 2.0 + r * 38.0;
+    let mut total = 0.0;
+    let mut amp = 1.0;
+    let mut amp_sum = 0.0;
+    let octaves = if r < 0.15 {
+        2
+    } else if r < 0.55 {
+        3
+    } else {
+        4
+    };
+    let persistence = 0.25 + 0.55 * r;
+    for oct in 0..octaves {
+        let freq = base_freq * (1u32 << oct) as f64;
+        let x = t * freq;
+        let i0 = x.floor() as i32;
+        let f = x - i0 as f64;
+        let u = 0.5 - 0.5 * (f * std::f64::consts::PI).cos();
+        let v0 = noise_hash_unit(seed.wrapping_add(oct * 131), channel, i0);
+        let v1 = noise_hash_unit(seed.wrapping_add(oct * 131), channel, i0 + 1);
+        total += (v0 * (1.0 - u) + v1 * u) * amp;
+        amp_sum += amp;
+        amp *= persistence;
+    }
+    (total / amp_sum.max(1e-9)).clamp(0.0, 1.0)
+}
+
+fn hsb_to_srgb(h: f64, s: f64, b: f64) -> [f64; 3] {
+    let h6 = h.rem_euclid(1.0) * 6.0;
+    let c = b * s;
+    let x = c * (1.0 - ((h6 % 2.0) - 1.0).abs());
+    let m = b - c;
+    let (r, g, bl) = match h6.floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        (r + m).clamp(0.0, 1.0),
+        (g + m).clamp(0.0, 1.0),
+        (bl + m).clamp(0.0, 1.0),
+    ]
+}
+
+fn lab_unit_to_srgb(l_unit: f64, a_unit: f64, b_unit: f64) -> [f64; 3] {
+    let l = l_unit * 100.0;
+    let a = (a_unit * 2.0 - 1.0) * 127.0;
+    let b = (b_unit * 2.0 - 1.0) * 127.0;
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let finv = |t: f64| {
+        if t > 6.0 / 29.0 {
+            t * t * t
+        } else {
+            3.0 * (6.0 / 29.0) * (6.0 / 29.0) * (t - 4.0 / 29.0)
+        }
+    };
+    let x = 0.95047 * finv(fx);
+    let y = finv(fy);
+    let z = 1.08883 * finv(fz);
+    let rl = 3.2406 * x - 1.5372 * y - 0.4986 * z;
+    let gl = -0.9689 * x + 1.8758 * y + 0.0415 * z;
+    let bl = 0.0557 * x - 0.2040 * y + 1.0570 * z;
+    [
+        linear_to_srgb(rl.clamp(0.0, 1.0) as f32) as f64,
+        linear_to_srgb(gl.clamp(0.0, 1.0) as f32) as f64,
+        linear_to_srgb(bl.clamp(0.0, 1.0) as f32) as f64,
+    ]
+}
+
+fn eval_noise_gradient_rgba(spec: &NoiseGradientSpec, t: f64) -> [f64; 4] {
+    let r = spec.roughness as f64;
+    let c0 = eval_noise_channel_1d(t, r, spec.seed, 0);
+    let c1 = eval_noise_channel_1d(t, r, spec.seed, 1);
+    let c2 = eval_noise_channel_1d(t, r, spec.seed, 2);
+    let map = |v: f64, lo: f32, hi: f32| {
+        let a = lo.clamp(0.0, 1.0) as f64;
+        let b = hi.clamp(0.0, 1.0) as f64;
+        let (mn, mx) = if a <= b { (a, b) } else { (b, a) };
+        mn + v * (mx - mn)
+    };
+    let v0 = map(c0, spec.min_channels[0], spec.max_channels[0]);
+    let v1 = map(c1, spec.min_channels[1], spec.max_channels[1]);
+    let v2 = map(c2, spec.min_channels[2], spec.max_channels[2]);
+    let mut rgb = match spec.color_model {
+        NoiseColorModel::Rgb => [v0, v1, v2],
+        NoiseColorModel::Hsb => hsb_to_srgb(v0, v1, v2),
+        NoiseColorModel::Lab => lab_unit_to_srgb(v0, v1, v2),
+    };
+    if spec.restrict_colors {
+        let lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+        for ch in &mut rgb {
+            *ch = (lum + (*ch - lum) * 0.72).clamp(0.05, 0.95);
+        }
+    }
+    let alpha = if spec.add_transparency {
+        eval_noise_channel_1d(t, r, spec.seed, 3)
+    } else {
+        1.0
+    };
+    [rgb[0], rgb[1], rgb[2], alpha]
+}
+
 /// Builds Photoshop 27.2.0's exact 4,097-entry RGB8 + Alpha gradient LUT (`[r, g, b, a]`).
 /// Bit-exact with Photato `PhotoshopCalibratedWave8.w8BuildGradientLUT8` for Classic mode,
-/// plus full Oklab (Perceptual) and linear-sRGB (Linear) support.
+/// plus full Oklab (Perceptual), linear-sRGB (Linear), and procedural Noise-type Gradient support.
 pub fn build_gradient_lut8(def: &GradientDefinition) -> Box<[[u8; 4]; 4097]> {
     let mut lut = Box::new([[0u8; 4]; 4097]);
+    if let Some(ns) = &def.noise {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let rgba = eval_noise_gradient_rgba(ns, i as f64 / 4096.0);
+            *slot = [
+                (rgba[0] * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8,
+                (rgba[1] * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8,
+                (rgba[2] * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8,
+                (rgba[3] * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8,
+            ];
+        }
+        return lut;
+    }
     let smoothness = ((def.smoothness.clamp(0.0, 1.0) * 4096.0).round() as f64) / 4096.0;
     let alpha_lut = eval_opacity_lut(&def.opacity_stops, smoothness, 255.0);
 
@@ -352,6 +488,18 @@ pub fn build_gradient_lut8(def: &GradientDefinition) -> Box<[[u8; 4]; 4097]> {
 /// `GradientPainter.buildCalibratedToolLUT15` (`ClassicRGB16Gradient` `32_640` bucket quantization).
 pub fn build_gradient_lut15(def: &GradientDefinition, floor_quant: bool) -> Box<[[u16; 4]; 4097]> {
     let mut lut = Box::new([[0u16; 4]; 4097]);
+    if let Some(ns) = &def.noise {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let rgba = eval_noise_gradient_rgba(ns, i as f64 / 4096.0);
+            *slot = [
+                (rgba[0] * 32_768.0 + 0.5).floor().clamp(0.0, 32_768.0) as u16,
+                (rgba[1] * 32_768.0 + 0.5).floor().clamp(0.0, 32_768.0) as u16,
+                (rgba[2] * 32_768.0 + 0.5).floor().clamp(0.0, 32_768.0) as u16,
+                (rgba[3] * 32_768.0 + 0.5).floor().clamp(0.0, 32_768.0) as u16,
+            ];
+        }
+        return lut;
+    }
     let smoothness = ((def.smoothness.clamp(0.0, 1.0) * 4096.0).round() as f64) / 4096.0;
     let alpha_lut = eval_opacity_lut(&def.opacity_stops, smoothness, 32_768.0);
 
@@ -1174,4 +1322,58 @@ pub fn gradient_map_definition(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod noise_gradient_tests {
+    use super::*;
+
+    #[test]
+    fn noise_gradient_supports_rgb_hsb_lab_restrict_and_transparency() {
+        for model in [
+            NoiseColorModel::Rgb,
+            NoiseColorModel::Hsb,
+            NoiseColorModel::Lab,
+        ] {
+            let def = GradientDefinition::noise(
+                "Noise Test",
+                NoiseGradientSpec {
+                    roughness: 65.0,
+                    color_model: model,
+                    min_channels: [0.1, 0.2, 0.1],
+                    max_channels: [0.9, 0.9, 0.9],
+                    restrict_colors: true,
+                    add_transparency: true,
+                    seed: 1337,
+                },
+            );
+            let lut8 = build_gradient_lut8(&def);
+            let lut15 = build_gradient_lut15(&def, false);
+            let unique_r: std::collections::HashSet<u8> = lut8.iter().map(|p| p[0]).collect();
+            let unique_a: std::collections::HashSet<u8> = lut8.iter().map(|p| p[3]).collect();
+            assert!(
+                unique_r.len() > 20,
+                "Model {model:?} produced flat noise gradient"
+            );
+            assert!(
+                unique_a.len() > 20,
+                "Model {model:?} transparency noise was flat"
+            );
+            assert!(lut15.iter().any(|p| p[0] > 8000 && p[0] < 30000));
+
+            let fill = render_gradient_fill(
+                &GradientFillSpec {
+                    gradient: def,
+                    style: GradientStyleKind::Linear,
+                    ..Default::default()
+                },
+                32,
+                32,
+                PixelDepth::U8,
+                ColorEncoding::SRgb,
+            );
+            assert_eq!(fill.width(), 32);
+            assert_eq!(fill.height(), 32);
+        }
+    }
 }

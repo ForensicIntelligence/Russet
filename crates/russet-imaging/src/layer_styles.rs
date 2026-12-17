@@ -415,6 +415,7 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
             opacity_stops,
             smoothness: 1.0,
             method: russet_core::GradientInterpolationMethod::Classic,
+            noise: None,
         };
         let lut = crate::gradients::build_gradient_lut8(&def);
         let style_kind = match go.style {

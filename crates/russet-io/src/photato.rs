@@ -1205,6 +1205,7 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
                             .collect(),
                         smoothness: g.smoothness,
                         method,
+                        noise: None,
                     },
                     style,
                     angle_degrees: g.angle_degrees,

@@ -32,7 +32,7 @@ pub use document::{
 };
 pub use gradient::{
     GradientColorStop, GradientDefinition, GradientFillSpec, GradientInterpolationMethod,
-    GradientOpacityStop, GradientStyleKind,
+    GradientOpacityStop, GradientStyleKind, NoiseColorModel, NoiseGradientSpec,
 };
 pub use history::{
     recommended_history_byte_limit, HistoryEntry, HistorySnapshot, HistoryStack,

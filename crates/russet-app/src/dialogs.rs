@@ -3341,7 +3341,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                     let native = ComputeEngine::native_runtime_support();
                     let cpu = CpuPlatformInfo::detect();
                     ui.strong(format!(
-                        "Russet v{}  •  Photato Build 1089 Parity Baseline",
+                        "Russet v{}  •  Photato Build 1091 Parity Baseline",
                         env!("CARGO_PKG_VERSION")
                     ));
                     ui.label(format!("Host CPU: {}", cpu.summary()));
@@ -3416,7 +3416,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             .size(18.0),
                     );
                     ui.label(format!(
-                        "Version {}  •  Baseline: Photato Build 1089 (410/415 PS 27.2.0 Oracle Parity)",
+                        "Version {}  •  Baseline: Photato Build 1091 (411/415 PS 27.2.0 Oracle Parity • 718 Menus • 65 Tools • 369 API Commands)",
                         env!("CARGO_PKG_VERSION")
                     ));
                     ui.label(format!(

@@ -54,10 +54,13 @@ pub async fn get_capabilities(State(state): State<Arc<ApiState>>, headers: Heade
             .and_then(|v| v.to_str().ok()),
     );
     let mut all_commands: Vec<&str> = Vec::with_capacity(
-        IMPLEMENTED_V1_COMMANDS.len() + crate::commands_ext::EXTENDED_V1_COMMANDS.len(),
+        IMPLEMENTED_V1_COMMANDS.len()
+            + crate::commands_ext::EXTENDED_V1_COMMANDS.len()
+            + crate::commands_wave_p1::WAVE_P1_V1_COMMANDS.len(),
     );
     all_commands.extend_from_slice(IMPLEMENTED_V1_COMMANDS);
     all_commands.extend_from_slice(crate::commands_ext::EXTENDED_V1_COMMANDS);
+    all_commands.extend_from_slice(crate::commands_wave_p1::WAVE_P1_V1_COMMANDS);
     let body = json!({
         "product": "Russet (Photato on Rust)",
         "version": env!("CARGO_PKG_VERSION"),

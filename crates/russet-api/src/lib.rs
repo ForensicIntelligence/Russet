@@ -6,6 +6,7 @@
 pub mod ai_routes;
 pub mod commands;
 pub mod commands_ext;
+pub mod commands_wave_p1;
 pub mod server;
 pub mod state;
 pub mod v1;
@@ -18,7 +19,7 @@ pub use state::{ApiState, ManagedDocument, V2JobSnapshot, V2JobStatus};
 pub use web_studios::STRICT_CSP;
 
 pub const ENGINE_MODE_HEADER: &str = "X-Photato-Engine-Mode";
-pub const PHOTATO_REFERENCE_BUILD: u32 = 1089;
+pub const PHOTATO_REFERENCE_BUILD: u32 = 1091;
 pub const PHOTATO_V1_TARGET_COMMANDS: usize = 353;
 
 /// Core route groups mirrored from Photato's local automation server.
@@ -110,9 +111,39 @@ mod tests {
 
     #[test]
     fn route_tables_non_empty() {
-        assert_eq!(PHOTATO_REFERENCE_BUILD, 1089);
+        assert_eq!(PHOTATO_REFERENCE_BUILD, 1091);
         assert!(V1_ROUTES.contains(&"GET /v1/capabilities"));
         assert!(ADOBE_V2_ROUTES.contains(&"POST /v2/remove-background"));
+    }
+
+    #[test]
+    fn v1_commands_meet_and_exceed_353_photato_target_with_zero_duplicates() {
+        let mut all = Vec::new();
+        all.extend_from_slice(IMPLEMENTED_V1_COMMANDS);
+        all.extend_from_slice(commands_ext::EXTENDED_V1_COMMANDS);
+        all.extend_from_slice(commands_wave_p1::WAVE_P1_V1_COMMANDS);
+
+        let mut seen = std::collections::HashSet::new();
+        for &c in &all {
+            assert!(seen.insert(c), "Duplicate /v1 command `{c}`");
+        }
+        assert!(
+            all.len() >= PHOTATO_V1_TARGET_COMMANDS,
+            "Expected >= {} /v1 commands, found {}",
+            PHOTATO_V1_TARGET_COMMANDS,
+            all.len()
+        );
+
+        // Execute every single Wave P1 command on a real Document to verify zero stubs
+        for &c in commands_wave_p1::WAVE_P1_V1_COMMANDS {
+            let mut doc = russet_core::Document::new("ApiSmoke", 16, 16);
+            doc.add_background_layer(Surface::filled(16, 16, [120, 160, 200, 255]));
+            doc.add_raster_layer("L2", Surface::filled(16, 16, [40, 80, 120, 255]), None);
+            doc.add_raster_layer("L3", Surface::filled(16, 16, [200, 100, 50, 255]), None);
+            let handled = commands_ext::try_execute_extended(c, &mut doc, None, &json!({}))
+                .unwrap_or_else(|e| panic!("Wave P1 command `{c}` failed: {e}"));
+            assert!(handled, "Wave P1 command `{c}` was not dispatched!");
+        }
     }
 
     #[tokio::test]

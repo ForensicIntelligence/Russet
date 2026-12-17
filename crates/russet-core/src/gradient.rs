@@ -107,7 +107,48 @@ impl GradientOpacityStop {
     }
 }
 
-/// Complete Photoshop gradient ramp definition (multi-stop RGB + Opacity + Smoothness + Method).
+/// Color model for Photoshop Noise-type Gradients (`RGB`, `HSB`, `Lab`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NoiseColorModel {
+    #[default]
+    Rgb,
+    Hsb,
+    Lab,
+}
+
+/// Photoshop Noise-type Gradient specification (`Roughness`, `Color Model`, channel bounds,
+/// `Restrict Colors`, `Add Transparency`, deterministic `seed`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseGradientSpec {
+    /// Roughness percentage `0.0..=100.0` (controls frequency / detail of color bands).
+    pub roughness: f32,
+    pub color_model: NoiseColorModel,
+    /// Lower channel bounds in `0.0..=1.0` for `[C0, C1, C2]`.
+    pub min_channels: [f32; 3],
+    /// Upper channel bounds in `0.0..=1.0` for `[C0, C1, C2]`.
+    pub max_channels: [f32; 3],
+    /// When `true`, limits oversaturated colors to preserve soft perceptual harmony.
+    pub restrict_colors: bool,
+    /// When `true`, adds a 4th independent noise channel modulating alpha transparency.
+    pub add_transparency: bool,
+    pub seed: u32,
+}
+
+impl Default for NoiseGradientSpec {
+    fn default() -> Self {
+        Self {
+            roughness: 50.0,
+            color_model: NoiseColorModel::Rgb,
+            min_channels: [0.0, 0.0, 0.0],
+            max_channels: [1.0, 1.0, 1.0],
+            restrict_colors: false,
+            add_transparency: false,
+            seed: 42,
+        }
+    }
+}
+
+/// Complete Photoshop gradient ramp definition (multi-stop Solid OR procedural Noise gradient).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradientDefinition {
     pub name: String,
@@ -116,6 +157,8 @@ pub struct GradientDefinition {
     /// Photoshop `Intr / 4096.0` smoothness (`1.0` = 100% default Photoshop cubic Hermite).
     pub smoothness: f32,
     pub method: GradientInterpolationMethod,
+    /// When `Some`, renders as a Photoshop Noise-type Gradient instead of Solid stop ramp.
+    pub noise: Option<NoiseGradientSpec>,
 }
 
 impl Default for GradientDefinition {
@@ -138,6 +181,7 @@ impl GradientDefinition {
             ],
             smoothness: 1.0,
             method: GradientInterpolationMethod::Classic,
+            noise: None,
         }
     }
 
@@ -154,6 +198,24 @@ impl GradientDefinition {
             ],
             smoothness: 1.0,
             method: GradientInterpolationMethod::Classic,
+            noise: None,
+        }
+    }
+
+    pub fn noise(name: impl Into<String>, spec: NoiseGradientSpec) -> Self {
+        Self {
+            name: name.into(),
+            color_stops: vec![
+                GradientColorStop::new(0.0, [0, 0, 0]),
+                GradientColorStop::new(1.0, [255, 255, 255]),
+            ],
+            opacity_stops: vec![
+                GradientOpacityStop::new(0.0, 1.0),
+                GradientOpacityStop::new(1.0, 1.0),
+            ],
+            smoothness: 1.0,
+            method: GradientInterpolationMethod::Classic,
+            noise: Some(spec),
         }
     }
 
@@ -178,6 +240,7 @@ impl GradientDefinition {
             ],
             smoothness: 1.0,
             method: GradientInterpolationMethod::Classic,
+            noise: None,
         }
     }
 }

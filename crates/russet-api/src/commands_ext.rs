@@ -1378,7 +1378,9 @@ pub fn try_execute_extended(
             );
             doc.add_raster_layer("Contact Sheet II", sheet, None);
         }
-        _ => return Ok(false),
+        other => {
+            return crate::commands_wave_p1::try_execute_wave_p1(other, doc, layer_id, p);
+        }
     }
     Ok(true)
 }
