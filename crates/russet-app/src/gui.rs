@@ -41,12 +41,13 @@ use crate::menus::show_photoshop_menu_bar;
 use crate::panels::{rasterize_polygon_mask, show_photato_right_dock};
 use crate::state::{
     read_clipboard_image, write_clipboard_image, ActionsPanelState, ActiveDialog, ActiveTool,
-    AssistantPanelState, BrushOptions, BrushPreset, CropAspectPreset, CropToolOptions, DesktopDoc,
-    FillChoice, FreeTransformState, GradientStyle, GradientToolOptions, LaunchConfig,
-    LiveServerInfo, MenuBarPrefs, MidDockTab, MoveToolOptions, NewDocBackground,
-    PendingCloseAction, RulerState, ScreenMode, SelectionCombineMode, SelectionModifyKind,
-    SelectionToolOptions, ShapeToolOptions, SplashState, StudioTheme, TextAlign, TopDockTab,
-    TypeToolOptions, VectorPath, WorkspaceVisibility,
+    AppPreferences, ArrangeLayout, AssistantPanelState, BrushOptions, BrushPreset,
+    CropAspectPreset, CropToolOptions, DesktopDoc, FillChoice, FreeTransformState, GradientStyle,
+    GradientToolOptions, LaunchConfig, LiveServerInfo, MenuBarPrefs, MidDockTab, MoveToolOptions,
+    NewDocBackground, PendingCloseAction, RulerState, ScreenMode, SelectionCombineMode,
+    SelectionModifyKind, SelectionToolOptions, ShapeToolOptions, SplashState, StudioTheme,
+    TextAlign, TopDockTab, TypeAntiAliasMode, TypeToolOptions, VectorPath, ViewOverlays,
+    WorkspaceVisibility,
 };
 use crate::trackpad::{
     apply_anchored_zoom, canvas_to_screen, draw_canvas_quad, screen_to_canvas, TrackpadMonitor,
@@ -114,6 +115,34 @@ pub struct RussetApp {
     pub pending_close_confirm: Option<PendingCloseAction>,
     /// Set once user confirms Quit (or no dirty docs exist) so OS close proceeds cleanly.
     allow_close_now: bool,
+    /// Full Photoshop 27.2.0 View overlays, soft-proofing, PAR, Snap, Quick Compare, Quiet Mode.
+    pub overlays: ViewOverlays,
+    /// Multi-document workspace arrangement layout (`Window > Arrange`).
+    pub arrange_layout: ArrangeLayout,
+    /// Complete desktop preferences backing all 14+ `Settings…` panes.
+    pub prefs: AppPreferences,
+    /// Copied layer style for `Layer > Layer Style > Copy / Paste Layer Style`.
+    pub copied_layer_style: Option<russet_core::LayerStyleSpec>,
+    /// Global Light angle & altitude for Layer Styles.
+    pub global_light_angle: f32,
+    pub global_light_altitude: f32,
+    /// Active Type anti-alias, OpenType, and Language Options flags.
+    pub type_anti_alias: TypeAntiAliasMode,
+    pub opentype_flags: std::collections::HashSet<String>,
+    pub language_flags: std::collections::HashSet<String>,
+    /// Saved Alpha Channel selections (`Select > Save / Load Selection…`).
+    pub saved_selections: Vec<(String, SelectionMask)>,
+    /// Color Sampler persistent readout points (up to 4 targets, `ColorSampler` tool).
+    #[allow(dead_code)]
+    pub color_samplers: Vec<(u32, u32)>,
+    /// Perspective Crop 4-corner quad in canvas coordinates (`TL, TR, BR, BL`).
+    #[allow(dead_code)]
+    pub perspective_crop_quad: Option<[(f32, f32); 4]>,
+    /// Last applied transform parameters for `Edit > Transform > Again`.
+    pub last_transform_op: Option<String>,
+    /// Active workspace name (`Essentials`, `Photography`, `Graphic and Web`, etc.).
+    pub active_workspace_name: String,
+    pub custom_workspaces: Vec<String>,
 }
 
 pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -458,6 +487,21 @@ impl RussetApp {
             dab_counter: 0,
             pending_close_confirm: None,
             allow_close_now: false,
+            overlays: ViewOverlays::default(),
+            arrange_layout: ArrangeLayout::Tabs,
+            prefs: AppPreferences::default(),
+            copied_layer_style: None,
+            global_light_angle: 120.0,
+            global_light_altitude: 30.0,
+            type_anti_alias: TypeAntiAliasMode::Sharp,
+            opentype_flags: ["standard_ligatures".to_string()].into_iter().collect(),
+            language_flags: ["default_features".to_string()].into_iter().collect(),
+            saved_selections: Vec::new(),
+            color_samplers: Vec::new(),
+            perspective_crop_quad: None,
+            last_transform_op: None,
+            active_workspace_name: "Essentials".into(),
+            custom_workspaces: Vec::new(),
         };
         if let Some(port) = cfg.api_port {
             app.start_local_api_server_with_token(port, cfg.api_token);
@@ -6051,6 +6095,7 @@ impl RussetApp {
     }
 
     /// Attaches a live non-destructive Smart Filter to the active Smart Object layer.
+    #[allow(dead_code)]
     pub fn add_smart_filter_to_active(&mut self, name: &str, command: &str, params_json: &str) {
         if let Some(tab) = self.active_tab_mut() {
             let Some(aid) = tab.doc.active_layer_id else {
@@ -6149,6 +6194,7 @@ impl RussetApp {
     }
 
     /// Ungroups the active Layer Group (`⇧⌘G`).
+    #[allow(dead_code)]
     pub fn ungroup_active_layer(&mut self) {
         if let Some(tab) = self.active_tab_mut() {
             if let Some(aid) = tab.doc.active_layer_id {

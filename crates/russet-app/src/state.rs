@@ -1344,6 +1344,406 @@ pub enum ActiveDialog {
         estimated_bytes: Option<usize>,
         last_sig: String,
     },
+    /// `Edit > Fade…` (blends last history state over active layer).
+    Fade {
+        opacity: f32,
+        blend_mode: BlendMode,
+    },
+    /// `Edit > Search` (fuzzy Command Palette searching all 718+ Photoshop/Russet commands).
+    CommandSearch {
+        query: String,
+    },
+    /// `Edit > Find and Replace Text…`
+    FindReplaceText {
+        find: String,
+        replace: String,
+        case_sensitive: bool,
+        whole_word: bool,
+    },
+    /// All 14+ Photoshop `Settings…` preference panes.
+    Settings {
+        tab: SettingsTab,
+    },
+    /// `Image > Trim…`
+    Trim {
+        based_on: TrimBasedOn,
+        top: bool,
+        bottom: bool,
+        left: bool,
+        right: bool,
+    },
+    /// `Image > Image Rotation > Arbitrary…`
+    ArbitraryRotation {
+        angle_deg: f64,
+        clockwise: bool,
+    },
+    /// `Layer > Layer Style > Global Light…`
+    GlobalLight {
+        angle: f32,
+        altitude: f32,
+    },
+    /// `Layer > Layer Style > Scale Effects…`
+    ScaleEffects {
+        scale_pct: f32,
+    },
+    /// `View > Guides > New Guide Layout…`
+    NewGuideLayout {
+        columns: u32,
+        rows: u32,
+        gutter_px: f32,
+        margin_px: f32,
+        clear_existing: bool,
+    },
+    /// `Select > Save Selection…`
+    SaveSelection {
+        name: String,
+    },
+    /// `Select > Load Selection…`
+    LoadSelection {
+        selected_idx: usize,
+        invert: bool,
+    },
+    /// `Type > Warp Text…`
+    WarpText {
+        style_idx: usize,
+        bend: f32,
+        h_distort: f32,
+        v_distort: f32,
+        vertical: bool,
+    },
+    /// `File > Automate > Fit Image…`
+    FitImage {
+        max_width: u32,
+        max_height: u32,
+        dont_enlarge: bool,
+    },
+    /// `Image > Calculations…`
+    Calculations {
+        src1_layer: usize,
+        src1_channel: usize,
+        src2_layer: usize,
+        src2_channel: usize,
+        blend_mode: BlendMode,
+        opacity: f32,
+    },
+    /// `Image > Trap…`
+    Trap {
+        width_px: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimBasedOn {
+    TransparentPixels,
+    TopLeftPixelColor,
+    BottomRightPixelColor,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofSetupMode {
+    None,
+    WorkingCmyk,
+    WorkingCyanPlate,
+    WorkingMagentaPlate,
+    WorkingYellowPlate,
+    WorkingBlackPlate,
+    WorkingCmyPlates,
+    LegacyMacGamma18,
+    InternetSrgb,
+    MonitorRgb,
+    Protanopia,
+    Deuteranopia,
+}
+
+impl ProofSetupMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::WorkingCmyk => "Working CMYK",
+            Self::WorkingCyanPlate => "Working Cyan Plate",
+            Self::WorkingMagentaPlate => "Working Magenta Plate",
+            Self::WorkingYellowPlate => "Working Yellow Plate",
+            Self::WorkingBlackPlate => "Working Black Plate",
+            Self::WorkingCmyPlates => "Working CMY Plates",
+            Self::LegacyMacGamma18 => "Legacy Macintosh RGB (Gamma 1.8)",
+            Self::InternetSrgb => "Internet Standard RGB (sRGB)",
+            Self::MonitorRgb => "Monitor RGB",
+            Self::Protanopia => "Color Blindness - Protanopia",
+            Self::Deuteranopia => "Color Blindness - Deuteranopia",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelAspectRatio {
+    Square,
+    Ntsc091,
+    Pal109,
+    NtscWide121,
+    Hdv133,
+    PalWide146,
+    Dvcpro150,
+    Anamorphic200,
+    Custom(u16), // ratio * 100
+}
+
+impl PixelAspectRatio {
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Square => 1.0,
+            Self::Ntsc091 => 0.91,
+            Self::Pal109 => 1.09,
+            Self::NtscWide121 => 1.21,
+            Self::Hdv133 => 1.33,
+            Self::PalWide146 => 1.46,
+            Self::Dvcpro150 => 1.50,
+            Self::Anamorphic200 => 2.00,
+            Self::Custom(v) => (v.max(10) as f32) / 100.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrangeLayout {
+    Tabs,
+    TileVertical,
+    TileHorizontal,
+    TwoUpHorizontal,
+    TwoUpVertical,
+    ThreeUpHorizontal,
+    ThreeUpVertical,
+    ThreeUpStacked,
+    FourUp,
+    SixUp,
+    Cascade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmartObjectStackMode {
+    None,
+    Mean,
+    Median,
+    Minimum,
+    Maximum,
+    Entropy,
+    Kurtosis,
+    Range,
+    Skewness,
+    StandardDeviation,
+    Summation,
+    Variance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeAntiAliasMode {
+    None,
+    Sharp,
+    Crisp,
+    Strong,
+    Smooth,
+    MacLcd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Interface,
+    Workspace,
+    Tools,
+    HistoryLog,
+    FileHandling,
+    Export,
+    Performance,
+    ScratchDisks,
+    Cursors,
+    TransparencyGamut,
+    UnitsRulers,
+    GuidesGridSlices,
+    ImageProcessing,
+    Type,
+    Plugins,
+    TechnologyPreviews,
+}
+
+impl SettingsTab {
+    pub const ALL: &'static [Self] = &[
+        Self::General,
+        Self::Interface,
+        Self::Workspace,
+        Self::Tools,
+        Self::HistoryLog,
+        Self::FileHandling,
+        Self::Export,
+        Self::Performance,
+        Self::ScratchDisks,
+        Self::Cursors,
+        Self::TransparencyGamut,
+        Self::UnitsRulers,
+        Self::GuidesGridSlices,
+        Self::ImageProcessing,
+        Self::Type,
+        Self::Plugins,
+        Self::TechnologyPreviews,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Interface => "Interface",
+            Self::Workspace => "Workspace",
+            Self::Tools => "Tools",
+            Self::HistoryLog => "History & Log",
+            Self::FileHandling => "File Handling",
+            Self::Export => "Export",
+            Self::Performance => "Performance & GPU",
+            Self::ScratchDisks => "Scratch Disks",
+            Self::Cursors => "Cursors",
+            Self::TransparencyGamut => "Transparency & Gamut",
+            Self::UnitsRulers => "Units & Rulers",
+            Self::GuidesGridSlices => "Guides, Grid & Slices",
+            Self::ImageProcessing => "Image Processing",
+            Self::Type => "Type",
+            Self::Plugins => "Plugins",
+            Self::TechnologyPreviews => "Technology Previews",
+        }
+    }
+}
+
+/// Complete Photoshop `View > Show`, `Snap To`, `Proof`, `Pattern Preview`, and 2026 UX flags.
+#[derive(Debug, Clone)]
+pub struct ViewOverlays {
+    pub show_layer_edges: bool,
+    pub show_target_path: bool,
+    pub show_canvas_guides: bool,
+    pub show_artboard_guides: bool,
+    pub show_artboard_names: bool,
+    pub show_smart_guides: bool,
+    pub show_slices: bool,
+    pub show_notes: bool,
+    pub show_count: bool,
+    pub show_pixel_grid: bool,
+    pub show_pattern_bounds: bool,
+    pub show_mesh: bool,
+    pub show_extras: bool,
+    pub pattern_preview: bool,
+    pub proof_colors: bool,
+    pub proof_setup: ProofSetupMode,
+    pub gamut_warning: bool,
+    pub par_correction: bool,
+    pub par: PixelAspectRatio,
+    pub snap: bool,
+    pub snap_guides: bool,
+    pub snap_grid: bool,
+    pub snap_layers: bool,
+    pub snap_slices: bool,
+    pub snap_bounds: bool,
+    pub lock_slices: bool,
+    pub quick_compare: bool,
+    #[allow(dead_code)]
+    pub quick_compare_split: f32,
+    pub quiet_mode: bool,
+    pub workspace_locked: bool,
+}
+
+impl Default for ViewOverlays {
+    fn default() -> Self {
+        Self {
+            show_layer_edges: false,
+            show_target_path: true,
+            show_canvas_guides: true,
+            show_artboard_guides: true,
+            show_artboard_names: true,
+            show_smart_guides: true,
+            show_slices: false,
+            show_notes: true,
+            show_count: true,
+            show_pixel_grid: true,
+            show_pattern_bounds: false,
+            show_mesh: false,
+            show_extras: true,
+            pattern_preview: false,
+            proof_colors: false,
+            proof_setup: ProofSetupMode::WorkingCmyk,
+            gamut_warning: false,
+            par_correction: false,
+            par: PixelAspectRatio::Square,
+            snap: true,
+            snap_guides: true,
+            snap_grid: true,
+            snap_layers: true,
+            snap_slices: true,
+            snap_bounds: true,
+            lock_slices: false,
+            quick_compare: false,
+            quick_compare_split: 0.5,
+            quiet_mode: false,
+            workspace_locked: false,
+        }
+    }
+}
+
+/// Complete persisted desktop preferences backing all 14+ Photoshop `Settings…` panes.
+#[derive(Debug, Clone)]
+pub struct AppPreferences {
+    pub ruler_units: String,
+    pub type_units: String,
+    pub grid_spacing_px: f32,
+    pub grid_subdivisions: u32,
+    pub guide_color: [u8; 3],
+    pub grid_color: [u8; 3],
+    pub checkerboard_size: u32,
+    pub gamut_warning_color: [u8; 3],
+    pub history_states: usize,
+    pub cache_levels: u32,
+    pub ram_limit_pct: u32,
+    pub use_gpu: bool,
+    pub engine_calibrated_precision: bool,
+    pub default_resample: ResamplingMethod,
+    pub scrubby_zoom: bool,
+    pub animated_zoom: bool,
+    pub zoom_with_scroll_wheel: bool,
+    pub auto_save_minutes: u32,
+    pub default_export_format: String,
+    pub default_export_quality: u8,
+    pub brush_crosshair: bool,
+    pub brush_full_size_tip: bool,
+    pub preserve_details_2: bool,
+    pub hdr_display_preview: bool,
+    pub font_preview_size: String,
+    pub working_rgb_profile: String,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            ruler_units: "Pixels".into(),
+            type_units: "Points".into(),
+            grid_spacing_px: 64.0,
+            grid_subdivisions: 4,
+            guide_color: [74, 255, 255],
+            grid_color: [140, 140, 140],
+            checkerboard_size: 8,
+            gamut_warning_color: [128, 128, 128],
+            history_states: 100,
+            cache_levels: 4,
+            ram_limit_pct: 70,
+            use_gpu: true,
+            engine_calibrated_precision: true,
+            default_resample: ResamplingMethod::Bicubic,
+            scrubby_zoom: true,
+            animated_zoom: true,
+            zoom_with_scroll_wheel: false,
+            auto_save_minutes: 10,
+            default_export_format: "PNG".into(),
+            default_export_quality: 92,
+            brush_crosshair: false,
+            brush_full_size_tip: true,
+            preserve_details_2: true,
+            hdr_display_preview: true,
+            font_preview_size: "Medium".into(),
+            working_rgb_profile: "sRGB IEC61966-2.1".into(),
+        }
+    }
 }
 
 /// Optional CLI startup configuration for desktop mode.

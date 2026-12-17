@@ -623,7 +623,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
         keep_open = false;
     }
 
-    if !show_wave_d_dialog(app, ctx, &mut dialog, &mut keep_open) {
+    if !show_wave_d_dialog(app, ctx, &mut dialog, &mut keep_open)
+        && !crate::dialogs_ext::show_wave_r1a_dialog(app, ctx, &mut dialog, &mut keep_open)
+    {
         match &mut dialog {
             ActiveDialog::NewDocument {
                 name,

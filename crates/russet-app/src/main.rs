@@ -1,8 +1,11 @@
 mod bench;
 mod dialogs;
+mod dialogs_ext;
 mod global_menu;
 mod gui;
 mod icons;
+mod menu_actions;
+mod menu_catalog;
 mod menus;
 mod panels;
 mod state;
