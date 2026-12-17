@@ -61,8 +61,8 @@ fn draw_dashed_circle(painter: &egui::Painter, c: Pos2, rad: f32, stroke: Stroke
 pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, active: bool) {
     let col = icon_color(active);
     let dim = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150);
-    let st = Stroke::new(1.35, col);
-    let st_thin = Stroke::new(1.1, col);
+    let st = Stroke::new(1.35_f32, col);
+    let st_thin = Stroke::new(1.1_f32, col);
     let c = rect.center();
     let s = (rect.width().min(rect.height()) * 0.38).clamp(5.0, 11.0);
 
@@ -163,7 +163,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
             // Diagonal wand handle + sparkling star rays at tip
             let tip = c + Vec2::new(-s * 0.32, -s * 0.32);
             let tail = c + Vec2::new(s * 0.78, s * 0.78);
-            painter.line_segment([tip + Vec2::splat(1.8), tail], Stroke::new(2.0, col));
+            painter.line_segment([tip + Vec2::splat(1.8), tail], Stroke::new(2.0_f32, col));
             painter.circle_filled(tip, 1.8, col);
             for i in 0..6 {
                 let a = (i as f32 / 6.0) * std::f32::consts::TAU;
@@ -183,7 +183,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
             painter.line_segment([c + Vec2::new(-d, d), c + Vec2::new(e, d)], st);
             painter.line_segment(
                 [c + Vec2::new(-d, d), c + Vec2::new(d, -d)],
-                Stroke::new(0.9, dim),
+                Stroke::new(0.9_f32, dim),
             );
         }
         ActiveTool::Slice => {
@@ -212,20 +212,20 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
             let tip = c + Vec2::new(-s * 0.78, s * 0.78);
             let mid = c + Vec2::new(s * 0.25, -s * 0.25);
             let bulb = c + Vec2::new(s * 0.62, -s * 0.62);
-            painter.line_segment([tip, mid], Stroke::new(2.2, col));
+            painter.line_segment([tip, mid], Stroke::new(2.2_f32, col));
             painter.line_segment(
                 [
                     mid + Vec2::new(-s * 0.35, -s * 0.35),
                     mid + Vec2::new(s * 0.35, s * 0.35),
                 ],
-                Stroke::new(2.0, col),
+                Stroke::new(2.0_f32, col),
             );
             painter.circle_filled(bulb, s * 0.30, col);
         }
         ActiveTool::Ruler => {
             let a = c + Vec2::new(-s * 0.82, s * 0.42);
             let b = c + Vec2::new(s * 0.82, -s * 0.42);
-            painter.line_segment([a, b], Stroke::new(2.2, col));
+            painter.line_segment([a, b], Stroke::new(2.2_f32, col));
             for i in 0..=4 {
                 let t = i as f32 / 4.0;
                 let p = a + (b - a) * t;
@@ -247,7 +247,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
             let p0 = c + Vec2::new(-s * 0.55, s * 0.55);
             let p1 = c + Vec2::new(s * 0.55, -s * 0.55);
             painter.line_segment([p0, p1], Stroke::new(s * 0.75, dim));
-            painter.line_segment([p0, p1], Stroke::new(1.5, col));
+            painter.line_segment([p0, p1], Stroke::new(1.5_f32, col));
             painter.circle_filled(c, 1.5, col);
             painter.circle_filled(c + Vec2::new(-s * 0.5, -s * 0.5), 1.4, col);
         }
@@ -256,7 +256,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
         ActiveTool::Brush | ActiveTool::ColorReplacement | ActiveTool::MixerBrush => {
             let handle_top = c + Vec2::new(s * 0.78, -s * 0.78);
             let ferrule = c + Vec2::new(-s * 0.05, s * 0.05);
-            painter.line_segment([handle_top, ferrule], Stroke::new(2.6, col));
+            painter.line_segment([handle_top, ferrule], Stroke::new(2.6_f32, col));
             // Brush bristle teardrop tip
             let tip = vec![
                 ferrule + Vec2::new(-s * 0.15, -s * 0.15),
@@ -270,7 +270,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
         ActiveTool::Pencil => {
             let top = c + Vec2::new(s * 0.68, -s * 0.68);
             let bot = c + Vec2::new(-s * 0.42, s * 0.42);
-            painter.line_segment([top, bot], Stroke::new(2.8, col));
+            painter.line_segment([top, bot], Stroke::new(2.8_f32, col));
             painter.add(Shape::convex_polygon(
                 vec![
                     bot + Vec2::new(-1.5, -1.5),
@@ -288,7 +288,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
             painter.circle_filled(c + Vec2::new(0.0, -s * 0.48), s * 0.30, col);
             painter.line_segment(
                 [c + Vec2::new(0.0, -s * 0.25), c + Vec2::new(0.0, s * 0.20)],
-                Stroke::new(2.4, col),
+                Stroke::new(2.4_f32, col),
             );
             let base = Rect::from_min_max(
                 c + Vec2::new(-s * 0.75, s * 0.20),
@@ -401,7 +401,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
                     c + Vec2::new(-s * 0.5, -s * 0.5),
                     c + Vec2::new(s * 0.4, s * 0.5),
                 ],
-                Stroke::new(2.2, col),
+                Stroke::new(2.2_f32, col),
             );
             painter.circle_filled(c + Vec2::new(s * 0.45, s * 0.55), s * 0.28, col);
         }
@@ -412,7 +412,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
             painter.circle_filled(head, s * 0.44, col);
             painter.line_segment(
                 [head + Vec2::splat(s * 0.28), c + Vec2::splat(s * 0.80)],
-                Stroke::new(2.0, col),
+                Stroke::new(2.0_f32, col),
             );
         }
         ActiveTool::Burn => {
@@ -455,7 +455,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
                     Pos2::new(c.x - s * 0.70, top_y),
                     Pos2::new(c.x + s * 0.70, top_y),
                 ],
-                Stroke::new(2.0, col),
+                Stroke::new(2.0_f32, col),
             );
             painter.line_segment(
                 [
@@ -473,7 +473,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
             );
             painter.line_segment(
                 [Pos2::new(c.x, top_y), Pos2::new(c.x, bot_y)],
-                Stroke::new(2.0, col),
+                Stroke::new(2.0_f32, col),
             );
             painter.line_segment(
                 [
@@ -544,7 +544,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
                     c + Vec2::new(-s * 0.78, s * 0.65),
                     c + Vec2::new(s * 0.78, -s * 0.65),
                 ],
-                Stroke::new(2.0, col),
+                Stroke::new(2.0_f32, col),
             );
         }
 
@@ -559,7 +559,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
             for (fx, fy) in [(-0.38, -0.58), (-0.12, -0.78), (0.14, -0.72), (0.38, -0.52)] {
                 painter.line_segment(
                     [c + Vec2::new(s * fx, 0.0), c + Vec2::new(s * fx, s * fy)],
-                    Stroke::new(1.8, col),
+                    Stroke::new(1.8_f32, col),
                 );
             }
             painter.line_segment(
@@ -567,7 +567,7 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
                     c + Vec2::new(-s * 0.42, s * 0.35),
                     c + Vec2::new(-s * 0.78, s * 0.05),
                 ],
-                Stroke::new(1.8, col),
+                Stroke::new(1.8_f32, col),
             );
         }
         ActiveTool::RotateView => {
@@ -581,10 +581,10 @@ pub fn draw_tool_icon(painter: &egui::Painter, rect: Rect, tool: ActiveTool, act
         // 21. Zoom
         ActiveTool::Zoom => {
             let lens = c + Vec2::new(-s * 0.22, -s * 0.22);
-            painter.circle_stroke(lens, s * 0.56, Stroke::new(1.6, col));
+            painter.circle_stroke(lens, s * 0.56, Stroke::new(1.6_f32, col));
             painter.line_segment(
                 [lens + Vec2::splat(s * 0.38), c + Vec2::splat(s * 0.85)],
-                Stroke::new(2.2, col),
+                Stroke::new(2.2_f32, col),
             );
         }
     }
@@ -617,7 +617,7 @@ pub fn show_fg_bg_swatch_stack(ui: &mut egui::Ui, fg: [u8; 3], bg: [u8; 3]) -> S
     painter.rect_stroke(
         bg_rect,
         1.5,
-        Stroke::new(1.0, Color32::from_rgb(200, 200, 204)),
+        Stroke::new(1.0_f32, Color32::from_rgb(200, 200, 204)),
         egui::StrokeKind::Outside,
     );
 
@@ -626,13 +626,13 @@ pub fn show_fg_bg_swatch_stack(ui: &mut egui::Ui, fg: [u8; 3], bg: [u8; 3]) -> S
     painter.rect_stroke(
         fg_rect,
         1.5,
-        Stroke::new(1.2, Color32::from_rgb(235, 235, 240)),
+        Stroke::new(1.2_f32, Color32::from_rgb(235, 235, 240)),
         egui::StrokeKind::Outside,
     );
     painter.rect_stroke(
         fg_rect.expand(1.0),
         1.5,
-        Stroke::new(1.0, Color32::from_rgb(30, 30, 34)),
+        Stroke::new(1.0_f32, Color32::from_rgb(30, 30, 34)),
         egui::StrokeKind::Outside,
     );
 
@@ -644,13 +644,13 @@ pub fn show_fg_bg_swatch_stack(ui: &mut egui::Ui, fg: [u8; 3], bg: [u8; 3]) -> S
     painter.rect_stroke(
         r_b,
         0.5,
-        Stroke::new(0.8, Color32::from_rgb(200, 200, 205)),
+        Stroke::new(0.8_f32, Color32::from_rgb(200, 200, 205)),
         egui::StrokeKind::Outside,
     );
 
     // Curved swap arrows (top-right)
     let sc = swap_rect.center();
-    let st = Stroke::new(1.1, Color32::from_rgb(210, 212, 218));
+    let st = Stroke::new(1.1_f32, Color32::from_rgb(210, 212, 218));
     painter.line_segment([sc + Vec2::new(-3.5, -2.5), sc + Vec2::new(2.5, -2.5)], st);
     painter.line_segment([sc + Vec2::new(2.5, -2.5), sc + Vec2::new(2.5, 3.5)], st);
     painter.line_segment([sc + Vec2::new(-3.5, -2.5), sc + Vec2::new(-1.2, -4.5)], st);
@@ -688,8 +688,8 @@ pub fn draw_quick_mask_icon(painter: &egui::Painter, rect: Rect, active: bool) {
         icon_color(false)
     };
     let r = Rect::from_center_size(rect.center(), Vec2::new(14.0, 11.0));
-    painter.rect_stroke(r, 1.5, Stroke::new(1.2, col), egui::StrokeKind::Middle);
-    draw_dashed_circle(painter, rect.center(), 3.4, Stroke::new(1.2, col));
+    painter.rect_stroke(r, 1.5, Stroke::new(1.2_f32, col), egui::StrokeKind::Middle);
+    draw_dashed_circle(painter, rect.center(), 3.4, Stroke::new(1.2_f32, col));
 }
 
 /// Draws Photoshop's Selection Mode icon (New / Add / Subtract / Intersect).
@@ -701,7 +701,7 @@ pub fn draw_selection_mode_icon(
 ) {
     let col = icon_color(active);
     let dim = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 100);
-    let st = Stroke::new(1.1, col);
+    let st = Stroke::new(1.1_f32, col);
     let c = rect.center();
     let r1 = Rect::from_center_size(c + Vec2::new(-2.2, -2.2), Vec2::splat(7.5));
     let r2 = Rect::from_center_size(c + Vec2::new(2.2, 2.2), Vec2::splat(7.5));
@@ -738,7 +738,7 @@ pub fn draw_lock_icon(painter: &egui::Painter, rect: Rect, kind: usize, active: 
     } else {
         icon_color(false)
     };
-    let st = Stroke::new(1.2, col);
+    let st = Stroke::new(1.2_f32, col);
     let c = rect.center();
     match kind {
         0 => {
@@ -793,7 +793,7 @@ pub fn draw_lock_icon(painter: &egui::Painter, rect: Rect, kind: usize, active: 
 /// Draws Photoshop's 6 Align icons (0=Left, 1=CenterH, 2=Right, 3=Top, 4=CenterV, 5=Bottom).
 pub fn draw_align_icon(painter: &egui::Painter, rect: Rect, kind: usize) {
     let col = icon_color(false);
-    let st = Stroke::new(1.2, col);
+    let st = Stroke::new(1.2_f32, col);
     let c = rect.center();
     let d = 5.5;
     match kind {
@@ -881,7 +881,7 @@ pub fn draw_align_icon(painter: &egui::Painter, rect: Rect, kind: usize) {
 /// Draws Photoshop's Home icon (`⌂`) for the Options bar.
 pub fn draw_home_icon(painter: &egui::Painter, rect: Rect) {
     let col = icon_color(false);
-    let st = Stroke::new(1.3, col);
+    let st = Stroke::new(1.3_f32, col);
     let c = rect.center();
     painter.line_segment([c + Vec2::new(-6.0, 0.0), c + Vec2::new(0.0, -5.5)], st);
     painter.line_segment([c + Vec2::new(0.0, -5.5), c + Vec2::new(6.0, 0.0)], st);

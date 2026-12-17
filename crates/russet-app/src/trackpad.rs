@@ -214,7 +214,7 @@ pub fn draw_canvas_quad(
     }
 
     // Crisp viewport border around the rotated quad
-    let border = egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 94, 104));
+    let border = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(90, 94, 104));
     painter.line_segment([p_tl, p_tr], border);
     painter.line_segment([p_tr, p_br], border);
     painter.line_segment([p_br, p_bl], border);

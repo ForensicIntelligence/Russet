@@ -51,7 +51,7 @@ pub fn show_photoshop_menu_bar(app: &mut RussetApp, ctx: &egui::Context) {
         let gframe = egui::Frame::NONE
             .fill(StudioTheme::TAB)
             .inner_margin(egui::Margin::symmetric(6, 3))
-            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+            .stroke(egui::Stroke::new(1.0_f32, StudioTheme::LINE));
         egui::TopBottomPanel::top("russet_global_menu_bar")
             .frame(gframe)
             .show(ctx, |ui| {

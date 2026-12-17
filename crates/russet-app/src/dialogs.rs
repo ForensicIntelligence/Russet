@@ -85,7 +85,7 @@ pub fn show_splash_if_visible(app: &mut RussetApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let frame = egui::Frame::window(ui.style())
                 .fill(egui::Color32::from_rgb(20, 21, 26))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(72, 76, 92)))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(72, 76, 92)))
                 .corner_radius(egui::CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(0));
             frame.show(ui, |ui| {
@@ -1195,11 +1195,11 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             .collect();
                         painter.line_segment(
                             [rect.left_bottom(), rect.right_top()],
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(75, 75, 82)),
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(75, 75, 82)),
                         );
                         painter.add(egui::Shape::line(
                             screen_pts.clone(),
-                            egui::Stroke::new(2.0, StudioTheme::ACCENT),
+                            egui::Stroke::new(2.0_f32, StudioTheme::ACCENT),
                         ));
                         for p in &screen_pts[1..4] {
                             painter.circle_filled(*p, 4.0, egui::Color32::WHITE);
@@ -3052,7 +3052,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 .show(ctx, |ui| {
                     egui::Frame::window(ui.style())
                         .fill(StudioTheme::CHROME)
-                        .stroke(egui::Stroke::new(1.0, StudioTheme::ACCENT))
+                        .stroke(egui::Stroke::new(1.0_f32, StudioTheme::ACCENT))
                         .corner_radius(egui::CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {

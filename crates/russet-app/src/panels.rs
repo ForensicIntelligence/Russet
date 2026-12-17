@@ -105,7 +105,7 @@ pub fn show_photato_right_dock(app: &mut RussetApp, ctx: &egui::Context) {
     let dock_frame = egui::Frame::NONE
         .fill(StudioTheme::PANEL)
         .inner_margin(egui::Margin::same(6))
-        .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+        .stroke(egui::Stroke::new(1.0_f32, StudioTheme::LINE));
 
     egui::SidePanel::right("russet_inspector")
         .resizable(true)
@@ -216,7 +216,7 @@ pub fn show_photato_right_dock(app: &mut RussetApp, ctx: &egui::Context) {
     let strip_frame = egui::Frame::NONE
         .fill(StudioTheme::CHROME)
         .inner_margin(egui::Margin::symmetric(2, 6))
-        .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+        .stroke(egui::Stroke::new(1.0_f32, StudioTheme::LINE));
 
     egui::SidePanel::right("russet_secondary_strip")
         .resizable(false)
@@ -407,8 +407,16 @@ fn ui_color_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
             rect.left() + s * rect.width(),
             rect.top() + (1.0 - v) * rect.height(),
         );
-        painter.circle_stroke(marker, 5.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
-        painter.circle_stroke(marker, 6.2, egui::Stroke::new(1.0, egui::Color32::BLACK));
+        painter.circle_stroke(
+            marker,
+            5.0,
+            egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+        );
+        painter.circle_stroke(
+            marker,
+            6.2,
+            egui::Stroke::new(1.0_f32, egui::Color32::BLACK),
+        );
 
         // Smooth GPU-interpolated vertical Hue spectrum bar
         let (hrect, hresp) =
@@ -423,7 +431,7 @@ fn ui_color_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
         let hy = hrect.top() + h * hrect.height();
         hp.line_segment(
             [egui::pos2(hrect.left(), hy), egui::pos2(hrect.right(), hy)],
-            egui::Stroke::new(2.0, egui::Color32::WHITE),
+            egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
         );
     });
 
@@ -582,7 +590,7 @@ fn ui_gradients_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                 ui.painter().rect_stroke(
                     rect,
                     2.0,
-                    egui::Stroke::new(1.0, StudioTheme::LINE),
+                    egui::Stroke::new(1.0_f32, StudioTheme::LINE),
                     egui::StrokeKind::Inside,
                 );
                 if resp.on_hover_text(name).clicked() {
@@ -750,7 +758,7 @@ fn ui_navigator_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
             ui.painter().rect_stroke(
                 box_r,
                 0.0,
-                egui::Stroke::new(1.5, egui::Color32::from_rgb(235, 65, 65)),
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(235, 65, 65)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -1635,7 +1643,7 @@ fn ui_layers_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                                 ui.painter().rect_stroke(
                                     mresp.rect,
                                     1.0,
-                                    egui::Stroke::new(1.5, StudioTheme::ACCENT),
+                                    egui::Stroke::new(1.5_f32, StudioTheme::ACCENT),
                                     egui::StrokeKind::Outside,
                                 );
                             }

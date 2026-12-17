@@ -2390,7 +2390,7 @@ impl RussetApp {
         let frame = egui::Frame::NONE
             .fill(StudioTheme::CHROME)
             .inner_margin(egui::Margin::symmetric(6, 3))
-            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+            .stroke(egui::Stroke::new(1.0_f32, StudioTheme::LINE));
         egui::TopBottomPanel::top("russet_options_bar")
             .frame(frame)
             .show(ctx, |ui| {
@@ -2514,7 +2514,7 @@ impl RussetApp {
                                     .show(ctx, |ui| {
                                         egui::Frame::window(ui.style())
                                             .fill(StudioTheme::PANEL)
-                                            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE))
+                                            .stroke(egui::Stroke::new(1.0_f32, StudioTheme::LINE))
                                             .inner_margin(egui::Margin::same(10))
                                             .show(ui, |ui| {
                                                 ui.set_width(240.0);
@@ -2959,7 +2959,7 @@ impl RussetApp {
         let frame = egui::Frame::NONE
             .fill(StudioTheme::CHROME)
             .inner_margin(egui::Margin::symmetric(3, 4))
-            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+            .stroke(egui::Stroke::new(1.0_f32, StudioTheme::LINE));
 
         egui::SidePanel::left("russet_tools")
             .resizable(false)
@@ -3374,7 +3374,7 @@ impl RussetApp {
                     while gx <= doc_w {
                         painter.line_segment(
                             [c2s(gx, 0.0), c2s(gx, doc_h)],
-                            egui::Stroke::new(1.0, grid_col),
+                            egui::Stroke::new(1.0_f32, grid_col),
                         );
                         gx += 64.0;
                     }
@@ -3382,7 +3382,7 @@ impl RussetApp {
                     while gy <= doc_h {
                         painter.line_segment(
                             [c2s(0.0, gy), c2s(doc_w, gy)],
-                            egui::Stroke::new(1.0, grid_col),
+                            egui::Stroke::new(1.0_f32, grid_col),
                         );
                         gy += 64.0;
                     }
@@ -3396,13 +3396,13 @@ impl RussetApp {
                             Guide::Horizontal(py) => {
                                 painter.line_segment(
                                     [c2s(-doc_w, py), c2s(doc_w * 2.0, py)],
-                                    egui::Stroke::new(1.0, guide_col),
+                                    egui::Stroke::new(1.0_f32, guide_col),
                                 );
                             }
                             Guide::Vertical(px) => {
                                 painter.line_segment(
                                     [c2s(px, -doc_h), c2s(px, doc_h * 2.0)],
-                                    egui::Stroke::new(1.0, guide_col),
+                                    egui::Stroke::new(1.0_f32, guide_col),
                                 );
                             }
                         }
@@ -3431,7 +3431,7 @@ impl RussetApp {
                             } else {
                                 egui::Color32::BLACK
                             };
-                            painter.line_segment([p0, p1], egui::Stroke::new(1.25, col));
+                            painter.line_segment([p0, p1], egui::Stroke::new(1.25_f32, col));
                         }
                     }
                 }
@@ -3443,13 +3443,13 @@ impl RussetApp {
                     for w_seg in screen_pts.windows(2) {
                         painter.line_segment(
                             [w_seg[0], w_seg[1]],
-                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                            egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
                         );
                     }
                     if let (Some(&last), Some(hp)) = (screen_pts.last(), resp.hover_pos()) {
                         painter.line_segment(
                             [last, hp],
-                            egui::Stroke::new(1.2, StudioTheme::ACCENT),
+                            egui::Stroke::new(1.2_f32, StudioTheme::ACCENT),
                         );
                     }
                 }
@@ -3464,13 +3464,13 @@ impl RussetApp {
                         for seg in sp.windows(2) {
                             painter.line_segment(
                                 [seg[0], seg[1]],
-                                egui::Stroke::new(1.5, StudioTheme::ACCENT),
+                                egui::Stroke::new(1.5_f32, StudioTheme::ACCENT),
                             );
                         }
                         if *closed && sp.len() >= 3 {
                             painter.line_segment(
                                 [*sp.last().unwrap(), sp[0]],
-                                egui::Stroke::new(1.5, StudioTheme::ACCENT),
+                                egui::Stroke::new(1.5_f32, StudioTheme::ACCENT),
                             );
                         }
                         for &pt in &sp {
@@ -3479,7 +3479,7 @@ impl RussetApp {
                             painter.rect_stroke(
                                 hr,
                                 0.0,
-                                egui::Stroke::new(1.0, StudioTheme::ACCENT),
+                                egui::Stroke::new(1.0_f32, StudioTheme::ACCENT),
                                 egui::StrokeKind::Outside,
                             );
                         }
@@ -3501,12 +3501,12 @@ impl RussetApp {
                         let p1 = hp;
                         let r = egui::Rect::from_two_pos(p0, p1);
                         if self.tool == ActiveTool::Line {
-                            painter.line_segment([p0, p1], egui::Stroke::new(1.5, StudioTheme::ACCENT));
+                            painter.line_segment([p0, p1], egui::Stroke::new(1.5_f32, StudioTheme::ACCENT));
                         } else {
                             painter.rect_stroke(
                                 r,
                                 0.0,
-                                egui::Stroke::new(1.25, StudioTheme::ACCENT),
+                                egui::Stroke::new(1.25_f32, StudioTheme::ACCENT),
                                 egui::StrokeKind::Outside,
                             );
                         }
@@ -3561,22 +3561,22 @@ impl RussetApp {
                         let gy = cr.top() + cr.height() * f;
                         painter.line_segment(
                             [egui::pos2(gx, cr.top()), egui::pos2(gx, cr.bottom())],
-                            egui::Stroke::new(1.0, third_col),
+                            egui::Stroke::new(1.0_f32, third_col),
                         );
                         painter.line_segment(
                             [egui::pos2(cr.left(), gy), egui::pos2(cr.right(), gy)],
-                            egui::Stroke::new(1.0, third_col),
+                            egui::Stroke::new(1.0_f32, third_col),
                         );
                     }
                     painter.rect_stroke(
                         cr,
                         0.0,
-                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
                         egui::StrokeKind::Outside,
                     );
                     // Thick white corner brackets
                     let bl = 12.0f32.min(cr.width() * 0.25).min(cr.height() * 0.25);
-                    let bst = egui::Stroke::new(3.0, egui::Color32::WHITE);
+                    let bst = egui::Stroke::new(3.0_f32, egui::Color32::WHITE);
                     for (corner, sx, sy) in [
                         (cr.left_top(), 1.0, 1.0),
                         (cr.right_top(), -1.0, 1.0),
@@ -3610,7 +3610,7 @@ impl RussetApp {
                     let c_tr = xform(hw, -hh);
                     let c_br = xform(hw, hh);
                     let c_bl = xform(-hw, hh);
-                    let st = egui::Stroke::new(1.5, StudioTheme::ACCENT);
+                    let st = egui::Stroke::new(1.5_f32, StudioTheme::ACCENT);
                     painter.line_segment([c_tl, c_tr], st);
                     painter.line_segment([c_tr, c_br], st);
                     painter.line_segment([c_br, c_bl], st);
@@ -3631,7 +3631,7 @@ impl RussetApp {
                         painter.rect_stroke(
                             hr,
                             0.0,
-                            egui::Stroke::new(1.2, StudioTheme::ACCENT),
+                            egui::Stroke::new(1.2_f32, StudioTheme::ACCENT),
                             egui::StrokeKind::Outside,
                         );
                     }
@@ -3660,7 +3660,7 @@ impl RussetApp {
                                     egui::pos2(sx, avail.top() + 10.0),
                                     egui::pos2(sx, avail.top() + 18.0),
                                 ],
-                                egui::Stroke::new(1.0, rfg),
+                                egui::Stroke::new(1.0_f32, rfg),
                             );
                         }
                         v += tick_px;
@@ -3674,7 +3674,7 @@ impl RussetApp {
                                     egui::pos2(avail.left() + 10.0, sy),
                                     egui::pos2(avail.left() + 18.0, sy),
                                 ],
-                                egui::Stroke::new(1.0, rfg),
+                                egui::Stroke::new(1.0_f32, rfg),
                             );
                         }
                         vy += tick_px;
@@ -3685,7 +3685,7 @@ impl RussetApp {
                 if let (Some((rx0, ry0)), Some((rx1, ry1))) = (self.ruler.start, self.ruler.end) {
                     let p0 = canvas_rect.min + egui::vec2(rx0 * zoom, ry0 * zoom);
                     let p1 = canvas_rect.min + egui::vec2(rx1 * zoom, ry1 * zoom);
-                    painter.line_segment([p0, p1], egui::Stroke::new(1.5, StudioTheme::ACCENT));
+                    painter.line_segment([p0, p1], egui::Stroke::new(1.5_f32, StudioTheme::ACCENT));
                     painter.circle_filled(p0, 3.5, egui::Color32::WHITE);
                     painter.circle_filled(p1, 3.5, StudioTheme::ACCENT);
                 }
@@ -3719,13 +3719,13 @@ impl RussetApp {
                         painter.circle_stroke(
                             hover_pos,
                             r_px,
-                            egui::Stroke::new(1.2, egui::Color32::WHITE),
+                            egui::Stroke::new(1.2_f32, egui::Color32::WHITE),
                         );
                         painter.circle_stroke(
                             hover_pos,
                             (r_px + 1.0).max(3.0),
                             egui::Stroke::new(
-                                0.8,
+                                0.8_f32,
                                 egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180),
                             ),
                         );
@@ -4671,7 +4671,7 @@ impl RussetApp {
                         .show(ctx, |ui| {
                             egui::Frame::window(ui.style())
                                 .fill(StudioTheme::CHROME)
-                                .stroke(egui::Stroke::new(1.0, StudioTheme::LINE))
+                                .stroke(egui::Stroke::new(1.0_f32, StudioTheme::LINE))
                                 .corner_radius(egui::CornerRadius::same(8))
                                 .inner_margin(egui::Margin::symmetric(10, 5))
                                 .show(ui, |ui| {
@@ -4772,7 +4772,7 @@ impl RussetApp {
         let frame = egui::Frame::NONE
             .fill(StudioTheme::CHROME)
             .inner_margin(egui::Margin::symmetric(8, 3))
-            .stroke(egui::Stroke::new(1.0, StudioTheme::LINE));
+            .stroke(egui::Stroke::new(1.0_f32, StudioTheme::LINE));
         egui::TopBottomPanel::bottom("russet_status_bar")
             .frame(frame)
             .show(ctx, |ui| {
