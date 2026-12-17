@@ -153,6 +153,46 @@ pub fn apply_camera_raw(
     }
 }
 
+/// Applies any of the 5 Photoshop Blur Gallery modes (`0=Field`, `1=Iris`, `2=Tilt-Shift`, `3=Path`, `4=Spin`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_blur_gallery_mode(
+    eng: &ComputeEngine,
+    surf: &mut Surface,
+    mode: usize,
+    is_iris: bool,
+    blur_radius: f32,
+    center_x: f32,
+    center_y: f32,
+    focus_size: f32,
+    feather: f32,
+) {
+    use russet_imaging::{blur_gallery, BlurGalleryParams};
+    match mode % 5 {
+        0 => {
+            let p = BlurGalleryParams::field(blur_radius as f64);
+            *surf = blur_gallery(surf, &p);
+        }
+        3 => {
+            let p = BlurGalleryParams::path(blur_radius as f64);
+            *surf = blur_gallery(surf, &p);
+        }
+        4 => {
+            let p = BlurGalleryParams::spin(blur_radius as f64);
+            *surf = blur_gallery(surf, &p);
+        }
+        _ => apply_blur_gallery(
+            eng,
+            surf,
+            is_iris,
+            blur_radius,
+            center_x,
+            center_y,
+            focus_size,
+            feather,
+        ),
+    }
+}
+
 /// Applies Blur Gallery (Tilt-Shift horizontal band or Iris elliptical blur) via GPU Gaussian blend.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_blur_gallery(
@@ -960,16 +1000,29 @@ pub fn show_wave_d_dialog(
             focus_size,
             feather,
         } => {
-            egui::Window::new("Blur Gallery (Tilt-Shift / Iris)")
+            const MODES: [&str; 5] = [
+                "Field Blur",
+                "Iris Blur",
+                "Tilt-Shift",
+                "Path Blur",
+                "Spin Blur",
+            ];
+            egui::Window::new("Blur Gallery (All 5 Photoshop Blurs)")
                 .collapsible(false)
-                .default_width(340.0)
+                .default_width(360.0)
                 .default_pos(ctx.screen_rect().center() + egui::vec2(140.0, -160.0))
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.radio_value(is_iris, false, "Tilt-Shift");
-                        ui.radio_value(is_iris, true, "Iris Blur");
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, label) in MODES.iter().enumerate() {
+                            if ui
+                                .radio_value(&mut app.dlg_ext.blur_gallery_mode, i, *label)
+                                .clicked()
+                            {
+                                *is_iris = i == 1;
+                            }
+                        }
                     });
-                    ui.add(egui::Slider::new(blur_radius, 0.5..=40.0).text("Blur Radius (px)"));
+                    ui.add(egui::Slider::new(blur_radius, 0.5..=40.0).text("Blur Radius / Speed"));
                     ui.add(egui::Slider::new(center_x, 0.0..=1.0).text("Center X"));
                     ui.add(egui::Slider::new(center_y, 0.0..=1.0).text("Center Y"));
                     ui.add(egui::Slider::new(focus_size, 0.05..=0.85).text("Sharp Zone"));
@@ -983,6 +1036,7 @@ pub fn show_wave_d_dialog(
                             .add(egui::Button::new("Apply (GPU)").fill(StudioTheme::ACCENT))
                             .clicked()
                         {
+                            let mode = app.dlg_ext.blur_gallery_mode % 5;
                             let (ir, br, cx, cy, fs, fe) = (
                                 *is_iris,
                                 *blur_radius,
@@ -991,19 +1045,15 @@ pub fn show_wave_d_dialog(
                                 *focus_size,
                                 *feather,
                             );
-                            let name = if ir {
-                                "Blur Gallery: Iris Blur"
-                            } else {
-                                "Blur Gallery: Tilt-Shift"
-                            };
+                            let name = format!("Blur Gallery: {}", MODES[mode]);
                             app.last_filter = Some((
-                                name.into(),
+                                name.clone(),
                                 Arc::new(move |eng, s| {
-                                    apply_blur_gallery(eng, s, ir, br, cx, cy, fs, fe)
+                                    apply_blur_gallery_mode(eng, s, mode, ir, br, cx, cy, fs, fe)
                                 }),
                             ));
                             app.apply_active_layer_op(name, move |eng, s| {
-                                apply_blur_gallery(eng, s, ir, br, cx, cy, fs, fe);
+                                apply_blur_gallery_mode(eng, s, mode, ir, br, cx, cy, fs, fe);
                             });
                             *keep_open = false;
                         }

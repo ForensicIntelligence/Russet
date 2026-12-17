@@ -1639,7 +1639,6 @@ pub struct ViewOverlays {
     pub snap_bounds: bool,
     pub lock_slices: bool,
     pub quick_compare: bool,
-    #[allow(dead_code)]
     pub quick_compare_split: f32,
     pub quiet_mode: bool,
     pub workspace_locked: bool,
@@ -1742,6 +1741,65 @@ impl Default for AppPreferences {
             hdr_display_preview: true,
             font_preview_size: "Medium".into(),
             working_rgb_profile: "sRGB IEC61966-2.1".into(),
+        }
+    }
+}
+
+/// Extended persistent controls for upgraded Photoshop dialogs (Wave R2).
+#[derive(Debug, Clone)]
+pub struct DialogExtrasState {
+    pub levels_channel: usize, // 0=RGB, 1=R, 2=G, 3=B
+    pub curves_channel: usize, // 0=RGB, 1=R, 2=G, 3=B
+    pub huesat_range: usize,   // 0=Master, 1..=6=Reds..Magentas
+    pub colorbal_tone: usize,  // 0=Shadows, 1=Midtones, 2=Highlights
+    pub photo_filter_preset: usize,
+    pub radial_spin: bool,
+    pub radial_cx: f32,
+    pub radial_cy: f32,
+    pub size_unit: usize, // 0=px, 1=in, 2=cm, 3=%
+    pub canvas_relative: bool,
+    // Remaining 5 lfx2 Layer Styles + Underlying Blend If
+    pub ls_inner_glow: bool,
+    pub ls_ig_color: [u8; 3],
+    pub ls_bevel: bool,
+    pub ls_bevel_size: f32,
+    pub ls_satin: bool,
+    pub ls_satin_color: [u8; 3],
+    pub ls_grad_overlay: bool,
+    pub ls_grad_a: [u8; 3],
+    pub ls_grad_b: [u8; 3],
+    pub ls_pat_overlay: bool,
+    pub ls_blend_if_under_black: u8,
+    pub ls_blend_if_under_white: u8,
+    pub blur_gallery_mode: usize, // 0=Field, 1=Iris, 2=Tilt-Shift, 3=Path, 4=Spin
+}
+
+impl Default for DialogExtrasState {
+    fn default() -> Self {
+        Self {
+            levels_channel: 0,
+            curves_channel: 0,
+            huesat_range: 0,
+            colorbal_tone: 1,
+            photo_filter_preset: 0,
+            radial_spin: false,
+            radial_cx: 0.5,
+            radial_cy: 0.5,
+            size_unit: 0,
+            canvas_relative: false,
+            ls_inner_glow: false,
+            ls_ig_color: [255, 240, 180],
+            ls_bevel: false,
+            ls_bevel_size: 6.0,
+            ls_satin: false,
+            ls_satin_color: [32, 32, 48],
+            ls_grad_overlay: false,
+            ls_grad_a: [40, 90, 220],
+            ls_grad_b: [255, 160, 60],
+            ls_pat_overlay: false,
+            ls_blend_if_under_black: 0,
+            ls_blend_if_under_white: 255,
+            blur_gallery_mode: 2,
         }
     }
 }

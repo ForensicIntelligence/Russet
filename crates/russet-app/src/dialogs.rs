@@ -902,6 +902,25 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
+                            ui.label("Units:");
+                            const UNITS: [&str; 4] = ["Pixels", "Inches", "Centimeters", "Percent"];
+                            egui::ComboBox::from_id_salt("img_size_units")
+                                .selected_text(UNITS[app.dlg_ext.size_unit % 4])
+                                .show_ui(ui, |ui| {
+                                    for (i, u) in UNITS.iter().enumerate() {
+                                        ui.selectable_value(&mut app.dlg_ext.size_unit, i, *u);
+                                    }
+                                });
+                            if let Some(tab) = app.tabs.get(app.active_tab) {
+                                ui.label(format!(
+                                    "({:.2} × {:.2} in @ {:.0} ppi)",
+                                    *width as f32 / tab.doc.dpi.max(1.0),
+                                    *height as f32 / tab.doc.dpi.max(1.0),
+                                    tab.doc.dpi
+                                ));
+                            }
+                        });
+                        ui.horizontal(|ui| {
                             ui.label("Width (px):");
                             if ui
                                 .add(egui::DragValue::new(width).range(1..=30_000))
@@ -991,6 +1010,18 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             ui.label("Height (px):");
                             ui.add(egui::DragValue::new(height).range(1..=30_000));
                         });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut app.dlg_ext.canvas_relative,
+                                "Relative (add to current)",
+                            );
+                            if let Some(tab) = app.tabs.get(app.active_tab) {
+                                ui.label(format!(
+                                    "Current: {}×{} px",
+                                    tab.doc.width, tab.doc.height
+                                ));
+                            }
+                        });
                         ui.label("Anchor:");
                         egui::Grid::new("canvas_anchor_grid").show(ui, |ui| {
                             for row in 0..3usize {
@@ -1027,7 +1058,14 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
                                 .clicked()
                             {
-                                let (nw, nh, ax, ay) = (*width, *height, *anchor_x, *anchor_y);
+                                let (mut nw, mut nh, ax, ay) =
+                                    (*width, *height, *anchor_x, *anchor_y);
+                                if app.dlg_ext.canvas_relative {
+                                    if let Some(tab) = app.tabs.get(app.active_tab) {
+                                        nw = tab.doc.width.saturating_add(nw).max(1);
+                                        nh = tab.doc.height.saturating_add(nh).max(1);
+                                    }
+                                }
                                 if let Some(tab) = app.active_tab_mut() {
                                     let ow = tab.doc.width as i32;
                                     let oh = tab.doc.height as i32;
@@ -1096,6 +1134,56 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                     .collapsible(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
+                        const CHANS: [&str; 4] = ["RGB", "Red", "Green", "Blue"];
+                        ui.horizontal(|ui| {
+                            ui.label("Channel:");
+                            egui::ComboBox::from_id_salt("levels_ch_sel")
+                                .selected_text(CHANS[app.dlg_ext.levels_channel % 4])
+                                .show_ui(ui, |ui| {
+                                    for (i, c) in CHANS.iter().enumerate() {
+                                        ui.selectable_value(&mut app.dlg_ext.levels_channel, i, *c);
+                                    }
+                                });
+                            if ui.small_button("Auto").clicked() {
+                                app.apply_active_layer_op("Auto Levels", |_, s| {
+                                    *s = russet_imaging::auto_tone_calibrated(s, 0.001);
+                                });
+                                keep_open = false;
+                            }
+                        });
+                        // Live mini-histogram plot from active document
+                        if let Some(tab) = app.tabs.get(app.active_tab) {
+                            let (hr, hg, hb) = &tab.histogram;
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(260.0, 68.0), egui::Sense::hover());
+                            let p = ui.painter_at(rect);
+                            p.rect_filled(rect, 3.0, egui::Color32::from_rgb(28, 28, 32));
+                            let vals: [u32; 256] =
+                                std::array::from_fn(|i| match app.dlg_ext.levels_channel % 4 {
+                                    1 => hr[i],
+                                    2 => hg[i],
+                                    3 => hb[i],
+                                    _ => (hr[i] + hg[i] + hb[i]) / 3,
+                                });
+                            let peak = vals.iter().copied().max().unwrap_or(1).max(1) as f32;
+                            let bar_col = match app.dlg_ext.levels_channel % 4 {
+                                1 => egui::Color32::from_rgb(235, 95, 95),
+                                2 => egui::Color32::from_rgb(95, 225, 115),
+                                3 => egui::Color32::from_rgb(95, 155, 245),
+                                _ => egui::Color32::from_rgb(205, 208, 218),
+                            };
+                            for (i, &v) in vals.iter().enumerate() {
+                                let x = rect.left() + (i as f32 / 255.0) * rect.width();
+                                let h = (v as f32 / peak) * (rect.height() - 4.0);
+                                p.line_segment(
+                                    [
+                                        egui::pos2(x, rect.bottom()),
+                                        egui::pos2(x, rect.bottom() - h),
+                                    ],
+                                    egui::Stroke::new(1.1_f32, bar_col),
+                                );
+                            }
+                        }
                         ui.add(egui::Slider::new(input_black, 0..=253).text("Input Shadows"));
                         ui.add(egui::Slider::new(gamma, 0.1..=9.99).text("Midtones (Gamma)"));
                         ui.add(egui::Slider::new(input_white, 2..=255).text("Input Highlights"));
@@ -1118,18 +1206,20 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                     output_black: *output_black,
                                     output_white: *output_white,
                                 };
+                                let ch_idx = app.dlg_ext.levels_channel % 4;
                                 app.apply_active_layer_op("Levels", move |eng, s| {
-                                    if s.depth() == PixelDepth::U8 {
+                                    if s.depth() == PixelDepth::U8 && ch_idx == 0 {
                                         let lut = build_levels_lut8(ch);
                                         eng.apply_lut_rgb8(s, &lut, &lut, &lut);
                                     } else {
-                                        *s = levels(
-                                            s,
-                                            LevelsParams {
-                                                rgb: ch,
-                                                ..Default::default()
-                                            },
-                                        );
+                                        let mut lp = LevelsParams::default();
+                                        match ch_idx {
+                                            1 => lp.red = ch,
+                                            2 => lp.green = ch,
+                                            3 => lp.blue = ch,
+                                            _ => lp.rgb = ch,
+                                        }
+                                        *s = levels(s, lp);
                                     }
                                 });
                                 keep_open = false;
@@ -1174,11 +1264,55 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 *highlight_out = 172;
                             }
                         });
-                        // Mini visual curve plot
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(220.0, 140.0), egui::Sense::hover());
+                        const CHANS: [&str; 4] = ["RGB", "Red", "Green", "Blue"];
+                        ui.horizontal(|ui| {
+                            ui.label("Channel:");
+                            egui::ComboBox::from_id_salt("curves_ch_sel")
+                                .selected_text(CHANS[app.dlg_ext.curves_channel % 4])
+                                .show_ui(ui, |ui| {
+                                    for (i, c) in CHANS.iter().enumerate() {
+                                        ui.selectable_value(&mut app.dlg_ext.curves_channel, i, *c);
+                                    }
+                                });
+                        });
+                        // Interactive draggable 2D spline curve canvas (click/drag to move Shadows/Midtones/Highlights)
+                        let (rect, cresp) = ui.allocate_exact_size(
+                            egui::vec2(240.0, 160.0),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if cresp.dragged() || cresp.clicked() {
+                            if let Some(pos) = cresp.interact_pointer_pos() {
+                                let u =
+                                    ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                                let v = ((rect.bottom() - pos.y) / rect.height().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                let out_v = (v * 255.0).round() as u8;
+                                if u < 0.375 {
+                                    *shadow_out = out_v;
+                                } else if u < 0.625 {
+                                    *mid_out = out_v;
+                                } else {
+                                    *highlight_out = out_v;
+                                }
+                            }
+                        }
                         let painter = ui.painter_at(rect);
                         painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(32, 32, 36));
+                        for k in 1..4 {
+                            let f = k as f32 / 4.0;
+                            let gx = rect.left() + f * rect.width();
+                            let gy = rect.top() + f * rect.height();
+                            let gstroke =
+                                egui::Stroke::new(0.6_f32, egui::Color32::from_rgb(56, 56, 62));
+                            painter.line_segment(
+                                [egui::pos2(gx, rect.top()), egui::pos2(gx, rect.bottom())],
+                                gstroke,
+                            );
+                            painter.line_segment(
+                                [egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)],
+                                gstroke,
+                            );
+                        }
                         let pts = [
                             (0.0f32, 0.0f32),
                             (64.0, *shadow_out as f32),
@@ -1199,12 +1333,18 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             [rect.left_bottom(), rect.right_top()],
                             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(75, 75, 82)),
                         );
+                        let curve_col = match app.dlg_ext.curves_channel % 4 {
+                            1 => egui::Color32::from_rgb(240, 85, 85),
+                            2 => egui::Color32::from_rgb(85, 225, 110),
+                            3 => egui::Color32::from_rgb(85, 155, 245),
+                            _ => StudioTheme::ACCENT,
+                        };
                         painter.add(egui::Shape::line(
                             screen_pts.clone(),
-                            egui::Stroke::new(2.0_f32, StudioTheme::ACCENT),
+                            egui::Stroke::new(2.0_f32, curve_col),
                         ));
                         for p in &screen_pts[1..4] {
-                            painter.circle_filled(*p, 4.0, egui::Color32::WHITE);
+                            painter.circle_filled(*p, 4.5, egui::Color32::WHITE);
                         }
 
                         ui.add(egui::Slider::new(shadow_out, 0..=255).text("Shadows (64 → Out)"));
@@ -1223,33 +1363,37 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 .clicked()
                             {
                                 let (s0, m0, h0) = (*shadow_out, *mid_out, *highlight_out);
-                                let params = CurvesParams {
-                                    rgb: CurveChannel {
-                                        points: vec![
-                                            CurvePoint {
-                                                input: 0,
-                                                output: 0,
-                                            },
-                                            CurvePoint {
-                                                input: 64,
-                                                output: s0,
-                                            },
-                                            CurvePoint {
-                                                input: 128,
-                                                output: m0,
-                                            },
-                                            CurvePoint {
-                                                input: 192,
-                                                output: h0,
-                                            },
-                                            CurvePoint {
-                                                input: 255,
-                                                output: 255,
-                                            },
-                                        ],
-                                    },
-                                    ..Default::default()
+                                let ch_curve = CurveChannel {
+                                    points: vec![
+                                        CurvePoint {
+                                            input: 0,
+                                            output: 0,
+                                        },
+                                        CurvePoint {
+                                            input: 64,
+                                            output: s0,
+                                        },
+                                        CurvePoint {
+                                            input: 128,
+                                            output: m0,
+                                        },
+                                        CurvePoint {
+                                            input: 192,
+                                            output: h0,
+                                        },
+                                        CurvePoint {
+                                            input: 255,
+                                            output: 255,
+                                        },
+                                    ],
                                 };
+                                let mut params = CurvesParams::default();
+                                match app.dlg_ext.curves_channel % 4 {
+                                    1 => params.red = ch_curve,
+                                    2 => params.green = ch_curve,
+                                    3 => params.blue = ch_curve,
+                                    _ => params.rgb = ch_curve,
+                                }
                                 app.apply_active_layer_op("Curves", move |_, s| {
                                     *s = curves(s, &params);
                                 });
@@ -1360,6 +1504,12 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                     .collapsible(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Tone Balance:");
+                            ui.radio_value(&mut app.dlg_ext.colorbal_tone, 0, "Shadows");
+                            ui.radio_value(&mut app.dlg_ext.colorbal_tone, 1, "Midtones");
+                            ui.radio_value(&mut app.dlg_ext.colorbal_tone, 2, "Highlights");
+                        });
                         ui.add(egui::Slider::new(cyan_red, -100..=100).text("Cyan ↔ Red"));
                         ui.add(
                             egui::Slider::new(magenta_green, -100..=100).text("Magenta ↔ Green"),
@@ -1375,15 +1525,20 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
                                 .clicked()
                             {
-                                let p = ColorBalanceParams {
-                                    midtones: ColorBalanceTriplet {
-                                        cyan_red: *cyan_red,
-                                        magenta_green: *magenta_green,
-                                        yellow_blue: *yellow_blue,
-                                    },
+                                let trip = ColorBalanceTriplet {
+                                    cyan_red: *cyan_red,
+                                    magenta_green: *magenta_green,
+                                    yellow_blue: *yellow_blue,
+                                };
+                                let mut p = ColorBalanceParams {
                                     preserve_luminosity: *preserve_luminosity,
                                     ..Default::default()
                                 };
+                                match app.dlg_ext.colorbal_tone % 3 {
+                                    0 => p.shadows = trip,
+                                    2 => p.highlights = trip,
+                                    _ => p.midtones = trip,
+                                }
                                 app.apply_active_layer_op("Color Balance", move |_, s| {
                                     *s = color_balance(s, p);
                                 });
@@ -1398,20 +1553,51 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 density,
                 preserve_luminosity,
             } => {
+                const PHOTO_FILTERS: [(&str, [u8; 3]); 20] = [
+                    ("Warming Filter (85)", [236, 138, 0]),
+                    ("Warming Filter (LBA)", [250, 150, 0]),
+                    ("Warming Filter (81)", [235, 177, 19]),
+                    ("Cooling Filter (80)", [0, 109, 255]),
+                    ("Cooling Filter (LBB)", [0, 93, 255]),
+                    ("Cooling Filter (82)", [0, 181, 255]),
+                    ("Red", [234, 26, 26]),
+                    ("Orange", [243, 132, 23]),
+                    ("Yellow", [249, 227, 28]),
+                    ("Green", [25, 201, 25]),
+                    ("Cyan", [29, 203, 234]),
+                    ("Blue", [29, 53, 234]),
+                    ("Violet", [155, 29, 234]),
+                    ("Magenta", [227, 24, 227]),
+                    ("Sepia", [172, 122, 51]),
+                    ("Deep Red", [255, 0, 0]),
+                    ("Deep Blue", [0, 34, 205]),
+                    ("Deep Emerald", [0, 141, 0]),
+                    ("Deep Yellow", [255, 213, 0]),
+                    ("Underwater", [0, 194, 177]),
+                ];
                 egui::Window::new("Photo Filter")
                     .collapsible(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.button("Warming (85)").clicked() {
-                                *rgb = [236, 138, 0];
-                            }
-                            if ui.button("Cooling (80)").clicked() {
-                                *rgb = [0, 109, 255];
-                            }
-                            if ui.button("Sepia").clicked() {
-                                *rgb = [172, 122, 51];
-                            }
+                            ui.label("Filter Preset:");
+                            let pi = app.dlg_ext.photo_filter_preset % PHOTO_FILTERS.len();
+                            egui::ComboBox::from_id_salt("photo_filter_presets_20")
+                                .selected_text(PHOTO_FILTERS[pi].0)
+                                .show_ui(ui, |ui| {
+                                    for (i, (name, col)) in PHOTO_FILTERS.iter().enumerate() {
+                                        if ui
+                                            .selectable_value(
+                                                &mut app.dlg_ext.photo_filter_preset,
+                                                i,
+                                                *name,
+                                            )
+                                            .clicked()
+                                        {
+                                            *rgb = *col;
+                                        }
+                                    }
+                                });
                             ui.color_edit_button_srgb(rgb);
                         });
                         ui.add(egui::Slider::new(density, 1.0..=100.0).text("Density %"));
@@ -1514,6 +1700,26 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                     .collapsible(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
+                        const RANGES: [(&str, Option<[i32; 4]>); 7] = [
+                            ("Master", None),
+                            ("Reds", Some([315, 345, 15, 45])),
+                            ("Yellows", Some([15, 45, 75, 105])),
+                            ("Greens", Some([75, 105, 135, 165])),
+                            ("Cyans", Some([135, 165, 195, 225])),
+                            ("Blues", Some([195, 225, 255, 285])),
+                            ("Magentas", Some([255, 285, 315, 345])),
+                        ];
+                        let ri = app.dlg_ext.huesat_range % RANGES.len();
+                        ui.horizontal(|ui| {
+                            ui.label("Range:");
+                            egui::ComboBox::from_id_salt("huesat_range_sel")
+                                .selected_text(RANGES[ri].0)
+                                .show_ui(ui, |ui| {
+                                    for (i, (lbl, _)) in RANGES.iter().enumerate() {
+                                        ui.selectable_value(&mut app.dlg_ext.huesat_range, i, *lbl);
+                                    }
+                                });
+                        });
                         ui.add(egui::Slider::new(hue, -180..=180).text("Hue"));
                         ui.add(egui::Slider::new(saturation, -100..=100).text("Saturation"));
                         ui.add(egui::Slider::new(lightness, -100..=100).text("Lightness"));
@@ -1527,14 +1733,30 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 .add(egui::Button::new("OK").fill(StudioTheme::ACCENT))
                                 .clicked()
                             {
-                                let hs = HueSaturationParams {
-                                    master: HueSatValues {
-                                        hue: *hue,
-                                        saturation: *saturation,
-                                        lightness: *lightness,
-                                    },
-                                    colorize: *colorize,
-                                    ..Default::default()
+                                let vals = HueSatValues {
+                                    hue: *hue,
+                                    saturation: *saturation,
+                                    lightness: *lightness,
+                                };
+                                let hs = if let Some(bounds) =
+                                    RANGES[app.dlg_ext.huesat_range % RANGES.len()].1
+                                {
+                                    HueSaturationParams {
+                                        master: HueSatValues::default(),
+                                        colorize: *colorize,
+                                        colorization: vals,
+                                        ranges: vec![russet_imaging::HueSatRange {
+                                            bounds,
+                                            values: vals,
+                                        }],
+                                    }
+                                } else {
+                                    HueSaturationParams {
+                                        master: vals,
+                                        colorize: *colorize,
+                                        colorization: vals,
+                                        ranges: Vec::new(),
+                                    }
                                 };
                                 app.apply_active_layer_op("Hue/Saturation", move |_eng, s| {
                                     *s = hue_saturation(s, &hs);
@@ -1923,11 +2145,24 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             }
 
             ActiveDialog::RadialBlur { amount } => {
-                egui::Window::new("Radial Blur (Zoom)")
+                egui::Window::new("Radial Blur (Spin / Zoom)")
                     .collapsible(false)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Blur Method:");
+                            ui.radio_value(&mut app.dlg_ext.radial_spin, false, "Zoom");
+                            ui.radio_value(&mut app.dlg_ext.radial_spin, true, "Spin");
+                        });
                         ui.add(egui::Slider::new(amount, 1.0..=100.0).text("Amount"));
+                        ui.add(
+                            egui::Slider::new(&mut app.dlg_ext.radial_cx, 0.0..=1.0)
+                                .text("Center X"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut app.dlg_ext.radial_cy, 0.0..=1.0)
+                                .text("Center Y"),
+                        );
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button("Cancel").clicked() {
@@ -1938,12 +2173,30 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 .clicked()
                             {
                                 let a = *amount as f64;
+                                let is_spin = app.dlg_ext.radial_spin;
+                                let cx = app.dlg_ext.radial_cx as f64;
+                                let cy = app.dlg_ext.radial_cy as f64;
+                                let label = if is_spin {
+                                    "Radial Blur (Spin)"
+                                } else {
+                                    "Radial Blur (Zoom)"
+                                };
                                 app.last_filter = Some((
-                                    "Radial Blur".into(),
-                                    Arc::new(move |_, s| *s = radial_blur_zoom(s, a, 0.5, 0.5)),
+                                    label.into(),
+                                    Arc::new(move |_, s| {
+                                        *s = if is_spin {
+                                            russet_imaging::radial_blur_spin(s, a, cx, cy)
+                                        } else {
+                                            radial_blur_zoom(s, a, cx, cy)
+                                        };
+                                    }),
                                 ));
-                                app.apply_active_layer_op("Radial Blur", move |_, s| {
-                                    *s = radial_blur_zoom(s, a, 0.5, 0.5);
+                                app.apply_active_layer_op(label, move |_, s| {
+                                    *s = if is_spin {
+                                        russet_imaging::radial_blur_spin(s, a, cx, cy)
+                                    } else {
+                                        radial_blur_zoom(s, a, cx, cy)
+                                    };
                                 });
                                 keep_open = false;
                             }
@@ -2384,9 +2637,18 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             egui::Slider::new(blend_if_this_white, 1..=255)
                                 .text("Blend If Gray (This Layer White)"),
                         );
+                        ui.add(
+                            egui::Slider::new(&mut app.dlg_ext.ls_blend_if_under_black, 0..=254)
+                                .text("Blend If Gray (Underlying Black)"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut app.dlg_ext.ls_blend_if_under_white, 1..=255)
+                                .text("Blend If Gray (Underlying White)"),
+                        );
 
                         ui.separator();
-                        ui.checkbox(drop_shadow, "Drop Shadow");
+                        ui.strong("All 10 Photoshop lfx2 Layer Effects");
+                        ui.checkbox(drop_shadow, "1. Drop Shadow");
                         if *drop_shadow {
                             ui.add(
                                 egui::Slider::new(ds_distance, 0.0..=60.0).text("Distance (px)"),
@@ -2394,21 +2656,51 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                             ui.add(egui::Slider::new(ds_size, 0.0..=60.0).text("Size (px)"));
                             ui.add(egui::Slider::new(ds_opacity, 0.0..=1.0).text("Opacity"));
                         }
-                        ui.checkbox(inner_shadow, "Inner Shadow");
+                        ui.checkbox(inner_shadow, "2. Inner Shadow");
                         ui.horizontal(|ui| {
-                            ui.checkbox(outer_glow, "Outer Glow");
+                            ui.checkbox(outer_glow, "3. Outer Glow");
                             if *outer_glow {
                                 ui.color_edit_button_srgb(og_color);
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.checkbox(color_overlay, "Color Overlay");
+                            ui.checkbox(&mut app.dlg_ext.ls_inner_glow, "4. Inner Glow");
+                            if app.dlg_ext.ls_inner_glow {
+                                ui.color_edit_button_srgb(&mut app.dlg_ext.ls_ig_color);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut app.dlg_ext.ls_bevel, "5. Bevel & Emboss");
+                            if app.dlg_ext.ls_bevel {
+                                ui.add(
+                                    egui::DragValue::new(&mut app.dlg_ext.ls_bevel_size)
+                                        .range(1.0..=64.0)
+                                        .suffix(" px"),
+                                );
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut app.dlg_ext.ls_satin, "6. Satin");
+                            if app.dlg_ext.ls_satin {
+                                ui.color_edit_button_srgb(&mut app.dlg_ext.ls_satin_color);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(color_overlay, "7. Color Overlay");
                             if *color_overlay {
                                 ui.color_edit_button_srgb(co_color);
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.checkbox(stroke, "Stroke");
+                            ui.checkbox(&mut app.dlg_ext.ls_grad_overlay, "8. Gradient Overlay");
+                            if app.dlg_ext.ls_grad_overlay {
+                                ui.color_edit_button_srgb(&mut app.dlg_ext.ls_grad_a);
+                                ui.color_edit_button_srgb(&mut app.dlg_ext.ls_grad_b);
+                            }
+                        });
+                        ui.checkbox(&mut app.dlg_ext.ls_pat_overlay, "9. Pattern Overlay");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(stroke, "10. Stroke");
                             if *stroke {
                                 ui.add(
                                     egui::DragValue::new(stroke_size).range(1..=40).suffix("px"),
@@ -2448,18 +2740,34 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                 let ko = *knockout;
                                 let bi_b = *blend_if_this_black;
                                 let bi_w = (*blend_if_this_white).max(bi_b.saturating_add(1));
+                                let bi_ub = app.dlg_ext.ls_blend_if_under_black;
+                                let bi_uw = app
+                                    .dlg_ext
+                                    .ls_blend_if_under_white
+                                    .max(bi_ub.saturating_add(1));
+                                let ext = app.dlg_ext.clone();
+                                let gl_ang = app.global_light_angle as f64;
+                                let gl_alt = app.global_light_altitude as f64;
                                 let any_fx = *drop_shadow
                                     || *inner_shadow
                                     || *outer_glow
+                                    || ext.ls_inner_glow
+                                    || ext.ls_bevel
+                                    || ext.ls_satin
                                     || *color_overlay
+                                    || ext.ls_grad_overlay
+                                    || ext.ls_pat_overlay
                                     || *stroke;
                                 let spec = LayerStyleSpec {
                                     enabled: any_fx,
+                                    global_light_angle: gl_ang,
+                                    global_light_altitude: gl_alt,
                                     drop_shadow: drop_shadow.then_some(DropShadowStyle {
                                         enabled: true,
                                         distance: *ds_distance as f64,
                                         size: *ds_size as f64,
                                         opacity: *ds_opacity,
+                                        angle_degrees: gl_ang,
                                         ..Default::default()
                                     }),
                                     inner_shadow: inner_shadow.then_some(InnerShadowStyle {
@@ -2467,7 +2775,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                         blend_mode: BlendMode::Multiply,
                                         color: [0, 0, 0],
                                         opacity: 0.75,
-                                        angle_degrees: 120.0,
+                                        angle_degrees: gl_ang,
                                         distance: 5.0,
                                         choke_percent: 0.0,
                                         size: 6.0,
@@ -2480,12 +2788,84 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                         spread_percent: 0.0,
                                         size: 10.0,
                                     }),
+                                    inner_glow: ext.ls_inner_glow.then_some(
+                                        russet_core::InnerGlowStyle {
+                                            enabled: true,
+                                            blend_mode: BlendMode::Screen,
+                                            color: ext.ls_ig_color,
+                                            opacity: 0.75,
+                                            choke_percent: 0.0,
+                                            size: 8.0,
+                                            source_center: false,
+                                        },
+                                    ),
+                                    bevel_emboss: ext.ls_bevel.then_some(
+                                        russet_core::BevelEmbossStyle {
+                                            enabled: true,
+                                            size: ext.ls_bevel_size as f64,
+                                            angle_degrees: gl_ang,
+                                            altitude_degrees: gl_alt,
+                                            ..Default::default()
+                                        },
+                                    ),
+                                    satin: ext.ls_satin.then_some(russet_core::SatinStyle {
+                                        enabled: true,
+                                        blend_mode: BlendMode::Multiply,
+                                        color: ext.ls_satin_color,
+                                        opacity: 0.5,
+                                        angle_degrees: 19.0,
+                                        distance: 11.0,
+                                        size: 14.0,
+                                        invert: true,
+                                    }),
                                     color_overlay: color_overlay.then_some(ColorOverlayStyle {
                                         enabled: true,
                                         blend_mode: BlendMode::Normal,
                                         color: *co_color,
                                         opacity: 1.0,
                                     }),
+                                    gradient_overlay: ext.ls_grad_overlay.then_some(
+                                        russet_core::GradientOverlayStyle {
+                                            enabled: true,
+                                            blend_mode: BlendMode::Normal,
+                                            opacity: 1.0,
+                                            style: russet_core::GradientOverlayKind::Linear,
+                                            angle_degrees: 90.0,
+                                            scale_percent: 100.0,
+                                            reverse: false,
+                                            stops: vec![
+                                                (
+                                                    0.0,
+                                                    [
+                                                        ext.ls_grad_a[0],
+                                                        ext.ls_grad_a[1],
+                                                        ext.ls_grad_a[2],
+                                                        255,
+                                                    ],
+                                                ),
+                                                (
+                                                    1.0,
+                                                    [
+                                                        ext.ls_grad_b[0],
+                                                        ext.ls_grad_b[1],
+                                                        ext.ls_grad_b[2],
+                                                        255,
+                                                    ],
+                                                ),
+                                            ],
+                                        },
+                                    ),
+                                    pattern_overlay: ext.ls_pat_overlay.then_some(
+                                        russet_core::PatternOverlayStyle {
+                                            enabled: true,
+                                            blend_mode: BlendMode::Normal,
+                                            opacity: 1.0,
+                                            scale_percent: 100.0,
+                                            offset_x: 0,
+                                            offset_y: 0,
+                                            tile: None,
+                                        },
+                                    ),
                                     stroke: stroke.then_some(StrokeStyle {
                                         enabled: true,
                                         size: *stroke_size,
@@ -2501,7 +2881,7 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                     if let Some(aid) = tab.doc.active_layer_id {
                                         if let Some(layer) = tab.doc.layer_mut(aid) {
                                             layer.blending.knockout = ko;
-                                            if bi_b > 0 || bi_w < 255 {
+                                            if bi_b > 0 || bi_w < 255 || bi_ub > 0 || bi_uw < 255 {
                                                 let mut bif =
                                                     layer.blending.blend_if.unwrap_or_default();
                                                 bif.set_band(
@@ -2510,7 +2890,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                                                         this_layer: BlendIfRange::new(
                                                             bi_b, bi_b, bi_w, bi_w,
                                                         ),
-                                                        underlying_layer: BlendIfRange::FULL,
+                                                        underlying_layer: BlendIfRange::new(
+                                                            bi_ub, bi_ub, bi_uw, bi_uw,
+                                                        ),
                                                     },
                                                 );
                                                 layer.blending.blend_if = Some(bif);

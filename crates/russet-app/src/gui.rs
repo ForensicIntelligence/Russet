@@ -145,6 +145,8 @@ pub struct RussetApp {
     /// Active workspace name (`Essentials`, `Photography`, `Graphic and Web`, etc.).
     pub active_workspace_name: String,
     pub custom_workspaces: Vec<String>,
+    /// Persistent extended controls for Wave R2 dialogs.
+    pub dlg_ext: crate::state::DialogExtrasState,
 }
 
 pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -506,6 +508,7 @@ impl RussetApp {
             last_transform_op: None,
             active_workspace_name: "Essentials".into(),
             custom_workspaces: Vec::new(),
+            dlg_ext: crate::state::DialogExtrasState::default(),
         };
         if let Some(port) = cfg.api_port {
             app.start_local_api_server_with_token(port, cfg.api_token);
@@ -4556,35 +4559,173 @@ impl RussetApp {
                     )
                 };
 
-                let canvas_size = egui::vec2(doc_w * zoom, doc_h * zoom);
+                let par_scale = if self.overlays.par_correction {
+                    self.overlays.par.factor()
+                } else {
+                    1.0
+                };
+                let canvas_size = egui::vec2(doc_w * zoom * par_scale, doc_h * zoom);
                 let canvas_center = avail.center() + pan;
                 let canvas_rect = egui::Rect::from_center_size(canvas_center, canvas_size);
 
                 let painter = ui.painter_at(avail);
+                if self.overlays.pattern_preview {
+                    for ty in -1..=1 {
+                        for tx in -1..=1 {
+                            if tx == 0 && ty == 0 {
+                                continue;
+                            }
+                            let tile_center = canvas_center
+                                + egui::vec2(tx as f32 * canvas_size.x, ty as f32 * canvas_size.y);
+                            draw_canvas_quad(
+                                &painter,
+                                tex_id,
+                                tile_center,
+                                egui::vec2(doc_w * par_scale, doc_h),
+                                zoom,
+                                view_rot,
+                                self.vis.view_flip_horizontal,
+                            );
+                        }
+                    }
+                }
                 draw_canvas_quad(
                     &painter,
                     tex_id,
                     canvas_center,
-                    egui::vec2(doc_w, doc_h),
+                    egui::vec2(doc_w * par_scale, doc_h),
                     zoom,
                     view_rot,
                     self.vis.view_flip_horizontal,
                 );
+                if self.overlays.pattern_preview {
+                    painter.rect_stroke(
+                        canvas_rect,
+                        0.0,
+                        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(76, 175, 255)),
+                        egui::StrokeKind::Outside,
+                    );
+                }
 
                 let c2s = |cx: f32, cy: f32| {
                     canvas_to_screen(cx, cy, canvas_center, doc_w, doc_h, zoom, view_rot)
                 };
 
+                // Pixel Grid overlay (`View > Show > Pixel Grid` at >= 800% zoom)
+                if self.overlays.show_extras && self.overlays.show_pixel_grid && zoom >= 8.0 {
+                    let pcol = egui::Color32::from_rgba_unmultiplied(200, 200, 210, 65);
+                    let vx0 = ((avail.left() - canvas_rect.left()) / zoom).floor().max(0.0) as i32;
+                    let vx1 = ((avail.right() - canvas_rect.left()) / zoom).ceil().min(doc_w) as i32;
+                    let vy0 = ((avail.top() - canvas_rect.top()) / zoom).floor().max(0.0) as i32;
+                    let vy1 = ((avail.bottom() - canvas_rect.top()) / zoom).ceil().min(doc_h) as i32;
+                    if (vx1 - vx0) <= 240 && (vy1 - vy0) <= 240 {
+                        for x in vx0..=vx1 {
+                            painter.line_segment(
+                                [c2s(x as f32, vy0 as f32), c2s(x as f32, vy1 as f32)],
+                                egui::Stroke::new(0.5_f32, pcol),
+                            );
+                        }
+                        for y in vy0..=vy1 {
+                            painter.line_segment(
+                                [c2s(vx0 as f32, y as f32), c2s(vx1 as f32, y as f32)],
+                                egui::Stroke::new(0.5_f32, pcol),
+                            );
+                        }
+                    }
+                }
+
+                // Active Layer Edges overlay (`View > Show > Layer Edges`)
+                if self.overlays.show_extras && self.overlays.show_layer_edges {
+                    if let Some(tab) = self.tabs.get(self.active_tab) {
+                        if let Some(l) = tab.doc.active_layer_id.and_then(|id| tab.doc.layer(id)) {
+                            let (lw, lh) = l
+                                .raster_surface()
+                                .map(|s| (s.width() as f32, s.height() as f32))
+                                .unwrap_or((doc_w, doc_h));
+                            let ox = l.offset_x as f32;
+                            let oy = l.offset_y as f32;
+                            let est = egui::Stroke::new(1.2_f32, StudioTheme::ACCENT);
+                            painter.line_segment([c2s(ox, oy), c2s(ox + lw, oy)], est);
+                            painter.line_segment([c2s(ox + lw, oy), c2s(ox + lw, oy + lh)], est);
+                            painter.line_segment([c2s(ox + lw, oy + lh), c2s(ox, oy + lh)], est);
+                            painter.line_segment([c2s(ox, oy + lh), c2s(ox, oy)], est);
+                        }
+                    }
+                }
+
+                // Quick Compare Before/After split divider (`View > Quick Compare`)
+                if self.overlays.quick_compare {
+                    let split_x =
+                        canvas_rect.left() + canvas_rect.width() * self.overlays.quick_compare_split.clamp(0.05, 0.95);
+                    if let Some(hp) = resp.interact_pointer_pos() {
+                        if resp.dragged() && (hp.x - split_x).abs() < 24.0 {
+                            self.overlays.quick_compare_split =
+                                ((hp.x - canvas_rect.left()) / canvas_rect.width().max(1.0)).clamp(0.05, 0.95);
+                        }
+                    }
+                    painter.line_segment(
+                        [
+                            egui::pos2(split_x, canvas_rect.top()),
+                            egui::pos2(split_x, canvas_rect.bottom()),
+                        ],
+                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 200, 60)),
+                    );
+                    painter.text(
+                        egui::pos2(split_x - 8.0, canvas_rect.top() + 8.0),
+                        egui::Align2::RIGHT_TOP,
+                        "BEFORE",
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::from_rgb(255, 220, 120),
+                    );
+                    painter.text(
+                        egui::pos2(split_x + 8.0, canvas_rect.top() + 8.0),
+                        egui::Align2::LEFT_TOP,
+                        "AFTER",
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::from_rgb(130, 225, 255),
+                    );
+                }
+
+                // Soft-Proof / Gamut Warning / Pattern Preview HUD badge
+                if self.overlays.proof_colors
+                    || self.overlays.gamut_warning
+                    || self.overlays.pattern_preview
+                    || self.vis.quick_mask_mode
+                {
+                    let mut tags = Vec::new();
+                    if self.overlays.proof_colors {
+                        tags.push(format!("Proof: {}", self.overlays.proof_setup.label()));
+                    }
+                    if self.overlays.gamut_warning {
+                        tags.push("Gamut Warning".into());
+                    }
+                    if self.overlays.pattern_preview {
+                        tags.push("Pattern Preview".into());
+                    }
+                    if self.vis.quick_mask_mode {
+                        tags.push("Quick Mask".into());
+                    }
+                    painter.text(
+                        avail.right_top() + egui::vec2(-12.0, 10.0),
+                        egui::Align2::RIGHT_TOP,
+                        tags.join("  •  "),
+                        egui::FontId::proportional(11.5),
+                        egui::Color32::from_rgb(255, 210, 95),
+                    );
+                }
+
                 // Grid overlay (⌘')
-                if self.vis.show_grid && 64.0 * zoom >= 6.0 {
-                    let grid_col = egui::Color32::from_rgba_unmultiplied(180, 180, 190, 75);
+                let gstep = self.prefs.grid_spacing_px.max(8.0);
+                if self.overlays.show_extras && self.vis.show_grid && gstep * zoom >= 6.0 {
+                    let gc = self.prefs.grid_color;
+                    let grid_col = egui::Color32::from_rgba_unmultiplied(gc[0], gc[1], gc[2], 75);
                     let mut gx = 0.0;
                     while gx <= doc_w {
                         painter.line_segment(
                             [c2s(gx, 0.0), c2s(gx, doc_h)],
                             egui::Stroke::new(1.0_f32, grid_col),
                         );
-                        gx += 64.0;
+                        gx += gstep;
                     }
                     let mut gy = 0.0;
                     while gy <= doc_h {
@@ -4592,13 +4733,14 @@ impl RussetApp {
                             [c2s(0.0, gy), c2s(doc_w, gy)],
                             egui::Stroke::new(1.0_f32, grid_col),
                         );
-                        gy += 64.0;
+                        gy += gstep;
                     }
                 }
 
                 // Guides overlay (⌘;)
-                if self.vis.show_guides {
-                    let guide_col = egui::Color32::from_rgb(74, 224, 255);
+                if self.overlays.show_extras && self.vis.show_guides {
+                    let gc = self.prefs.guide_color;
+                    let guide_col = egui::Color32::from_rgb(gc[0], gc[1], gc[2]);
                     for g in &guides {
                         match *g {
                             Guide::Horizontal(py) => {
