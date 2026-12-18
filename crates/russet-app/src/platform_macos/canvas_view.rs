@@ -122,17 +122,22 @@ define_class!(
             let pos = self.local_point(event);
             let vp = self.viewport_size();
             let mods = self.modifiers_from_event(event);
+            let clicks = event.clickCount().clamp(1, 255) as u8;
             let uid = self.ivars().tab_uid.get();
             with_mac_app(|app| {
-                if let Some(tab_idx) = app.resolve_tab_index(uid) {
-                    let hints = app.session.on_pointer_down(
-                        tab_idx,
-                        pos,
-                        vp,
-                        PointerButton::Primary,
-                        mods,
-                    );
-                    app.apply_hints(hints);
+                let tab_idx = app.resolve_tab_index(uid).unwrap_or(usize::MAX);
+                let (outcome, hints) = app.session.on_pointer_down_clicks(
+                    tab_idx,
+                    pos,
+                    vp,
+                    PointerButton::Primary,
+                    mods,
+                    clicks,
+                );
+                app.handle_command_outcome(outcome, hints);
+                if tab_idx < app.session.tabs.len() {
+                    let ov = app.session.overlay_frame(tab_idx, vp);
+                    apply_native_cursor(ov.cursor);
                 }
             });
         }
@@ -308,6 +313,7 @@ impl RussetCanvasView {
             cmd: f.contains(NSEventModifierFlags::Command),
             ctrl: f.contains(NSEventModifierFlags::Control),
             space: self.ivars().space_held.get(),
+            caps_lock: f.contains(NSEventModifierFlags::CapsLock),
         }
     }
 
@@ -490,7 +496,7 @@ impl RussetCanvasView {
                 }
             }
 
-            // Live Adobe Photoshop modifier cursor badge (+, -, x, Copy, Eyedropper)
+            // Live Adobe Photoshop modifier cursor badge (+, -, x, Copy, Eyedropper, CloseLoop, Constrain, Center, BG)
             if ov.cursor_badge != CursorBadge::None {
                 if let Some(cp) = ov.cursor_pos {
                     let glyph = match ov.cursor_badge {
@@ -500,23 +506,142 @@ impl RussetCanvasView {
                         CursorBadge::Duplicate => "❐",
                         CursorBadge::SampleColor => "◉",
                         CursorBadge::CloneSource => "⊕",
+                        CursorBadge::CloseLoop => "○",
+                        CursorBadge::Constrain => "□",
+                        CursorBadge::Center => "◎",
+                        CursorBadge::Background => "BG",
                         CursorBadge::None => "",
                     };
                     if !glyph.is_empty() {
+                        let bw = if glyph.len() > 1 { 22.0 } else { 15.0 };
                         let br = NSRect::new(
-                            NSPoint::new((cp.x + 8.0) as f64, (cp.y + 8.0) as f64),
-                            NSSize::new(15.0, 15.0),
+                            NSPoint::new((cp.x + 10.0) as f64, (cp.y + 10.0) as f64),
+                            NSSize::new(bw, 15.0),
                         );
-                        let bg = NSBezierPath::bezierPathWithOvalInRect(br);
-                        NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.09, 0.12, 0.88)
+                        let bg =
+                            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(br, 7.5, 7.5);
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.09, 0.12, 0.90)
                             .setFill();
                         bg.fill();
                         NSColor::whiteColor().setStroke();
                         bg.setLineWidth(1.0);
                         bg.stroke();
-                        draw_centered_label(glyph, br, 10.5);
+                        draw_centered_label(glyph, br, 9.5);
                     }
                 }
+            }
+
+            // Live Cyan Photoshop Guides (dragged from Rulers)
+            if !ov.guides_screen.is_empty() {
+                let gp = NSBezierPath::bezierPath();
+                gp.setLineWidth(1.0);
+                for &(a, b) in &ov.guides_screen {
+                    gp.moveToPoint(NSPoint::new(a.x as f64, a.y as f64));
+                    gp.lineToPoint(NSPoint::new(b.x as f64, b.y as f64));
+                }
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.29, 0.88, 1.0, 0.92).setStroke();
+                gp.stroke();
+            }
+
+            // Live `Ctrl+Option+Drag` Photoshop Ruby-Red Brush Size/Hardness HUD
+            if let Some((center, radius, hardness)) = ov.brush_hud_drag {
+                let r = radius as f64;
+                let cx = center.x as f64;
+                let cy = center.y as f64;
+                let alpha = 0.25 + 0.50 * (hardness as f64);
+                let fill_r =
+                    NSRect::new(NSPoint::new(cx - r, cy - r), NSSize::new(r * 2.0, r * 2.0));
+                let disc = NSBezierPath::bezierPathWithOvalInRect(fill_r);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.14, 0.20, alpha).setFill();
+                disc.fill();
+                NSColor::whiteColor().setStroke();
+                disc.setLineWidth(1.2);
+                disc.stroke();
+                let inner_r = r * (hardness as f64).clamp(0.05, 1.0);
+                let core = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(cx - inner_r, cy - inner_r),
+                    NSSize::new(inner_r * 2.0, inner_r * 2.0),
+                ));
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.65).setStroke();
+                core.setLineWidth(0.9);
+                core.stroke();
+            }
+
+            // Live Adobe Photoshop Two-Tone Eyedropper Color Sampling Ring HUD
+            if let Some((cp, new_rgb, prev_rgb)) = ov.eyedropper_ring {
+                let cx = cp.x as f64;
+                let cy = cp.y as f64;
+                let ring_r = 34.0;
+                // Outer neutral-gray comparison border
+                let outer = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(cx - ring_r - 2.0, cy - ring_r - 2.0),
+                    NSSize::new((ring_r + 2.0) * 2.0, (ring_r + 2.0) * 2.0),
+                ));
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.50, 0.50, 0.50, 0.95).setStroke();
+                outer.setLineWidth(10.0);
+                outer.stroke();
+                // Top semicircle: Newly sampled color (flipped coords: 180°..360° is top!)
+                let top_arc = NSBezierPath::bezierPath();
+                top_arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(
+                    NSPoint::new(cx, cy),
+                    ring_r,
+                    180.0,
+                    360.0,
+                    false,
+                );
+                NSColor::colorWithSRGBRed_green_blue_alpha(
+                    new_rgb[0] as f64 / 255.0,
+                    new_rgb[1] as f64 / 255.0,
+                    new_rgb[2] as f64 / 255.0,
+                    1.0,
+                )
+                .setStroke();
+                top_arc.setLineWidth(7.5);
+                top_arc.stroke();
+                // Bottom semicircle: Previous color (0°..180° is bottom in flipped coords)
+                let bot_arc = NSBezierPath::bezierPath();
+                bot_arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(
+                    NSPoint::new(cx, cy),
+                    ring_r,
+                    0.0,
+                    180.0,
+                    false,
+                );
+                NSColor::colorWithSRGBRed_green_blue_alpha(
+                    prev_rgb[0] as f64 / 255.0,
+                    prev_rgb[1] as f64 / 255.0,
+                    prev_rgb[2] as f64 / 255.0,
+                    1.0,
+                )
+                .setStroke();
+                bot_arc.setLineWidth(7.5);
+                bot_arc.stroke();
+            }
+
+            // Live Adobe Photoshop Rotate View on-canvas Compass HUD
+            if let Some((center, rot)) = ov.rotate_compass {
+                let cx = center.x as f64;
+                let cy = center.y as f64;
+                let r = 38.0;
+                let ring = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(cx - r, cy - r),
+                    NSSize::new(r * 2.0, r * 2.0),
+                ));
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.11, 0.13, 0.78).setFill();
+                ring.fill();
+                NSColor::whiteColor().setStroke();
+                ring.setLineWidth(1.5);
+                ring.stroke();
+                // Red North pointer arrow rotated by `rot`
+                let angle = rot as f64 - std::f64::consts::FRAC_PI_2;
+                let nx = cx + angle.cos() * (r - 6.0);
+                let ny = cy + angle.sin() * (r - 6.0);
+                let needle = NSBezierPath::bezierPath();
+                needle.moveToPoint(NSPoint::new(cx, cy));
+                needle.lineToPoint(NSPoint::new(nx, ny));
+                needle.setLineWidth(2.6);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.22, 0.25, 1.0).setStroke();
+                needle.stroke();
             }
 
             // Free Transform (Cmd+T) 8-handle bounding box + center pivot
@@ -825,25 +950,8 @@ fn draw_centered_muted_label(text: &str, rect: NSRect, size: f64) {
     let _: () = unsafe { msg_send![&*attr_str, drawAtPoint: draw_pt] };
 }
 
-#[allow(deprecated)]
 pub fn apply_native_cursor(kind: CursorKind) {
-    let cursor = match kind {
-        CursorKind::Crosshair
-        | CursorKind::Eyedropper
-        | CursorKind::ZoomIn
-        | CursorKind::ZoomOut => NSCursor::crosshairCursor(),
-        CursorKind::OpenHand => NSCursor::openHandCursor(),
-        CursorKind::ClosedHand => NSCursor::closedHandCursor(),
-        CursorKind::Text => NSCursor::IBeamCursor(),
-        CursorKind::ResizeEW => NSCursor::resizeLeftRightCursor(),
-        CursorKind::ResizeNS => NSCursor::resizeUpDownCursor(),
-        CursorKind::Move
-        | CursorKind::Default
-        | CursorKind::Rotate
-        | CursorKind::ResizeNWSE
-        | CursorKind::ResizeNESW => NSCursor::arrowCursor(),
-    };
-    cursor.set();
+    super::cursors::apply_photoshop_cursor(kind);
 }
 
 pub fn map_nsevent_key(event: &NSEvent) -> Option<KeyCode> {

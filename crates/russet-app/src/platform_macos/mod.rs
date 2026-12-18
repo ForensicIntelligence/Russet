@@ -5,6 +5,7 @@
 //! gestures, and child-window floating documents) backed by `russet-ui-core::RussetSession`.
 
 mod canvas_view;
+mod cursors;
 mod dialogs;
 
 use std::cell::{Cell, RefCell};
@@ -100,12 +101,14 @@ fn new_flipped_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<RussetFlip
     unsafe { msg_send![super(this), initWithFrame: frame] }
 }
 
-/// Custom tool button with Adobe Photoshop bottom-right disclosure triangle (`◢`),
-/// Spectrum hover highlight, and right-click flyout for sub-tools in the group.
+/// Custom tool button with persistent Adobe Photoshop active highlight, Spectrum hover pill,
+/// bottom-right disclosure triangle (`◢`), Option+Click sub-tool cycling, Double-click shortcuts
+/// (Hand=Fit, Zoom=100%, Rotate=0°), and right-click flyout for sub-tools in the group.
 pub struct ToolButtonIvars {
     pub group_idx: usize,
     pub has_subtools: bool,
     pub hovered: Cell<bool>,
+    pub active: Cell<bool>,
 }
 
 define_class!(
@@ -116,6 +119,11 @@ define_class!(
     pub struct RussetToolButton;
 
     impl RussetToolButton {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking_areas(&self) {
             let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
@@ -146,12 +154,36 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let gidx = self.ivars().group_idx;
+            let opt = event.modifierFlags().contains(NSEventModifierFlags::Option);
+            let clicks = event.clickCount().clamp(1, 255) as u8;
+            with_mac_app(|app| app.on_tool_rail_click(gidx, opt, clicks));
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             let b = self.bounds();
-            if self.ivars().hovered.get() {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.32, 0.34, 0.38, 0.55).setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 3.0, 3.0).fill();
+            let is_active = self.ivars().active.get();
+            if is_active {
+                // Unmistakable persistent Adobe Photoshop active tool highlight
+                let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 4.0, 4.0);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.11, 0.24, 0.42, 0.96).setFill();
+                pill.fill();
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.56, 0.98, 1.0).setStroke();
+                pill.setLineWidth(1.8);
+                pill.stroke();
+                // Left 3pt Spectrum blue indicator bar
+                let bar = NSRect::new(
+                    NSPoint::new(b.origin.x + 1.0, b.origin.y + 2.0),
+                    NSSize::new(3.0, (b.size.height - 4.0).max(2.0)),
+                );
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.32, 0.68, 1.0, 1.0).setFill();
+                NSBezierPath::fillRect(bar);
+            } else if self.ivars().hovered.get() {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.34, 0.36, 0.40, 0.65).setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 4.0, 4.0).fill();
             }
             let _: () = unsafe { msg_send![super(self), drawRect: dirty] };
             if self.ivars().has_subtools {
@@ -162,7 +194,11 @@ define_class!(
                 tri.lineToPoint(NSPoint::new(x - 4.5, y));
                 tri.lineToPoint(NSPoint::new(x, y - 4.5));
                 tri.closePath();
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.78, 0.82, 0.90).setFill();
+                if is_active {
+                    NSColor::whiteColor().setFill();
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.78, 0.82, 0.90).setFill();
+                }
                 tri.fill();
             }
         }
@@ -175,7 +211,7 @@ define_class!(
     }
 );
 
-/// Custom Adobe document tab button supporting right-click tab context menus.
+/// Custom Adobe document tab button supporting right-click tab context menus and middle-click close.
 pub struct TabButtonIvars {
     pub tab_uid: u64,
 }
@@ -193,10 +229,21 @@ define_class!(
             let uid = self.ivars().tab_uid;
             with_mac_app(|app| app.show_tab_context_menu(uid, self));
         }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, _event: &NSEvent) {
+            // Middle-click tab closes it (with dirty check)
+            let uid = self.ivars().tab_uid;
+            with_mac_app(|app| {
+                if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
+                    let _ = app.request_close_tab(idx);
+                }
+            });
+        }
     }
 );
 
-/// Custom layer row button supporting double-click inline Rename dialog and right-click Layer menu.
+/// Custom layer row button supporting double-click Rename, Option+Double-click Layer Style, and right-click Layer menu.
 pub struct LayerRowButtonIvars {
     pub layer_id: u64,
 }
@@ -213,9 +260,15 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             let lid = LayerId(self.ivars().layer_id);
             if event.clickCount() >= 2 {
+                let opt = event.modifierFlags().contains(NSEventModifierFlags::Option);
                 with_mac_app(|app| {
                     app.session.select_layer(lid, false, false);
-                    let (outcome, hints) = app.session.execute_command("ps.layer.rename_layer");
+                    let cmd = if opt {
+                        "ps.layer.layer_style.blending_options"
+                    } else {
+                        "ps.layer.rename_layer"
+                    };
+                    let (outcome, hints) = app.session.execute_command(cmd);
                     app.handle_command_outcome(outcome, hints);
                 });
                 return;
@@ -330,8 +383,25 @@ define_class!(
         #[unsafe(method(tabCloseClicked:))]
         fn tab_close_clicked(&self, sender: &NSButton) {
             let uid = sender.tag() as u64;
+            let opt = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
             with_mac_app(|app| {
-                if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
+                if opt {
+                    // Option+Click tab close `×` closes all OTHER tabs (Adobe Photoshop shortcut!)
+                    let others: Vec<u64> = app
+                        .session
+                        .tabs
+                        .iter()
+                        .filter(|t| t.uid != uid)
+                        .map(|t| t.uid)
+                        .collect();
+                    for ouid in others {
+                        if let Some(oi) = app.session.tabs.iter().position(|t| t.uid == ouid) {
+                            if !app.request_close_tab(oi) {
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
                     app.request_close_tab(idx);
                 }
             });
@@ -637,15 +707,22 @@ define_class!(
         #[unsafe(method(layerVisToggled:))]
         fn layer_vis_toggled(&self, sender: &NSButton) {
             let id = LayerId(sender.tag() as u64);
+            let opt = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
             with_mac_app(|app| {
-                let current = app
-                    .session
-                    .active_tab_ref()
-                    .and_then(|t| t.doc.layers.iter().find(|l| l.id == id))
-                    .map(|l| l.visible)
-                    .unwrap_or(true);
-                app.session.set_layer_visibility(id, !current);
+                if opt {
+                    // Adobe Photoshop Option+Click on Layer Eye: Solo Layer (toggle)!
+                    app.session.solo_layer_visibility(id);
+                } else {
+                    let current = app
+                        .session
+                        .active_tab_ref()
+                        .and_then(|t| t.doc.layers.iter().find(|l| l.id == id))
+                        .map(|l| l.visible)
+                        .unwrap_or(true);
+                    app.session.set_layer_visibility(id, !current);
+                }
                 app.rebuild_dock_body();
+                app.refresh_status_bar();
                 app.invalidate_all_canvases();
             });
         }
@@ -685,6 +762,16 @@ define_class!(
 
         #[unsafe(method(layerActionClicked:))]
         fn layer_action_clicked(&self, sender: &NSButton) {
+            let opt = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
+            if sender.tag() == 1 && opt {
+                // Option+Click New Layer (`+`) inserts new layer BELOW active layer!
+                with_mac_app(|app| {
+                    app.session.add_layer_below_active();
+                    app.refresh_chrome();
+                    app.invalidate_all_canvases();
+                });
+                return;
+            }
             let cmd = match sender.tag() {
                 1 => "ps.layer.new.layer",
                 2 => "layer.duplicate",
@@ -1306,21 +1393,19 @@ impl MacAppState {
     }
 
     fn select_tool_group(&mut self, group_idx: usize) {
-        if let Some(group) = ActiveTool::GROUPS.get(group_idx) {
-            let current = self.session.tool;
-            let next = if let Some(pos) = group.iter().position(|&t| t == current) {
-                group[(pos + 1) % group.len()]
-            } else {
-                self.session
-                    .remembered_tools
-                    .get(&group_idx)
-                    .copied()
-                    .unwrap_or(group[0])
-            };
-            self.session.select_tool(next);
-            self.refresh_chrome();
-            self.invalidate_all_canvases();
-        }
+        self.on_tool_rail_click(group_idx, false, 1);
+    }
+
+    pub fn on_tool_rail_click(&mut self, group_idx: usize, option_held: bool, click_count: u8) {
+        let b = self.main_canvas.bounds();
+        let vp =
+            russet_ui_core::Vec2::new(b.size.width.max(1.0) as f32, b.size.height.max(1.0) as f32);
+        let hints = self
+            .session
+            .on_toolbar_tool_click(group_idx, option_held, click_count, vp);
+        self.apply_hints(hints);
+        // Keep keyboard focus on canvas so Photoshop shortcuts & live modifiers work immediately!
+        let _ = self.main_window.makeFirstResponder(Some(&self.main_canvas));
     }
 
     fn show_tool_group_flyout(&self, group_idx: usize, anchor: &NSButton, _event: &NSEvent) {
@@ -1763,14 +1848,12 @@ impl MacAppState {
             let tint = if is_active {
                 NSColor::whiteColor()
             } else {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.72, 0.73, 0.76, 1.0)
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.78, 0.82, 1.0)
             };
             btn.setContentTintColor(Some(&tint));
-            accent_box.setHidden(!is_active);
-            if is_active {
-                accent_box.setFillColor(&rgba8_to_nscolor(SpectrumDark::SELECTED_WELL));
-                accent_box.setBorderColor(&rgba8_to_nscolor(SpectrumDark::ACCENT));
-            }
+            btn.ivars().active.set(is_active);
+            NSView::setNeedsDisplay(btn, true);
+            accent_box.setHidden(true);
         }
         self.fg_well
             .setColor(&rgb8_to_nscolor(self.session.fg_color));
@@ -2846,6 +2929,7 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                 group_idx: gidx,
                 has_subtools: group.len() > 1,
                 hovered: Cell::new(false),
+                active: Cell::new(false),
             });
             unsafe {
                 msg_send![

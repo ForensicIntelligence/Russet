@@ -33,6 +33,7 @@ fn gdk_mods(state: gdk::ModifierType, space_held: bool) -> Modifiers {
         alt: state.contains(gdk::ModifierType::ALT_MASK),
         ctrl: state.contains(gdk::ModifierType::CONTROL_MASK),
         space: space_held,
+        caps_lock: state.contains(gdk::ModifierType::LOCK_MASK),
     }
 }
 
@@ -61,9 +62,74 @@ fn map_gdk_key(key: gdk::Key) -> Option<KeyCode> {
     }
 }
 
+fn build_gtk_gunsight_cursor() -> gdk::Cursor {
+    let sz: i32 = 25;
+    let c: i32 = 12;
+    let mut data = vec![0u8; (sz * sz * 4) as usize];
+    let mut put = |x: i32, y: i32, r: u8, g: u8, b: u8, a: u8| {
+        if x >= 0 && y >= 0 && x < sz && y < sz {
+            let i = ((y * sz + x) * 4) as usize;
+            data[i] = r;
+            data[i + 1] = g;
+            data[i + 2] = b;
+            data[i + 3] = a;
+        }
+    };
+    // Black outer halo for N/S/E/W open-center arms + center pip
+    for d in 3..=10 {
+        for off in -1..=1 {
+            put(c + off, c - d, 0, 0, 0, 235);
+            put(c + off, c + d, 0, 0, 0, 235);
+            put(c - d, c + off, 0, 0, 0, 235);
+            put(c + d, c + off, 0, 0, 0, 235);
+        }
+    }
+    for oy in -1..=1 {
+        for ox in -1..=1 {
+            put(c + ox, c + oy, 0, 0, 0, 235);
+        }
+    }
+    // Crisp white inner arms + 1px center dot
+    for d in 4..=9 {
+        put(c, c - d, 255, 255, 255, 255);
+        put(c, c + d, 255, 255, 255, 255);
+        put(c - d, c, 255, 255, 255, 255);
+        put(c + d, c, 255, 255, 255, 255);
+    }
+    put(c, c, 255, 255, 255, 255);
+    let bytes = gtk4::glib::Bytes::from_owned(data);
+    let tex = gdk::MemoryTexture::new(
+        sz,
+        sz,
+        gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        (sz * 4) as usize,
+    );
+    gdk::Cursor::from_texture(&tex, c, c, None)
+}
+
 pub fn apply_gtk_cursor(area: &DrawingArea, kind: CursorKind) {
+    if kind == CursorKind::Crosshair {
+        let cur = build_gtk_gunsight_cursor();
+        area.set_cursor(Some(&cur));
+        return;
+    }
     let name = match kind {
-        CursorKind::Crosshair | CursorKind::Eyedropper => "crosshair",
+        CursorKind::Crosshair
+        | CursorKind::Eyedropper
+        | CursorKind::EyedropperBg
+        | CursorKind::ColorSampler
+        | CursorKind::CloneTarget
+        | CursorKind::Lasso
+        | CursorKind::PolygonLasso
+        | CursorKind::PolygonLassoClose
+        | CursorKind::MagicWand
+        | CursorKind::QuickSelectPlus
+        | CursorKind::QuickSelectMinus
+        | CursorKind::Crop
+        | CursorKind::Ruler
+        | CursorKind::PaintBucket
+        | CursorKind::Pen => "crosshair",
         CursorKind::ZoomIn => "zoom-in",
         CursorKind::ZoomOut => "zoom-out",
         CursorKind::OpenHand => "grab",
@@ -73,8 +139,9 @@ pub fn apply_gtk_cursor(area: &DrawingArea, kind: CursorKind) {
         CursorKind::ResizeNS => "ns-resize",
         CursorKind::ResizeNWSE => "nwse-resize",
         CursorKind::ResizeNESW => "nesw-resize",
-        CursorKind::Move => "move",
-        CursorKind::Default | CursorKind::Rotate => "default",
+        CursorKind::Move | CursorKind::SelectionMove | CursorKind::SelectionCutMove => "move",
+        CursorKind::MoveDuplicate => "copy",
+        CursorKind::Default | CursorKind::Rotate | CursorKind::CropRotate => "default",
     };
     area.set_cursor(gdk::Cursor::from_name(name, None).as_ref());
 }
@@ -121,7 +188,7 @@ pub fn build_canvas_widget(tab_uid: u64) -> DrawingArea {
     let click = GestureClick::new();
     click.set_button(0);
     let area_p = area.clone();
-    click.connect_pressed(move |g, _n_press, x, y| {
+    click.connect_pressed(move |g, n_press, x, y| {
         area_p.grab_focus();
         let vp = Vec2::new(area_p.width().max(1) as f32, area_p.height().max(1) as f32);
         let button_num = g.current_button();
@@ -139,20 +206,20 @@ pub fn build_canvas_widget(tab_uid: u64) -> DrawingArea {
             2 => PointerButton::Middle,
             _ => PointerButton::Secondary,
         };
+        let clicks = n_press.clamp(1, 255) as u8;
         let st = g.current_event_state();
         with_linux_app(|app| {
             let mods = gdk_mods(st, app.space_held);
-            if let Some(tab_idx) = app.resolve_tab_index(tab_uid) {
-                app.session.active_tab = tab_idx;
-                let hints = app.session.on_pointer_down(
-                    tab_idx,
-                    Point2::new(x as f32, y as f32),
-                    vp,
-                    btn,
-                    mods,
-                );
-                app.apply_hints(hints);
-            }
+            let tab_idx = app.resolve_tab_index(tab_uid).unwrap_or(usize::MAX);
+            let (outcome, hints) = app.session.on_pointer_down_clicks(
+                tab_idx,
+                Point2::new(x as f32, y as f32),
+                vp,
+                btn,
+                mods,
+                clicks,
+            );
+            app.handle_command_outcome(outcome, hints);
         });
     });
     let area_r = area.clone();
@@ -554,7 +621,7 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
             let _ = cr.show_text(&format!("#{idx}"));
         }
 
-        // 10. Modifier badge (+ / - / x / Copy / Sample / Clone)
+        // 10. Modifier badge (+ / - / x / Copy / Sample / Clone / Close / Constrain / Center / BG)
         if ov.cursor_badge != CursorBadge::None {
             if let Some(hp) = ov.cursor_pos {
                 let sym = match ov.cursor_badge {
@@ -564,20 +631,99 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
                     CursorBadge::Duplicate => "++",
                     CursorBadge::SampleColor => "o",
                     CursorBadge::CloneSource => "@",
+                    CursorBadge::CloseLoop => "O",
+                    CursorBadge::Constrain => "[]",
+                    CursorBadge::Center => "()",
+                    CursorBadge::Background => "BG",
                     CursorBadge::None => "",
                 };
                 if !sym.is_empty() {
                     let bx = hp.x as f64 + 12.0;
                     let by = hp.y as f64 + 12.0;
+                    let bw = if sym.len() > 1 { 24.0 } else { 18.0 };
                     cr.set_source_rgba(0.12, 0.13, 0.15, 0.92);
-                    cr.rectangle(bx, by, 18.0, 16.0);
+                    cr.rectangle(bx, by, bw, 16.0);
                     let _ = cr.fill();
                     cr.set_source_rgb(1.0, 1.0, 1.0);
-                    cr.set_font_size(11.0);
+                    cr.set_font_size(10.5);
                     cr.move_to(bx + 4.0, by + 12.0);
                     let _ = cr.show_text(sym);
                 }
             }
+        }
+
+        // 10b. Live Cyan Photoshop Guides (dragged from Rulers)
+        if !ov.guides_screen.is_empty() {
+            cr.set_source_rgba(0.29, 0.88, 1.0, 0.92);
+            cr.set_line_width(1.0);
+            for &(a, b) in &ov.guides_screen {
+                cr.move_to(a.x as f64, a.y as f64);
+                cr.line_to(b.x as f64, b.y as f64);
+            }
+            let _ = cr.stroke();
+        }
+
+        // 10c. Live Ctrl+Alt+Drag Ruby Brush Size/Hardness HUD
+        if let Some((center, radius, hardness)) = ov.brush_hud_drag {
+            let r = (radius as f64).max(3.0);
+            let alpha = 0.25 + 0.50 * (hardness as f64);
+            cr.set_source_rgba(0.92, 0.14, 0.20, alpha);
+            cr.arc(
+                center.x as f64,
+                center.y as f64,
+                r,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            let _ = cr.fill_preserve();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.set_line_width(1.2);
+            let _ = cr.stroke();
+        }
+
+        // 10d. Live Two-Tone Eyedropper Color Sampling Ring HUD
+        if let Some((cp, new_rgb, prev_rgb)) = ov.eyedropper_ring {
+            let cx = cp.x as f64;
+            let cy = cp.y as f64;
+            let r = 34.0;
+            cr.set_source_rgba(0.50, 0.50, 0.50, 0.95);
+            cr.set_line_width(10.0);
+            cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+            cr.set_line_width(7.5);
+            cr.set_source_rgb(
+                new_rgb[0] as f64 / 255.0,
+                new_rgb[1] as f64 / 255.0,
+                new_rgb[2] as f64 / 255.0,
+            );
+            cr.arc(cx, cy, r, std::f64::consts::PI, std::f64::consts::TAU);
+            let _ = cr.stroke();
+            cr.set_source_rgb(
+                prev_rgb[0] as f64 / 255.0,
+                prev_rgb[1] as f64 / 255.0,
+                prev_rgb[2] as f64 / 255.0,
+            );
+            cr.arc(cx, cy, r, 0.0, std::f64::consts::PI);
+            let _ = cr.stroke();
+        }
+
+        // 10e. Live Rotate View Compass HUD
+        if let Some((center, rot)) = ov.rotate_compass {
+            let cx = center.x as f64;
+            let cy = center.y as f64;
+            let r = 38.0;
+            cr.set_source_rgba(0.10, 0.11, 0.13, 0.78);
+            cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.set_line_width(1.5);
+            let _ = cr.stroke();
+            let ang = rot as f64 - std::f64::consts::FRAC_PI_2;
+            cr.set_source_rgb(0.95, 0.22, 0.25);
+            cr.set_line_width(2.5);
+            cr.move_to(cx, cy);
+            cr.line_to(cx + ang.cos() * (r - 6.0), cy + ang.sin() * (r - 6.0));
+            let _ = cr.stroke();
         }
 
         // 11. Live Adobe dark floating HUD readout pill (W/H, D/A, dX/dY, Zoom%)

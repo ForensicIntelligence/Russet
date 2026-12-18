@@ -78,8 +78,9 @@ button.russet-tool-btn:hover {
     color: #FFFFFF;
 }
 button.russet-tool-active {
-    background-color: #1E1F23;
-    border: 1.5px solid #2680EB;
+    background-color: #1C3D6B;
+    border: 1.8px solid #388FFA;
+    border-left: 3.5px solid #52AEFF;
     color: #FFFFFF;
 }
 button.russet-quick-mask-active {
@@ -1577,23 +1578,23 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
             };
             let btn = Button::with_label(&lbl);
             btn.add_css_class("russet-tool-btn");
-            btn.connect_clicked(move |_| {
+            let lclick = GestureClick::new();
+            lclick.set_button(1);
+            lclick.connect_pressed(move |g, n_press, _, _| {
+                let alt = g
+                    .current_event_state()
+                    .contains(gdk::ModifierType::ALT_MASK);
+                let clicks = n_press.clamp(1, 255) as u8;
                 with_linux_app(|st| {
-                    let group = ActiveTool::GROUPS[gidx];
-                    let next = if let Some(pos) = group.iter().position(|&t| t == st.session.tool) {
-                        group[(pos + 1) % group.len()]
-                    } else {
-                        st.session
-                            .remembered_tools
-                            .get(&gidx)
-                            .copied()
-                            .unwrap_or(group[0])
-                    };
-                    st.session.select_tool(next);
-                    st.refresh_chrome();
-                    st.invalidate_all_canvases();
+                    let vp = russet_ui_core::Vec2::new(
+                        st.main_canvas.width().max(1) as f32,
+                        st.main_canvas.height().max(1) as f32,
+                    );
+                    let hints = st.session.on_toolbar_tool_click(gidx, alt, clicks, vp);
+                    st.apply_hints(hints);
                 });
             });
+            btn.add_controller(lclick);
 
             // Right-click sub-tool flyout popover
             let rclick = GestureClick::new();

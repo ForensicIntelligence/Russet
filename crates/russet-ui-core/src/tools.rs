@@ -381,6 +381,7 @@ pub struct Modifiers {
     pub cmd: bool,
     pub ctrl: bool,
     pub space: bool,
+    pub caps_lock: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,19 +413,62 @@ pub enum KeyCode {
     Quote,
 }
 
-/// Semantic cursor requested by `RussetSession` for the OS shell to display natively.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Semantic Adobe Photoshop 27.2 cursor requested by `RussetSession` for native OS shells.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum CursorKind {
     #[default]
     Default,
+    /// Iconic Photoshop open-center high-contrast precision gunsight (Marquee, Shapes, Gradient, CapsLock Brush).
     Crosshair,
+    /// Move Tool black/white pointer + 4-way cross badge.
     Move,
+    /// Move Tool + Option/Alt (or Cmd+Option): Photoshop double-arrow duplicate cursor.
+    MoveDuplicate,
+    /// Hovering inside an existing selection with Marquee/Lasso: arrow + dashed selection box.
+    SelectionMove,
+    /// Cmd + hovering inside a selection: arrow + scissors (cut & move pixels).
+    SelectionCutMove,
+    /// Lasso rope cursor.
+    Lasso,
+    /// Polygonal / Magnetic Lasso cursor.
+    PolygonLasso,
+    /// Polygonal Lasso hovering near starting vertex (`○` close loop).
+    PolygonLassoClose,
+    /// Magic Wand with sparkle tip.
+    MagicWand,
+    /// Quick Selection brush with `+` center.
+    QuickSelectPlus,
+    /// Quick Selection brush with `−` center (Option/Alt).
+    QuickSelectMinus,
+    /// Crop interlocking brackets.
+    Crop,
+    /// Curved double-arrow rotate outside crop/transform corners.
+    CropRotate,
+    /// Open grabbing hand (Hand tool / Space hold).
     OpenHand,
+    /// Closed grabbing hand (dragging pan / Space-reposition).
     ClosedHand,
+    /// Magnifying glass with `+` inside lens.
     ZoomIn,
+    /// Magnifying glass with `−` inside lens (Option/Alt).
     ZoomOut,
+    /// I-Beam text cursor.
     Text,
+    /// Eyedropper pipette (foreground).
     Eyedropper,
+    /// Eyedropper pipette + BG swatch (Option/Alt).
+    EyedropperBg,
+    /// Color Sampler pipette + crosshair.
+    ColorSampler,
+    /// Ruler measurement tool.
+    Ruler,
+    /// Clone Stamp / Healing Brush Option-hold target gunsight (`⊕`).
+    CloneTarget,
+    /// Paint Bucket tilted bucket.
+    PaintBucket,
+    /// Pen / Curvature Pen fountain nib.
+    Pen,
+    /// Rotate View compass cursor.
     Rotate,
     ResizeNWSE,
     ResizeNESW,
@@ -433,7 +477,7 @@ pub enum CursorKind {
 }
 
 /// Small Adobe Photoshop modifier badge rendered next to the pointer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum CursorBadge {
     #[default]
     None,
@@ -443,6 +487,10 @@ pub enum CursorBadge {
     Duplicate,
     SampleColor,
     CloneSource,
+    CloseLoop,
+    Constrain,
+    Center,
+    Background,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

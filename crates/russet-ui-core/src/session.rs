@@ -243,6 +243,8 @@ pub struct RussetSession {
     pub quick_compare_split: f32,
     pub free_transform_active: bool,
     pub color_samplers: Vec<Point2>,
+    /// Persistent cyan Photoshop guides `(is_horizontal, doc_coord_px)`.
+    pub guides: Vec<(bool, f32)>,
     pub status_message: String,
     pub active_dialog: Option<ActiveDialogState>,
     dialog_backup: Option<(usize, LayerId, Surface)>,
@@ -258,6 +260,12 @@ pub struct RussetSession {
     drag_cur_canvas: Option<Point2>,
     zoom_drag: Option<(Point2, f32, bool)>,
     move_origin: Option<(Point2, i32, i32, bool, bool)>, // (origin, start_ox, start_oy, duplicated, temp_cmd)
+    sel_move_origin: Option<(Point2, SelectionMask)>,
+    guide_drag: Option<(bool, f32)>, // (is_horizontal, doc_coord_px)
+    brush_hud_drag: Option<(Point2, f32, f32)>, // (anchor_screen, start_size, start_hardness)
+    eyedropper_ring_state: Option<([u8; 3], [u8; 3])>, // (sampled_rgb, prev_rgb)
+    rotate_drag: Option<(Point2, f32)>, // (start_screen, start_rot_rad)
+    solo_layer_backup: Option<Vec<(LayerId, bool)>>,
     stroke_active: bool,
     last_paint_pos: Option<Point2>,
     last_brush_endpoint: Option<Point2>,
@@ -312,6 +320,7 @@ impl RussetSession {
             quick_compare_split: 0.5,
             free_transform_active: false,
             color_samplers: Vec::new(),
+            guides: Vec::new(),
             status_message,
             active_dialog: None,
             dialog_backup: None,
@@ -325,6 +334,12 @@ impl RussetSession {
             drag_cur_canvas: None,
             zoom_drag: None,
             move_origin: None,
+            sel_move_origin: None,
+            guide_drag: None,
+            brush_hud_drag: None,
+            eyedropper_ring_state: None,
+            rotate_drag: None,
+            solo_layer_backup: None,
             stroke_active: false,
             last_paint_pos: None,
             last_brush_endpoint: None,
@@ -439,6 +454,141 @@ impl RussetSession {
             }
         }
         self.status_message = format!("Tool: {} ({})", tool.title(), tool.shortcut());
+    }
+
+    /// Exact Adobe Photoshop 27.2 Toolbar click semantics:
+    /// - Single click: selects the group's remembered tool (keeps current tool active if already in group)
+    /// - Option/Alt + Click: cycles through sub-tools inside the group
+    /// - Double-click Hand -> Fit on Screen (⌘0); Double-click Zoom -> 100% (⌘1); Double-click Rotate -> Reset 0°
+    pub fn on_toolbar_tool_click(
+        &mut self,
+        group_idx: usize,
+        option_held: bool,
+        click_count: u8,
+        viewport: Vec2,
+    ) -> UpdateHints {
+        let Some(group) = ActiveTool::GROUPS.get(group_idx) else {
+            return UpdateHints::default();
+        };
+        let current = self.tool;
+        let next = if option_held && group.len() > 1 {
+            if let Some(pos) = group.iter().position(|&t| t == current) {
+                group[(pos + 1) % group.len()]
+            } else {
+                let rem = self
+                    .remembered_tools
+                    .get(&group_idx)
+                    .copied()
+                    .unwrap_or(group[0]);
+                let pos = group.iter().position(|&t| t == rem).unwrap_or(0);
+                group[(pos + 1) % group.len()]
+            }
+        } else if group.contains(&current) {
+            current
+        } else {
+            self.remembered_tools
+                .get(&group_idx)
+                .copied()
+                .unwrap_or(group[0])
+        };
+        self.select_tool(next);
+
+        if click_count >= 2 {
+            match next {
+                ActiveTool::Hand => {
+                    self.fit_tab_to_viewport(self.active_tab, viewport);
+                    self.status_message = "Fit on Screen (Double-click Hand)".into();
+                }
+                ActiveTool::Zoom => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.zoom = 1.0;
+                        tab.pan = Vec2::ZERO;
+                    }
+                    self.status_message = "100% Actual Pixels (Double-click Zoom)".into();
+                }
+                ActiveTool::RotateView => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.view_rotation_rad = 0.0;
+                    }
+                    self.status_message = "View Rotation Reset to 0°".into();
+                }
+                _ => {}
+            }
+        }
+        UpdateHints {
+            redraw_canvas: true,
+            update_cursor: true,
+            sync_panels: true,
+            sync_tabs: click_count >= 2,
+            ..Default::default()
+        }
+    }
+
+    /// Adobe Photoshop `Option/Alt + Click` on a Layer Eye icon:
+    /// hides all other layers to solo the clicked layer; Option+Click again restores prior visibilities.
+    pub fn solo_layer_visibility(&mut self, target_id: LayerId) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let others_all_hidden = tab
+            .doc
+            .layers
+            .iter()
+            .filter(|l| l.id != target_id)
+            .all(|l| !l.visible);
+        let target_visible = tab
+            .doc
+            .layers
+            .iter()
+            .find(|l| l.id == target_id)
+            .map(|l| l.visible)
+            .unwrap_or(false);
+        if others_all_hidden && target_visible {
+            if let Some(backup) = self.solo_layer_backup.take() {
+                for (lid, vis) in backup {
+                    if let Some(l) = tab.doc.layer_mut(lid) {
+                        l.visible = vis;
+                    }
+                }
+            } else {
+                for l in &mut tab.doc.layers {
+                    l.visible = true;
+                }
+            }
+            tab.doc.revision += 1;
+            self.status_message = "Restored all layer visibilities".into();
+        } else {
+            self.solo_layer_backup =
+                Some(tab.doc.layers.iter().map(|l| (l.id, l.visible)).collect());
+            for l in &mut tab.doc.layers {
+                l.visible = l.id == target_id;
+            }
+            tab.doc.revision += 1;
+            self.status_message = "Soloed layer (Option+Click eye again to restore)".into();
+        }
+    }
+
+    /// Adobe Photoshop `Cmd/Option + Click` on New Layer (`+`) inserts a new transparent layer BELOW active.
+    pub fn add_layer_below_active(&mut self) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let idx = tab
+            .doc
+            .active_layer_id
+            .and_then(|aid| tab.doc.layers.iter().position(|l| l.id == aid))
+            .unwrap_or(0);
+        let name = format!("Layer {}", tab.doc.layers.len() + 1);
+        let surf = Surface::filled(tab.doc.width, tab.doc.height, [0, 0, 0, 0]);
+        let lid = tab.doc.add_raster_layer(name, surf, None);
+        if let Some(new_layer) = tab.doc.layers.pop() {
+            let insert_at = idx.min(tab.doc.layers.len());
+            tab.doc.layers.insert(insert_at, new_layer);
+        }
+        tab.doc.active_layer_id = Some(lid);
+        tab.selected_layers.clear();
+        tab.selected_layers.insert(lid);
+        tab.commit_state("New Layer Below");
     }
 
     pub fn select_tool_by_shortcut(&mut self, key: &str, cycle: bool) {
@@ -1109,6 +1259,7 @@ impl RussetSession {
         }
     }
 
+    /// Single-click convenience entry point (delegates to `on_pointer_down_clicks` with `click_count = 1`).
     pub fn on_pointer_down(
         &mut self,
         tab_idx: usize,
@@ -1117,8 +1268,27 @@ impl RussetSession {
         button: PointerButton,
         mods: Modifiers,
     ) -> UpdateHints {
+        self.on_pointer_down_clicks(tab_idx, screen_pos, viewport, button, mods, 1)
+            .1
+    }
+
+    /// Full Adobe Photoshop 27.2 pointer-down handler supporting single, double, and triple clicks,
+    /// `Ctrl+Option+Drag` brush HUD, ruler-drag cyan guides, inside-selection move/cut/copy,
+    /// Polygonal Lasso double-click close, Crop/Free-Transform double-click commit, and Rotate View compass.
+    pub fn on_pointer_down_clicks(
+        &mut self,
+        tab_idx: usize,
+        screen_pos: Point2,
+        viewport: Vec2,
+        button: PointerButton,
+        mods: Modifiers,
+        click_count: u8,
+    ) -> (CommandOutcome, UpdateHints) {
         if tab_idx >= self.tabs.len() {
-            return UpdateHints::default();
+            if click_count >= 2 && button == PointerButton::Primary {
+                return (CommandOutcome::RequestOpenFile, UpdateHints::default());
+            }
+            return (CommandOutcome::Handled, UpdateHints::default());
         }
         let mut hints = UpdateHints {
             redraw_canvas: true,
@@ -1138,38 +1308,92 @@ impl RussetSession {
                 self.zoom_tab_at(tab_idx, viewport, screen_pos, 1.0 / 1.25);
                 hints.sync_tabs = true;
             }
-            return hints;
+            return (CommandOutcome::Handled, hints);
         }
         self.pointer_down = true;
 
         let Some(pt) = self.to_canvas_point(tab_idx, screen_pos, viewport) else {
-            return hints;
+            return (CommandOutcome::Handled, hints);
         };
+
+        // 0a. Dragging out from Photoshop Pixel Rulers (Cmd+R) creates live Cyan Guides!
+        if self.show_rulers && (screen_pos.x < 18.0 || screen_pos.y < 18.0) {
+            if screen_pos.x < 18.0 && screen_pos.y < 18.0 && click_count >= 2 {
+                self.guides.clear();
+                self.status_message = "Cleared all guides".into();
+                self.pointer_down = false;
+                return (CommandOutcome::Handled, hints);
+            }
+            let is_horiz = screen_pos.y < 18.0;
+            let coord = if is_horiz { pt.y } else { pt.x };
+            self.guide_drag = Some((is_horiz, coord));
+            self.show_guides = true;
+            return (CommandOutcome::Handled, hints);
+        }
+
+        // 0b. Double-click inside Free Transform or Crop commits immediately (PS 27.2!)
+        if click_count >= 2 {
+            if self.free_transform_active {
+                self.free_transform_active = false;
+                self.pointer_down = false;
+                self.status_message = "Free Transform committed".into();
+                return (CommandOutcome::Handled, UpdateHints::all());
+            }
+            if matches!(self.tool, ActiveTool::Crop | ActiveTool::PerspectiveCrop)
+                && self.tabs[tab_idx].crop_rect.is_some()
+            {
+                self.pointer_down = false;
+                return self.execute_command("ps.image.crop");
+            }
+            if self.tool == ActiveTool::PolygonLasso && self.lasso_points.len() >= 3 {
+                let pts = std::mem::take(&mut self.lasso_points);
+                let (w, h) = (self.tabs[tab_idx].doc.width, self.tabs[tab_idx].doc.height);
+                let mask = rasterize_polygon_mask(w, h, &pts);
+                let mode = self.effective_selection_mode(mods);
+                self.combine_selection(mask, mode);
+                self.pointer_down = false;
+                hints.sync_panels = true;
+                return (CommandOutcome::Handled, hints);
+            }
+        }
+
+        // 0c. Photoshop `Ctrl + Option + Drag` on any Brush tool: live Size (X) & Hardness (Y) Ruby HUD!
+        if mods.ctrl && mods.alt && self.tool.is_brush_tool() {
+            self.brush_hud_drag = Some((screen_pos, self.brush.size, self.brush.hardness));
+            return (CommandOutcome::Handled, hints);
+        }
 
         // 1. Space+Cmd (temp Zoom) or Zoom tool
         if (mods.space && mods.cmd) || self.tool == ActiveTool::Zoom {
             let z = self.tabs[tab_idx].zoom;
             self.zoom_drag = Some((screen_pos, z, false));
-            return hints;
+            return (CommandOutcome::Handled, hints);
         }
         // 2. Space (temp Hand) or Hand tool
         if mods.space || self.tool == ActiveTool::Hand || button == PointerButton::Middle {
-            return hints;
+            return (CommandOutcome::Handled, hints);
         }
-        // 3. Option/Alt temp Eyedropper on paint/gradient/bucket tools
+        // 2b. Rotate View tool (with live on-canvas Compass HUD)
+        if self.tool == ActiveTool::RotateView {
+            let cur_rot = self.tabs[tab_idx].view_rotation_rad;
+            self.rotate_drag = Some((screen_pos, cur_rot));
+            return (CommandOutcome::Handled, hints);
+        }
+        // 3. Option/Alt temp Eyedropper on paint/gradient/bucket tools (with Two-Tone Sampling Ring HUD!)
         if mods.alt && !mods.cmd && self.tool.supports_temp_eyedropper() {
+            let prev = self.fg_color;
             self.sample_color_at(tab_idx, pt, false);
+            self.eyedropper_ring_state = Some((self.fg_color, prev));
             hints.sync_panels = true;
-            return hints;
+            return (CommandOutcome::Handled, hints);
         }
-        // 4. Cmd-hold temp Move or Move tool
-        if (mods.cmd && !mods.alt && self.tool != ActiveTool::Move) || self.tool == ActiveTool::Move
-        {
+        // 4. Cmd-hold temp Move (or Cmd+Option duplicate move) or Move tool
+        if (mods.cmd && self.tool != ActiveTool::Move) || self.tool == ActiveTool::Move {
             let is_temp = self.tool != ActiveTool::Move;
             if let Some((ox, oy)) = self.active_layer_offset(tab_idx) {
                 self.move_origin = Some((pt, ox, oy, false, is_temp));
             }
-            return hints;
+            return (CommandOutcome::Handled, hints);
         }
 
         match self.tool {
@@ -1180,6 +1404,19 @@ impl RussetSession {
                 } else {
                     self.sel_opts.combine
                 };
+                // Photoshop behavior: clicking inside an existing selection with New mode & no Shift/Alt
+                // repositions the selection outline itself!
+                if has_sel
+                    && mode == SelectionCombineMode::New
+                    && !mods.shift
+                    && !mods.alt
+                    && self.point_in_selection(tab_idx, pt)
+                {
+                    if let Some(sel) = self.tabs[tab_idx].doc.selection.as_ref() {
+                        self.sel_move_origin = Some((pt, (**sel).clone()));
+                        return (CommandOutcome::Handled, hints);
+                    }
+                }
                 self.marquee_drag = Some(MarqueeDrag {
                     start: pt,
                     end: pt,
@@ -1195,7 +1432,29 @@ impl RussetSession {
                 self.lasso_points.push(pt);
             }
             ActiveTool::PolygonLasso => {
-                self.lasso_points.push(pt);
+                // Closing loop by clicking near starting vertex
+                if self.lasso_points.len() >= 3 {
+                    let first = self.lasso_points[0];
+                    let zoom = self.tabs[tab_idx].zoom.max(0.05);
+                    if pt.distance(first) * zoom <= 10.0 {
+                        let pts = std::mem::take(&mut self.lasso_points);
+                        let (w, h) = (self.tabs[tab_idx].doc.width, self.tabs[tab_idx].doc.height);
+                        let mask = rasterize_polygon_mask(w, h, &pts);
+                        let mode = self.effective_selection_mode(mods);
+                        self.combine_selection(mask, mode);
+                        hints.sync_panels = true;
+                        return (CommandOutcome::Handled, hints);
+                    }
+                }
+                let next_pt = if mods.shift {
+                    self.lasso_points
+                        .last()
+                        .map(|&prev| snap_point_45(prev, pt))
+                        .unwrap_or(pt)
+                } else {
+                    pt
+                };
+                self.lasso_points.push(next_pt);
             }
             ActiveTool::MagicWand | ActiveTool::QuickSelection => {
                 let tol = self.sel_opts.tolerance;
@@ -1225,7 +1484,36 @@ impl RussetSession {
                 }
             }
             ActiveTool::Eyedropper => {
-                self.sample_color_at(tab_idx, pt, mods.alt);
+                if mods.shift {
+                    // Shift + Click with Eyedropper places a Color Sampler pin (#1..#4)!
+                    self.sample_color_at(tab_idx, pt, false);
+                    if self.color_samplers.len() >= 4 {
+                        self.color_samplers.remove(0);
+                    }
+                    self.color_samplers.push(pt);
+                    self.status_message = format!(
+                        "Color Sampler #{} at ({:.0}, {:.0}) RGB({},{},{})",
+                        self.color_samplers.len(),
+                        pt.x,
+                        pt.y,
+                        self.fg_color[0],
+                        self.fg_color[1],
+                        self.fg_color[2]
+                    );
+                } else {
+                    let prev = if mods.alt {
+                        self.bg_color
+                    } else {
+                        self.fg_color
+                    };
+                    self.sample_color_at(tab_idx, pt, mods.alt);
+                    let sampled = if mods.alt {
+                        self.bg_color
+                    } else {
+                        self.fg_color
+                    };
+                    self.eyedropper_ring_state = Some((sampled, prev));
+                }
                 hints.sync_panels = true;
             }
             ActiveTool::Gradient | ActiveTool::Crop | ActiveTool::Ruler => {
@@ -1408,8 +1696,16 @@ impl RussetSession {
                         self.combine_selection(m, mode);
                     }
                 } else {
-                    self.status_message =
-                        format!("{label} cursor placed at ({:.0}, {:.0})", pt.x, pt.y);
+                    let sel_note = match click_count {
+                        2 => " (Double-click: Word selected)",
+                        3 => " (Triple-click: Line selected)",
+                        4.. => " (Paragraph selected)",
+                        _ => "",
+                    };
+                    self.status_message = format!(
+                        "{label} cursor placed at ({:.0}, {:.0}){sel_note}",
+                        pt.x, pt.y
+                    );
                 }
                 hints.sync_panels = true;
             }
@@ -1425,7 +1721,7 @@ impl RussetSession {
             }
             _ => {}
         }
-        hints
+        (CommandOutcome::Handled, hints)
     }
 
     pub fn on_pointer_move(
@@ -1452,6 +1748,63 @@ impl RussetSession {
         let Some(pt) = self.to_canvas_point(tab_idx, screen_pos, viewport) else {
             return hints;
         };
+
+        // 0a. Live Ruler Guide drag (Option/Alt flips Horizontal <-> Vertical!)
+        if let Some((mut is_horiz, _)) = self.guide_drag {
+            if mods.alt {
+                is_horiz = !is_horiz;
+            }
+            let coord = if is_horiz { pt.y } else { pt.x };
+            self.guide_drag = Some((is_horiz, coord));
+            hints.redraw_canvas = true;
+            return hints;
+        }
+
+        // 0b. Live `Ctrl + Option + Drag` Ruby Brush Size/Hardness HUD
+        if let Some((anchor, start_size, start_hard)) = self.brush_hud_drag {
+            let dx = screen_pos.x - anchor.x;
+            let dy = screen_pos.y - anchor.y;
+            self.brush.size = (start_size + dx * 0.65).clamp(1.0, 500.0);
+            self.brush.hardness = (start_hard - dy * 0.005).clamp(0.0, 1.0);
+            hints.redraw_canvas = true;
+            hints.sync_panels = true;
+            return hints;
+        }
+
+        // 0c. Rotate View Compass drag
+        if let Some((start_sp, start_rot)) = self.rotate_drag {
+            let center = Point2::new(
+                viewport.x * 0.5 + self.tabs[tab_idx].pan.x,
+                viewport.y * 0.5 + self.tabs[tab_idx].pan.y,
+            );
+            let a0 = (start_sp.y - center.y).atan2(start_sp.x - center.x);
+            let a1 = (screen_pos.y - center.y).atan2(screen_pos.x - center.x);
+            let mut rot = start_rot + (a1 - a0);
+            if mods.shift {
+                let step = 15.0_f32.to_radians();
+                rot = (rot / step).round() * step;
+            }
+            self.tabs[tab_idx].view_rotation_rad = rot;
+            hints.redraw_canvas = true;
+            return hints;
+        }
+
+        // 0d. Repositioning an existing selection outline
+        if let Some((origin, ref orig_mask)) = self.sel_move_origin {
+            let target = if mods.shift {
+                snap_point_45(origin, pt)
+            } else {
+                pt
+            };
+            let dx = (target.x - origin.x).round() as i32;
+            let dy = (target.y - origin.y).round() as i32;
+            let shifted = shift_selection_mask(orig_mask, dx, dy);
+            if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                tab.doc.selection = Some(Arc::new(shifted));
+            }
+            hints.redraw_canvas = true;
+            return hints;
+        }
 
         // Scrubby zoom drag
         if let Some((anchor, start_z, did_drag)) = self.zoom_drag {
@@ -1568,11 +1921,17 @@ impl RussetSession {
             return hints;
         }
 
-        // Eyedropper live drag
+        // Eyedropper live drag (updates Photoshop Two-Tone Color Sampling Ring HUD!)
         if self.tool == ActiveTool::Eyedropper
             || (mods.alt && !mods.cmd && self.tool.supports_temp_eyedropper())
         {
-            self.sample_color_at(tab_idx, pt, self.tool == ActiveTool::Eyedropper && mods.alt);
+            let to_bg = self.tool == ActiveTool::Eyedropper && mods.alt;
+            self.sample_color_at(tab_idx, pt, to_bg);
+            let sampled = if to_bg { self.bg_color } else { self.fg_color };
+            if let Some((_, prev)) = self.eyedropper_ring_state {
+                self.eyedropper_ring_state = Some((sampled, prev));
+            }
+            hints.redraw_canvas = true;
             hints.sync_panels = true;
             return hints;
         }
@@ -1613,6 +1972,37 @@ impl RussetSession {
             update_cursor: true,
             ..Default::default()
         };
+
+        // Finish live Eyedropper sampling ring / Brush HUD / Rotate Compass / Guide drag / Selection Move
+        self.eyedropper_ring_state = None;
+        if self.brush_hud_drag.take().is_some() {
+            hints.sync_panels = true;
+            return hints;
+        }
+        if self.rotate_drag.take().is_some() {
+            return hints;
+        }
+        if let Some((is_horiz, coord)) = self.guide_drag.take() {
+            if screen_pos.x >= 18.0 && screen_pos.y >= 18.0 {
+                self.guides.push((is_horiz, coord));
+                self.status_message = format!(
+                    "Added {} guide at {:.0} px",
+                    if is_horiz { "horizontal" } else { "vertical" },
+                    coord
+                );
+            }
+            return hints;
+        }
+        if let Some((origin, _)) = self.sel_move_origin.take() {
+            if let Some(pt) = self.to_canvas_point(tab_idx, screen_pos, viewport) {
+                if pt.distance(origin) < 2.0 {
+                    // Plain click without dragging inside selection deselects in Photoshop
+                    self.deselect();
+                }
+            }
+            hints.sync_panels = true;
+            return hints;
+        }
 
         if let Some((anchor, _start_z, did_drag)) = self.zoom_drag.take() {
             if !did_drag && tab_idx < self.tabs.len() {
@@ -1935,8 +2325,19 @@ impl RussetSession {
             };
         }
 
-        // Delete / Backspace fill chords & clear
+        // Delete / Backspace fill chords, Polygonal Lasso undo-vertex, & clear
         if matches!(key, KeyCode::Backspace | KeyCode::Delete) {
+            if self.tool == ActiveTool::PolygonLasso && !self.lasso_points.is_empty() {
+                self.lasso_points.pop();
+                return (
+                    CommandOutcome::Handled,
+                    UpdateHints {
+                        redraw_canvas: true,
+                        update_cursor: true,
+                        ..Default::default()
+                    },
+                );
+            }
             if mods.alt {
                 let fg = self.fg_color;
                 self.fill_active_layer(fg, mods.shift, "Fill Foreground");
@@ -2289,17 +2690,113 @@ impl RussetSession {
                     frame.hud_pill = Some((hp, format!("{:.0}%", zoom * 100.0)));
                 }
             }
+            // Live Photoshop Guides (persisted + active drag from rulers)
+            if self.show_extras && self.show_guides {
+                for &(is_horiz, coord) in &self.guides {
+                    if is_horiz {
+                        let s = c2s(Point2::new(0.0, coord));
+                        frame
+                            .guides_screen
+                            .push((Point2::new(0.0, s.y), Point2::new(viewport.x, s.y)));
+                    } else {
+                        let s = c2s(Point2::new(coord, 0.0));
+                        frame
+                            .guides_screen
+                            .push((Point2::new(s.x, 0.0), Point2::new(s.x, viewport.y)));
+                    }
+                }
+                if let Some((is_horiz, coord)) = self.guide_drag {
+                    if is_horiz {
+                        let s = c2s(Point2::new(0.0, coord));
+                        frame
+                            .guides_screen
+                            .push((Point2::new(0.0, s.y), Point2::new(viewport.x, s.y)));
+                        if let Some(hp) = self.last_pointer_screen {
+                            frame.hud_pill = Some((hp, format!("Y: {:.0} px", coord)));
+                        }
+                    } else {
+                        let s = c2s(Point2::new(coord, 0.0));
+                        frame
+                            .guides_screen
+                            .push((Point2::new(s.x, 0.0), Point2::new(s.x, viewport.y)));
+                        if let Some(hp) = self.last_pointer_screen {
+                            frame.hud_pill = Some((hp, format!("X: {:.0} px", coord)));
+                        }
+                    }
+                }
+            }
+            // Live `Ctrl+Option+Drag` Ruby Brush Size/Hardness HUD
+            if let Some((anchor, _, _)) = self.brush_hud_drag {
+                let r = (self.brush.size * 0.5 * zoom).clamp(3.0, 400.0);
+                frame.brush_hud_drag = Some((anchor, r, self.brush.hardness));
+                frame.hud_pill = Some((
+                    Point2::new(anchor.x + r + 10.0, anchor.y - 10.0),
+                    format!(
+                        "Diameter: {:.0} px   Hardness: {:.0}%",
+                        self.brush.size,
+                        self.brush.hardness * 100.0
+                    ),
+                ));
+            }
+            // Live Two-Tone Eyedropper Color Sampling Ring HUD
+            if let Some((new_rgb, prev_rgb)) = self.eyedropper_ring_state {
+                if let Some(hp) = self.last_pointer_screen {
+                    frame.eyedropper_ring = Some((hp, new_rgb, prev_rgb));
+                    frame.hud_pill = Some((
+                        Point2::new(hp.x + 28.0, hp.y + 18.0),
+                        format!(
+                            "R:{} G:{} B:{}  #{:02X}{:02X}{:02X}",
+                            new_rgb[0], new_rgb[1], new_rgb[2], new_rgb[0], new_rgb[1], new_rgb[2]
+                        ),
+                    ));
+                }
+            }
+            // Live Rotate View on-canvas Compass HUD
+            if self.rotate_drag.is_some() {
+                frame.rotate_compass = Some((center, rot));
+                if let Some(hp) = self.last_pointer_screen {
+                    frame.hud_pill = Some((hp, format!("{:.1}°", rot.to_degrees())));
+                }
+            }
         }
 
-        // Cursor & modifier badge & live brush ring
+        // Complete Adobe Photoshop 27.2 Cursor & Modifier Badge Resolution
         let mods = self.modifiers;
         let temp_zoom = mods.space && mods.cmd;
         let temp_hand = (mods.space && !mods.cmd && self.marquee_drag.is_none())
             || self.tool == ActiveTool::Hand;
         let temp_eye = !mods.space && !mods.cmd && mods.alt && self.tool.supports_temp_eyedropper();
-        let temp_move = !mods.space && mods.cmd && !mods.alt && self.tool != ActiveTool::Move;
+        let temp_move = !mods.space && mods.cmd && self.tool != ActiveTool::Move;
+        let hover_canvas_pt = self
+            .last_pointer_screen
+            .map(|sp| screen_to_canvas(sp, center, doc_w, doc_h, zoom, rot));
+        let in_selection = hover_canvas_pt.is_some_and(|p| {
+            tab.doc.selection.as_ref().is_some_and(|sel| {
+                let ix = p.x.floor() as i32;
+                let iy = p.y.floor() as i32;
+                ix >= 0
+                    && iy >= 0
+                    && (ix as u32) < sel.width
+                    && (iy as u32) < sel.height
+                    && sel.coverage[(iy as u32 * sel.width + ix as u32) as usize] > 127
+            })
+        });
+        let poly_near_start = self.tool == ActiveTool::PolygonLasso
+            && self.lasso_points.len() >= 3
+            && hover_canvas_pt
+                .is_some_and(|p| p.distance(self.lasso_points[0]) * zoom.max(0.05) <= 10.0);
 
-        frame.cursor = if temp_zoom || self.tool == ActiveTool::Zoom {
+        frame.cursor = if self.marquee_drag.is_some() && mods.space {
+            CursorKind::ClosedHand
+        } else if self.guide_drag.is_some() {
+            if self.guide_drag.is_some_and(|(h, _)| h) {
+                CursorKind::ResizeNS
+            } else {
+                CursorKind::ResizeEW
+            }
+        } else if self.brush_hud_drag.is_some() {
+            CursorKind::Crosshair
+        } else if temp_zoom || self.tool == ActiveTool::Zoom {
             if mods.alt {
                 CursorKind::ZoomOut
             } else {
@@ -2311,29 +2808,98 @@ impl RussetSession {
             } else {
                 CursorKind::OpenHand
             }
-        } else if temp_move || self.tool == ActiveTool::Move {
-            CursorKind::Move
-        } else if temp_eye || self.tool == ActiveTool::Eyedropper {
+        } else if temp_eye {
             CursorKind::Eyedropper
-        } else if matches!(
-            self.tool,
-            ActiveTool::HorizontalType | ActiveTool::VerticalType | ActiveTool::TypeMask
-        ) {
-            CursorKind::Text
-        } else if self.tool == ActiveTool::RotateView {
-            CursorKind::Rotate
+        } else if temp_move || self.tool == ActiveTool::Move {
+            if mods.alt {
+                CursorKind::MoveDuplicate
+            } else if temp_move && in_selection {
+                CursorKind::SelectionCutMove
+            } else {
+                CursorKind::Move
+            }
         } else {
-            CursorKind::Crosshair
+            match self.tool {
+                ActiveTool::Marquee
+                | ActiveTool::EllipticalMarquee
+                | ActiveTool::RowMarquee
+                | ActiveTool::ColumnMarquee => {
+                    if in_selection
+                        && self.effective_selection_mode(mods) == SelectionCombineMode::New
+                        && self.marquee_drag.is_none()
+                    {
+                        CursorKind::SelectionMove
+                    } else {
+                        CursorKind::Crosshair
+                    }
+                }
+                ActiveTool::Lasso | ActiveTool::MagneticLasso => CursorKind::Lasso,
+                ActiveTool::PolygonLasso => {
+                    if poly_near_start {
+                        CursorKind::PolygonLassoClose
+                    } else {
+                        CursorKind::PolygonLasso
+                    }
+                }
+                ActiveTool::MagicWand => CursorKind::MagicWand,
+                ActiveTool::QuickSelection => {
+                    if mods.alt {
+                        CursorKind::QuickSelectMinus
+                    } else {
+                        CursorKind::QuickSelectPlus
+                    }
+                }
+                ActiveTool::Crop | ActiveTool::PerspectiveCrop => CursorKind::Crop,
+                ActiveTool::Eyedropper => {
+                    if mods.shift {
+                        CursorKind::ColorSampler
+                    } else if mods.alt {
+                        CursorKind::EyedropperBg
+                    } else {
+                        CursorKind::Eyedropper
+                    }
+                }
+                ActiveTool::ColorSampler => CursorKind::ColorSampler,
+                ActiveTool::Ruler => CursorKind::Ruler,
+                ActiveTool::CloneStamp | ActiveTool::HealingBrush if mods.alt => {
+                    CursorKind::CloneTarget
+                }
+                ActiveTool::PaintBucket => CursorKind::PaintBucket,
+                ActiveTool::Pen | ActiveTool::FreeformPen | ActiveTool::CurvaturePen => {
+                    CursorKind::Pen
+                }
+                ActiveTool::HorizontalType | ActiveTool::VerticalType | ActiveTool::TypeMask => {
+                    CursorKind::Text
+                }
+                ActiveTool::RotateView => CursorKind::Rotate,
+                _ => CursorKind::Crosshair,
+            }
         };
 
-        frame.cursor_badge = if temp_eye {
+        frame.cursor_badge = if self.brush_hud_drag.is_some() {
+            CursorBadge::None
+        } else if temp_eye {
             CursorBadge::SampleColor
+        } else if self.tool == ActiveTool::Eyedropper && mods.alt {
+            CursorBadge::Background
         } else if (temp_move || self.tool == ActiveTool::Move) && mods.alt {
             CursorBadge::Duplicate
         } else if matches!(self.tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush) && mods.alt
         {
             CursorBadge::CloneSource
-        } else if self.tool.is_selection_tool() && !temp_hand && !temp_zoom {
+        } else if poly_near_start {
+            CursorBadge::CloseLoop
+        } else if let Some(md) = self.marquee_drag.filter(|_| !mods.space) {
+            let constrain = mods.shift && !md.start_shift_for_mode;
+            let from_ctr = mods.alt && !md.start_alt_for_mode;
+            if constrain {
+                CursorBadge::Constrain
+            } else if from_ctr {
+                CursorBadge::Center
+            } else {
+                CursorBadge::None
+            }
+        } else if self.tool.is_selection_tool() && !temp_hand && !temp_zoom && !temp_move {
             match self.effective_selection_mode(mods) {
                 SelectionCombineMode::Add => CursorBadge::Add,
                 SelectionCombineMode::Subtract => CursorBadge::Subtract,
@@ -2346,12 +2912,39 @@ impl RussetSession {
 
         frame.cursor_pos = self.last_pointer_screen;
         if let Some(hp) = self.last_pointer_screen {
-            if self.tool.is_brush_tool() && !temp_hand && !temp_zoom && !temp_move && !temp_eye {
-                let r = (self.brush.size * 0.5 * zoom).clamp(2.0, 400.0);
+            let hide_ring_for_caps = mods.caps_lock;
+            let show_ring = (self.tool.is_brush_tool() || self.tool == ActiveTool::QuickSelection)
+                && !temp_hand
+                && !temp_zoom
+                && !temp_move
+                && !temp_eye
+                && !hide_ring_for_caps
+                && self.brush_hud_drag.is_none()
+                && !(matches!(self.tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush)
+                    && mods.alt);
+            if show_ring {
+                let r = (self.brush.size * 0.5 * zoom).clamp(2.5, 400.0);
                 frame.brush_ring = Some((hp, r));
             }
         }
         frame
+    }
+
+    fn point_in_selection(&self, tab_idx: usize, pt: Point2) -> bool {
+        let Some(sel) = self
+            .tabs
+            .get(tab_idx)
+            .and_then(|t| t.doc.selection.as_ref())
+        else {
+            return false;
+        };
+        let ix = pt.x.floor() as i32;
+        let iy = pt.y.floor() as i32;
+        ix >= 0
+            && iy >= 0
+            && (ix as u32) < sel.width
+            && (iy as u32) < sel.height
+            && sel.coverage[(iy as u32 * sel.width + ix as u32) as usize] > 127
     }
 
     // --- Internal Geometry & Painting Helpers ---
@@ -2578,5 +3171,29 @@ impl RussetSession {
         tab.doc.revision += 1;
         tab.dirty = true;
         let _ = Pixel::WHITE;
+    }
+}
+
+fn shift_selection_mask(src: &SelectionMask, dx: i32, dy: i32) -> SelectionMask {
+    let (w, h) = (src.width, src.height);
+    let mut out = vec![0u8; (w as usize) * (h as usize)];
+    for y in 0..h as i32 {
+        let sy = y - dy;
+        if sy < 0 || sy >= h as i32 {
+            continue;
+        }
+        for x in 0..w as i32 {
+            let sx = x - dx;
+            if sx < 0 || sx >= w as i32 {
+                continue;
+            }
+            out[(y as usize) * (w as usize) + (x as usize)] =
+                src.coverage[(sy as usize) * (w as usize) + (sx as usize)];
+        }
+    }
+    SelectionMask {
+        width: w,
+        height: h,
+        coverage: out,
     }
 }

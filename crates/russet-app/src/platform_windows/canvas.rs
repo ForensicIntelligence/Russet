@@ -20,16 +20,16 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_OEM_1,
-    VK_OEM_4, VK_OEM_6, VK_OEM_7, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU,
+    VK_OEM_1, VK_OEM_4, VK_OEM_6, VK_OEM_7, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, GetWindowLongPtrW, LoadCursorW, SetCursor, GWLP_USERDATA,
     IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    MA_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    MA_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
 };
 
 use russet_ui_core::{
@@ -49,6 +49,7 @@ fn current_modifiers(space_held: bool) -> Modifiers {
             alt: GetKeyState(VK_MENU.0 as i32) < 0,
             ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0,
             space: space_held || GetKeyState(VK_SPACE.0 as i32) < 0,
+            caps_lock: (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0,
         }
     }
 }
@@ -74,15 +75,31 @@ pub fn apply_win_cursor(kind: CursorKind) {
     let res = match kind {
         CursorKind::Crosshair
         | CursorKind::Eyedropper
+        | CursorKind::EyedropperBg
+        | CursorKind::ColorSampler
+        | CursorKind::CloneTarget
         | CursorKind::ZoomIn
-        | CursorKind::ZoomOut => IDC_CROSS,
+        | CursorKind::ZoomOut
+        | CursorKind::Lasso
+        | CursorKind::PolygonLasso
+        | CursorKind::PolygonLassoClose
+        | CursorKind::MagicWand
+        | CursorKind::QuickSelectPlus
+        | CursorKind::QuickSelectMinus
+        | CursorKind::Crop
+        | CursorKind::Ruler
+        | CursorKind::PaintBucket
+        | CursorKind::Pen => IDC_CROSS,
         CursorKind::OpenHand | CursorKind::ClosedHand => IDC_HAND,
         CursorKind::Text => IDC_IBEAM,
         CursorKind::ResizeEW => IDC_SIZEWE,
         CursorKind::ResizeNS => IDC_SIZENS,
         CursorKind::ResizeNWSE | CursorKind::ResizeNESW => IDC_SIZENWSE,
-        CursorKind::Move => IDC_SIZEALL,
-        CursorKind::Default | CursorKind::Rotate => IDC_ARROW,
+        CursorKind::Move
+        | CursorKind::MoveDuplicate
+        | CursorKind::SelectionMove
+        | CursorKind::SelectionCutMove => IDC_SIZEALL,
+        CursorKind::Default | CursorKind::Rotate | CursorKind::CropRotate => IDC_ARROW,
     };
     unsafe {
         if let Ok(hcur) = LoadCursorW(None, res) {
@@ -172,23 +189,24 @@ pub unsafe extern "system" fn canvas_wnd_proc(
             apply_win_cursor(CursorKind::Default);
             LRESULT(0)
         }
-        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN => {
             let _ = SetFocus(hwnd);
             SetCapture(hwnd);
-            let btn = if msg == WM_LBUTTONDOWN {
-                PointerButton::Primary
-            } else {
+            let btn = if msg == WM_MBUTTONDOWN {
                 PointerButton::Middle
+            } else {
+                PointerButton::Primary
             };
+            let clicks: u8 = if msg == WM_LBUTTONDBLCLK { 2 } else { 1 };
             let pos = lparam_point(lparam);
             let vp = viewport_size(hwnd);
             with_win_app(|app| {
                 let mods = current_modifiers(app.space_held);
-                if let Some(tab_idx) = app.resolve_tab_index(uid) {
-                    app.session.active_tab = tab_idx;
-                    let hints = app.session.on_pointer_down(tab_idx, pos, vp, btn, mods);
-                    app.apply_hints(hints);
-                }
+                let tab_idx = app.resolve_tab_index(uid).unwrap_or(usize::MAX);
+                let (outcome, hints) = app
+                    .session
+                    .on_pointer_down_clicks(tab_idx, pos, vp, btn, mods, clicks);
+                app.handle_command_outcome(outcome, hints);
             });
             LRESULT(0)
         }
@@ -673,7 +691,7 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
             SelectObject(mem_dc, old_p);
         }
 
-        // 10. Modifier badge (+ / - / x / Copy / Sample / Clone) near cursor
+        // 10. Modifier badge (+ / - / x / Copy / Sample / Clone / Close / Constrain / Center / BG)
         if ov.cursor_badge != CursorBadge::None {
             if let Some(hp) = ov.cursor_pos {
                 let txt = match ov.cursor_badge {
@@ -683,13 +701,17 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
                     CursorBadge::Duplicate => "++",
                     CursorBadge::SampleColor => "o",
                     CursorBadge::CloneSource => "@",
+                    CursorBadge::CloseLoop => "O",
+                    CursorBadge::Constrain => "[]",
+                    CursorBadge::Center => "()",
+                    CursorBadge::Background => "BG",
                     CursorBadge::None => "",
                 };
                 if !txt.is_empty() {
                     let mut br = RECT {
                         left: (hp.x + 12.0) as i32,
                         top: (hp.y + 12.0) as i32,
-                        right: (hp.x + 30.0) as i32,
+                        right: (hp.x + 34.0) as i32,
                         bottom: (hp.y + 28.0) as i32,
                     };
                     let b_bg = CreateSolidBrush(COLORREF(0x00222222));
@@ -706,6 +728,80 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
                     );
                 }
             }
+        }
+
+        // 10b. Live Cyan Photoshop Guides (dragged from Rulers)
+        if !ov.guides_screen.is_empty() {
+            let cyan_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FFE04A));
+            let old_p = SelectObject(mem_dc, cyan_pen);
+            for &(a, b) in &ov.guides_screen {
+                let _ = MoveToEx(mem_dc, a.x.round() as i32, a.y.round() as i32, None);
+                let _ = LineTo(mem_dc, b.x.round() as i32, b.y.round() as i32);
+            }
+            SelectObject(mem_dc, old_p);
+            let _ = DeleteObject(cyan_pen);
+        }
+
+        // 10c. Live Ctrl+Alt+Drag Ruby Brush Size/Hardness HUD
+        if let Some((center, radius, _hard)) = ov.brush_hud_drag {
+            let r = radius.max(3.0).round() as i32;
+            let cx = center.x.round() as i32;
+            let cy = center.y.round() as i32;
+            let ruby_pen = CreatePen(PS_SOLID, 2, COLORREF(0x003428E8));
+            let old_br = SelectObject(mem_dc, GetStockObject(HOLLOW_BRUSH));
+            let old_p = SelectObject(mem_dc, ruby_pen);
+            let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
+            SelectObject(mem_dc, old_p);
+            SelectObject(mem_dc, old_br);
+            let _ = DeleteObject(ruby_pen);
+        }
+
+        // 10d. Live Two-Tone Eyedropper Color Sampling Ring HUD
+        if let Some((cp, new_rgb, prev_rgb)) = ov.eyedropper_ring {
+            let cx = cp.x.round() as i32;
+            let cy = cp.y.round() as i32;
+            let top_br = CreateSolidBrush(COLORREF(
+                (new_rgb[0] as u32) | ((new_rgb[1] as u32) << 8) | ((new_rgb[2] as u32) << 16),
+            ));
+            let bot_br = CreateSolidBrush(COLORREF(
+                (prev_rgb[0] as u32) | ((prev_rgb[1] as u32) << 8) | ((prev_rgb[2] as u32) << 16),
+            ));
+            let top_rc = RECT {
+                left: cx - 20,
+                top: cy - 34,
+                right: cx + 20,
+                bottom: cy - 18,
+            };
+            let bot_rc = RECT {
+                left: cx - 20,
+                top: cy - 18,
+                right: cx + 20,
+                bottom: cy - 2,
+            };
+            FillRect(mem_dc, &top_rc, top_br);
+            FillRect(mem_dc, &bot_rc, bot_br);
+            let _ = DeleteObject(top_br);
+            let _ = DeleteObject(bot_br);
+        }
+
+        // 10e. Live Rotate View Compass HUD
+        if let Some((center, rot)) = ov.rotate_compass {
+            let cx = center.x.round() as i32;
+            let cy = center.y.round() as i32;
+            let r = 36;
+            let old_br = SelectObject(mem_dc, GetStockObject(HOLLOW_BRUSH));
+            let old_p = SelectObject(mem_dc, white_pen);
+            let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
+            let red_pen = CreatePen(PS_SOLID, 2, COLORREF(0x003830F0));
+            SelectObject(mem_dc, red_pen);
+            let ang = rot - std::f32::consts::FRAC_PI_2;
+            let nx = cx + (ang.cos() * 30.0).round() as i32;
+            let ny = cy + (ang.sin() * 30.0).round() as i32;
+            let _ = MoveToEx(mem_dc, cx, cy, None);
+            let _ = LineTo(mem_dc, nx, ny);
+            SelectObject(mem_dc, old_p);
+            SelectObject(mem_dc, old_br);
+            let _ = DeleteObject(red_pen);
         }
 
         // 11. Live Adobe floating HUD readout pill (W/H, D/A, dX/dY, Zoom%)

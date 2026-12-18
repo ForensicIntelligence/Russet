@@ -100,6 +100,12 @@ pub struct OverlayFrame {
     pub quick_compare_split: Option<f32>,
     /// Persistent Color Sampler crosshair pins (`#1..#4`) in screen coordinates.
     pub color_samplers: Vec<(Point2, usize)>,
+    /// Live Adobe Photoshop Two-Tone Eyedropper Color Sampling Ring `(center_screen, new_rgb, prev_rgb)`.
+    pub eyedropper_ring: Option<(Point2, [u8; 3], [u8; 3])>,
+    /// Live Adobe Photoshop `Ctrl+Option+Drag` ruby-red Brush Size/Hardness HUD `(center_screen, radius_px, hardness)`.
+    pub brush_hud_drag: Option<(Point2, f32, f32)>,
+    /// Live Adobe Photoshop Rotate View on-canvas Compass HUD `(center_screen, rotation_rad)`.
+    pub rotate_compass: Option<(Point2, f32)>,
 }
 
 /// Maps a viewport screen point into document pixel coordinates (zoom + pan + view rotation).

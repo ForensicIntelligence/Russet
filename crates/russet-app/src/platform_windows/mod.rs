@@ -26,20 +26,20 @@ use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, TBM_SETPOS,
     TBM_SETRANGEMAX, TBM_SETRANGEMIN,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, DrawMenuBar, GetClientRect, GetDlgCtrlID, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, LoadCursorW, MessageBoxW, MoveWindow, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowTextW,
     ShowWindow, TrackPopupMenu, TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE,
-    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
     CW_USEDEFAULT, GWLP_USERDATA, HMENU, IDC_ARROW, IDNO, IDYES, MB_ICONWARNING, MB_YESNO,
     MB_YESNOCANCEL, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOW,
     TPM_LEFTALIGN, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_LBUTTONDOWN,
-    WM_PAINT, WM_RBUTTONDOWN, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 
 const TBM_GETPOS: u32 = WM_USER;
@@ -1726,7 +1726,7 @@ unsafe fn register_class(
     let wname = utf16_null(name);
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: proc_fn,
         hInstance: hinst,
         hCursor: cursor,
@@ -2117,14 +2117,21 @@ unsafe extern "system" fn main_wnd_proc(
                 } else if (ID_LAYER_EYE_BASE..ID_ADJUST_BASE).contains(&iid) {
                     let row = (iid - ID_LAYER_EYE_BASE) as usize;
                     if let Some(&lid) = app.layer_ids_by_row.get(row) {
-                        let vis = SendMessageW(
-                            ctrl,
-                            windows::Win32::UI::WindowsAndMessaging::BM_GETCHECK,
-                            WPARAM(0),
-                            LPARAM(0),
-                        )
-                        .0 != 0;
-                        app.session.set_layer_visibility(lid, vis);
+                        let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                        if alt {
+                            app.session.solo_layer_visibility(lid);
+                            app.rebuild_dock_body();
+                            app.refresh_status_bar();
+                        } else {
+                            let vis = SendMessageW(
+                                ctrl,
+                                windows::Win32::UI::WindowsAndMessaging::BM_GETCHECK,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                            .0 != 0;
+                            app.session.set_layer_visibility(lid, vis);
+                        }
                         app.invalidate_all_canvases();
                     }
                 } else if (ID_ADJUST_BASE..ID_HISTORY_BASE).contains(&iid) {
@@ -2235,9 +2242,11 @@ unsafe extern "system" fn rail_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let clicks: u8 = if msg == WM_LBUTTONDBLCLK { 2 } else { 1 };
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
             with_win_app(|app| {
                 // Top >> / << single/double-column toolbar toggle
                 if y < 18 {
@@ -2248,21 +2257,14 @@ unsafe extern "system" fn rail_wnd_proc(
                 }
                 let dbl = app.session.double_column_rail;
                 if let Some(gidx) = win_rail_hit_group(x, y, dbl) {
-                    if let Some(group) = ActiveTool::GROUPS.get(gidx) {
-                        let cur = app.session.tool;
-                        let next = if let Some(pos) = group.iter().position(|&t| t == cur) {
-                            group[(pos + 1) % group.len()]
-                        } else {
-                            app.session
-                                .remembered_tools
-                                .get(&gidx)
-                                .copied()
-                                .unwrap_or(group[0])
-                        };
-                        app.session.select_tool(next);
-                        app.refresh_chrome();
-                        app.invalidate_all_canvases();
-                    }
+                    let mut crc = RECT::default();
+                    let _ = GetClientRect(app.main_canvas_hwnd, &mut crc);
+                    let vp = russet_ui_core::Vec2::new(
+                        (crc.right - crc.left).max(1) as f32,
+                        (crc.bottom - crc.top).max(1) as f32,
+                    );
+                    let hints = app.session.on_toolbar_tool_click(gidx, alt, clicks, vp);
+                    app.apply_hints(hints);
                     return;
                 }
                 let step = if dbl { 28 } else { 27 };
@@ -2342,7 +2344,7 @@ unsafe extern "system" fn rail_wnd_proc(
             FillRect(hdc, &rc, bg);
             let _ = DeleteObject(bg);
 
-            let well = CreateSolidBrush(COLORREF(SpectrumDark::SELECTED_WELL.to_win32_colorref()));
+            let well = CreateSolidBrush(COLORREF(0x006B3D1C));
             let accent = CreateSolidBrush(COLORREF(SpectrumDark::ACCENT.to_win32_colorref()));
             let tri_br = CreateSolidBrush(COLORREF(0x00C4C0BC));
             let ruby_br = CreateSolidBrush(COLORREF(0x003428E0));
