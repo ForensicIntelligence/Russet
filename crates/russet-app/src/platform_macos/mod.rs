@@ -333,12 +333,12 @@ define_class!(
         #[unsafe(method(layerActionClicked:))]
         fn layer_action_clicked(&self, sender: &NSButton) {
             let cmd = match sender.tag() {
-                1 => "layer.new_layer",
+                1 => "ps.layer.new.layer",
                 2 => "layer.duplicate",
                 3 => "layer.delete",
-                4 => "layer.arrange.bring_forward",
-                5 => "layer.arrange.send_backward",
-                6 => "layer.flatten",
+                4 => "ps.layer.arrange.bring_forward",
+                5 => "ps.layer.arrange.send_backward",
+                6 => "ps.layer.flatten_image",
                 _ => return,
             };
             with_mac_app(|app| {
@@ -2386,25 +2386,22 @@ fn blend_modes_list() -> Vec<BlendMode> {
 
 fn quick_adjust_commands() -> &'static [(&'static str, &'static str)] {
     &[
-        ("Levels…", "image.adjustments.levels"),
-        ("Curves…", "image.adjustments.curves"),
-        (
-            "Brightness / Contrast…",
-            "image.adjustments.brightness_contrast",
-        ),
-        ("Hue / Saturation…", "image.adjustments.hue_saturation"),
-        ("Exposure…", "image.adjustments.exposure"),
-        ("Vibrance…", "image.adjustments.vibrance"),
-        ("Color Balance…", "image.adjustments.color_balance"),
-        ("Black & White…", "image.adjustments.black_and_white"),
-        ("Photo Filter…", "image.adjustments.photo_filter"),
-        ("Channel Mixer…", "image.adjustments.channel_mixer"),
-        ("Posterize…", "image.adjustments.posterize"),
-        ("Threshold…", "image.adjustments.threshold"),
-        ("Invert", "image.adjustments.invert"),
-        ("Gaussian Blur…", "filter.blur.gaussian"),
-        ("Unsharp Mask…", "filter.sharpen.unsharp_mask"),
-        ("Reduce Noise…", "filter.noise.reduce_noise"),
+        ("Levels…", "adj.levels"),
+        ("Curves…", "adj.curves"),
+        ("Brightness / Contrast…", "adj.bc"),
+        ("Hue / Saturation…", "adj.hue_sat"),
+        ("Exposure…", "adj.exposure"),
+        ("Vibrance…", "adj.vibrance"),
+        ("Color Balance…", "adj.color_bal"),
+        ("Black & White…", "adj.bw"),
+        ("Photo Filter…", "adj.photo_filter"),
+        ("Channel Mixer…", "adj.channel_mixer"),
+        ("Posterize…", "adj.posterize"),
+        ("Threshold…", "adj.threshold"),
+        ("Invert", "adj.invert"),
+        ("Gaussian Blur…", "filter.gaussian_blur"),
+        ("Unsharp Mask…", "filter.usm"),
+        ("Reduce Noise…", "filter.reduce_noise"),
         ("Camera Raw Filter…", "filter.camera_raw"),
     ]
 }

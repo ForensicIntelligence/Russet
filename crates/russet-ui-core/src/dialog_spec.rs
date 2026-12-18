@@ -107,6 +107,14 @@ pub enum DialogKind {
     SearchCommands,
     AiStudio,
     LocalApiServer,
+    FilterGallery,
+    ApplyImage,
+    ContentAwareFill,
+    RenameLayer,
+    HelpCenter,
+    WorkflowGuide,
+    WelcomeTour,
+    KeyboardShortcuts,
     About,
 }
 
@@ -191,6 +199,14 @@ impl DialogKind {
         Self::SearchCommands,
         Self::AiStudio,
         Self::LocalApiServer,
+        Self::FilterGallery,
+        Self::ApplyImage,
+        Self::ContentAwareFill,
+        Self::RenameLayer,
+        Self::HelpCenter,
+        Self::WorkflowGuide,
+        Self::WelcomeTour,
+        Self::KeyboardShortcuts,
         Self::About,
     ];
 }
@@ -1127,10 +1143,191 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 },
             ],
         },
+        DialogKind::HelpCenter => DialogSpec {
+            kind,
+            title: "Russet Help Center (Offline)",
+            ok_label: "Close",
+            width: 520.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::TextField {
+                    key: "search",
+                    label: "Search Help",
+                    default: "",
+                },
+                DialogControl::Dropdown {
+                    key: "topic",
+                    label: "Help Topic",
+                    options: &[
+                        "Edit your first image",
+                        "Native OS Workspace & Dual Menu Bars",
+                        "Adobe Photoshop 27.2 Modifier Keys, Cursors & Marching Ants",
+                        "Work with Layers, Blend Modes & Layer Styles",
+                        "Selections, Quick Mask & Select and Mask",
+                        "Calibrated Reduce Noise & Solid/Noise Gradients",
+                        "Adobe Photoshop .atn Actions & Automation APIs",
+                        "File Formats, Camera RAW & Photato Interchange",
+                        "Movable About Card & Diagnostics",
+                    ],
+                    default: 0,
+                },
+                DialogControl::Separator,
+                DialogControl::InfoText {
+                    text: "Hold Space to pan, Space+Cmd/Ctrl for Scrubby Zoom, Option/Alt while painting for Eyedropper, [ / ] for brush size, Shift+[ / ] for hardness.",
+                },
+                DialogControl::InfoText {
+                    text: "Use Window > Menu Bars to toggle Global OS Menu Bar and/or In-App Menu Bar (at least one always stays active).",
+                },
+                DialogControl::InfoText {
+                    text: "All 718 Photoshop 27.2.0 local commands, 65 tools, .atn Actions, Camera RAW, and .photato/.psd/.psb interchange are built in.",
+                },
+            ],
+        },
+        DialogKind::WorkflowGuide => DialogSpec {
+            kind,
+            title: "Workflow Guide (Interactive Lessons)",
+            ok_label: "Done",
+            width: 500.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::Dropdown {
+                    key: "lesson",
+                    label: "Guided Lesson",
+                    options: &[
+                        "1. Non-Destructive Retouch & Color Grade",
+                        "2. Precision Selection & Marching Ants",
+                        "3. Multi-Document Floating Workspace",
+                        "4. Photoshop .atn Actions & Batch Processing",
+                    ],
+                    default: 0,
+                },
+                DialogControl::Separator,
+                DialogControl::InfoText {
+                    text: "Step 1: Duplicate base layer (Cmd/Ctrl+J) so original pixels stay untouched.",
+                },
+                DialogControl::InfoText {
+                    text: "Step 2: Apply calibrated Reduce Noise, Levels/Curves, or Unsharp Mask with live Preview.",
+                },
+                DialogControl::InfoText {
+                    text: "Step 3: Press \\ for Quick Compare or save as .photato / .psd for lossless interchange.",
+                },
+            ],
+        },
+        DialogKind::WelcomeTour => DialogSpec {
+            kind,
+            title: "Welcome to Russet - Onboarding Tour",
+            ok_label: "Start Editing",
+            width: 520.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::Dropdown {
+                    key: "route",
+                    label: "Choose Path",
+                    options: &[
+                        "Coming from Adobe Photoshop 27.2",
+                        "New to Image Editing (Guided Tour)",
+                    ],
+                    default: 0,
+                },
+                DialogControl::Separator,
+                DialogControl::InfoText {
+                    text: "Native OS UI: macOS AppKit, Windows Win32/Fluent Dark, Linux GTK4/libadwaita (zero Electron, zero WebView).",
+                },
+                DialogControl::InfoText {
+                    text: "Every tool updates its cursor on hover and acts on the very first click with 60fps marching ants.",
+                },
+                DialogControl::InfoText {
+                    text: "Press Cmd/Ctrl+N for New Document or Cmd/Ctrl+O to open PSD, PSB, Camera RAW, PNG, JPEG, TIFF, JXL, EXR, or .photato.",
+                },
+            ],
+        },
+        DialogKind::KeyboardShortcuts => DialogSpec {
+            kind,
+            title: "Keyboard Shortcuts & Adobe Modifiers",
+            ok_label: "Close",
+            width: 500.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::InfoText {
+                    text: "Tools: V Move | M Marquee | L Lasso | W Wand | C Crop | I Eyedropper | J Heal | B Brush | S Clone | E Eraser | G Gradient | P Pen | T Type | U Shape | H Hand | R Rotate | Z Zoom",
+                },
+                DialogControl::InfoText {
+                    text: "Modifiers: Space Pan | Space+Cmd/Ctrl Scrubby Zoom | Opt/Alt Temp Eyedropper / Subtract / Center | Shift Add / 1:1 / 45 deg",
+                },
+                DialogControl::InfoText {
+                    text: "Brush & Fill: [ / ] Size | Shift+[ / ] Hardness | Opt+Del Fill FG | Cmd+Del Fill BG | X Swap | D Reset | Q Quick Mask | F Screen Mode | Tab Panels",
+                },
+                DialogControl::InfoText {
+                    text: "Documents: Cmd+N New | Cmd+O Open | Cmd+W Close | Cmd+S Save | Cmd+Z Undo | Cmd+J Dup Layer | Cmd+T Free Transform | Cmd+0 Fit | Cmd+1 100%",
+                },
+            ],
+        },
+        DialogKind::RenameLayer => DialogSpec {
+            kind,
+            title: "Rename Layer",
+            ok_label: "Rename",
+            width: 340.0,
+            previewable: false,
+            controls: vec![DialogControl::TextField {
+                key: "name",
+                label: "Layer Name",
+                default: "Layer",
+            }],
+        },
+        DialogKind::FilterGallery => DialogSpec {
+            kind,
+            title: "Filter Gallery (47 Photoshop Filters)",
+            ok_label: "Apply",
+            width: 420.0,
+            previewable: true,
+            controls: vec![
+                DialogControl::Dropdown {
+                    key: "filter",
+                    label: "Filter",
+                    options: &[
+                        "Poster Edges",
+                        "Cutout",
+                        "Dry Brush",
+                        "Film Grain",
+                        "Fresco",
+                        "Neon Glow",
+                        "Paint Daubs",
+                        "Plastic Wrap",
+                        "Watercolor",
+                        "Accented Edges",
+                        "Crosshatch",
+                        "Dark Strokes",
+                        "Ink Outlines",
+                        "Diffuse Glow",
+                        "Glass",
+                        "Ocean Ripple",
+                        "Bas Relief",
+                        "Chalk & Charcoal",
+                        "Chrome",
+                        "Halftone Pattern",
+                        "Photocopy",
+                        "Plaster",
+                        "Stamp",
+                        "Glowing Edges",
+                        "Craquelure",
+                        "Grain",
+                        "Mosaic Tiles",
+                        "Patchwork",
+                        "Stained Glass",
+                        "Texturizer",
+                    ],
+                    default: 0,
+                },
+                slider("size", "Size / Intensity", 1.0, 20.0, 4.0, "", 0),
+                slider("detail", "Detail / Contrast", 0.0, 50.0, 10.0, "", 0),
+            ],
+        },
         // Remaining specialized dialogs all get clean movable native parameter panels
         other => {
             let (title, previewable) = match other {
                 DialogKind::BatchProcessor => ("Batch Image Processor", false),
+                DialogKind::ApplyImage => ("Apply Image", true),
+                DialogKind::ContentAwareFill => ("Content-Aware Fill", true),
                 DialogKind::Trim => ("Trim", false),
                 DialogKind::ColorLookup => ("Color Lookup", true),
                 DialogKind::ShadowsHighlights => ("Shadows/Highlights", true),

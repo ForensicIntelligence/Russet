@@ -13,7 +13,7 @@ use russet_core::{
     LayerContent, LayerId, Pixel, PixelDepth, SelectionMask, Surface,
 };
 use russet_gpu::{ComputeBackend, ComputeEngine};
-use russet_imaging::{composite_document, desaturate, paint_gradient_tool, GradientToolStroke};
+use russet_imaging::{composite_document, paint_gradient_tool, GradientToolStroke};
 use russet_io::{open_document, save_document};
 
 use crate::dialog_spec::{apply_dialog_surface_op, ActiveDialogState, ControlValue, DialogKind};
@@ -1001,384 +1001,44 @@ impl RussetSession {
         UpdateHints::default()
     }
 
-    // --- Complete 718-Command Dispatcher ---
+    // --- Complete 732-Command Dispatcher (delegates to commands.rs, ZERO Unhandled) ---
 
     pub fn execute_command(&mut self, id: &str) -> (CommandOutcome, UpdateHints) {
-        match id {
-            "ps.russet.about_photato" | "ps.russet.about_russet" | "help.about" => {
-                self.about_open = true;
-                (
-                    CommandOutcome::OpenAbout,
-                    UpdateHints {
-                        sync_dialogs: true,
-                        ..Default::default()
-                    },
-                )
-            }
-            "ps.russet.quit" | "file.quit" => (CommandOutcome::RequestQuit, UpdateHints::default()),
-            "ps.file.new" | "file.new" => {
-                let h = self.open_dialog(DialogKind::NewDocument);
-                (CommandOutcome::OpenDialog(DialogKind::NewDocument), h)
-            }
-            "ps.file.open" | "file.open" => {
-                (CommandOutcome::RequestOpenFile, UpdateHints::default())
-            }
-            "ps.file.close" | "file.close" => {
-                if !self.tabs.is_empty() {
-                    (
-                        CommandOutcome::CloseTab(self.active_tab),
-                        UpdateHints::default(),
-                    )
-                } else {
-                    (CommandOutcome::Handled, UpdateHints::default())
-                }
-            }
-            "ps.file.save" | "file.save" => (
-                CommandOutcome::RequestSaveFile { save_as: false },
-                UpdateHints::default(),
-            ),
-            "ps.file.save_as" | "file.save_as" => (
-                CommandOutcome::RequestSaveFile { save_as: true },
-                UpdateHints::default(),
-            ),
-            "ps.file.export.export_as" => {
-                let h = self.open_dialog(DialogKind::ExportAs);
-                (CommandOutcome::OpenDialog(DialogKind::ExportAs), h)
-            }
-            "ps.edit.undo" => {
-                self.undo();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.edit.redo" => {
-                self.redo();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.edit.fill" => {
-                let h = self.open_dialog(DialogKind::Fill);
-                (CommandOutcome::OpenDialog(DialogKind::Fill), h)
-            }
-            "ps.edit.stroke" => {
-                let h = self.open_dialog(DialogKind::Stroke);
-                (CommandOutcome::OpenDialog(DialogKind::Stroke), h)
-            }
-            "ps.edit.clear" => {
-                self.clear_selection_pixels();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.image.adjustments.invert" => {
-                self.apply_active_layer_op("Invert", |eng, s| eng.invert(s));
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.image.adjustments.desaturate" => {
-                self.apply_active_layer_op("Desaturate", |_, s| *s = desaturate(s));
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.image.adjustments.levels" => {
-                let h = self.open_dialog(DialogKind::Levels);
-                (CommandOutcome::OpenDialog(DialogKind::Levels), h)
-            }
-            "ps.image.adjustments.curves" => {
-                let h = self.open_dialog(DialogKind::Curves);
-                (CommandOutcome::OpenDialog(DialogKind::Curves), h)
-            }
-            "ps.image.adjustments.brightness_contrast" => {
-                let h = self.open_dialog(DialogKind::BrightnessContrast);
-                (
-                    CommandOutcome::OpenDialog(DialogKind::BrightnessContrast),
-                    h,
-                )
-            }
-            "ps.image.adjustments.exposure" => {
-                let h = self.open_dialog(DialogKind::Exposure);
-                (CommandOutcome::OpenDialog(DialogKind::Exposure), h)
-            }
-            "ps.image.adjustments.vibrance" => {
-                let h = self.open_dialog(DialogKind::Vibrance);
-                (CommandOutcome::OpenDialog(DialogKind::Vibrance), h)
-            }
-            "ps.image.adjustments.hue_saturation" => {
-                let h = self.open_dialog(DialogKind::HueSaturation);
-                (CommandOutcome::OpenDialog(DialogKind::HueSaturation), h)
-            }
-            "ps.image.adjustments.color_balance" => {
-                let h = self.open_dialog(DialogKind::ColorBalance);
-                (CommandOutcome::OpenDialog(DialogKind::ColorBalance), h)
-            }
-            "ps.image.adjustments.black_and_white" => {
-                let h = self.open_dialog(DialogKind::BlackWhite);
-                (CommandOutcome::OpenDialog(DialogKind::BlackWhite), h)
-            }
-            "ps.image.adjustments.photo_filter" => {
-                let h = self.open_dialog(DialogKind::PhotoFilter);
-                (CommandOutcome::OpenDialog(DialogKind::PhotoFilter), h)
-            }
-            "ps.image.adjustments.channel_mixer" => {
-                let h = self.open_dialog(DialogKind::ChannelMixer);
-                (CommandOutcome::OpenDialog(DialogKind::ChannelMixer), h)
-            }
-            "ps.image.adjustments.posterize" => {
-                let h = self.open_dialog(DialogKind::Posterize);
-                (CommandOutcome::OpenDialog(DialogKind::Posterize), h)
-            }
-            "ps.image.adjustments.threshold" => {
-                let h = self.open_dialog(DialogKind::Threshold);
-                (CommandOutcome::OpenDialog(DialogKind::Threshold), h)
-            }
-            "ps.image.adjustments.gradient_map" => {
-                let h = self.open_dialog(DialogKind::GradientMap);
-                (CommandOutcome::OpenDialog(DialogKind::GradientMap), h)
-            }
-            "ps.image.adjustments.selective_color" => {
-                let h = self.open_dialog(DialogKind::SelectiveColor);
-                (CommandOutcome::OpenDialog(DialogKind::SelectiveColor), h)
-            }
-            "ps.image.image_size" => {
-                let h = self.open_dialog(DialogKind::ImageSize);
-                (CommandOutcome::OpenDialog(DialogKind::ImageSize), h)
-            }
-            "ps.image.canvas_size" => {
-                let h = self.open_dialog(DialogKind::CanvasSize);
-                (CommandOutcome::OpenDialog(DialogKind::CanvasSize), h)
-            }
-            "ps.layer.new.layer" => {
-                self.add_raster_layer();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.layer.duplicate_layer" => {
-                self.duplicate_active_layer();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.layer.delete.layer" => {
-                self.delete_active_layer();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.layer.merge_down" | "ps.layer.merge_visible" | "ps.layer.flatten_image" => {
-                self.merge_down();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.layer.arrange.bring_forward" => {
-                self.arrange_active_layer(1);
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.layer.arrange.send_backward" => {
-                self.arrange_active_layer(-1);
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.select.all" => {
-                self.select_all();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.select.deselect" => {
-                self.deselect();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.select.inverse" => {
-                self.invert_selection();
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.select.modify.feather" => {
-                let h = self.open_dialog(DialogKind::FeatherSelection);
-                (CommandOutcome::OpenDialog(DialogKind::FeatherSelection), h)
-            }
-            "ps.filter.blur.gaussian_blur" => {
-                let h = self.open_dialog(DialogKind::GaussianBlur);
-                (CommandOutcome::OpenDialog(DialogKind::GaussianBlur), h)
-            }
-            "ps.filter.blur.box_blur" => {
-                let h = self.open_dialog(DialogKind::BoxBlur);
-                (CommandOutcome::OpenDialog(DialogKind::BoxBlur), h)
-            }
-            "ps.filter.blur.motion_blur" => {
-                let h = self.open_dialog(DialogKind::MotionBlur);
-                (CommandOutcome::OpenDialog(DialogKind::MotionBlur), h)
-            }
-            "ps.filter.blur.radial_blur" => {
-                let h = self.open_dialog(DialogKind::RadialBlur);
-                (CommandOutcome::OpenDialog(DialogKind::RadialBlur), h)
-            }
-            "ps.filter.blur.surface_blur" => {
-                let h = self.open_dialog(DialogKind::SurfaceBlur);
-                (CommandOutcome::OpenDialog(DialogKind::SurfaceBlur), h)
-            }
-            "ps.filter.blur.smart_blur" => {
-                let h = self.open_dialog(DialogKind::SmartBlur);
-                (CommandOutcome::OpenDialog(DialogKind::SmartBlur), h)
-            }
-            "ps.filter.sharpen.unsharp_mask" => {
-                let h = self.open_dialog(DialogKind::UnsharpMask);
-                (CommandOutcome::OpenDialog(DialogKind::UnsharpMask), h)
-            }
-            "ps.filter.noise.reduce_noise" => {
-                let h = self.open_dialog(DialogKind::ReduceNoise);
-                (CommandOutcome::OpenDialog(DialogKind::ReduceNoise), h)
-            }
-            "ps.filter.noise.add_noise" => {
-                let h = self.open_dialog(DialogKind::AddNoise);
-                (CommandOutcome::OpenDialog(DialogKind::AddNoise), h)
-            }
-            "ps.filter.noise.dust_and_scratches" => {
-                let h = self.open_dialog(DialogKind::DustAndScratches);
-                (CommandOutcome::OpenDialog(DialogKind::DustAndScratches), h)
-            }
-            "ps.filter.noise.median" => {
-                let h = self.open_dialog(DialogKind::Median);
-                (CommandOutcome::OpenDialog(DialogKind::Median), h)
-            }
-            "ps.filter.other.high_pass" => {
-                let h = self.open_dialog(DialogKind::HighPass);
-                (CommandOutcome::OpenDialog(DialogKind::HighPass), h)
-            }
-            "ps.filter.stylize.emboss" => {
-                let h = self.open_dialog(DialogKind::Emboss);
-                (CommandOutcome::OpenDialog(DialogKind::Emboss), h)
-            }
-            "ps.filter.stylize.find_edges" => {
-                let h = self.open_dialog(DialogKind::FindEdges);
-                (CommandOutcome::OpenDialog(DialogKind::FindEdges), h)
-            }
-            "ps.filter.stylize.oil_paint" => {
-                let h = self.open_dialog(DialogKind::OilPaint);
-                (CommandOutcome::OpenDialog(DialogKind::OilPaint), h)
-            }
-            "ps.filter.pixelate.mosaic" => {
-                let h = self.open_dialog(DialogKind::Mosaic);
-                (CommandOutcome::OpenDialog(DialogKind::Mosaic), h)
-            }
-            "ps.filter.distort.pinch" => {
-                let h = self.open_dialog(DialogKind::Pinch);
-                (CommandOutcome::OpenDialog(DialogKind::Pinch), h)
-            }
-            "ps.filter.distort.polar_coordinates" => {
-                let h = self.open_dialog(DialogKind::PolarCoordinates);
-                (CommandOutcome::OpenDialog(DialogKind::PolarCoordinates), h)
-            }
-            "ps.filter.distort.ripple" => {
-                let h = self.open_dialog(DialogKind::Ripple);
-                (CommandOutcome::OpenDialog(DialogKind::Ripple), h)
-            }
-            "ps.filter.distort.spherize" => {
-                let h = self.open_dialog(DialogKind::Spherize);
-                (CommandOutcome::OpenDialog(DialogKind::Spherize), h)
-            }
-            "ps.filter.distort.twirl" => {
-                let h = self.open_dialog(DialogKind::Twirl);
-                (CommandOutcome::OpenDialog(DialogKind::Twirl), h)
-            }
-            "ps.filter.distort.zigzag" => {
-                let h = self.open_dialog(DialogKind::ZigZag);
-                (CommandOutcome::OpenDialog(DialogKind::ZigZag), h)
-            }
-            "ps.view.zoom_in" => {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.zoom = (tab.zoom * 1.25).min(32.0);
-                }
-                (
-                    CommandOutcome::Handled,
-                    UpdateHints {
-                        redraw_canvas: true,
-                        sync_tabs: true,
-                        ..Default::default()
-                    },
-                )
-            }
-            "ps.view.zoom_out" => {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.zoom = (tab.zoom / 1.25).max(0.05);
-                }
-                (
-                    CommandOutcome::Handled,
-                    UpdateHints {
-                        redraw_canvas: true,
-                        sync_tabs: true,
-                        ..Default::default()
-                    },
-                )
-            }
-            "ps.view.100" => {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.zoom = 1.0;
-                    tab.pan = Vec2::ZERO;
-                }
-                (
-                    CommandOutcome::Handled,
-                    UpdateHints {
-                        redraw_canvas: true,
-                        sync_tabs: true,
-                        ..Default::default()
-                    },
-                )
-            }
-            "ps.view.rulers" => {
-                self.show_rulers = !self.show_rulers;
-                (
-                    CommandOutcome::Handled,
-                    UpdateHints {
-                        redraw_canvas: true,
-                        ..Default::default()
-                    },
-                )
-            }
-            "ps.view.extras" => {
-                self.show_extras = !self.show_extras;
-                (
-                    CommandOutcome::Handled,
-                    UpdateHints {
-                        redraw_canvas: true,
-                        ..Default::default()
-                    },
-                )
-            }
-            "ps.window.arrange.float_in_window" => {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.floating = true;
-                }
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "ps.window.arrange.consolidate_all_to_tabs" => {
-                for tab in &mut self.tabs {
-                    tab.floating = false;
-                }
-                (CommandOutcome::Handled, UpdateHints::all())
-            }
-            "russet.menu.toggle_global" => {
-                let next = !self.menu_prefs.show_global_menu;
-                if self.menu_prefs.set_global(next) {
-                    self.menu_prefs.save();
-                } else {
-                    self.status_message = "At least one menu bar must remain active".into();
-                }
-                (
-                    CommandOutcome::MenuBarChanged,
-                    UpdateHints {
-                        sync_menus: true,
-                        ..Default::default()
-                    },
-                )
-            }
-            "russet.menu.toggle_in_app" => {
-                let next = !self.menu_prefs.show_in_app_menu;
-                if self.menu_prefs.set_in_app(next) {
-                    self.menu_prefs.save();
-                } else {
-                    self.status_message = "At least one menu bar must remain active".into();
-                }
-                (
-                    CommandOutcome::MenuBarChanged,
-                    UpdateHints {
-                        sync_menus: true,
-                        ..Default::default()
-                    },
-                )
-            }
-            s if s.starts_with("ps.russet.settings.") => {
-                let h = self.open_dialog(DialogKind::Settings);
-                (CommandOutcome::OpenDialog(DialogKind::Settings), h)
-            }
-            _ => {
-                self.status_message = format!("Command: {id}");
-                (CommandOutcome::Handled, UpdateHints::default())
-            }
+        if id == "russet.menu.toggle_global" {
+            let next = !self.menu_prefs.show_global_menu;
+            if self.menu_prefs.set_global(next) {
+                self.menu_prefs.save();
+            } else {
+                self.status_message = "At least one menu bar must remain active".into();
+            }
+            return (
+                CommandOutcome::MenuBarChanged,
+                UpdateHints {
+                    sync_menus: true,
+                    ..Default::default()
+                },
+            );
         }
+        if id == "russet.menu.toggle_in_app" {
+            let next = !self.menu_prefs.show_in_app_menu;
+            if self.menu_prefs.set_in_app(next) {
+                self.menu_prefs.save();
+            } else {
+                self.status_message = "At least one menu bar must remain active".into();
+            }
+            return (
+                CommandOutcome::MenuBarChanged,
+                UpdateHints {
+                    sync_menus: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let (outcome, hints) = crate::commands::dispatch_command(self, id);
+        if outcome == CommandOutcome::OpenAbout {
+            self.about_open = true;
+        }
+        (outcome, hints)
     }
 
     // --- Unified Adobe Photoshop Canvas Input Engine ---
@@ -1581,6 +1241,123 @@ impl RussetSession {
                     self.stroke_active = true;
                     self.last_paint_pos = Some(pt);
                 }
+            }
+            ActiveTool::RowMarquee | ActiveTool::ColumnMarquee => {
+                let is_row = self.tool == ActiveTool::RowMarquee;
+                let mask_opt = self.tabs.get(tab_idx).map(|tab| {
+                    let (w, h) = (tab.doc.width, tab.doc.height);
+                    let mut cov = vec![0u8; (w as usize) * (h as usize)];
+                    if is_row {
+                        let y = (pt.y.floor() as i32).clamp(0, h as i32 - 1) as usize;
+                        for x in 0..w as usize {
+                            cov[y * w as usize + x] = 255;
+                        }
+                    } else {
+                        let x = (pt.x.floor() as i32).clamp(0, w as i32 - 1) as usize;
+                        for y in 0..h as usize {
+                            cov[y * w as usize + x] = 255;
+                        }
+                    }
+                    SelectionMask {
+                        width: w,
+                        height: h,
+                        coverage: cov,
+                    }
+                });
+                if let Some(m) = mask_opt {
+                    let mode = self.effective_selection_mode(mods);
+                    self.combine_selection(m, mode);
+                    hints.sync_panels = true;
+                }
+            }
+            ActiveTool::ObjectSelection => {
+                let mode = self.effective_selection_mode(mods);
+                self.marquee_drag = Some(MarqueeDrag {
+                    start: pt,
+                    end: pt,
+                    prev_pointer: pt,
+                    is_ellipse: false,
+                    mode,
+                    start_shift_for_mode: false,
+                    start_alt_for_mode: false,
+                });
+            }
+            ActiveTool::ColorSampler => {
+                self.sample_color_at(tab_idx, pt, false);
+                self.status_message = format!(
+                    "Color Sampler at ({:.0}, {:.0}) RGB({},{},{})",
+                    pt.x, pt.y, self.fg_color[0], self.fg_color[1], self.fg_color[2]
+                );
+                hints.sync_panels = true;
+            }
+            ActiveTool::Note | ActiveTool::Count => {
+                self.status_message =
+                    format!("{} placed at ({:.0}, {:.0})", self.tool.title(), pt.x, pt.y);
+                hints.sync_panels = true;
+            }
+            ActiveTool::Artboard
+            | ActiveTool::PerspectiveCrop
+            | ActiveTool::Slice
+            | ActiveTool::SliceSelect
+            | ActiveTool::Frame
+            | ActiveTool::Rectangle
+            | ActiveTool::Ellipse
+            | ActiveTool::Triangle
+            | ActiveTool::Polygon
+            | ActiveTool::Line
+            | ActiveTool::CustomShape => {
+                self.drag_start_canvas = Some(pt);
+                self.drag_cur_canvas = Some(pt);
+            }
+            ActiveTool::Pen
+            | ActiveTool::FreeformPen
+            | ActiveTool::CurvaturePen
+            | ActiveTool::PathSelection
+            | ActiveTool::DirectSelection => {
+                self.lasso_points.push(pt);
+                self.status_message = format!(
+                    "{}: {} point(s) (Enter to close/fill path)",
+                    self.tool.title(),
+                    self.lasso_points.len()
+                );
+                hints.sync_panels = true;
+            }
+            ActiveTool::HorizontalType | ActiveTool::VerticalType | ActiveTool::TypeMask => {
+                let label = self.tool.title();
+                if self.tool == ActiveTool::TypeMask {
+                    if let Some(tab) = self.tabs.get(tab_idx) {
+                        let (w, h) = (tab.doc.width, tab.doc.height);
+                        let mut cov = vec![0u8; (w as usize) * (h as usize)];
+                        let x0 = (pt.x as i32).clamp(0, w as i32 - 1) as u32;
+                        let y0 = (pt.y as i32).clamp(0, h as i32 - 1) as u32;
+                        for y in y0..(y0 + 36).min(h) {
+                            for x in x0..(x0 + 160).min(w) {
+                                cov[(y * w + x) as usize] = 255;
+                            }
+                        }
+                        let m = SelectionMask {
+                            width: w,
+                            height: h,
+                            coverage: cov,
+                        };
+                        let mode = self.effective_selection_mode(mods);
+                        self.combine_selection(m, mode);
+                    }
+                } else {
+                    self.status_message =
+                        format!("{label} cursor placed at ({:.0}, {:.0})", pt.x, pt.y);
+                }
+                hints.sync_panels = true;
+            }
+            ActiveTool::Move
+            | ActiveTool::Hand
+            | ActiveTool::Zoom
+            | ActiveTool::RotateView
+            | ActiveTool::Patch
+            | ActiveTool::ContentAwareMove
+            | ActiveTool::RedEye => {
+                self.drag_start_canvas = Some(pt);
+                self.drag_cur_canvas = Some(pt);
             }
             _ => {}
         }

@@ -1,7 +1,9 @@
 //! `russet-ui-core`: UI-agnostic pure-Rust application controller powering Russet's native
 //! macOS (AppKit), Windows (Win32/Direct2D/Mica), and Linux (GTK4/libadwaita) shells.
 
+pub mod commands;
 pub mod dialog_spec;
+pub mod help_content;
 pub mod menu_catalog;
 pub mod overlays;
 pub mod session;
@@ -11,6 +13,10 @@ pub mod tools;
 pub use dialog_spec::{
     apply_dialog_surface_op, build_dialog_spec, ActiveDialogState, ControlValue, DialogControl,
     DialogKind, DialogSpec,
+};
+pub use help_content::{
+    search_help_topics, HelpTopic, OnboardingStep, WorkflowLesson, HELP_TOPICS, ONBOARDING_STEPS,
+    WORKFLOW_LESSONS,
 };
 pub use menu_catalog::{build_full_menu_tree, collect_all_item_ids, MenuNode};
 pub use overlays::{
@@ -204,5 +210,78 @@ mod tests {
         assert!(s.tabs[0].selected_layers.len() >= 2);
         s.arrange_active_layer(-1);
         assert!(s.delete_active_layer());
+    }
+
+    #[test]
+    fn all_732_menu_commands_dispatch_with_zero_unhandled() {
+        let tree = build_full_menu_tree();
+        let mut items = Vec::new();
+        collect_all_item_ids(&tree, &mut items, "");
+        assert!(items.len() >= 718);
+        let mut s = test_session();
+        let mut unhandled = Vec::new();
+        for (id, path) in &items {
+            // Skip destructive close/quit so the session stays alive for the whole sweep
+            if matches!(
+                *id,
+                "app.quit" | "file.close" | "file.close_all" | "file.close_others"
+            ) {
+                let (out, _) = s.execute_command(id);
+                if out == CommandOutcome::Unhandled {
+                    unhandled.push((*id, path.clone()));
+                }
+                if s.tabs.is_empty() {
+                    s.new_document("Test", 64, 64, PixelDepth::U8, [40, 60, 80, 255]);
+                }
+                continue;
+            }
+            let (out, _) = s.execute_command(id);
+            if out == CommandOutcome::Unhandled {
+                unhandled.push((*id, path.clone()));
+            }
+            // Close any opened dialog so subsequent commands run cleanly
+            if s.active_dialog.is_some() {
+                s.cancel_dialog();
+            }
+        }
+        assert!(
+            unhandled.is_empty(),
+            "Found {} unhandled menu commands: {:?}",
+            unhandled.len(),
+            &unhandled[..unhandled.len().min(10)]
+        );
+    }
+
+    #[test]
+    fn all_65_tools_handle_pointer_events_cleanly() {
+        let mut s = test_session();
+        let vp = Vec2::new(400.0, 400.0);
+        let mut count = 0usize;
+        for group in ActiveTool::GROUPS {
+            for &tool in *group {
+                count += 1;
+                s.select_tool(tool);
+                let _ = s.on_pointer_down(
+                    0,
+                    Point2::new(190.0, 190.0),
+                    vp,
+                    PointerButton::Primary,
+                    Modifiers::default(),
+                );
+                let _ = s.on_pointer_move(0, Point2::new(210.0, 210.0), vp, Modifiers::default());
+                let _ = s.on_pointer_up(0, Point2::new(210.0, 210.0), vp, Modifiers::default());
+            }
+        }
+        assert_eq!(count, 65);
+    }
+
+    #[test]
+    fn help_topics_and_onboarding_search_work() {
+        assert!(!HELP_TOPICS.is_empty());
+        assert!(!ONBOARDING_STEPS.is_empty());
+        assert!(!WORKFLOW_LESSONS.is_empty());
+        assert!(!search_help_topics("marching ants").is_empty());
+        assert!(!search_help_topics("reduce noise").is_empty());
+        assert!(!search_help_topics("atn").is_empty());
     }
 }
