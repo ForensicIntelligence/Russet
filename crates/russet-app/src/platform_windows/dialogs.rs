@@ -10,13 +10,13 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-    SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, UpdateWindow,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_LEFT, HALFTONE, HBRUSH, HDC,
-    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    InvalidateRect, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits,
+    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_LEFT, HALFTONE, HBRUSH,
+    HDC, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, GetWindowRect,
     GetWindowTextW, SendMessageW, SetLayeredWindowAttributes, SetWindowTextW, ShowWindow,
@@ -25,13 +25,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFONT, WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETFONT, WM_USER, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 const TBM_GETPOS: u32 = WM_USER;
 
-use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl, SpectrumDark};
+use russet_ui_core::{
+    ActiveDialogState, ControlValue, DialogControl, InteractiveCanvasKind, SpectrumDark,
+};
 
 use super::{close_about_window_safe, dismiss_splash_now, utf16_null, utf16_slice, with_win_app};
 
@@ -154,6 +157,8 @@ pub struct WinDialogState {
     pub control_keys: Vec<String>,
     pub value_labels: Vec<(String, HWND, &'static str, u8)>,
     pub slider_scales: Vec<(usize, f64, f64)>, // (ctrl_idx, min, max)
+    pub interactive_rects: Vec<(RECT, InteractiveCanvasKind)>,
+    pub active_canvas_drag: Option<usize>,
 }
 
 pub struct WinAboutDragState {
@@ -415,7 +420,16 @@ pub unsafe fn create_win_dialog_window(
     let width = (dlg.spec.width as i32).max(360);
     let row_h = 34;
     let footer_h = 56;
-    let height = (dlg.spec.controls.len() as i32 * row_h + footer_h + 48).clamp(180, 680);
+    let rows_h: i32 = dlg
+        .spec
+        .controls
+        .iter()
+        .map(|c| match c {
+            DialogControl::InteractiveCanvas { height: ch, .. } => (*ch as i32) + 12,
+            _ => row_h,
+        })
+        .sum();
+    let height = (rows_h + footer_h + 48).clamp(180, 780);
 
     let mut prc = RECT::default();
     let _ = GetWindowRect(parent, &mut prc);
@@ -444,6 +458,7 @@ pub unsafe fn create_win_dialog_window(
     let mut control_keys = Vec::new();
     let mut value_labels = Vec::new();
     let mut slider_scales = Vec::new();
+    let mut interactive_rects = Vec::new();
 
     let static_cls = utf16_null("STATIC");
     let track_cls = utf16_null("msctls_trackbar32");
@@ -746,6 +761,26 @@ pub unsafe fn create_win_dialog_window(
                     SendMessageW(lh, WM_SETFONT, font_wparam, LPARAM(1));
                 }
             }
+            DialogControl::InteractiveCanvas {
+                kind,
+                width: cw,
+                height: ch,
+                ..
+            } => {
+                let vw = (*cw as i32).min(width - 32);
+                let vh = *ch as i32;
+                let vx = ((width - vw) / 2).max(14);
+                interactive_rects.push((
+                    RECT {
+                        left: vx,
+                        top: y_cur + 4,
+                        right: vx + vw,
+                        bottom: y_cur + 4 + vh,
+                    },
+                    *kind,
+                ));
+                y_cur += vh + 12 - row_h;
+            }
             DialogControl::Separator => {}
         }
         y_cur += row_h;
@@ -823,6 +858,8 @@ pub unsafe fn create_win_dialog_window(
         control_keys,
         value_labels,
         slider_scales,
+        interactive_rects,
+        active_canvas_drag: None,
     })
 }
 
@@ -850,6 +887,206 @@ pub unsafe extern "system" fn dialog_wnd_proc(
             );
             SetBkColor(hdc, COLORREF(SpectrumDark::FIELD.to_win32_colorref()));
             with_win_app(|app| LRESULT(app.field_brush.0 as isize)).unwrap_or(LRESULT(0))
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let bg = CreateSolidBrush(COLORREF(SpectrumDark::PANEL.to_win32_colorref()));
+            FillRect(hdc, &rc, bg);
+            let _ = DeleteObject(bg);
+
+            let draws: Vec<(RECT, Vec<u8>, i32, i32)> = with_win_app(|app| {
+                let mut out = Vec::new();
+                if let (Some(wd), Some(dlg)) = (
+                    app.active_dialog.as_ref(),
+                    app.session.active_dialog.as_ref(),
+                ) {
+                    for &(r, kind) in &wd.interactive_rects {
+                        let w = (r.right - r.left).max(16) as u32;
+                        let h = (r.bottom - r.top).max(16) as u32;
+                        let rgba = dlg.render_interactive_canvas(kind, w, h);
+                        let mut bgra = vec![0u8; rgba.len()];
+                        for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+                            dst[0] = src[2];
+                            dst[1] = src[1];
+                            dst[2] = src[0];
+                            dst[3] = 255;
+                        }
+                        out.push((r, bgra, w as i32, h as i32));
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+
+            for (r, bgra, sw, sh) in draws {
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: sw,
+                        biHeight: -sh,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                SetStretchBltMode(hdc, HALFTONE);
+                StretchDIBits(
+                    hdc,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    0,
+                    0,
+                    sw,
+                    sh,
+                    Some(bgra.as_ptr().cast()),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let phase = if msg == WM_RBUTTONDOWN { 3 } else { 0 };
+            let hit = with_win_app(|app| {
+                let hit_info = app.active_dialog.as_ref().and_then(|wd| {
+                    wd.interactive_rects
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (r, _))| {
+                            x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+                        })
+                        .map(|(i, &(r, kind))| (i, r, kind))
+                });
+                if let Some((idx, r, kind)) = hit_info {
+                    if phase == 0 {
+                        if let Some(wd) = app.active_dialog.as_mut() {
+                            wd.active_canvas_drag = Some(idx);
+                        }
+                    }
+                    let w = (r.right - r.left).max(16) as u32;
+                    let h = (r.bottom - r.top).max(16) as u32;
+                    let hints = app.session.dialog_canvas_pointer(
+                        kind,
+                        phase,
+                        (x - r.left) as f32,
+                        (y - r.top) as f32,
+                        w,
+                        h,
+                    );
+                    if let (Some(wd), Some(dlg)) = (
+                        app.active_dialog.as_ref(),
+                        app.session.active_dialog.as_ref(),
+                    ) {
+                        for (k, _, _, _) in &wd.value_labels {
+                            if let Some(v) = dlg.values.get(k) {
+                                update_win_dialog_label(wd, k, v);
+                            }
+                        }
+                    }
+                    app.apply_hints(hints);
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if hit {
+                if phase == 0 {
+                    let _ = SetCapture(hwnd);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let moved = with_win_app(|app| {
+                let info = app.active_dialog.as_ref().and_then(|wd| {
+                    let idx = wd.active_canvas_drag?;
+                    wd.interactive_rects.get(idx).copied()
+                });
+                if let Some((r, kind)) = info {
+                    let w = (r.right - r.left).max(16) as u32;
+                    let h = (r.bottom - r.top).max(16) as u32;
+                    let hints = app.session.dialog_canvas_pointer(
+                        kind,
+                        1,
+                        (x - r.left) as f32,
+                        (y - r.top) as f32,
+                        w,
+                        h,
+                    );
+                    if let (Some(wd), Some(dlg)) = (
+                        app.active_dialog.as_ref(),
+                        app.session.active_dialog.as_ref(),
+                    ) {
+                        for (k, _, _, _) in &wd.value_labels {
+                            if let Some(v) = dlg.values.get(k) {
+                                update_win_dialog_label(wd, k, v);
+                            }
+                        }
+                    }
+                    app.apply_hints(hints);
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if moved {
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let ended = with_win_app(|app| {
+                let idx = app
+                    .active_dialog
+                    .as_mut()
+                    .and_then(|wd| wd.active_canvas_drag.take());
+                if let Some(idx) = idx {
+                    if let Some((r, kind)) = app
+                        .active_dialog
+                        .as_ref()
+                        .and_then(|wd| wd.interactive_rects.get(idx).copied())
+                    {
+                        let w = (r.right - r.left).max(16) as u32;
+                        let h = (r.bottom - r.top).max(16) as u32;
+                        let hints = app.session.dialog_canvas_pointer(
+                            kind,
+                            2,
+                            (x - r.left) as f32,
+                            (y - r.top) as f32,
+                            w,
+                            h,
+                        );
+                        app.apply_hints(hints);
+                    }
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if ended {
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CLOSE => {
             with_win_app(|app| {
@@ -988,10 +1225,13 @@ pub unsafe extern "system" fn dialog_wnd_proc(
 pub unsafe fn update_win_dialog_label(state: &WinDialogState, key: &str, value: &ControlValue) {
     for (k, hwnd, unit, dec) in &state.value_labels {
         if k == key {
-            if let ControlValue::Float(v) = value {
-                let s = utf16_null(format!("{:.*} {}", *dec as usize, v, unit).trim());
-                let _ = SetWindowTextW(*hwnd, PCWSTR(s.as_ptr()));
-            }
+            let txt = match value {
+                ControlValue::Float(v) => format!("{:.*} {}", *dec as usize, v, unit),
+                ControlValue::Int(v) => format!("{v} {unit}"),
+                _ => continue,
+            };
+            let s = utf16_null(txt.trim());
+            let _ = SetWindowTextW(*hwnd, PCWSTR(s.as_ptr()));
         }
     }
 }

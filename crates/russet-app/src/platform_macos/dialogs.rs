@@ -15,9 +15,15 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSString};
 
-use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl, SpectrumDark};
+use russet_ui_core::{
+    ActiveDialogState, ControlValue, DialogControl, InteractiveCanvasKind, SpectrumDark,
+};
 
-use super::{close_about_panel_safe, dismiss_splash_now, MacActionTarget};
+use super::canvas_view::draw_rgba8_surface;
+use super::{
+    close_about_panel_safe, dismiss_splash_now, handle_dialog_canvas_pointer, with_mac_app,
+    MacActionTarget,
+};
 
 const SPLASH_JPG: &[u8] = include_bytes!("../../assets/russet_splash.jpg");
 const ICON_PNG: &[u8] = include_bytes!("../../assets/russet_icon_256.png");
@@ -269,11 +275,97 @@ fn create_card_panel(
     panel
 }
 
+pub struct InteractiveCanvasIvars {
+    pub kind: InteractiveCanvasKind,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetInteractiveCanvasView"]
+    #[ivars = InteractiveCanvasIvars]
+    pub struct RussetInteractiveCanvasView;
+
+    impl RussetInteractiveCanvasView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let bounds = self.bounds();
+            let w = bounds.size.width.round().max(16.0) as u32;
+            let h = bounds.size.height.round().max(16.0) as u32;
+            let kind = self.ivars().kind;
+            let pixels = with_mac_app(|app| {
+                app.session
+                    .active_dialog
+                    .as_ref()
+                    .map(|dlg| dlg.render_interactive_canvas(kind, w, h))
+            })
+            .flatten();
+            if let Some(rgba) = pixels {
+                draw_rgba8_surface(&rgba, w, h, bounds);
+            }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.forward_pointer(event, 0);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.forward_pointer(event, 1);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            self.forward_pointer(event, 2);
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            self.forward_pointer(event, 3);
+        }
+    }
+);
+
+impl RussetInteractiveCanvasView {
+    fn forward_pointer(&self, event: &NSEvent, phase: u8) {
+        let local = self.convertPoint_fromView(event.locationInWindow(), None);
+        let bounds = self.bounds();
+        let w = bounds.size.width.round().max(16.0) as u32;
+        let h = bounds.size.height.round().max(16.0) as u32;
+        handle_dialog_canvas_pointer(
+            self.ivars().kind,
+            phase,
+            local.x as f32,
+            local.y as f32,
+            w,
+            h,
+        );
+    }
+
+    pub fn new(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        kind: InteractiveCanvasKind,
+    ) -> Retained<Self> {
+        let this = mtm
+            .alloc::<Self>()
+            .set_ivars(InteractiveCanvasIvars { kind });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
 /// Holds a live native macOS movable `NSPanel` built dynamically from any `DialogSpec`.
 pub struct NativeDialogPanel {
     pub panel: Retained<NSPanel>,
     pub value_labels: Vec<(String, Retained<NSTextField>, &'static str, u8)>,
     pub control_keys: Vec<String>,
+    pub interactive_canvases: Vec<Retained<RussetInteractiveCanvasView>>,
 }
 
 /// Dynamically builds a native macOS `DarkAqua` movable `NSPanel` for ANY of Russet's 80 dialogs.
@@ -287,8 +379,17 @@ pub fn build_native_dialog_panel(
     let row_h = 30.0;
     let footer_h = 52.0;
     let top_pad = 16.0;
-    let rows_h = (dlg.spec.controls.len() as f64) * row_h + 12.0;
-    let height = (top_pad + rows_h + footer_h).clamp(150.0, 620.0);
+    let rows_h: f64 = dlg
+        .spec
+        .controls
+        .iter()
+        .map(|c| match c {
+            DialogControl::InteractiveCanvas { height, .. } => (*height as f64) + 12.0,
+            _ => row_h,
+        })
+        .sum::<f64>()
+        + 12.0;
+    let height = (top_pad + rows_h + footer_h).clamp(150.0, 760.0);
 
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
     let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
@@ -315,10 +416,32 @@ pub fn build_native_dialog_panel(
     let mut y = height - top_pad;
     let mut value_labels = Vec::new();
     let mut control_keys = Vec::new();
+    let mut interactive_canvases = Vec::new();
 
     for ctrl in &dlg.spec.controls {
-        y -= row_h;
+        let step_h = match ctrl {
+            DialogControl::InteractiveCanvas { height: ch, .. } => (*ch as f64) + 12.0,
+            _ => row_h,
+        };
+        y -= step_h;
         match *ctrl {
+            DialogControl::InteractiveCanvas {
+                kind,
+                width: cw,
+                height: ch,
+                ..
+            } => {
+                let vw = (cw as f64).min(width - 32.0);
+                let vh = ch as f64;
+                let vx = ((width - vw) * 0.5).max(16.0);
+                let view = RussetInteractiveCanvasView::new(
+                    mtm,
+                    NSRect::new(NSPoint::new(vx, y + 6.0), NSSize::new(vw, vh)),
+                    kind,
+                );
+                content.addSubview(&view);
+                interactive_canvases.push(view);
+            }
             DialogControl::Slider {
                 key,
                 label,
@@ -663,6 +786,21 @@ pub fn build_native_dialog_panel(
         panel,
         value_labels,
         control_keys,
+        interactive_canvases,
+    }
+}
+
+pub fn refresh_dialog_canvases(panel: &NativeDialogPanel) {
+    for view in &panel.interactive_canvases {
+        view.setNeedsDisplay(true);
+    }
+}
+
+pub fn sync_all_dialog_value_labels(panel: &NativeDialogPanel, dlg: &ActiveDialogState) {
+    for (k, _, _, _) in &panel.value_labels {
+        if let Some(v) = dlg.values.get(k) {
+            update_dialog_value_label(panel, k, v);
+        }
     }
 }
 

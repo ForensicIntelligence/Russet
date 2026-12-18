@@ -5,12 +5,13 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{
     Adjustment, Align, Box as GtkBox, Button, CheckButton, ColorDialog, ColorDialogButton,
-    DropDown, Entry, EventControllerFocus, EventControllerKey, GestureClick, GestureDrag, Label,
-    Orientation, Picture, Scale, Separator, SpinButton, StringList, Window,
+    DrawingArea, DropDown, Entry, EventControllerFocus, EventControllerKey, GestureClick,
+    GestureDrag, Label, Orientation, Picture, Scale, Separator, SpinButton, StringList, Window,
 };
 
 use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl};
@@ -22,6 +23,7 @@ const ICON_PNG: &[u8] = include_bytes!("../../assets/russet_icon_256.png");
 
 pub struct GtkDialogHandle {
     pub window: Window,
+    pub interactive_areas: Vec<DrawingArea>,
 }
 
 /// Builds the native movable borderless startup splash card (shown until app is ready,
@@ -263,8 +265,127 @@ pub fn build_gtk_dialog_window(
     root.set_margin_start(14);
     root.set_margin_end(14);
 
+    let mut interactive_areas: Vec<DrawingArea> = Vec::new();
+
     for ctrl in &dlg.spec.controls {
         match ctrl {
+            DialogControl::InteractiveCanvas {
+                kind,
+                width: cw,
+                height: ch,
+                ..
+            } => {
+                let da = DrawingArea::new();
+                da.set_content_width(*cw as i32);
+                da.set_content_height(*ch as i32);
+                da.set_halign(Align::Center);
+                let kind_val = *kind;
+                da.set_draw_func(move |_, cr, w, h| {
+                    let iw = w.max(16) as u32;
+                    let ih = h.max(16) as u32;
+                    let pixels = with_linux_app(|app| {
+                        app.session
+                            .active_dialog
+                            .as_ref()
+                            .map(|d| d.render_interactive_canvas(kind_val, iw, ih))
+                    })
+                    .flatten();
+                    if let Some(rgba) = pixels {
+                        let mut bgra = vec![0u8; rgba.len()];
+                        for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+                            dst[0] = src[2];
+                            dst[1] = src[1];
+                            dst[2] = src[0];
+                            dst[3] = 255;
+                        }
+                        if let Ok(img) = cairo::ImageSurface::create_for_data(
+                            bgra,
+                            cairo::Format::ARgb32,
+                            iw as i32,
+                            ih as i32,
+                            (iw * 4) as i32,
+                        ) {
+                            let _ = cr.set_source_surface(&img, 0.0, 0.0);
+                            let _ = cr.paint();
+                        }
+                    }
+                });
+
+                let start_pt = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+                let drag = GestureDrag::new();
+                let da_b = da.clone();
+                let sp_b = start_pt.clone();
+                drag.connect_drag_begin(move |_, x, y| {
+                    sp_b.set((x, y));
+                    let w = da_b.width().max(16) as u32;
+                    let h = da_b.height().max(16) as u32;
+                    with_linux_app(|app| {
+                        let hints = app
+                            .session
+                            .dialog_canvas_pointer(kind_val, 0, x as f32, y as f32, w, h);
+                        app.apply_hints(hints);
+                    });
+                    da_b.queue_draw();
+                });
+                let da_u = da.clone();
+                let sp_u = start_pt.clone();
+                drag.connect_drag_update(move |_, ox, oy| {
+                    let (sx, sy) = sp_u.get();
+                    let w = da_u.width().max(16) as u32;
+                    let h = da_u.height().max(16) as u32;
+                    with_linux_app(|app| {
+                        let hints = app.session.dialog_canvas_pointer(
+                            kind_val,
+                            1,
+                            (sx + ox) as f32,
+                            (sy + oy) as f32,
+                            w,
+                            h,
+                        );
+                        app.apply_hints(hints);
+                    });
+                    da_u.queue_draw();
+                });
+                let da_e = da.clone();
+                let sp_e = start_pt.clone();
+                drag.connect_drag_end(move |_, ox, oy| {
+                    let (sx, sy) = sp_e.get();
+                    let w = da_e.width().max(16) as u32;
+                    let h = da_e.height().max(16) as u32;
+                    with_linux_app(|app| {
+                        let hints = app.session.dialog_canvas_pointer(
+                            kind_val,
+                            2,
+                            (sx + ox) as f32,
+                            (sy + oy) as f32,
+                            w,
+                            h,
+                        );
+                        app.apply_hints(hints);
+                    });
+                    da_e.queue_draw();
+                });
+                da.add_controller(drag);
+
+                let rclick = GestureClick::new();
+                rclick.set_button(3);
+                let da_r = da.clone();
+                rclick.connect_pressed(move |_, _, x, y| {
+                    let w = da_r.width().max(16) as u32;
+                    let h = da_r.height().max(16) as u32;
+                    with_linux_app(|app| {
+                        let hints = app
+                            .session
+                            .dialog_canvas_pointer(kind_val, 3, x as f32, y as f32, w, h);
+                        app.apply_hints(hints);
+                    });
+                    da_r.queue_draw();
+                });
+                da.add_controller(rclick);
+
+                root.append(&da);
+                interactive_areas.push(da);
+            }
             DialogControl::Slider {
                 key,
                 label,
@@ -300,6 +421,11 @@ pub fn build_gtk_dialog_window(
                     val_lbl_c.set_text(format!("{:.*} {}", dec, v, unit_s).trim());
                     with_linux_app(|app| {
                         let hints = app.session.set_dialog_value(&key_s, ControlValue::Float(v));
+                        if let Some(d) = app.active_dialog.as_ref() {
+                            for da in &d.interactive_areas {
+                                da.queue_draw();
+                            }
+                        }
                         app.apply_hints(hints);
                     });
                 });
@@ -331,6 +457,11 @@ pub fn build_gtk_dialog_window(
                     let v = sp.value().round() as i64;
                     with_linux_app(|app| {
                         let hints = app.session.set_dialog_value(&key_s, ControlValue::Int(v));
+                        if let Some(d) = app.active_dialog.as_ref() {
+                            for da in &d.interactive_areas {
+                                da.queue_draw();
+                            }
+                        }
                         app.apply_hints(hints);
                     });
                 });
@@ -377,6 +508,11 @@ pub fn build_gtk_dialog_window(
                         let hints = app
                             .session
                             .set_dialog_value(&key_s, ControlValue::Choice(sel));
+                        if let Some(d) = app.active_dialog.as_ref() {
+                            for da in &d.interactive_areas {
+                                da.queue_draw();
+                            }
+                        }
                         app.apply_hints(hints);
                     });
                 });
@@ -440,6 +576,11 @@ pub fn build_gtk_dialog_window(
                     ];
                     with_linux_app(|app| {
                         let hints = app.session.set_dialog_value(&key_s, ControlValue::Rgb(rgb));
+                        if let Some(d) = app.active_dialog.as_ref() {
+                            for da in &d.interactive_areas {
+                                da.queue_draw();
+                            }
+                        }
                         app.apply_hints(hints);
                     });
                 });
@@ -537,5 +678,8 @@ pub fn build_gtk_dialog_window(
     win.add_controller(key_ctrl);
 
     win.present();
-    GtkDialogHandle { window: win }
+    GtkDialogHandle {
+        window: win,
+        interactive_areas,
+    }
 }

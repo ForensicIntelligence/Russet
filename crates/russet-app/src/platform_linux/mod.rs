@@ -332,6 +332,23 @@ impl LinuxAppState {
                 self.apply_hints(dh);
                 self.sync_active_dialog();
             }
+            CommandOutcome::SwitchDockTab(idx) => {
+                self.active_dock_tab = idx.min(5);
+                self.rebuild_dock_body();
+            }
+            CommandOutcome::RequestLoadAtn => {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .add_filter("Photoshop Actions (.atn)", &["atn"])
+                    .pick_files()
+                {
+                    for p in paths {
+                        let h = self.session.actions_load_atn_file(&p);
+                        self.apply_hints(h);
+                    }
+                    self.active_dock_tab = 2;
+                    self.rebuild_dock_body();
+                }
+            }
             CommandOutcome::CloseTab(idx) => {
                 self.request_close_tab(idx);
             }
@@ -906,10 +923,160 @@ impl LinuxAppState {
         clear_gtk_box(&self.dock_body);
         match self.active_dock_tab {
             0 => self.build_layers_dock(),
-            1 => self.build_color_dock(),
-            2 => self.build_adjust_dock(),
+            1 => self.build_channels_dock(),
+            2 => self.build_actions_dock(),
+            3 => self.build_color_dock(),
+            4 => self.build_adjust_dock(),
             _ => self.build_history_dock(),
         }
+    }
+
+    fn build_channels_dock(&self) {
+        let Some(tab) = self.session.active_tab_ref() else {
+            let lbl = Label::new(Some("No active document"));
+            lbl.set_margin_top(12);
+            self.dock_body.append(&lbl);
+            return;
+        };
+        let cp = &self.session.channels_panel;
+        let mut rows: Vec<(usize, String, bool, bool)> = vec![
+            (
+                0,
+                "RGB (Composite)".to_string(),
+                cp.show_red && cp.show_green && cp.show_blue,
+                cp.solo_rgb.is_none() && cp.active_alpha.is_none(),
+            ),
+            (1, "Red".to_string(), cp.show_red, cp.solo_rgb == Some(0)),
+            (
+                2,
+                "Green".to_string(),
+                cp.show_green,
+                cp.solo_rgb == Some(1),
+            ),
+            (3, "Blue".to_string(), cp.show_blue, cp.solo_rgb == Some(2)),
+        ];
+        for (i, ch) in tab.doc.alpha_channels.iter().enumerate() {
+            rows.push((
+                4 + i,
+                format!("{} (Alpha)", ch.name),
+                cp.visible_alphas.contains(&i),
+                cp.active_alpha == Some(i),
+            ));
+        }
+        for (row_idx, name, vis, selected) in rows {
+            let row = GtkBox::new(Orientation::Horizontal, 4);
+            row.set_margin_start(6);
+            row.set_margin_end(6);
+            let eye = Button::with_label(if vis { "👁" } else { "·" });
+            eye.connect_clicked(move |_| {
+                with_linux_app(|app| {
+                    let h = app.session.channels_toggle_eye(row_idx);
+                    app.apply_hints(h);
+                });
+            });
+            let prefix = if selected { "▸ " } else { "  " };
+            let btn = Button::with_label(&format!("{prefix}{name}"));
+            btn.set_hexpand(true);
+            btn.connect_clicked(move |_| {
+                with_linux_app(|app| {
+                    let h = app.session.channels_select_row(row_idx);
+                    app.apply_hints(h);
+                });
+            });
+            row.append(&eye);
+            row.append(&btn);
+            self.dock_body.append(&row);
+        }
+        let bar = GtkBox::new(Orientation::Horizontal, 4);
+        bar.set_margin_top(8);
+        bar.set_margin_start(6);
+        bar.set_margin_end(6);
+        let save_b = Button::with_label("Save Sel");
+        save_b.set_hexpand(true);
+        save_b.connect_clicked(|_| {
+            with_linux_app(|app| {
+                let h = app.session.channels_save_selection();
+                app.apply_hints(h);
+            });
+        });
+        let load_b = Button::with_label("Load Sel");
+        load_b.set_hexpand(true);
+        load_b.connect_clicked(|_| {
+            with_linux_app(|app| {
+                let h = app.session.channels_load_selected_as_selection();
+                app.apply_hints(h);
+            });
+        });
+        let del_b = Button::with_label("Delete");
+        del_b.set_hexpand(true);
+        del_b.connect_clicked(|_| {
+            with_linux_app(|app| {
+                let h = app.session.channels_delete_selected();
+                app.apply_hints(h);
+            });
+        });
+        bar.append(&save_b);
+        bar.append(&load_b);
+        bar.append(&del_b);
+        self.dock_body.append(&bar);
+    }
+
+    fn build_actions_dock(&self) {
+        let items = self.session.actions_panel.flat_items();
+        let sel_idx = self.session.actions_panel.selected_flat_idx;
+        let hdr = Label::new(Some(&format!("{} Actions (.atn Studio)", items.len())));
+        hdr.set_halign(Align::Start);
+        hdr.set_margin_start(8);
+        hdr.set_margin_top(4);
+        self.dock_body.append(&hdr);
+
+        for (flat_idx, item) in items.iter().enumerate() {
+            let prefix = if flat_idx == sel_idx { "▶ " } else { "  " };
+            let b = Button::with_label(&format!(
+                "{prefix}{} ({} steps)",
+                item.action_name, item.step_count
+            ));
+            b.set_margin_start(6);
+            b.set_margin_end(6);
+            b.connect_clicked(move |_| {
+                with_linux_app(|app| {
+                    app.session.actions_panel.selected_flat_idx = flat_idx;
+                    app.rebuild_dock_body();
+                });
+            });
+            self.dock_body.append(&b);
+        }
+
+        if !self.session.actions_panel.last_report.is_empty() {
+            let rep = Label::new(Some(&self.session.actions_panel.last_report));
+            rep.set_halign(Align::Start);
+            rep.set_margin_start(8);
+            rep.add_css_class("dim-label");
+            self.dock_body.append(&rep);
+        }
+
+        let bar = GtkBox::new(Orientation::Horizontal, 4);
+        bar.set_margin_top(8);
+        bar.set_margin_start(6);
+        bar.set_margin_end(6);
+        let play_b = Button::with_label("▶ Play");
+        play_b.set_hexpand(true);
+        play_b.connect_clicked(|_| {
+            with_linux_app(|app| {
+                let h = app.session.actions_play_selected();
+                app.apply_hints(h);
+            });
+        });
+        let load_b = Button::with_label("Load .atn…");
+        load_b.set_hexpand(true);
+        load_b.connect_clicked(|_| {
+            with_linux_app(|app| {
+                app.handle_command_outcome(CommandOutcome::RequestLoadAtn, UpdateHints::default());
+            });
+        });
+        bar.append(&play_b);
+        bar.append(&load_b);
+        self.dock_body.append(&bar);
     }
 
     fn build_layers_dock(&self) {
@@ -1785,7 +1952,10 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         dock_tabs.set_margin_top(6);
         dock_tabs.set_margin_start(6);
         dock_tabs.set_margin_end(6);
-        for (idx, title) in ["Layers", "Color", "Adjust", "History"].iter().enumerate() {
+        for (idx, title) in ["Layers", "Chans", "Acts", "Color", "Adj", "Hist"]
+            .iter()
+            .enumerate()
+        {
             let b = Button::with_label(title);
             b.set_hexpand(true);
             b.connect_clicked(move |_| {

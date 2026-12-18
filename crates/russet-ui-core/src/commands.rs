@@ -1061,6 +1061,33 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             session.show_options_bar = !session.show_options_bar;
             return (CommandOutcome::Handled, UpdateHints::all());
         }
+        "ps.window.layers" => {
+            session.show_right_dock = true;
+            return (CommandOutcome::SwitchDockTab(0), UpdateHints::all());
+        }
+        "ps.window.channels" => {
+            session.show_right_dock = true;
+            return (CommandOutcome::SwitchDockTab(1), UpdateHints::all());
+        }
+        "ps.window.actions" => {
+            session.show_right_dock = true;
+            return (CommandOutcome::SwitchDockTab(2), UpdateHints::all());
+        }
+        "ps.window.color" | "ps.window.swatches" => {
+            session.show_right_dock = true;
+            return (CommandOutcome::SwitchDockTab(3), UpdateHints::all());
+        }
+        "ps.window.adjustments" => {
+            session.show_right_dock = true;
+            return (CommandOutcome::SwitchDockTab(4), UpdateHints::all());
+        }
+        "ps.window.history" => {
+            session.show_right_dock = true;
+            return (CommandOutcome::SwitchDockTab(5), UpdateHints::all());
+        }
+        "ps.window.gradients" => {
+            return open_dlg(session, DialogKind::GradientEditor);
+        }
         _ if id.starts_with("window.")
             || id.starts_with("ps.window.")
             || id.starts_with("ps.plugins.") =>

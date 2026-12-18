@@ -371,8 +371,8 @@ impl RussetCanvasView {
             // Subtle dark studio border + 8px transparency checkerboard
             draw_checkerboard(dest);
 
-            // Blit live GPU/CPU composite via CoreGraphics CGImage
-            if let Some(surf) = app.session.tabs[tab_idx].ensure_composite_rgba8() {
+            // Blit live GPU/CPU composite (respecting Channels panel solo/visibility) via CoreGraphics CGImage
+            if let Some(surf) = app.session.ensure_display_rgba8_for_tab(tab_idx) {
                 draw_rgba8_surface(surf.bytes(), surf.width(), surf.height(), dest);
             }
 
@@ -835,7 +835,7 @@ fn draw_checkerboard(rect: NSRect) {
     path.fill();
 }
 
-fn draw_rgba8_surface(bytes: &[u8], width: u32, height: u32, dest: NSRect) {
+pub(super) fn draw_rgba8_surface(bytes: &[u8], width: u32, height: u32, dest: NSRect) {
     if width == 0 || height == 0 || bytes.len() < (width as usize * height as usize * 4) {
         return;
     }

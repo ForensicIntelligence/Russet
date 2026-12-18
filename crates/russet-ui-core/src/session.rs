@@ -2,6 +2,7 @@
 //! all 65 Photoshop tools, complete Adobe modifier keys, 718 menu commands, live dialog
 //! previews, and screen-space overlay geometry across macOS, Windows, and Linux shells.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,9 @@ use russet_imaging::{composite_document, paint_gradient_tool, GradientToolStroke
 use russet_io::{open_document, save_document};
 
 use crate::dialog_spec::{apply_dialog_surface_op, ActiveDialogState, ControlValue, DialogKind};
+use crate::interactive_studios::{
+    ActionsPanelState, ChannelsPanelState, GradientEditorState, InteractiveCanvasKind,
+};
 use crate::new_doc::{NewDocCatalog, NewDocDraft, RecentFilesStore};
 use crate::overlays::{
     apply_anchored_zoom, build_selection_contour, canvas_to_screen, compute_constrained_rect,
@@ -40,6 +44,8 @@ pub enum CommandOutcome {
     RequestSaveFile { save_as: bool },
     OpenDialog(DialogKind),
     OpenAbout,
+    SwitchDockTab(usize),
+    RequestLoadAtn,
     CloseTab(usize),
     MenuBarChanged,
     RequestQuit,
@@ -254,6 +260,9 @@ pub struct RussetSession {
     pub new_doc_catalog: NewDocCatalog,
     pub recent_files: RecentFilesStore,
     pub next_untitled_counter: u32,
+    pub channels_panel: ChannelsPanelState,
+    pub actions_panel: ActionsPanelState,
+    pub custom_gradient: Option<GradientDefinition>,
 
     // Interactive gesture state
     modifiers: Modifiers,
@@ -334,6 +343,9 @@ impl RussetSession {
             new_doc_catalog: NewDocCatalog::load(),
             recent_files: RecentFilesStore::load(),
             next_untitled_counter: 1,
+            channels_panel: ChannelsPanelState::default(),
+            actions_panel: ActionsPanelState::default(),
+            custom_gradient: None,
             modifiers: Modifiers::default(),
             pointer_down: false,
             last_pointer_screen: None,
@@ -1129,6 +1141,37 @@ impl RussetSession {
                     .values
                     .insert("height".into(), ControlValue::Int(tab.doc.height as i64));
             }
+        } else if matches!(kind, DialogKind::Curves | DialogKind::Levels) {
+            let tab_idx = self.active_tab;
+            if let Some(surf) = self
+                .tabs
+                .get_mut(tab_idx)
+                .and_then(|t| t.ensure_composite_rgba8().cloned())
+            {
+                state.init_histogram(&surf);
+            }
+        } else if matches!(kind, DialogKind::GradientMap | DialogKind::GradientEditor) {
+            let mut gs = GradientEditorState::default();
+            if kind == DialogKind::GradientEditor {
+                if let Some(ref cg) = self.custom_gradient {
+                    gs.color_stops = cg.color_stops.iter().map(|s| (s.location, s.rgb)).collect();
+                    gs.opacity_stops = cg
+                        .opacity_stops
+                        .iter()
+                        .map(|s| (s.location, s.opacity))
+                        .collect();
+                    gs.method = cg.method;
+                } else {
+                    gs.apply_preset(0, self.fg_color, self.bg_color);
+                }
+            } else {
+                gs.apply_preset(4, self.fg_color, self.bg_color);
+            }
+            let sel_col = gs.selected_color();
+            state
+                .values
+                .insert("stop_rgb".into(), ControlValue::Rgb(sel_col));
+            state.gradient_studio = gs;
         }
         self.active_dialog = Some(state);
         self.refresh_dialog_preview();
@@ -1140,15 +1183,350 @@ impl RussetSession {
     }
 
     pub fn set_dialog_value(&mut self, key: &str, value: ControlValue) -> UpdateHints {
+        let fg = self.fg_color;
+        let bg = self.bg_color;
+        let mut need_sync = false;
         if let Some(dlg) = &mut self.active_dialog {
-            dlg.values.insert(key.to_string(), value);
+            dlg.values.insert(key.to_string(), value.clone());
+            match dlg.spec.kind {
+                DialogKind::Levels => {
+                    if key == "channel" {
+                        if let ControlValue::Choice(ch) = value {
+                            dlg.levels_studio.channel = ch.min(3);
+                            let c = dlg.levels_studio.current();
+                            dlg.values.insert(
+                                "input_black".into(),
+                                ControlValue::Int(c.input_black as i64),
+                            );
+                            dlg.values
+                                .insert("gamma".into(), ControlValue::Float(c.gamma as f64));
+                            dlg.values.insert(
+                                "input_white".into(),
+                                ControlValue::Int(c.input_white as i64),
+                            );
+                            dlg.values.insert(
+                                "output_black".into(),
+                                ControlValue::Int(c.output_black as i64),
+                            );
+                            dlg.values.insert(
+                                "output_white".into(),
+                                ControlValue::Int(c.output_white as i64),
+                            );
+                            need_sync = true;
+                        }
+                    } else if key == "auto_levels" {
+                        if matches!(value, ControlValue::Bool(true)) {
+                            dlg.levels_studio.auto_levels();
+                            let c = dlg.levels_studio.current();
+                            dlg.values.insert(
+                                "input_black".into(),
+                                ControlValue::Int(c.input_black as i64),
+                            );
+                            dlg.values
+                                .insert("gamma".into(), ControlValue::Float(c.gamma as f64));
+                            dlg.values.insert(
+                                "input_white".into(),
+                                ControlValue::Int(c.input_white as i64),
+                            );
+                            dlg.values
+                                .insert("auto_levels".into(), ControlValue::Bool(false));
+                            need_sync = true;
+                        }
+                    } else {
+                        let ch = dlg.choice("channel", 0);
+                        let ib = dlg.int("input_black", 0) as f64;
+                        let gm = dlg.float("gamma", 1.0);
+                        let iw = dlg.int("input_white", 255) as f64;
+                        let ob = dlg.int("output_black", 0) as f64;
+                        let ow = dlg.int("output_white", 255) as f64;
+                        dlg.levels_studio.sync_from_dialog(ch, ib, gm, iw, ob, ow);
+                    }
+                }
+                DialogKind::Curves => {
+                    if key == "channel" {
+                        if let ControlValue::Choice(ch) = value {
+                            dlg.curves_studio.channel = ch.min(3);
+                            dlg.curves_studio.selected_idx = None;
+                            need_sync = true;
+                        }
+                    } else if key == "reset_curve" {
+                        if matches!(value, ControlValue::Bool(true)) {
+                            dlg.curves_studio.reset_channel();
+                            dlg.values
+                                .insert("shadow_out".into(), ControlValue::Int(64));
+                            dlg.values.insert("mid_out".into(), ControlValue::Int(128));
+                            dlg.values
+                                .insert("highlight_out".into(), ControlValue::Int(192));
+                            dlg.values
+                                .insert("reset_curve".into(), ControlValue::Bool(false));
+                            need_sync = true;
+                        }
+                    } else if matches!(key, "shadow_out" | "mid_out" | "highlight_out") {
+                        let ch = dlg.choice("channel", 0);
+                        let sh = dlg.int("shadow_out", 64) as f64 - 64.0;
+                        let mid = dlg.int("mid_out", 128) as f64 - 128.0;
+                        let hi = dlg.int("highlight_out", 192) as f64 - 192.0;
+                        dlg.curves_studio.sync_from_slider_values(ch, sh, mid, hi);
+                    }
+                }
+                DialogKind::GradientMap | DialogKind::GradientEditor => {
+                    if key == "preset" {
+                        if let ControlValue::Choice(idx) = value {
+                            dlg.gradient_studio.apply_preset(idx, fg, bg);
+                            let sc = dlg.gradient_studio.selected_color();
+                            dlg.values.insert("stop_rgb".into(), ControlValue::Rgb(sc));
+                            need_sync = true;
+                        }
+                    } else if key == "stop_rgb" {
+                        if let ControlValue::Rgb(rgb) = value {
+                            dlg.gradient_studio.set_selected_color(rgb);
+                        }
+                    } else if key == "stop_opacity" {
+                        if let ControlValue::Float(v) = value {
+                            dlg.gradient_studio.set_selected_opacity(v as f32);
+                        }
+                    } else if key == "method" {
+                        if let ControlValue::Choice(m) = value {
+                            dlg.gradient_studio.method = match m {
+                                1 => russet_core::GradientInterpolationMethod::Perceptual,
+                                2 => russet_core::GradientInterpolationMethod::Linear,
+                                _ => russet_core::GradientInterpolationMethod::Classic,
+                            };
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         self.refresh_dialog_preview();
         UpdateHints {
             redraw_canvas: true,
-            sync_dialogs: false,
+            sync_dialogs: need_sync,
             ..Default::default()
         }
+    }
+
+    /// Handles pointer events (`phase`: `0=down`, `1=drag`, `2=up`, `3=right_click`) on an
+    /// interactive dialog studio canvas (`CurvesGraph`, `LevelsHistogram`, or `GradientBar`).
+    pub fn dialog_canvas_pointer(
+        &mut self,
+        kind: InteractiveCanvasKind,
+        phase: u8,
+        x: f32,
+        y: f32,
+        w: u32,
+        h: u32,
+    ) -> UpdateHints {
+        let mut changed = false;
+        if let Some(dlg) = &mut self.active_dialog {
+            match kind {
+                InteractiveCanvasKind::CurvesGraph => match phase {
+                    0 => changed = dlg.curves_studio.pointer_down(x, y, w, h),
+                    1 => changed = dlg.curves_studio.pointer_drag(x, y, w, h),
+                    2 => dlg.curves_studio.pointer_up(),
+                    3 => {
+                        let _ = dlg.curves_studio.pointer_down(x, y, w, h);
+                        changed = dlg.curves_studio.remove_selected_point();
+                    }
+                    _ => {}
+                },
+                InteractiveCanvasKind::LevelsHistogram => {
+                    match phase {
+                        0 => changed = dlg.levels_studio.pointer_down(x, y, w, h),
+                        1 => changed = dlg.levels_studio.pointer_drag(x, y, w, h),
+                        2 => dlg.levels_studio.pointer_up(),
+                        _ => {}
+                    }
+                    if changed {
+                        let c = dlg.levels_studio.current();
+                        dlg.values.insert(
+                            "input_black".into(),
+                            ControlValue::Int(c.input_black as i64),
+                        );
+                        dlg.values
+                            .insert("gamma".into(), ControlValue::Float(c.gamma as f64));
+                        dlg.values.insert(
+                            "input_white".into(),
+                            ControlValue::Int(c.input_white as i64),
+                        );
+                        dlg.values.insert(
+                            "output_black".into(),
+                            ControlValue::Int(c.output_black as i64),
+                        );
+                        dlg.values.insert(
+                            "output_white".into(),
+                            ControlValue::Int(c.output_white as i64),
+                        );
+                    }
+                }
+                InteractiveCanvasKind::GradientBar => {
+                    match phase {
+                        0 => changed = dlg.gradient_studio.pointer_down(x, y, w, h),
+                        1 => changed = dlg.gradient_studio.pointer_drag(x, y, w, h),
+                        2 => dlg.gradient_studio.pointer_up(),
+                        3 => changed = dlg.gradient_studio.delete_selected_stop(),
+                        _ => {}
+                    }
+                    if changed {
+                        let sc = dlg.gradient_studio.selected_color();
+                        dlg.values.insert("stop_rgb".into(), ControlValue::Rgb(sc));
+                    }
+                }
+            }
+        }
+        if changed {
+            self.refresh_dialog_preview();
+        }
+        UpdateHints {
+            redraw_canvas: changed,
+            ..Default::default()
+        }
+    }
+
+    /// Returns the display RGBA8 surface for `tab_idx`, applying live Channels panel solo/visibility
+    /// filtering only when non-default (zero-copy fast path in normal RGB mode).
+    pub fn ensure_display_rgba8_for_tab(&mut self, tab_idx: usize) -> Option<Cow<'_, Surface>> {
+        let channels = self.channels_panel.clone();
+        let tab = self.tabs.get_mut(tab_idx)?;
+        if channels.is_composite_default() {
+            return tab.ensure_composite_rgba8().map(Cow::Borrowed);
+        }
+        let doc_snapshot = tab.doc.clone();
+        let base = tab.ensure_composite_rgba8()?;
+        Some(Cow::Owned(
+            channels.filter_display_surface(base, &doc_snapshot),
+        ))
+    }
+
+    pub fn channels_select_row(&mut self, row: usize) -> UpdateHints {
+        let tab_idx = self.active_tab;
+        if let Some(tab) = self.tabs.get(tab_idx) {
+            self.channels_panel.select_row(row, &tab.doc);
+            self.status_message = match row {
+                0 => "Channel: RGB Composite".into(),
+                1 => "Channel: Red (Solo)".into(),
+                2 => "Channel: Green (Solo)".into(),
+                3 => "Channel: Blue (Solo)".into(),
+                n => format!("Channel: Alpha {}", n - 3),
+            };
+        }
+        UpdateHints {
+            redraw_canvas: true,
+            sync_panels: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn channels_toggle_eye(&mut self, row: usize) -> UpdateHints {
+        let tab_idx = self.active_tab;
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            self.channels_panel.toggle_eye(row, &mut tab.doc);
+        }
+        UpdateHints {
+            redraw_canvas: true,
+            sync_panels: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn channels_save_selection(&mut self) -> UpdateHints {
+        if let Some(tab) = self.active_tab_mut() {
+            let mask = tab
+                .doc
+                .selection
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| SelectionMask::full(tab.doc.width, tab.doc.height));
+            let name = format!("Alpha {}", tab.doc.alpha_channels.len() + 1);
+            let mut rgba = Vec::with_capacity((mask.width * mask.height * 4) as usize);
+            for &v in &mask.coverage {
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+            let surf = Surface::from_rgba8(mask.width, mask.height, rgba).unwrap_or_else(|_| {
+                Surface::filled(tab.doc.width, tab.doc.height, [255, 255, 255, 255])
+            });
+            tab.doc.alpha_channels.push(russet_core::AlphaChannel {
+                name: name.clone(),
+                is_spot: false,
+                color: Pixel::new(1.0, 0.0, 0.0, 1.0),
+                opacity: 0.5,
+                data: Arc::new(surf),
+            });
+            tab.commit_state("Save Selection as Channel");
+            self.status_message = format!("Saved selection as {name}");
+        }
+        UpdateHints::all()
+    }
+
+    pub fn channels_load_selected_as_selection(&mut self) -> UpdateHints {
+        let aidx = self.channels_panel.active_alpha;
+        if let Some(tab) = self.active_tab_mut() {
+            let idx = aidx.unwrap_or_else(|| tab.doc.alpha_channels.len().saturating_sub(1));
+            if let Some(ch) = tab.doc.alpha_channels.get(idx) {
+                let name = ch.name.clone();
+                let w = ch.data.width();
+                let h = ch.data.height();
+                let coverage: Vec<u8> = ch.data.bytes().chunks_exact(4).map(|p| p[0]).collect();
+                tab.doc.selection = Some(Arc::new(SelectionMask {
+                    width: w,
+                    height: h,
+                    coverage,
+                }));
+                tab.commit_state("Load Channel as Selection");
+                self.status_message = format!("Loaded {name} as selection");
+            }
+        }
+        UpdateHints::all()
+    }
+
+    pub fn channels_delete_selected(&mut self) -> UpdateHints {
+        let tab_idx = self.active_tab;
+        if let Some(aidx) = self.channels_panel.active_alpha {
+            if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                if aidx < tab.doc.alpha_channels.len() {
+                    let removed = tab.doc.alpha_channels.remove(aidx);
+                    self.channels_panel.active_alpha = None;
+                    self.channels_panel.visible_alphas.remove(&aidx);
+                    tab.commit_state("Delete Alpha Channel");
+                    self.status_message = format!("Deleted channel {}", removed.name);
+                }
+            }
+        }
+        UpdateHints::all()
+    }
+
+    pub fn actions_load_atn_file(&mut self, path: &Path) -> UpdateHints {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Action Set".into());
+        match std::fs::read(path) {
+            Ok(bytes) => match self.actions_panel.load_atn_bytes(&bytes, &name) {
+                Ok(n) => self.status_message = format!("Loaded {n} actions from {name}"),
+                Err(e) => self.status_message = e,
+            },
+            Err(e) => self.status_message = format!("Failed to read {name}: {e}"),
+        }
+        UpdateHints {
+            sync_panels: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn actions_play_selected(&mut self) -> UpdateHints {
+        let tab_idx = self.active_tab;
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            match self.actions_panel.play_selected(&mut tab.doc) {
+                Ok(msg) => {
+                    tab.commit_state("Play Action");
+                    self.status_message = msg;
+                }
+                Err(e) => {
+                    self.status_message = e;
+                }
+            }
+        }
+        UpdateHints::all()
     }
 
     pub fn set_dialog_preview(&mut self, enabled: bool) -> UpdateHints {
@@ -1231,6 +1609,14 @@ impl RussetSession {
         }
 
         match dlg.spec.kind {
+            DialogKind::GradientEditor => {
+                let def = dlg
+                    .gradient_studio
+                    .to_gradient_definition("Custom Gradient");
+                self.grad_opts.method = def.method;
+                self.custom_gradient = Some(def);
+                self.status_message = "Updated active multi-stop gradient".into();
+            }
             DialogKind::RenameLayer => {
                 let new_name = dlg.text("name", "").trim().to_string();
                 if !new_name.is_empty() {
@@ -2219,7 +2605,9 @@ impl RussetSession {
                     GradientStyleUi::Reflected => GradientStyleKind::Reflected,
                     GradientStyleUi::Diamond => GradientStyleKind::Diamond,
                 };
-                let mut def = if self.grad_opts.foreground_to_transparent {
+                let mut def = if let Some(ref cg) = self.custom_gradient {
+                    cg.clone()
+                } else if self.grad_opts.foreground_to_transparent {
                     GradientDefinition::foreground_to_transparent(
                         "FG to Transparent",
                         self.fg_color,

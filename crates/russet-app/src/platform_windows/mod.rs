@@ -98,6 +98,14 @@ const ID_HISTORY_BASE: isize = 6200;
 const ID_SWATCH_BASE: isize = 6500;
 const ID_COLOR_SWAP: isize = 6601;
 const ID_COLOR_RESET: isize = 6602;
+const ID_CHAN_ROW_BASE: isize = 6700;
+const ID_CHAN_EYE_BASE: isize = 6800;
+const ID_CHAN_SAVE: isize = 6901;
+const ID_CHAN_LOAD: isize = 6902;
+const ID_CHAN_DEL: isize = 6903;
+const ID_ACTION_ROW_BASE: isize = 7000;
+const ID_ACTION_PLAY: isize = 7401;
+const ID_ACTION_LOAD: isize = 7402;
 
 thread_local! {
     static WIN_APP: RefCell<Option<WinAppState>> = const { RefCell::new(None) };
@@ -296,6 +304,23 @@ impl WinAppState {
                 let dh = self.session.open_dialog(kind);
                 self.apply_hints(dh);
                 self.sync_active_dialog();
+            }
+            CommandOutcome::SwitchDockTab(idx) => {
+                self.active_dock_tab = idx.min(5);
+                self.rebuild_dock_body();
+            }
+            CommandOutcome::RequestLoadAtn => {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .add_filter("Photoshop Actions (.atn)", &["atn"])
+                    .pick_files()
+                {
+                    for p in paths {
+                        let h = self.session.actions_load_atn_file(&p);
+                        self.apply_hints(h);
+                    }
+                    self.active_dock_tab = 2;
+                    self.rebuild_dock_body();
+                }
             }
             CommandOutcome::CloseTab(idx) => {
                 self.request_close_tab(idx);
@@ -613,6 +638,11 @@ impl WinAppState {
             }
         }
         let hints = self.session.set_dialog_value(&key, value);
+        if let Some(d) = self.active_dialog.as_ref() {
+            unsafe {
+                let _ = InvalidateRect(d.hwnd, None, false);
+            }
+        }
         self.apply_hints(hints);
     }
 
@@ -1091,6 +1121,185 @@ impl WinAppState {
                     }
                 }
                 1 => {
+                    // Channels Panel (RGB / R / G / B + Alpha channels)
+                    let Some(tab) = self.session.active_tab_ref() else {
+                        return;
+                    };
+                    let cp = &self.session.channels_panel;
+                    let mut rows: Vec<(usize, String, bool, bool)> = vec![
+                        (
+                            0,
+                            "RGB (Composite)".to_string(),
+                            cp.show_red && cp.show_green && cp.show_blue,
+                            cp.solo_rgb.is_none() && cp.active_alpha.is_none(),
+                        ),
+                        (1, "Red".to_string(), cp.show_red, cp.solo_rgb == Some(0)),
+                        (
+                            2,
+                            "Green".to_string(),
+                            cp.show_green,
+                            cp.solo_rgb == Some(1),
+                        ),
+                        (3, "Blue".to_string(), cp.show_blue, cp.solo_rgb == Some(2)),
+                    ];
+                    for (i, ch) in tab.doc.alpha_channels.iter().enumerate() {
+                        rows.push((
+                            4 + i,
+                            format!("{} (Alpha)", ch.name),
+                            cp.visible_alphas.contains(&i),
+                            cp.active_alpha == Some(i),
+                        ));
+                    }
+                    let mut y = 8;
+                    for (row_idx, name, vis, selected) in rows {
+                        let eye_t = utf16_null(if vis { "V" } else { "-" });
+                        if let Ok(eb) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            PCWSTR(btn_cls.as_ptr()),
+                            PCWSTR(eye_t.as_ptr()),
+                            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                            8,
+                            y,
+                            26,
+                            24,
+                            self.dock_body_hwnd,
+                            HMENU((ID_CHAN_EYE_BASE + row_idx as isize) as *mut _),
+                            self.hinst,
+                            None,
+                        ) {
+                            SendMessageW(eb, WM_SETFONT, font_wp, LPARAM(1));
+                            self.dock_children.push(eb);
+                        }
+                        let prefix = if selected { "> " } else { "  " };
+                        let row_t = utf16_null(&format!("{prefix}{name}"));
+                        if let Ok(rb) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            PCWSTR(btn_cls.as_ptr()),
+                            PCWSTR(row_t.as_ptr()),
+                            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                            38,
+                            y,
+                            w - 46,
+                            24,
+                            self.dock_body_hwnd,
+                            HMENU((ID_CHAN_ROW_BASE + row_idx as isize) as *mut _),
+                            self.hinst,
+                            None,
+                        ) {
+                            SendMessageW(rb, WM_SETFONT, font_wp, LPARAM(1));
+                            self.dock_children.push(rb);
+                        }
+                        y += 28;
+                    }
+                    let bw = (w - 20) / 3;
+                    for (i, (lbl, id)) in [
+                        ("Save Sel", ID_CHAN_SAVE),
+                        ("Load Sel", ID_CHAN_LOAD),
+                        ("Delete", ID_CHAN_DEL),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let t = utf16_null(lbl);
+                        if let Ok(b) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            PCWSTR(btn_cls.as_ptr()),
+                            PCWSTR(t.as_ptr()),
+                            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                            8 + i as i32 * bw,
+                            h - 32,
+                            bw - 3,
+                            24,
+                            self.dock_body_hwnd,
+                            HMENU(*id as *mut _),
+                            self.hinst,
+                            None,
+                        ) {
+                            SendMessageW(b, WM_SETFONT, font_wp, LPARAM(1));
+                            self.dock_children.push(b);
+                        }
+                    }
+                }
+                2 => {
+                    // Actions Panel (.atn Studio)
+                    let items = self.session.actions_panel.flat_items();
+                    let sel_idx = self.session.actions_panel.selected_flat_idx;
+                    let hdr_t = utf16_null(&format!("{} Actions (.atn Studio)", items.len()));
+                    if let Ok(lh) = CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR(static_cls.as_ptr()),
+                        PCWSTR(hdr_t.as_ptr()),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                        10,
+                        8,
+                        w - 20,
+                        18,
+                        self.dock_body_hwnd,
+                        None,
+                        self.hinst,
+                        None,
+                    ) {
+                        SendMessageW(lh, WM_SETFONT, font_wp, LPARAM(1));
+                        self.dock_children.push(lh);
+                    }
+                    let mut y = 30;
+                    for (flat_idx, item) in items.iter().enumerate() {
+                        if y > h - 66 {
+                            break;
+                        }
+                        let prefix = if flat_idx == sel_idx { "> " } else { "  " };
+                        let t = utf16_null(&format!(
+                            "{prefix}{} ({} steps)",
+                            item.action_name, item.step_count
+                        ));
+                        if let Ok(b) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            PCWSTR(btn_cls.as_ptr()),
+                            PCWSTR(t.as_ptr()),
+                            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                            8,
+                            y,
+                            w - 16,
+                            24,
+                            self.dock_body_hwnd,
+                            HMENU((ID_ACTION_ROW_BASE + flat_idx as isize) as *mut _),
+                            self.hinst,
+                            None,
+                        ) {
+                            SendMessageW(b, WM_SETFONT, font_wp, LPARAM(1));
+                            self.dock_children.push(b);
+                        }
+                        y += 27;
+                    }
+                    let bw = (w - 20) / 2;
+                    for (i, (lbl, id)) in [
+                        ("Play Action", ID_ACTION_PLAY),
+                        ("Load .atn...", ID_ACTION_LOAD),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let t = utf16_null(lbl);
+                        if let Ok(b) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            PCWSTR(btn_cls.as_ptr()),
+                            PCWSTR(t.as_ptr()),
+                            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                            8 + i as i32 * bw,
+                            h - 32,
+                            bw - 3,
+                            24,
+                            self.dock_body_hwnd,
+                            HMENU(*id as *mut _),
+                            self.hinst,
+                            None,
+                        ) {
+                            SendMessageW(b, WM_SETFONT, font_wp, LPARAM(1));
+                            self.dock_children.push(b);
+                        }
+                    }
+                }
+                3 => {
                     let fg = self.session.fg_color;
                     let bg = self.session.bg_color;
                     let hex = utf16_null(&format!(
@@ -1160,7 +1369,7 @@ impl WinAppState {
                         }
                     }
                 }
-                2 => {
+                4 => {
                     for (i, &(title, _)) in quick_adjust_commands().iter().enumerate() {
                         let y = 6 + i as i32 * 27;
                         if y > h - 30 {
@@ -1693,16 +1902,19 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
         )
         .map_err(|e| format!("dock: {e}"))?;
 
-        for (i, title) in ["Layers", "Color", "Adjust", "History"].iter().enumerate() {
+        for (i, title) in ["Layers", "Chans", "Acts", "Color", "Adj", "Hist"]
+            .iter()
+            .enumerate()
+        {
             let t = utf16_null(title);
             if let Ok(b) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 PCWSTR(btn_cls.as_ptr()),
                 PCWSTR(t.as_ptr()),
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
-                6 + i as i32 * 64,
+                4 + i as i32 * 44,
                 5,
-                62,
+                42,
                 24,
                 dock_hwnd,
                 HMENU((ID_DOCK_TAB_BASE + i as isize) as *mut _),
@@ -2220,9 +2432,38 @@ unsafe extern "system" fn main_wnd_proc(
                         let (o, h) = app.session.execute_command(cmd);
                         app.handle_command_outcome(o, h);
                     }
-                } else if (ID_DOCK_TAB_BASE..ID_DOCK_TAB_BASE + 4).contains(&iid) {
+                } else if (ID_DOCK_TAB_BASE..ID_DOCK_TAB_BASE + 6).contains(&iid) {
                     app.active_dock_tab = (iid - ID_DOCK_TAB_BASE) as usize;
                     app.rebuild_dock_body();
+                } else if (ID_CHAN_ROW_BASE..ID_CHAN_EYE_BASE).contains(&iid) {
+                    let row = (iid - ID_CHAN_ROW_BASE) as usize;
+                    let hints = app.session.channels_select_row(row);
+                    app.apply_hints(hints);
+                } else if (ID_CHAN_EYE_BASE..ID_CHAN_SAVE).contains(&iid) {
+                    let row = (iid - ID_CHAN_EYE_BASE) as usize;
+                    let hints = app.session.channels_toggle_eye(row);
+                    app.apply_hints(hints);
+                } else if iid == ID_CHAN_SAVE {
+                    let hints = app.session.channels_save_selection();
+                    app.apply_hints(hints);
+                } else if iid == ID_CHAN_LOAD {
+                    let hints = app.session.channels_load_selected_as_selection();
+                    app.apply_hints(hints);
+                } else if iid == ID_CHAN_DEL {
+                    let hints = app.session.channels_delete_selected();
+                    app.apply_hints(hints);
+                } else if (ID_ACTION_ROW_BASE..ID_ACTION_PLAY).contains(&iid) {
+                    let idx = (iid - ID_ACTION_ROW_BASE) as usize;
+                    app.session.actions_panel.selected_flat_idx = idx;
+                    app.rebuild_dock_body();
+                } else if iid == ID_ACTION_PLAY {
+                    let hints = app.session.actions_play_selected();
+                    app.apply_hints(hints);
+                } else if iid == ID_ACTION_LOAD {
+                    app.handle_command_outcome(
+                        CommandOutcome::RequestLoadAtn,
+                        UpdateHints::default(),
+                    );
                 } else if iid == ID_LAYER_BLEND && code == CBN_SELCHANGE {
                     let sel = SendMessageW(ctrl, CB_GETCURSEL, WPARAM(0), LPARAM(0))
                         .0

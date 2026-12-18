@@ -4,6 +4,7 @@
 pub mod commands;
 pub mod dialog_spec;
 pub mod help_content;
+pub mod interactive_studios;
 pub mod menu_catalog;
 pub mod new_doc;
 pub mod overlays;
@@ -18,6 +19,11 @@ pub use dialog_spec::{
 pub use help_content::{
     search_help_topics, HelpTopic, OnboardingStep, WorkflowLesson, HELP_TOPICS, ONBOARDING_STEPS,
     WORKFLOW_LESSONS,
+};
+pub use interactive_studios::{
+    build_default_actions_set, ActionFlatItem, ActionsPanelState, ChannelRowInfo,
+    ChannelsPanelState, CurvesStudioState, GradientEditorState, GradientStopKind, Histogram256,
+    InteractiveCanvasKind, LevelsHandle, LevelsStudioState,
 };
 pub use menu_catalog::{build_full_menu_tree, collect_all_item_ids, MenuNode};
 pub use new_doc::{
@@ -329,5 +335,177 @@ mod tests {
         assert_eq!(s.tabs[idx].doc.artboards.len(), 1);
         s.close_tab_force(idx);
         assert!(s.is_home_visible());
+    }
+
+    #[test]
+    fn interactive_curves_studio_drag_render_and_apply() {
+        let mut s = test_session();
+        let before = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        s.open_dialog(DialogKind::Curves);
+        assert!(s.active_dialog.is_some());
+        let dlg = s.active_dialog.as_ref().unwrap();
+        let rgba = dlg.render_interactive_canvas(InteractiveCanvasKind::CurvesGraph, 280, 220);
+        assert_eq!(rgba.len(), (280 * 220 * 4) as usize);
+        // Add & drag midpoint upwards (brighter)
+        let _ = s.dialog_canvas_pointer(
+            InteractiveCanvasKind::CurvesGraph,
+            0,
+            140.0,
+            110.0,
+            280,
+            220,
+        );
+        let _ =
+            s.dialog_canvas_pointer(InteractiveCanvasKind::CurvesGraph, 1, 140.0, 40.0, 280, 220);
+        let _ =
+            s.dialog_canvas_pointer(InteractiveCanvasKind::CurvesGraph, 2, 140.0, 40.0, 280, 220);
+        let pts = s
+            .active_dialog
+            .as_ref()
+            .unwrap()
+            .curves_studio
+            .active_points()
+            .len();
+        assert!(
+            pts >= 3,
+            "expected newly added spline control point, got {pts}"
+        );
+        let preview = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_ne!(
+            before, preview,
+            "live Curves spline drag should update preview pixels"
+        );
+        s.commit_dialog();
+        assert!(s.active_dialog.is_none());
+        let after = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_eq!(preview, after);
+    }
+
+    #[test]
+    fn interactive_levels_studio_handles_auto_and_render() {
+        let mut s = test_session();
+        let before = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        s.open_dialog(DialogKind::Levels);
+        let dlg = s.active_dialog.as_ref().unwrap();
+        let rgba = dlg.render_interactive_canvas(InteractiveCanvasKind::LevelsHistogram, 300, 180);
+        assert_eq!(rgba.len(), (300 * 180 * 4) as usize);
+        // Drag black input handle to the right (near input slider track)
+        let _ = s.dialog_canvas_pointer(
+            InteractiveCanvasKind::LevelsHistogram,
+            0,
+            16.0,
+            128.0,
+            300,
+            180,
+        );
+        let _ = s.dialog_canvas_pointer(
+            InteractiveCanvasKind::LevelsHistogram,
+            1,
+            90.0,
+            128.0,
+            300,
+            180,
+        );
+        let _ = s.dialog_canvas_pointer(
+            InteractiveCanvasKind::LevelsHistogram,
+            2,
+            90.0,
+            128.0,
+            300,
+            180,
+        );
+        let ch = s.active_dialog.as_ref().unwrap().levels_studio.current();
+        assert!(
+            ch.input_black > 0,
+            "black handle should have moved right: {}",
+            ch.input_black
+        );
+        let preview = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_ne!(before, preview);
+        s.cancel_dialog();
+        assert_eq!(before, s.tabs[0].ensure_composite_rgba8().unwrap().bytes());
+    }
+
+    #[test]
+    fn interactive_gradient_editor_presets_stops_and_map() {
+        let mut s = test_session();
+        let before = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        s.open_dialog(DialogKind::GradientMap);
+        s.set_dialog_value("preset", ControlValue::Choice(2)); // Sunset
+        let dlg = s.active_dialog.as_ref().unwrap();
+        let rgba = dlg.render_interactive_canvas(InteractiveCanvasKind::GradientBar, 320, 108);
+        assert_eq!(rgba.len(), (320 * 108 * 4) as usize);
+        let initial_stops = dlg.gradient_studio.color_stops.len();
+        // Click lower stop rail to add a new color stop around midpoint
+        let _ =
+            s.dialog_canvas_pointer(InteractiveCanvasKind::GradientBar, 0, 185.0, 92.0, 320, 108);
+        let _ =
+            s.dialog_canvas_pointer(InteractiveCanvasKind::GradientBar, 2, 185.0, 92.0, 320, 108);
+        assert!(
+            s.active_dialog
+                .as_ref()
+                .unwrap()
+                .gradient_studio
+                .color_stops
+                .len()
+                >= initial_stops,
+            "gradient editor should maintain/add stops"
+        );
+        let preview = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_ne!(before, preview);
+        s.commit_dialog();
+        assert!(s.active_dialog.is_none());
+    }
+
+    #[test]
+    fn channels_panel_rgb_solo_and_alpha_roundtrip() {
+        let mut s = test_session();
+        let full = s.ensure_display_rgba8_for_tab(0).unwrap().bytes().to_vec();
+        s.channels_select_row(1); // Solo Red channel
+        assert!(
+            s.channels_panel.show_red
+                && !s.channels_panel.show_green
+                && !s.channels_panel.show_blue
+        );
+        let red_only = s.ensure_display_rgba8_for_tab(0).unwrap().bytes().to_vec();
+        assert_ne!(full, red_only);
+        // Grayscale display of solo Red channel has R == G == B
+        assert_eq!(red_only[0], red_only[1]);
+        assert_eq!(red_only[1], red_only[2]);
+        // Reset RGB
+        s.channels_select_row(0);
+        assert_eq!(full, s.ensure_display_rgba8_for_tab(0).unwrap().bytes());
+        // Save selection as Alpha channel, load back, delete
+        s.tabs[0].doc.selection = Some(Arc::new(russet_core::SelectionMask::rect(
+            64, 64, 8, 8, 24, 24,
+        )));
+        s.channels_save_selection();
+        assert_eq!(s.tabs[0].doc.alpha_channels.len(), 1);
+        s.tabs[0].doc.selection = None;
+        s.channels_panel.active_alpha = Some(0);
+        s.channels_load_selected_as_selection();
+        assert!(s.tabs[0].doc.selection.is_some());
+        s.channels_delete_selected();
+        assert!(s.tabs[0].doc.alpha_channels.is_empty());
+    }
+
+    #[test]
+    fn actions_panel_builtin_playback_and_undo() {
+        let mut s = test_session();
+        let before = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert!(!s.actions_panel.flat_items().is_empty());
+        s.actions_panel.selected_flat_idx = 0;
+        let _ = s.actions_play_selected();
+        let after = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_ne!(
+            before, after,
+            "built-in Sepia action should modify canvas pixels"
+        );
+        assert!(s.undo());
+        let undone = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_eq!(
+            before, undone,
+            "undo after Action playback should restore exact pixels"
+        );
     }
 }

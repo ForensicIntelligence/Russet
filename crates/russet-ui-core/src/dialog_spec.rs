@@ -6,16 +6,19 @@
 
 use std::collections::BTreeMap;
 
-use russet_core::{PixelDepth, Surface};
+use crate::interactive_studios::{
+    CurvesStudioState, GradientEditorState, Histogram256, InteractiveCanvasKind, LevelsStudioState,
+};
+use russet_core::{GradientInterpolationMethod, PixelDepth, Surface};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{
     black_and_white_calibrated, box_blur, brightness_contrast, build_levels_lut8, channel_mixer,
     color_balance, curves, dust_and_scratches, emboss, exposure, find_edges, gradient_map,
     hue_saturation, levels, median, oil_paint, polar_coordinates, radial_blur_zoom, reduce_noise,
     ripple, selective_color, smart_blur, zigzag, BlackWhiteWeights, ColorBalanceParams,
-    ColorBalanceTriplet, CurveChannel, CurvePoint, CurvesParams, GradientStop, HueSatValues,
-    HueSaturationParams, LevelsChannel, LevelsParams, OilPaintParams, PolarMode, ReduceNoiseParams,
-    RippleSize, SmartBlurMode, SmartBlurQuality, SphereMode, ZigZagStyle,
+    ColorBalanceTriplet, HueSatValues, HueSaturationParams, LevelsChannel, OilPaintParams,
+    PolarMode, ReduceNoiseParams, RippleSize, SmartBlurMode, SmartBlurQuality, SphereMode,
+    ZigZagStyle,
 };
 
 /// Every dialog supported across macOS, Windows, and Linux native shells.
@@ -47,6 +50,7 @@ pub enum DialogKind {
     Posterize,
     Threshold,
     GradientMap,
+    GradientEditor,
     SelectiveColor,
     ShadowsHighlights,
     // Blur Filters
@@ -144,6 +148,7 @@ impl DialogKind {
         Self::Posterize,
         Self::Threshold,
         Self::GradientMap,
+        Self::GradientEditor,
         Self::SelectiveColor,
         Self::ShadowsHighlights,
         Self::GaussianBlur,
@@ -261,6 +266,12 @@ pub enum DialogControl {
         label: &'static str,
         default: [u8; 3],
     },
+    InteractiveCanvas {
+        key: &'static str,
+        kind: InteractiveCanvasKind,
+        width: u32,
+        height: u32,
+    },
     InfoText {
         text: &'static str,
     },
@@ -284,6 +295,9 @@ pub struct ActiveDialogState {
     pub spec: DialogSpec,
     pub values: BTreeMap<String, ControlValue>,
     pub preview_enabled: bool,
+    pub curves_studio: CurvesStudioState,
+    pub levels_studio: LevelsStudioState,
+    pub gradient_studio: GradientEditorState,
 }
 
 impl ActiveDialogState {
@@ -310,13 +324,37 @@ impl ActiveDialogState {
                 DialogControl::ColorRgb { key, default, .. } => {
                     values.insert(key.to_string(), ControlValue::Rgb(default));
                 }
-                DialogControl::InfoText { .. } | DialogControl::Separator => {}
+                DialogControl::InteractiveCanvas { .. }
+                | DialogControl::InfoText { .. }
+                | DialogControl::Separator => {}
             }
         }
         Self {
             preview_enabled: spec.previewable,
             spec,
             values,
+            curves_studio: CurvesStudioState::default(),
+            levels_studio: LevelsStudioState::default(),
+            gradient_studio: GradientEditorState::default(),
+        }
+    }
+
+    pub fn init_histogram(&mut self, surface: &Surface) {
+        let hist = Histogram256::from_surface(surface);
+        self.curves_studio.histogram = hist.clone();
+        self.levels_studio.histogram = hist;
+    }
+
+    pub fn render_interactive_canvas(
+        &self,
+        kind: InteractiveCanvasKind,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        match kind {
+            InteractiveCanvasKind::CurvesGraph => self.curves_studio.render_rgba8(w, h),
+            InteractiveCanvasKind::LevelsHistogram => self.levels_studio.render_rgba8(w, h),
+            InteractiveCanvasKind::GradientBar => self.gradient_studio.render_rgba8(w, h),
         }
     }
 
@@ -560,9 +598,17 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Levels",
             ok_label: "OK",
-            width: 400.0,
+            width: 420.0,
             previewable: true,
             controls: vec![
+                dropdown("channel", "Channel", &["RGB", "Red", "Green", "Blue"], 0),
+                DialogControl::InteractiveCanvas {
+                    key: "levels_hist",
+                    kind: InteractiveCanvasKind::LevelsHistogram,
+                    width: 360,
+                    height: 152,
+                },
+                toggle("auto_levels", "Auto Levels (0.1% Clip)", false),
                 int_field("input_black", "Input Black", 0, 253, 0, ""),
                 slider("gamma", "Midtones (Gamma)", 0.1, 9.99, 1.0, "", 2),
                 int_field("input_white", "Input White", 2, 255, 255, ""),
@@ -575,9 +621,20 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Curves",
             ok_label: "OK",
-            width: 380.0,
+            width: 420.0,
             previewable: true,
             controls: vec![
+                dropdown("channel", "Channel", &["RGB", "Red", "Green", "Blue"], 0),
+                DialogControl::InteractiveCanvas {
+                    key: "curves_graph",
+                    kind: InteractiveCanvasKind::CurvesGraph,
+                    width: 360,
+                    height: 214,
+                },
+                InfoText {
+                    text: "Click curve to add points, drag to shape, right-click to remove.",
+                },
+                toggle("reset_curve", "Reset Channel Curve", false),
                 int_field("shadow_out", "Shadows (64 ->)", 0, 255, 64, ""),
                 int_field("mid_out", "Midtones (128 ->)", 0, 255, 128, ""),
                 int_field("highlight_out", "Highlights (192 ->)", 0, 255, 192, ""),
@@ -723,20 +780,56 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Gradient Map",
             ok_label: "OK",
-            width: 360.0,
+            width: 420.0,
             previewable: true,
             controls: vec![
-                ColorRgb {
-                    key: "start_rgb",
-                    label: "Shadow Color",
-                    default: [20, 20, 40],
+                dropdown("preset", "Preset", GradientEditorState::PRESET_NAMES, 4),
+                DialogControl::InteractiveCanvas {
+                    key: "gradient_bar",
+                    kind: InteractiveCanvasKind::GradientBar,
+                    width: 360,
+                    height: 92,
+                },
+                InfoText {
+                    text: "Click below bar to add color stop, drag off to remove.",
                 },
                 ColorRgb {
-                    key: "end_rgb",
-                    label: "Highlight Color",
-                    default: [255, 225, 180],
+                    key: "stop_rgb",
+                    label: "Selected Stop Color",
+                    default: [20, 40, 120],
                 },
                 toggle("reverse", "Reverse", false),
+            ],
+        },
+        DialogKind::GradientEditor => DialogSpec {
+            kind,
+            title: "Gradient Editor",
+            ok_label: "OK",
+            width: 440.0,
+            previewable: false,
+            controls: vec![
+                dropdown("preset", "Preset", GradientEditorState::PRESET_NAMES, 0),
+                DialogControl::InteractiveCanvas {
+                    key: "gradient_bar",
+                    kind: InteractiveCanvasKind::GradientBar,
+                    width: 380,
+                    height: 98,
+                },
+                InfoText {
+                    text: "Click top for opacity stops, bottom for color stops; drag off to delete.",
+                },
+                ColorRgb {
+                    key: "stop_rgb",
+                    label: "Selected Stop Color",
+                    default: [20, 40, 120],
+                },
+                slider("stop_opacity", "Selected Opacity", 0.0, 100.0, 100.0, "%", 0),
+                dropdown(
+                    "method",
+                    "Method",
+                    &["Classic", "Perceptual", "Linear"],
+                    0,
+                ),
             ],
         },
         DialogKind::SelectiveColor => DialogSpec {
@@ -1384,57 +1477,21 @@ pub fn apply_dialog_surface_op(
 ) -> bool {
     match dlg.spec.kind {
         DialogKind::Levels => {
-            let ib = dlg.int("input_black", 0).clamp(0, 253) as u8;
-            let iw = dlg.int("input_white", 255).clamp(ib as i64 + 1, 255) as u8;
-            let ch = LevelsChannel {
-                input_black: ib,
-                input_white: iw,
-                gamma: dlg.float("gamma", 1.0).clamp(0.1, 9.99) as f32,
-                output_black: dlg.int("output_black", 0).clamp(0, 255) as u8,
-                output_white: dlg.int("output_white", 255).clamp(0, 255) as u8,
-            };
-            if surface.depth() == PixelDepth::U8 {
-                let lut = build_levels_lut8(ch);
+            let params = dlg.levels_studio.to_levels_params();
+            if surface.depth() == PixelDepth::U8
+                && params.red == LevelsChannel::default()
+                && params.green == LevelsChannel::default()
+                && params.blue == LevelsChannel::default()
+            {
+                let lut = build_levels_lut8(params.rgb);
                 engine.apply_lut_rgb8(surface, &lut, &lut, &lut);
             } else {
-                *surface = levels(
-                    surface,
-                    LevelsParams {
-                        rgb: ch,
-                        ..Default::default()
-                    },
-                );
+                *surface = levels(surface, params);
             }
             true
         }
         DialogKind::Curves => {
-            let params = CurvesParams {
-                rgb: CurveChannel {
-                    points: vec![
-                        CurvePoint {
-                            input: 0,
-                            output: 0,
-                        },
-                        CurvePoint {
-                            input: 64,
-                            output: dlg.int("shadow_out", 64).clamp(0, 255) as u8,
-                        },
-                        CurvePoint {
-                            input: 128,
-                            output: dlg.int("mid_out", 128).clamp(0, 255) as u8,
-                        },
-                        CurvePoint {
-                            input: 192,
-                            output: dlg.int("highlight_out", 192).clamp(0, 255) as u8,
-                        },
-                        CurvePoint {
-                            input: 255,
-                            output: 255,
-                        },
-                    ],
-                },
-                ..Default::default()
-            };
+            let params = dlg.curves_studio.to_curves_params();
             *surface = curves(surface, &params);
             true
         }
@@ -1563,20 +1620,17 @@ pub fn apply_dialog_surface_op(
             true
         }
         DialogKind::GradientMap => {
-            let s0 = dlg.rgb("start_rgb", [20, 20, 40]);
-            let s1 = dlg.rgb("end_rgb", [255, 225, 180]);
-            let stops = [
-                GradientStop {
-                    location: 0.0,
-                    rgb: s0,
-                },
-                GradientStop {
-                    location: 1.0,
-                    rgb: s1,
-                },
-            ];
+            let stops = dlg.gradient_studio.to_gradient_stops();
             *surface = gradient_map(surface, &stops, dlg.bool("reverse", false));
             true
+        }
+        DialogKind::GradientEditor => {
+            let _ = match dlg.choice("method", 0) {
+                1 => GradientInterpolationMethod::Perceptual,
+                2 => GradientInterpolationMethod::Linear,
+                _ => GradientInterpolationMethod::Classic,
+            };
+            false
         }
         DialogKind::SelectiveColor => {
             let mut adj = [[0i32; 4]; 9];

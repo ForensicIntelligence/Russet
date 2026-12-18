@@ -34,8 +34,9 @@ use russet_core::{BlendMode, LayerId};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
     build_full_menu_tree, ActiveTool, BackgroundChoice, CommandOutcome, ControlValue, DialogKind,
-    DimensionUnit, GradientStyleUi, MenuBarPrefs, MenuNode, NewDocCategory, NewDocPreset, Point2,
-    ResolutionUnit, RussetSession, SelectionCombineMode, SpectrumDark, UpdateHints,
+    DimensionUnit, GradientStyleUi, InteractiveCanvasKind, MenuBarPrefs, MenuNode, NewDocCategory,
+    NewDocPreset, Point2, ResolutionUnit, RussetSession, SelectionCombineMode, SpectrumDark,
+    UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -43,7 +44,8 @@ use crate::launch::LaunchConfig;
 use self::canvas_view::RussetCanvasView;
 use self::dialogs::{
     build_native_dialog_panel, create_about_panel, create_splash_panel, make_label,
-    update_dialog_value_label, NativeDialogPanel, RussetAboutPanel,
+    refresh_dialog_canvases, sync_all_dialog_value_labels, update_dialog_value_label,
+    NativeDialogPanel, RussetAboutPanel,
 };
 use self::home_and_new::{
     build_native_new_doc_panel, create_home_view, probe_macos_clipboard, NativeNewDocPanel,
@@ -90,6 +92,28 @@ pub fn close_new_doc_panel_safe() {
     if let Some(nd) = nd {
         nd.panel.orderOut(None);
     }
+}
+
+/// Forwards interactive dialog studio pointer events (Curves spline, Levels handles, Gradient stops).
+pub fn handle_dialog_canvas_pointer(
+    kind: InteractiveCanvasKind,
+    phase: u8,
+    x: f32,
+    y: f32,
+    w: u32,
+    h: u32,
+) {
+    with_mac_app(|app| {
+        let hints = app.session.dialog_canvas_pointer(kind, phase, x, y, w, h);
+        if let (Some(nd), Some(dlg)) = (
+            app.active_dialog_panel.as_ref(),
+            app.session.active_dialog.as_ref(),
+        ) {
+            refresh_dialog_canvases(nd);
+            sync_all_dialog_value_labels(nd, dlg);
+        }
+        app.apply_hints(hints);
+    });
 }
 
 /// Flipped container `NSView` that calls back into `MacAppState::layout_all()` on resize.
@@ -728,6 +752,82 @@ define_class!(
             });
         }
 
+        // ── Channels & Actions Panel callbacks ─────────────────────────────────────────────
+        #[unsafe(method(channelRowClicked:))]
+        fn channel_row_clicked(&self, sender: &NSButton) {
+            let row = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                let hints = app.session.channels_select_row(row);
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(channelEyeClicked:))]
+        fn channel_eye_clicked(&self, sender: &NSButton) {
+            let row = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                let hints = app.session.channels_toggle_eye(row);
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(channelSaveSelClicked:))]
+        fn channel_save_sel_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let hints = app.session.channels_save_selection();
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(channelLoadSelClicked:))]
+        fn channel_load_sel_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let hints = app.session.channels_load_selected_as_selection();
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(channelDeleteClicked:))]
+        fn channel_delete_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let hints = app.session.channels_delete_selected();
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(actionRowClicked:))]
+        fn action_row_clicked(&self, sender: &NSButton) {
+            let idx = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                app.session.actions_panel.selected_flat_idx = idx;
+                app.rebuild_dock_body();
+            });
+        }
+
+        #[unsafe(method(actionPlayClicked:))]
+        fn action_play_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let hints = app.session.actions_play_selected();
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(actionLoadAtnClicked:))]
+        fn action_load_atn_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.run_load_atn_panel();
+            });
+        }
+
+        #[unsafe(method(openGradientEditorClicked:))]
+        fn open_gradient_editor_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let dh = app.session.open_dialog(DialogKind::GradientEditor);
+                app.apply_hints(dh);
+                app.sync_active_dialog();
+            });
+        }
+
         #[unsafe(method(layerRowClicked:))]
         fn layer_row_clicked(&self, sender: &NSButton) {
             let id = LayerId(sender.tag() as u64);
@@ -1143,6 +1243,15 @@ impl MacAppState {
                 let dh = self.session.open_dialog(kind);
                 self.apply_hints(dh);
                 self.sync_active_dialog();
+            }
+            CommandOutcome::SwitchDockTab(idx) => {
+                self.active_dock_tab = idx.min(5);
+                self.dock_segment
+                    .setSelectedSegment(self.active_dock_tab as isize);
+                self.rebuild_dock_body();
+            }
+            CommandOutcome::RequestLoadAtn => {
+                self.run_load_atn_panel();
             }
             CommandOutcome::CloseTab(idx) => {
                 self.request_close_tab(idx);
@@ -1742,6 +1851,13 @@ impl MacAppState {
             update_dialog_value_label(nd, &key, &value);
         }
         let hints = self.session.set_dialog_value(&key, value);
+        if let (Some(nd), Some(dlg)) = (
+            self.active_dialog_panel.as_ref(),
+            self.session.active_dialog.as_ref(),
+        ) {
+            refresh_dialog_canvases(nd);
+            sync_all_dialog_value_labels(nd, dlg);
+        }
         self.apply_hints(hints);
     }
 
@@ -1857,6 +1973,32 @@ impl MacAppState {
             }
             self.refresh_chrome();
             self.invalidate_all_canvases();
+        }
+    }
+
+    fn run_load_atn_panel(&mut self) {
+        let panel = NSOpenPanel::openPanel(self.mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(true);
+        panel.setMessage(Some(&NSString::from_str(
+            "Select Photoshop Action (.atn) file(s) to load",
+        )));
+        let resp = panel.runModal();
+        if resp == NSModalResponseOK {
+            let urls = panel.URLs();
+            for i in 0..urls.count() {
+                let url = urls.objectAtIndex(i);
+                if let Some(p) = url.path() {
+                    let hints = self
+                        .session
+                        .actions_load_atn_file(&PathBuf::from(p.to_string()));
+                    self.apply_hints(hints);
+                }
+            }
+            self.active_dock_tab = 2;
+            self.dock_segment.setSelectedSegment(2);
+            self.rebuild_dock_body();
         }
     }
 
@@ -2377,10 +2519,201 @@ impl MacAppState {
 
         match self.active_dock_tab {
             0 => self.build_layers_inspector(w, h),
-            1 => self.build_color_inspector(w, h),
-            2 => self.build_adjust_inspector(w, h),
+            1 => self.build_channels_inspector(w, h),
+            2 => self.build_actions_inspector(w, h),
+            3 => self.build_color_inspector(w, h),
+            4 => self.build_adjust_inspector(w, h),
             _ => self.build_history_inspector(w, h),
         }
+    }
+
+    fn build_channels_inspector(&self, w: f64, h: f64) {
+        let Some(tab) = self.session.active_tab_ref() else {
+            let lbl = make_label(
+                self.mtm,
+                "No active document",
+                NSRect::new(NSPoint::new(12.0, 14.0), NSSize::new(w - 24.0, 20.0)),
+                12.0,
+                false,
+            );
+            self.dock_body.addSubview(&lbl);
+            return;
+        };
+
+        let cp = &self.session.channels_panel;
+        let rows: Vec<(usize, String, bool, bool)> = {
+            let mut v = vec![
+                (
+                    0,
+                    "RGB (Composite)".to_string(),
+                    cp.show_red && cp.show_green && cp.show_blue,
+                    cp.solo_rgb.is_none() && cp.active_alpha.is_none(),
+                ),
+                (1, "Red".to_string(), cp.show_red, cp.solo_rgb == Some(0)),
+                (
+                    2,
+                    "Green".to_string(),
+                    cp.show_green,
+                    cp.solo_rgb == Some(1),
+                ),
+                (3, "Blue".to_string(), cp.show_blue, cp.solo_rgb == Some(2)),
+            ];
+            for (i, ch) in tab.doc.alpha_channels.iter().enumerate() {
+                v.push((
+                    4 + i,
+                    format!("{} (Alpha)", ch.name),
+                    cp.visible_alphas.contains(&i),
+                    cp.active_alpha == Some(i),
+                ));
+            }
+            v
+        };
+
+        let mut y = 8.0;
+        for (row_idx, name, vis, selected) in rows {
+            let eye = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(8.0, y), NSSize::new(28.0, 26.0)),
+            );
+            eye.setBezelStyle(NSBezelStyle::Push);
+            eye.setTitle(&NSString::from_str(if vis { "👁" } else { "·" }));
+            eye.setTag(row_idx as isize);
+            unsafe {
+                eye.setTarget(Some(&*self.target));
+                eye.setAction(Some(sel!(channelEyeClicked:)));
+            }
+            self.dock_body.addSubview(&eye);
+
+            let btn = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(40.0, y), NSSize::new(w - 48.0, 26.0)),
+            );
+            btn.setBezelStyle(NSBezelStyle::Push);
+            let title = if selected {
+                format!("▸ {name}")
+            } else {
+                name
+            };
+            btn.setTitle(&NSString::from_str(&title));
+            btn.setAlignment(NSTextAlignment::Left);
+            btn.setTag(row_idx as isize);
+            unsafe {
+                btn.setTarget(Some(&*self.target));
+                btn.setAction(Some(sel!(channelRowClicked:)));
+            }
+            self.dock_body.addSubview(&btn);
+            y += 30.0;
+        }
+
+        let bar_y = (h - 36.0).max(y + 12.0);
+        let btns: [(&str, Sel); 3] = [
+            ("Save Sel", sel!(channelSaveSelClicked:)),
+            ("Load Sel", sel!(channelLoadSelClicked:)),
+            ("Delete", sel!(channelDeleteClicked:)),
+        ];
+        let bw = (w - 20.0) / 3.0;
+        for (i, (title, action)) in btns.iter().enumerate() {
+            let b = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(
+                    NSPoint::new(8.0 + i as f64 * bw, bar_y),
+                    NSSize::new(bw - 4.0, 26.0),
+                ),
+            );
+            b.setBezelStyle(NSBezelStyle::Push);
+            b.setTitle(&NSString::from_str(title));
+            b.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            unsafe {
+                b.setTarget(Some(&*self.target));
+                b.setAction(Some(*action));
+            }
+            self.dock_body.addSubview(&b);
+        }
+    }
+
+    fn build_actions_inspector(&self, w: f64, h: f64) {
+        let items = self.session.actions_panel.flat_items();
+        let sel_idx = self.session.actions_panel.selected_flat_idx;
+        let mut y = 8.0;
+
+        let hdr = make_label(
+            self.mtm,
+            &format!("{} Actions (.atn Studio)", items.len()),
+            NSRect::new(NSPoint::new(10.0, y), NSSize::new(w - 20.0, 18.0)),
+            11.0,
+            true,
+        );
+        self.dock_body.addSubview(&hdr);
+        y += 24.0;
+
+        let max_list_h = (h - 92.0).max(80.0);
+        for (flat_idx, item) in items.iter().enumerate() {
+            if y - 32.0 > max_list_h {
+                break;
+            }
+            let b = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(8.0, y), NSSize::new(w - 16.0, 26.0)),
+            );
+            b.setBezelStyle(NSBezelStyle::Push);
+            let prefix = if flat_idx == sel_idx { "▶ " } else { "  " };
+            let title = format!("{prefix}{} ({} steps)", item.action_name, item.step_count);
+            b.setTitle(&NSString::from_str(&title));
+            b.setAlignment(NSTextAlignment::Left);
+            b.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            b.setTag(flat_idx as isize);
+            unsafe {
+                b.setTarget(Some(&*self.target));
+                b.setAction(Some(sel!(actionRowClicked:)));
+            }
+            self.dock_body.addSubview(&b);
+            y += 28.0;
+        }
+
+        if !self.session.actions_panel.last_report.is_empty() {
+            let rep = make_label(
+                self.mtm,
+                &self.session.actions_panel.last_report,
+                NSRect::new(
+                    NSPoint::new(10.0, (h - 62.0).max(y + 4.0)),
+                    NSSize::new(w - 20.0, 22.0),
+                ),
+                10.0,
+                false,
+            );
+            self.dock_body.addSubview(&rep);
+        }
+
+        let bar_y = (h - 36.0).max(y + 28.0);
+        let play_btn = NSButton::initWithFrame(
+            NSButton::alloc(self.mtm),
+            NSRect::new(
+                NSPoint::new(8.0, bar_y),
+                NSSize::new((w - 20.0) * 0.5, 26.0),
+            ),
+        );
+        play_btn.setBezelStyle(NSBezelStyle::Push);
+        play_btn.setTitle(&NSString::from_str("▶ Play Action"));
+        unsafe {
+            play_btn.setTarget(Some(&*self.target));
+            play_btn.setAction(Some(sel!(actionPlayClicked:)));
+        }
+        self.dock_body.addSubview(&play_btn);
+
+        let load_btn = NSButton::initWithFrame(
+            NSButton::alloc(self.mtm),
+            NSRect::new(
+                NSPoint::new(12.0 + (w - 20.0) * 0.5, bar_y),
+                NSSize::new((w - 20.0) * 0.5, 26.0),
+            ),
+        );
+        load_btn.setBezelStyle(NSBezelStyle::Push);
+        load_btn.setTitle(&NSString::from_str("Load .atn…"));
+        unsafe {
+            load_btn.setTarget(Some(&*self.target));
+            load_btn.setAction(Some(sel!(actionLoadAtnClicked:)));
+        }
+        self.dock_body.addSubview(&load_btn);
     }
 
     fn build_layers_inspector(&self, w: f64, h: f64) {
@@ -3374,11 +3707,13 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         NSSegmentedControl::alloc(mtm),
         NSRect::new(NSPoint::new(8.0, 6.0), NSSize::new(254.0, 24.0)),
     );
-    dock_segment.setSegmentCount(4);
+    dock_segment.setSegmentCount(6);
     dock_segment.setLabel_forSegment(&NSString::from_str("Layers"), 0);
-    dock_segment.setLabel_forSegment(&NSString::from_str("Color"), 1);
-    dock_segment.setLabel_forSegment(&NSString::from_str("Adjust"), 2);
-    dock_segment.setLabel_forSegment(&NSString::from_str("History"), 3);
+    dock_segment.setLabel_forSegment(&NSString::from_str("Chans"), 1);
+    dock_segment.setLabel_forSegment(&NSString::from_str("Acts"), 2);
+    dock_segment.setLabel_forSegment(&NSString::from_str("Color"), 3);
+    dock_segment.setLabel_forSegment(&NSString::from_str("Adj"), 4);
+    dock_segment.setLabel_forSegment(&NSString::from_str("Hist"), 5);
     dock_segment.setSelectedSegment(0);
     unsafe {
         dock_segment.setTarget(Some(&*target));

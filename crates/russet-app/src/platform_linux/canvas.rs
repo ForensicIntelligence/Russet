@@ -390,8 +390,8 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
         }
         let _ = cr.fill();
 
-        // Blit composited RGBA8 surface via Cairo ARGB32 (premultiplied native-endian BGRA)
-        if let Some(surf) = app.session.tabs[tab_idx].ensure_composite_rgba8() {
+        // Blit composited RGBA8 surface (respecting Channels panel solo/visibility) via Cairo ARGB32
+        if let Some(surf) = app.session.ensure_display_rgba8_for_tab(tab_idx) {
             let sw = surf.width() as i32;
             let sh = surf.height() as i32;
             let rgba = surf.bytes();

@@ -399,8 +399,8 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
         let _ = DeleteObject(light);
         let _ = DeleteObject(dark);
 
-        // Blit composited RGBA8 surface as top-down BGRA32 DIB
-        if let Some(surf) = app.session.tabs[tab_idx].ensure_composite_rgba8() {
+        // Blit composited RGBA8 surface (respecting Channels panel solo/visibility) as top-down BGRA32 DIB
+        if let Some(surf) = app.session.ensure_display_rgba8_for_tab(tab_idx) {
             let sw = surf.width() as i32;
             let sh = surf.height() as i32;
             let rgba = surf.bytes();
