@@ -5,6 +5,7 @@ pub mod commands;
 pub mod dialog_spec;
 pub mod help_content;
 pub mod interactive_studios;
+pub mod layer_ops;
 pub mod menu_catalog;
 pub mod new_doc;
 pub mod overlays;
@@ -25,6 +26,7 @@ pub use interactive_studios::{
     ChannelsPanelState, CurvesStudioState, GradientEditorState, GradientStopKind, Histogram256,
     InteractiveCanvasKind, LevelsHandle, LevelsStudioState,
 };
+pub use layer_ops::{LayerAlignKind, LayerDistributeKind, LayerRowMeta, SmartStackMode};
 pub use menu_catalog::{build_full_menu_tree, collect_all_item_ids, MenuNode};
 pub use new_doc::{
     format_dim, BackgroundChoice, BitDepthChoice, ClipboardImageProbe, ColorModeChoice,
@@ -36,7 +38,7 @@ pub use overlays::{
     ellipse_polyline, flood_fill_mask, hsv_to_rgb, rasterize_polygon_mask, rgb_to_hsv,
     sample_averaged_pixel, screen_to_canvas, snap_point_45, OverlayFrame, Point2, Rect2, Vec2,
 };
-pub use session::{CommandOutcome, DocTab, RussetSession, UpdateHints};
+pub use session::{ClipboardLayer, CommandOutcome, DocTab, RussetSession, UpdateHints};
 pub use theme::{MenuBarPrefs, Rgba8, SpectrumDark};
 pub use tools::{
     ActiveTool, BrushOptions, CursorBadge, CursorKind, GradientOptions, GradientStyleUi, KeyCode,
@@ -847,5 +849,125 @@ mod tests {
                 "Lasso Shift+Add must include newly drawn loop"
             );
         }
+    }
+
+    #[test]
+    fn wave_p1_nondestructive_adj_layers_masks_groups_smart_objects_and_align() {
+        let mut s = test_session();
+        let orig = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+
+        // 1. Non-destructive Invert Adjustment Layer with active selection -> auto-attaches mask!
+        s.tabs[0].doc.selection = Some(Arc::new(russet_core::SelectionMask::rect(
+            128, 128, 0, 0, 64, 128,
+        )));
+        let _ = s.execute_command("ps.layer.new_adjustment_layer.invert");
+        assert_eq!(s.tabs[0].doc.layers.len(), 2);
+        let adj_id = s.tabs[0].doc.active_layer_id.unwrap();
+        assert!(matches!(
+            s.tabs[0].doc.layer(adj_id).unwrap().content,
+            russet_core::LayerContent::Adjustment(russet_core::AdjustmentSpec::Invert)
+        ));
+        assert!(
+            s.tabs[0].doc.layer(adj_id).unwrap().mask.is_some(),
+            "Adjustment layer created with active selection must carry that selection as its mask"
+        );
+        let comp = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        // Left half inverted (255-40 = 215), right half untouched (40)
+        assert_eq!(comp[(10 * 128 + 10) * 4], 215);
+        assert_eq!(comp[(10 * 128 + 100) * 4], 40);
+
+        // 2. Toggle Layer Mask disabled -> entire image becomes inverted
+        let _ = s.execute_command("ps.layer.layer_mask.enable");
+        let comp_unmasked = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_eq!(comp_unmasked[(10 * 128 + 100) * 4], 215);
+
+        // 3. Delete adjustment layer & test Layer Mask grayscale painting + Apply Mask
+        s.delete_active_layer();
+        assert_eq!(s.tabs[0].doc.layers.len(), 1);
+        let base_id = s.tabs[0].doc.layers[0].id;
+        let _ = s.execute_command("ps.layer.layer_mask.reveal_all");
+        assert!(s.tabs[0].editing_mask);
+        s.fg_color = [0, 0, 0]; // black conceals
+        s.select_tool(ActiveTool::Brush);
+        s.brush.size = 20.0;
+        s.brush.hardness = 1.0;
+        let vp = Vec2::new(400.0, 400.0);
+        s.tabs[0].zoom = 1.0;
+        s.tabs[0].pan = Vec2::ZERO;
+        let _ = s.on_pointer_down(
+            0,
+            Point2::new(200.0, 200.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(0, Point2::new(200.0, 200.0), vp, Modifiers::default());
+        let mask_px = s.tabs[0]
+            .doc
+            .layer(base_id)
+            .unwrap()
+            .mask
+            .as_ref()
+            .unwrap()
+            .bytes()[(64 * 128 + 64) * 4];
+        assert_eq!(
+            mask_px, 0,
+            "Painting black on mask must conceal center pixel"
+        );
+        let _ = s.execute_command("ps.layer.layer_mask.apply");
+        assert!(s.tabs[0].doc.layer(base_id).unwrap().mask.is_none());
+        assert_eq!(
+            s.tabs[0]
+                .doc
+                .layer(base_id)
+                .unwrap()
+                .raster_surface()
+                .unwrap()
+                .bytes()[(64 * 128 + 64) * 4 + 3],
+            0,
+            "Apply Layer Mask must bake mask into raster alpha"
+        );
+
+        // 4. Groups: group 2 layers, collapse hides children, ungroup restores
+        let _l2 = s.add_raster_layer().unwrap();
+        s.select_all_layers();
+        let gid = s.group_selected_layers().unwrap();
+        let expanded_count = s.visible_layer_rows().len();
+        s.toggle_group_expanded(gid);
+        let collapsed_count = s.visible_layer_rows().len();
+        assert!(
+            collapsed_count < expanded_count,
+            "Collapsing Group must hide child rows in Layers panel"
+        );
+        assert!(s.ungroup_active_layer());
+
+        // 5. Smart Object: convert -> edit contents in child tab -> modify -> Cmd+S syncs parent!
+        let so_id = s.convert_to_smart_object().unwrap();
+        assert!(matches!(
+            s.tabs[0].doc.layer(so_id).unwrap().content,
+            russet_core::LayerContent::SmartObject(_)
+        ));
+        let child_idx = s.edit_smart_object_contents().unwrap();
+        assert_eq!(child_idx, 1);
+        let _ = s.execute_command("adj.invert");
+        assert!(s.sync_smart_object_tab_to_parent());
+        s.active_tab = 0;
+        let synced = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_ne!(
+            orig, synced,
+            "Smart Object save must update parent composite"
+        );
+
+        // 6. Smart Object Stack Mode (Mean) + Clipping Mask + Trim/Reveal/Purge
+        assert!(s.apply_smart_object_stack_mode(SmartStackMode::Mean));
+        assert!(s.toggle_clipping_mask());
+        assert!(s.tabs[0].doc.layer(so_id).unwrap().clipped);
+        assert!(s.rasterize_active_layer());
+        assert!(matches!(
+            s.tabs[0].doc.layer(so_id).unwrap().content,
+            russet_core::LayerContent::Raster(_)
+        ));
+        let _ = s.execute_command("ps.edit.purge.clipboard");
+        assert!(s.clipboard.is_none());
     }
 }

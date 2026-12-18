@@ -897,6 +897,25 @@ define_class!(
                 17 => "view.rulers",
                 18 => "ps.view.quick_compare",
                 19 => "__toggle_float_active__",
+                20 => "ps.layer.layer_mask.reveal_selection",
+                21 => "ps.layer.layer_mask.apply",
+                22 => "ps.layer.layer_mask.delete",
+                23 => "ps.layer.create_clipping_mask",
+                24 => "ps.layer.smart_objects.convert_to_smart_object",
+                25 => "ps.layer.smart_objects.edit_contents",
+                26 => "ps.layer.rasterize.layer",
+                27 => "ps.layer.ungroup_layers",
+                28 => "ps.layer.merge_visible",
+                30 => "ps.layer.new_adjustment_layer.levels",
+                31 => "ps.layer.new_adjustment_layer.curves",
+                32 => "ps.layer.new_adjustment_layer.brightness_contrast",
+                33 => "ps.layer.new_adjustment_layer.hue_saturation",
+                34 => "ps.layer.new_adjustment_layer.color_balance",
+                35 => "ps.layer.new_adjustment_layer.black_and_white",
+                36 => "ps.layer.new_adjustment_layer.color_and_vibrance",
+                37 => "ps.layer.new_adjustment_layer.invert",
+                38 => "ps.layer.new_fill_layer.solid_color",
+                39 => "ps.layer.new_fill_layer.gradient",
                 _ => return,
             };
             with_mac_app(|app| {
@@ -1135,6 +1154,51 @@ define_class!(
             }
         }
 
+        #[unsafe(method(layerGroupToggle:))]
+        fn layer_group_toggle(&self, sender: &NSButton) {
+            let id = LayerId(sender.tag() as u64);
+            with_mac_app(|app| {
+                app.session.toggle_group_expanded(id);
+                app.rebuild_dock_body();
+                app.restore_active_canvas_focus();
+            });
+        }
+
+        #[unsafe(method(layerMaskTargetClicked:))]
+        fn layer_mask_target_clicked(&self, sender: &NSButton) {
+            let id = LayerId(sender.tag() as u64);
+            let opt = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
+            with_mac_app(|app| {
+                if opt {
+                    app.session.select_layer(id, false, false);
+                    app.session.toggle_layer_mask_enabled();
+                } else {
+                    let already_mask = app
+                        .session
+                        .active_tab_ref()
+                        .is_some_and(|t| t.doc.active_layer_id == Some(id) && t.editing_mask);
+                    app.session.select_layer_mask_target(id, !already_mask);
+                }
+                app.rebuild_dock_body();
+                app.refresh_status_bar();
+                app.invalidate_all_canvases();
+                app.restore_active_canvas_focus();
+            });
+        }
+
+        #[unsafe(method(layerAdjMenuClicked:))]
+        fn layer_adj_menu_clicked(&self, sender: &NSButton) {
+            let menu = with_mac_app(|app| app.build_new_adj_layer_menu());
+            if let Some(menu) = menu {
+                let b = sender.bounds();
+                menu.popUpMenuPositioningItem_atLocation_inView(
+                    None,
+                    NSPoint::new(0.0, b.size.height + 2.0),
+                    Some(sender),
+                );
+            }
+        }
+
         #[unsafe(method(layerActionClicked:))]
         fn layer_action_clicked(&self, sender: &NSButton) {
             let opt = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
@@ -1148,6 +1212,15 @@ define_class!(
                 });
                 return;
             }
+            if sender.tag() == 7 && opt {
+                // Option+Click Mask (`Mask`) adds Hide All / Hide Selection mask!
+                with_mac_app(|app| {
+                    let (outcome, hints) = app.session.execute_command("ps.layer.layer_mask.hide_selection");
+                    app.handle_command_outcome(outcome, hints);
+                    app.restore_active_canvas_focus();
+                });
+                return;
+            }
             let cmd = match sender.tag() {
                 1 => "ps.layer.new.layer",
                 2 => "layer.duplicate",
@@ -1155,6 +1228,8 @@ define_class!(
                 4 => "ps.layer.arrange.bring_forward",
                 5 => "ps.layer.arrange.send_backward",
                 6 => "ps.layer.flatten_image",
+                7 => "ps.layer.layer_mask.reveal_selection",
+                8 => "ps.layer.group_layers",
                 _ => return,
             };
             with_mac_app(|app| {
@@ -1770,11 +1845,21 @@ impl MacAppState {
     }
 
     pub fn build_layer_context_menu(&self) -> Retained<NSMenu> {
-        let sel_count = self
+        let (sel_count, has_mask, is_clipped, is_so) = self
             .session
             .active_tab_ref()
-            .map(|t| t.selected_layers.len().max(1))
-            .unwrap_or(1);
+            .map(|t| {
+                let al = t.doc.active_layer_id.and_then(|id| t.doc.layer(id));
+                (
+                    t.selected_layers.len().max(1),
+                    al.is_some_and(|l| l.mask.is_some()),
+                    al.is_some_and(|l| l.clipped),
+                    al.is_some_and(|l| {
+                        matches!(l.content, russet_core::LayerContent::SmartObject(_))
+                    }),
+                )
+            })
+            .unwrap_or((1, false, false, false));
         let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm), &NSString::from_str("Layer"));
         let add_item = |title: &str, tag: isize| {
             let item = unsafe {
@@ -1800,12 +1885,75 @@ impl MacAppState {
         };
         add_item(&del_label, 9);
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        if has_mask {
+            add_item("Apply Layer Mask", 21);
+            add_item("Delete Layer Mask", 22);
+        } else {
+            add_item("Add Layer Mask", 20);
+        }
+        add_item(
+            if is_clipped {
+                "Release Clipping Mask (⌥⌘G)"
+            } else {
+                "Create Clipping Mask (⌥⌘G)"
+            },
+            23,
+        );
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        if is_so {
+            add_item("Edit Smart Object Contents", 25);
+            add_item("Rasterize Smart Object", 26);
+        } else {
+            add_item("Convert to Smart Object", 24);
+            add_item("Rasterize Layer", 26);
+        }
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         add_item("New Layer", 10);
         add_item("Group Layers (⌘G)", 11);
+        add_item("Ungroup Layers (⇧⌘G)", 27);
         add_item("Merge Down (⌘E)", 12);
+        add_item("Merge Visible (⇧⌘E)", 28);
         add_item("Flatten Image", 13);
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         add_item("Blending Options / Layer Style…", 14);
+        menu
+    }
+
+    pub fn build_new_adj_layer_menu(&self) -> Retained<NSMenu> {
+        let menu = NSMenu::initWithTitle(
+            NSMenu::alloc(self.mtm),
+            &NSString::from_str("New Fill or Adjustment Layer"),
+        );
+        let items: [(&str, isize); 10] = [
+            ("Solid Color…", 38),
+            ("Gradient…", 39),
+            ("Levels…", 30),
+            ("Curves…", 31),
+            ("Brightness/Contrast…", 32),
+            ("Hue/Saturation…", 33),
+            ("Color Balance…", 34),
+            ("Black & White…", 35),
+            ("Vibrance…", 36),
+            ("Invert", 37),
+        ];
+        for (idx, (title, tag)) in items.iter().enumerate() {
+            if idx == 2 {
+                menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+            }
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(self.mtm),
+                    &NSString::from_str(title),
+                    Some(sel!(contextCommandTriggered:)),
+                    &NSString::from_str(""),
+                )
+            };
+            item.setTag(*tag);
+            unsafe {
+                item.setTarget(Some(&*self.target));
+            }
+            menu.addItem(&item);
+        }
         menu
     }
 
@@ -3215,14 +3363,18 @@ impl MacAppState {
         scroll.setDrawsBackground(false);
 
         let row_h = 30.0;
-        let total_h = (tab.doc.layers.len() as f64 * row_h).max(list_h);
+        let vis_rows = self.session.visible_layer_rows();
+        let total_h = (vis_rows.len() as f64 * row_h).max(list_h);
         let content = new_flipped_view(
             self.mtm,
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w - 20.0, total_h)),
         );
 
         let mut ry = 2.0;
-        for layer in tab.doc.layers.iter().rev() {
+        for meta in &vis_rows {
+            let Some(layer) = tab.doc.layer(meta.id) else {
+                continue;
+            };
             let selected = tab.doc.active_layer_id == Some(layer.id)
                 || tab.selected_layers.contains(&layer.id);
             let row_bg = NSBox::initWithFrame(
@@ -3267,6 +3419,41 @@ impl MacAppState {
             }
             content.addSubview(&eye);
 
+            let mut x_off = 28.0 + (meta.depth as f64) * 12.0;
+            if meta.is_group {
+                let disc = NSButton::initWithFrame(
+                    NSButton::alloc(self.mtm),
+                    NSRect::new(NSPoint::new(x_off, ry + 4.0), NSSize::new(16.0, 20.0)),
+                );
+                disc.setBordered(false);
+                disc.setTitle(&NSString::from_str(if meta.group_expanded {
+                    "▾"
+                } else {
+                    "▸"
+                }));
+                disc.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+                disc.setTag(layer.id.0 as isize);
+                unsafe {
+                    disc.setTarget(Some(&*self.target));
+                    disc.setAction(Some(sel!(layerGroupToggle:)));
+                }
+                content.addSubview(&disc);
+                x_off += 16.0;
+            }
+
+            let mask_reserve = if meta.has_mask { 30.0 } else { 0.0 };
+            let prefix = format!(
+                "{}{}{}",
+                if meta.clipped { "↳ " } else { "" },
+                if !meta.kind_tag.is_empty() {
+                    format!("[{}] ", meta.kind_tag)
+                } else {
+                    String::new()
+                },
+                if meta.is_locked { "🔒 " } else { "" }
+            );
+            let display_name = format!("{prefix}{}", layer.name);
+
             let name_btn: Retained<RussetLayerRowButton> = {
                 let this =
                     self.mtm
@@ -3277,13 +3464,16 @@ impl MacAppState {
                 unsafe {
                     msg_send![
                         super(this),
-                        initWithFrame: NSRect::new(NSPoint::new(30.0, ry + 3.0), NSSize::new(w - 58.0, 22.0))
+                        initWithFrame: NSRect::new(
+                            NSPoint::new(x_off, ry + 3.0),
+                            NSSize::new((w - 28.0 - x_off - mask_reserve).max(40.0), 22.0)
+                        )
                     ]
                 }
             };
             name_btn.setBordered(false);
             name_btn.setAlignment(NSTextAlignment::Left);
-            name_btn.setTitle(&NSString::from_str(&layer.name));
+            name_btn.setTitle(&NSString::from_str(&display_name));
             name_btn.setFont(Some(&NSFont::systemFontOfSize(11.5)));
             name_btn.setTag(layer.id.0 as isize);
             name_btn.setToolTip(Some(&NSString::from_str(
@@ -3295,22 +3485,48 @@ impl MacAppState {
             }
             content.addSubview(&name_btn);
 
+            if meta.has_mask {
+                let is_mask_editing = tab.editing_mask && tab.doc.active_layer_id == Some(layer.id);
+                let mbtn = NSButton::initWithFrame(
+                    NSButton::alloc(self.mtm),
+                    NSRect::new(NSPoint::new(w - 54.0, ry + 4.0), NSSize::new(26.0, 20.0)),
+                );
+                mbtn.setBezelStyle(NSBezelStyle::Push);
+                mbtn.setTitle(&NSString::from_str(if !meta.mask_enabled {
+                    "×M"
+                } else if is_mask_editing {
+                    "■M"
+                } else {
+                    "M"
+                }));
+                mbtn.setFont(Some(&NSFont::boldSystemFontOfSize(9.5)));
+                mbtn.setTag(layer.id.0 as isize);
+                mbtn.setToolTip(Some(&NSString::from_str(
+                    "Click to toggle painting Layer Mask vs RGB · Option+Click to Enable/Disable Mask",
+                )));
+                unsafe {
+                    mbtn.setTarget(Some(&*self.target));
+                    mbtn.setAction(Some(sel!(layerMaskTargetClicked:)));
+                }
+                content.addSubview(&mbtn);
+            }
+
             ry += row_h;
         }
         scroll.setDocumentView(Some(&content));
         self.dock_body.addSubview(&scroll);
 
         let bar_y = h - 34.0;
-        let actions: [(&str, isize); 6] = [
-            ("+", 1),
-            ("Dup", 2),
-            ("↑", 4),
-            ("↓", 5),
-            ("Flat", 6),
-            ("Del", 3),
+        let actions: [(&str, isize, Sel); 6] = [
+            ("+", 1, sel!(layerActionClicked:)),
+            ("Mask", 7, sel!(layerActionClicked:)),
+            ("Adj", 0, sel!(layerAdjMenuClicked:)),
+            ("Grp", 8, sel!(layerActionClicked:)),
+            ("Dup", 2, sel!(layerActionClicked:)),
+            ("Del", 3, sel!(layerActionClicked:)),
         ];
         let bw = (w - 20.0) / 6.0;
-        for (i, (lbl, tag)) in actions.iter().enumerate() {
+        for (i, (lbl, tag, action_sel)) in actions.iter().enumerate() {
             let b = NSButton::initWithFrame(
                 NSButton::alloc(self.mtm),
                 NSRect::new(
@@ -3324,7 +3540,7 @@ impl MacAppState {
             b.setTag(*tag);
             unsafe {
                 b.setTarget(Some(&*self.target));
-                b.setAction(Some(sel!(layerActionClicked:)));
+                b.setAction(Some(*action_sel));
             }
             self.dock_body.addSubview(&b);
         }

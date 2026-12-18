@@ -5,10 +5,7 @@
 
 use std::sync::Arc;
 
-use russet_core::{
-    AdjustmentSpec, BlendMode, ColorEncoding, ColorMode, LayerContent, PixelDepth, SelectionMask,
-    Surface,
-};
+use russet_core::{AdjustmentSpec, ColorEncoding, ColorMode, PixelDepth, SelectionMask, Surface};
 use russet_gpu::ComputeBackend;
 use russet_imaging::{
     apply_neural_filter, auto_color_calibrated, auto_contrast_calibrated, auto_tone_calibrated,
@@ -26,6 +23,7 @@ use russet_imaging::{
 };
 
 use crate::dialog_spec::DialogKind;
+use crate::layer_ops::{LayerAlignKind, LayerDistributeKind, SmartStackMode};
 use crate::overlays::Vec2;
 use crate::session::{CommandOutcome, RussetSession, UpdateHints};
 use crate::tools::ScreenMode;
@@ -137,6 +135,9 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "file.save" | "ps.file.save" => {
+            if session.sync_smart_object_tab_to_parent() {
+                return (CommandOutcome::Handled, UpdateHints::all());
+            }
             return (
                 CommandOutcome::RequestSaveFile { save_as: false },
                 UpdateHints::default(),
@@ -255,13 +256,28 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             apply_transform_cmd(session, id);
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        _ if id.starts_with("ps.edit.paste_special.") => {
-            session.duplicate_active_layer();
-            session.status_message = format!("Executed {id}");
+        "ps.edit.paste_special.paste_into" => {
+            session.paste_into_selection(false);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.edit.paste_special.paste_outside" => {
+            session.paste_into_selection(true);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.edit.paste_special.paste_without_formatting" => {
+            session.paste_clipboard(false);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.edit.purge.clipboard" => {
+            session.purge_cache("clipboard");
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.edit.purge.histories" => {
+            session.purge_cache("histories");
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         _ if id.starts_with("ps.edit.purge.") => {
-            session.status_message = format!("Purged caches ({id})");
+            session.purge_cache("all");
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         _ if id.starts_with("ps.edit.") => {
@@ -437,14 +453,38 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             session.apply_active_layer_op("Rotate 180", |_, s| *s = rotate_surface_180(s));
             return (CommandOutcome::Handled, UpdateHints::all());
         }
+        "image.trim" => {
+            session.trim_document();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.image.reveal_all" | "image.reveal_all" => {
+            session.reveal_all();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
         _ if id.starts_with("ps.image.") => {
             session.status_message = format!("Executed {id}");
             return (CommandOutcome::Handled, UpdateHints::all());
         }
 
-        // ── 6. Layer Operations ─────────────────────────────────────────────────────────────
+        // ── 6. Layer Operations (Non-Destructive Stack, Masks, Groups, Smart Objects, Align) ─
         "ps.layer.new.layer" | "layer.new_layer" => {
             session.add_raster_layer();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new.layer_via_copy" => {
+            session.duplicate_active_layer();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new.layer_via_cut" => {
+            session.layer_via_cut();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new.background_from_layer" => {
+            session.convert_background_from_layer();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new.group" | "ps.layer.new.group_from_layers" => {
+            session.group_selected_layers();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "layer.duplicate" | "ps.layer.duplicate_layer" => {
@@ -455,7 +495,7 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             session.delete_active_layer();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "layer.delete_hidden" => {
+        "layer.delete_hidden" | "ps.layer.delete.hidden_layers" => {
             if let Some(tab) = session.active_tab_mut() {
                 if tab.doc.layers.len() > 1 {
                     tab.doc.layers.retain(|l| l.visible);
@@ -468,44 +508,405 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             }
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "layer.rename" => return open_dlg(session, DialogKind::RenameLayer),
+        "layer.rename" | "ps.layer.rename_layer" => {
+            return open_dlg(session, DialogKind::RenameLayer);
+        }
         "layer.new_group" | "ps.layer.group_layers" => {
-            if let Some(tab) = session.active_tab_mut() {
-                let ids: Vec<_> = tab.selected_layers.iter().copied().collect();
-                if !ids.is_empty() {
-                    let _ = tab.doc.group_layers("Group 1", &ids);
-                    tab.commit_state("Group Layers");
-                }
-            }
+            session.group_selected_layers();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.layer.ungroup_layers" => {
-            if let Some(tab) = session.active_tab_mut() {
-                if let Some(id) = tab.doc.active_layer_id {
-                    let _ = tab.doc.ungroup_layer(id);
-                    tab.commit_state("Ungroup Layers");
-                }
-            }
+            session.ungroup_active_layer();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "layer.adj_bw" => {
-            if let Some(tab) = session.active_tab_mut() {
-                let id = tab.doc.alloc_layer_id();
-                let mut l = russet_core::Layer::new("Black & White 1", Surface::new(1, 1));
-                l.id = id;
-                l.content = LayerContent::Adjustment(AdjustmentSpec::BlackWhite {
+        "ps.layer.hide_layers" => {
+            session.toggle_selected_layers_visibility();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.lock_layers" => {
+            session.toggle_selected_layers_lock();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.arrange.reverse" => {
+            session.reverse_selected_layers();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.create_clipping_mask" => {
+            session.toggle_clipping_mask();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        // Fill Layers
+        "ps.layer.new_fill_layer.solid_color" => {
+            let fg = session.fg_color;
+            session.add_solid_fill_layer(fg);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_fill_layer.gradient" => {
+            session.add_gradient_fill_layer();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_fill_layer.pattern" => {
+            session.add_pattern_fill_layer();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        // Non-Destructive Adjustment Layers (all 19 Photoshop types!)
+        "layer.adj_bw" | "ps.layer.new_adjustment_layer.black_and_white" => {
+            session.add_adjustment_layer(
+                "Black & White 1",
+                AdjustmentSpec::BlackWhite {
                     red: 40.0,
                     yellow: 60.0,
                     green: 40.0,
                     cyan: 60.0,
                     blue: 20.0,
                     magenta: 80.0,
-                });
-                l.blend_mode = BlendMode::Normal;
-                tab.doc.layers.push(l);
-                tab.doc.active_layer_id = Some(id);
-                tab.commit_state("New Black & White Adjustment Layer");
-            }
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.levels" => {
+            session.add_adjustment_layer(
+                "Levels 1",
+                AdjustmentSpec::Levels {
+                    in_black: 0.0,
+                    in_white: 255.0,
+                    gamma: 1.0,
+                    out_black: 0.0,
+                    out_white: 255.0,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.curves" => {
+            session.add_adjustment_layer(
+                "Curves 1",
+                AdjustmentSpec::Curves {
+                    points: vec![(0.0, 0.0), (1.0, 1.0)],
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.brightness_contrast" => {
+            session.add_adjustment_layer(
+                "Brightness/Contrast 1",
+                AdjustmentSpec::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    legacy: false,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.exposure" => {
+            session.add_adjustment_layer(
+                "Exposure 1",
+                AdjustmentSpec::Exposure {
+                    exposure: 0.0,
+                    offset: 0.0,
+                    gamma: 1.0,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.color_and_vibrance" => {
+            session.add_adjustment_layer(
+                "Vibrance 1",
+                AdjustmentSpec::Vibrance {
+                    vibrance: 20.0,
+                    saturation: 0.0,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.hue_saturation" => {
+            session.add_adjustment_layer(
+                "Hue/Saturation 1",
+                AdjustmentSpec::HueSaturation {
+                    hue: 0.0,
+                    saturation: 0.0,
+                    lightness: 0.0,
+                    colorize: false,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.color_balance" => {
+            session.add_adjustment_layer(
+                "Color Balance 1",
+                AdjustmentSpec::ColorBalance {
+                    shadows: [0.0; 3],
+                    midtones: [0.0; 3],
+                    highlights: [0.0; 3],
+                    preserve_luminosity: true,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.photo_filter" => {
+            session.add_adjustment_layer(
+                "Photo Filter 1",
+                AdjustmentSpec::PhotoFilter {
+                    rgb: [0.925, 0.541, 0.0],
+                    density: 25.0,
+                    preserve_luminosity: true,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.channel_mixer" => {
+            session.add_adjustment_layer(
+                "Channel Mixer 1",
+                AdjustmentSpec::ChannelMixer {
+                    red: [100.0, 0.0, 0.0, 0.0],
+                    green: [0.0, 100.0, 0.0, 0.0],
+                    blue: [0.0, 0.0, 100.0, 0.0],
+                    monochrome: false,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.selective_color" => {
+            session.add_adjustment_layer(
+                "Selective Color 1",
+                AdjustmentSpec::SelectiveColor {
+                    adjustments: [[0; 4]; 9],
+                    relative: true,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.invert" => {
+            session.add_adjustment_layer("Invert 1", AdjustmentSpec::Invert);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.posterize" => {
+            session.add_adjustment_layer("Posterize 1", AdjustmentSpec::Posterize { levels: 4 });
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.threshold" => {
+            session.add_adjustment_layer("Threshold 1", AdjustmentSpec::Threshold { level: 128 });
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.gradient_map" => {
+            session.add_adjustment_layer(
+                "Gradient Map 1",
+                AdjustmentSpec::GradientMap {
+                    stops: vec![(0.0, session.bg_color), (1.0, session.fg_color)],
+                    reverse: false,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.light" => {
+            session.add_adjustment_layer(
+                "Light 1",
+                AdjustmentSpec::ModernLight {
+                    exposure: 0.0,
+                    contrast: 0.0,
+                    highlights: 0.0,
+                    shadows: 0.0,
+                    whites: 0.0,
+                    blacks: 0.0,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.clarity_and_dehaze" => {
+            session.add_adjustment_layer(
+                "Clarity & Dehaze 1",
+                AdjustmentSpec::ModernClarityDehaze {
+                    clarity: 15.0,
+                    dehaze: 0.0,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.grain" => {
+            session.add_adjustment_layer(
+                "Grain 1",
+                AdjustmentSpec::ModernGrain {
+                    amount: 15.0,
+                    size: 25.0,
+                    roughness: 50.0,
+                    seed: 42,
+                },
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.new_adjustment_layer.color_lookup" => {
+            return open_dlg(session, DialogKind::ColorLookup);
+        }
+        // Layer Masks
+        "ps.layer.layer_mask.reveal_all" => {
+            session.add_layer_mask(0);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_mask.hide_all" => {
+            session.add_layer_mask(1);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_mask.reveal_selection" => {
+            session.add_layer_mask(2);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_mask.hide_selection" => {
+            session.add_layer_mask(3);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_mask.from_transparency" => {
+            session.add_layer_mask(4);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_mask.delete" => {
+            session.delete_layer_mask();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_mask.apply" => {
+            session.apply_layer_mask();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_mask.enable" => {
+            session.toggle_layer_mask_enabled();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_mask.unlink" => {
+            session.toggle_layer_mask_linked();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        // Smart Objects & Smart Filters
+        "ps.layer.smart_objects.convert_to_smart_object" => {
+            session.convert_to_smart_object();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.new_smart_object_via_copy" => {
+            session.new_smart_object_via_copy();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.edit_contents" => {
+            session.edit_smart_object_contents();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.reset_transform" => {
+            session.reset_smart_object_transform();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.convert_to_layers" => {
+            session.convert_smart_object_to_layers();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.rasterize" => {
+            session.rasterize_active_layer();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.stack_mode.mean" => {
+            session.apply_smart_object_stack_mode(SmartStackMode::Mean);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.stack_mode.median" => {
+            session.apply_smart_object_stack_mode(SmartStackMode::Median);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.stack_mode.minimum" => {
+            session.apply_smart_object_stack_mode(SmartStackMode::Minimum);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.stack_mode.maximum" => {
+            session.apply_smart_object_stack_mode(SmartStackMode::Maximum);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.stack_mode.range" => {
+            session.apply_smart_object_stack_mode(SmartStackMode::Range);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.stack_mode.summation" => {
+            session.apply_smart_object_stack_mode(SmartStackMode::Summation);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.stack_mode.variance" => {
+            session.apply_smart_object_stack_mode(SmartStackMode::Variance);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_objects.stack_mode.standard_deviation" => {
+            session.apply_smart_object_stack_mode(SmartStackMode::StandardDeviation);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_filter.disable_smart_filters" => {
+            session.toggle_smart_filters_enabled();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.smart_filter.clear_smart_filters" => {
+            session.clear_smart_filters();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        // Rasterize
+        "ps.layer.rasterize.all_layers" => {
+            session.rasterize_all_layers();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        _ if id.starts_with("ps.layer.rasterize.") => {
+            session.rasterize_active_layer();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        // Layer Style Clipboard
+        "ps.layer.layer_style.copy_layer_style" => {
+            session.copy_layer_style();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_style.paste_layer_style" => {
+            session.paste_layer_style();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.layer_style.clear_layer_style" => {
+            session.clear_layer_style();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        // Align & Distribute
+        "ps.layer.align.top_edges" => {
+            session.align_selected_layers(LayerAlignKind::TopEdges);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.align.vertical_centers" => {
+            session.align_selected_layers(LayerAlignKind::VerticalCenters);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.align.bottom_edges" => {
+            session.align_selected_layers(LayerAlignKind::BottomEdges);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.align.left_edges" => {
+            session.align_selected_layers(LayerAlignKind::LeftEdges);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.align.horizontal_centers" => {
+            session.align_selected_layers(LayerAlignKind::HorizontalCenters);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.align.right_edges" => {
+            session.align_selected_layers(LayerAlignKind::RightEdges);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.distribute.top_edges" => {
+            session.distribute_selected_layers(LayerDistributeKind::TopEdges);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.distribute.vertical_centers" => {
+            session.distribute_selected_layers(LayerDistributeKind::VerticalCenters);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.distribute.bottom_edges" => {
+            session.distribute_selected_layers(LayerDistributeKind::BottomEdges);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.distribute.left_edges" => {
+            session.distribute_selected_layers(LayerDistributeKind::LeftEdges);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.distribute.horizontal_centers" => {
+            session.distribute_selected_layers(LayerDistributeKind::HorizontalCenters);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.distribute.right_edges" => {
+            session.distribute_selected_layers(LayerDistributeKind::RightEdges);
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "layer.remove_black_matte" => {
@@ -520,10 +921,11 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             session.apply_active_layer_op("Defringe", |_, s| *s = defringe(s, 1));
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "ps.layer.merge_down"
-        | "ps.layer.merge_visible"
-        | "ps.layer.flatten_image"
-        | "layer.flatten" => {
+        "ps.layer.merge_visible" => {
+            session.merge_visible(false);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.merge_down" | "ps.layer.flatten_image" | "layer.flatten" => {
             session.merge_down();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
@@ -545,9 +947,6 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         }
         _ if id.starts_with("ps.layer.layer_style.") => {
             return open_dlg(session, DialogKind::LayerStyle);
-        }
-        _ if id.starts_with("ps.layer.new_adjustment_layer.") => {
-            return open_dlg(session, DialogKind::Levels);
         }
         _ if id.starts_with("ps.layer.") => {
             session.status_message = format!("Executed {id}");
@@ -626,6 +1025,22 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
                 }
             }
             session.status_message = "Selected Sky".to_string();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.select.grow" => {
+            session.select_grow_or_similar(true);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.select.similar" => {
+            session.select_grow_or_similar(false);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.select.all_layers" => {
+            session.select_all_layers();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.select.deselect_layers" => {
+            session.deselect_layers();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         _ if id.starts_with("ps.select.") => {
@@ -1043,8 +1458,99 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             };
             return (CommandOutcome::Handled, UpdateHints::all());
         }
+        "ps.view.show.grid" => {
+            session.show_grid = !session.show_grid;
+            session.status_message =
+                format!("Grid {}", if session.show_grid { "ON" } else { "OFF" });
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.view.show.guides" | "ps.view.show.canvas_guides" => {
+            session.show_guides = !session.show_guides;
+            session.status_message =
+                format!("Guides {}", if session.show_guides { "ON" } else { "OFF" });
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.view.show.selection_edges" => {
+            session.show_selection_edges = !session.show_selection_edges;
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.view.show.pixel_grid" => {
+            session.show_pixel_grid = !session.show_pixel_grid;
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.view.show.layer_edges" => {
+            session.show_layer_edges = !session.show_layer_edges;
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.view.pattern_preview" => {
+            session.pattern_preview = !session.pattern_preview;
+            session.status_message = format!(
+                "Pattern Preview {}",
+                if session.pattern_preview { "ON" } else { "OFF" }
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.view.proof_colors" => {
+            session.proof_colors = !session.proof_colors;
+            session.status_message = format!(
+                "Proof Colors {}",
+                if session.proof_colors { "ON" } else { "OFF" }
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.view.gamut_warning" => {
+            session.gamut_warning = !session.gamut_warning;
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.view.snap" => {
+            session.show_snap = !session.show_snap;
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
         _ if id.starts_with("ps.view.") => {
             session.status_message = format!("Updated view ({id})");
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.window.arrange.match_zoom" => {
+            if let Some(z) = session.active_tab_ref().map(|t| t.zoom) {
+                for t in &mut session.tabs {
+                    t.zoom = z;
+                }
+                session.status_message =
+                    format!("Matched zoom ({:.0}%) across all documents", z * 100.0);
+            }
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.window.arrange.match_location" => {
+            if let Some(p) = session.active_tab_ref().map(|t| t.pan) {
+                for t in &mut session.tabs {
+                    t.pan = p;
+                }
+                session.status_message = "Matched scroll location across all documents".into();
+            }
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.window.arrange.match_rotation" => {
+            if let Some(r) = session.active_tab_ref().map(|t| t.view_rotation_rad) {
+                for t in &mut session.tabs {
+                    t.view_rotation_rad = r;
+                }
+                session.status_message = "Matched view rotation across all documents".into();
+            }
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.window.arrange.match_all" => {
+            if let Some((z, p, r)) = session
+                .active_tab_ref()
+                .map(|t| (t.zoom, t.pan, t.view_rotation_rad))
+            {
+                for t in &mut session.tabs {
+                    t.zoom = z;
+                    t.pan = p;
+                    t.view_rotation_rad = r;
+                }
+                session.status_message =
+                    "Matched zoom, location, and rotation across all documents".into();
+            }
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.window.arrange.float_in_window" => {

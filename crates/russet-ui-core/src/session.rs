@@ -98,6 +98,8 @@ pub struct DocTab {
     pub floating: bool,
     pub dirty: bool,
     pub selected_layers: HashSet<LayerId>,
+    pub editing_mask: bool,
+    pub smart_object_parent: Option<(u64, LayerId)>,
     pub last_selection: Option<SelectionMask>,
     pub crop_rect: Option<[u32; 4]>,
     pub cached_rgba8: Option<Surface>,
@@ -124,6 +126,8 @@ impl DocTab {
             floating: false,
             dirty: false,
             selected_layers: selected,
+            editing_mask: false,
+            smart_object_parent: None,
             last_selection: None,
             crop_rect: None,
             cached_rgba8: None,
@@ -131,6 +135,10 @@ impl DocTab {
             selection_contour: Vec::new(),
             contour_ptr: 0,
         }
+    }
+
+    pub fn clear_contour_cache(&mut self) {
+        self.contour_ptr = 0;
     }
 
     pub fn display_title(&self) -> String {
@@ -255,6 +263,12 @@ pub struct RussetSession {
     pub show_grid: bool,
     pub show_extras: bool,
     pub show_selection_edges: bool,
+    pub show_pixel_grid: bool,
+    pub show_layer_edges: bool,
+    pub pattern_preview: bool,
+    pub proof_colors: bool,
+    pub gamut_warning: bool,
+    pub show_snap: bool,
     pub quick_mask_mode: bool,
     pub scrubby_zoom: bool,
     pub open_as_tabs: bool,
@@ -278,6 +292,7 @@ pub struct RussetSession {
     pub custom_gradient: Option<GradientDefinition>,
     pub plugin_manager: russet_scripting::PluginManager,
     pub clipboard: Option<ClipboardLayer>,
+    pub style_clipboard: Option<russet_core::LayerStyleSpec>,
 
     // Interactive gesture state
     modifiers: Modifiers,
@@ -343,6 +358,12 @@ impl RussetSession {
             show_grid: false,
             show_extras: true,
             show_selection_edges: true,
+            show_pixel_grid: false,
+            show_layer_edges: false,
+            pattern_preview: false,
+            proof_colors: false,
+            gamut_warning: false,
+            show_snap: true,
             quick_mask_mode: false,
             scrubby_zoom: true,
             open_as_tabs: true,
@@ -365,6 +386,7 @@ impl RussetSession {
             custom_gradient: None,
             plugin_manager: russet_scripting::PluginManager::new(),
             clipboard: None,
+            style_clipboard: None,
             modifiers: Modifiers::default(),
             pointer_down: false,
             last_pointer_screen: None,
@@ -3195,10 +3217,18 @@ impl RussetSession {
                 KeyCode::Char('n') if mods.shift => self.execute_command("ps.layer.new.layer"),
                 KeyCode::Char('n') => self.execute_command("ps.file.new"),
                 KeyCode::Char('o') => self.execute_command("ps.file.open"),
+                KeyCode::Char('s') if !mods.shift => {
+                    if self.sync_smart_object_tab_to_parent() {
+                        (CommandOutcome::Handled, UpdateHints::all())
+                    } else {
+                        (
+                            CommandOutcome::RequestSaveFile { save_as: false },
+                            UpdateHints::default(),
+                        )
+                    }
+                }
                 KeyCode::Char('s') => (
-                    CommandOutcome::RequestSaveFile {
-                        save_as: mods.shift,
-                    },
+                    CommandOutcome::RequestSaveFile { save_as: true },
                     UpdateHints::default(),
                 ),
                 KeyCode::Char('w') => self.execute_command("ps.file.close"),
@@ -3212,7 +3242,20 @@ impl RussetSession {
                     self.execute_command("ps.edit.paste_special.paste_in_place")
                 }
                 KeyCode::Char('v') => self.execute_command("edit.paste"),
+                KeyCode::Char('j') if mods.shift => {
+                    self.execute_command("ps.layer.new.layer_via_cut")
+                }
                 KeyCode::Char('j') => self.execute_command("ps.layer.duplicate_layer"),
+                KeyCode::Char('g') if mods.alt => {
+                    self.execute_command("ps.layer.create_clipping_mask")
+                }
+                KeyCode::Char('g') if mods.shift => self.execute_command("ps.layer.ungroup_layers"),
+                KeyCode::Char('g') => self.execute_command("ps.layer.group_layers"),
+                KeyCode::Char('e') if mods.shift && mods.alt => {
+                    self.merge_visible(true);
+                    (CommandOutcome::Handled, UpdateHints::all())
+                }
+                KeyCode::Char('e') if mods.shift => self.execute_command("ps.layer.merge_visible"),
                 KeyCode::Char('e') => self.execute_command("ps.layer.merge_down"),
                 KeyCode::Char('a') => self.execute_command("ps.select.all"),
                 KeyCode::Char('d') if mods.shift => self.execute_command("sel.reselect"),
@@ -4027,6 +4070,7 @@ impl RussetSession {
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
+        let editing_mask = tab.editing_mask;
         let sel = tab.doc.selection.clone();
         let Some(aid) = tab.doc.active_layer_id else {
             return;
@@ -4034,6 +4078,77 @@ impl RussetSession {
         let Some(layer) = tab.doc.layer_mut(aid) else {
             return;
         };
+        if layer.locks.lock_all || layer.locks.lock_image_pixels {
+            return;
+        }
+        // If editing the active layer's Pixel Mask, paint grayscale into `layer.mask`!
+        if editing_mask {
+            if let Some(ref mut arc_mask) = layer.mask {
+                let mask = Arc::make_mut(arc_mask);
+                if mask.depth() == PixelDepth::U8 {
+                    let (w, h) = (mask.width() as i32, mask.height() as i32);
+                    let x0 = ((pt.x - radius).floor() as i32).max(0);
+                    let y0 = ((pt.y - radius).floor() as i32).max(0);
+                    let x1 = ((pt.x + radius).ceil() as i32).min(w - 1);
+                    let y1 = ((pt.y + radius).ceil() as i32).min(h - 1);
+                    if x0 <= x1 && y0 <= y1 {
+                        let target_v = if is_erase {
+                            0.0f32
+                        } else {
+                            ((77 * fg[0] as u32 + 150 * fg[1] as u32 + 29 * fg[2] as u32 + 128)
+                                >> 8) as f32
+                        };
+                        let b = mask.bytes_mut();
+                        let inner = radius * hardness;
+                        let feather = (radius - inner).max(1e-4);
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                let d = ((x as f32 + 0.5 - pt.x).powi(2)
+                                    + (y as f32 + 0.5 - pt.y).powi(2))
+                                .sqrt();
+                                if d > radius {
+                                    continue;
+                                }
+                                let falloff = if d <= inner {
+                                    1.0
+                                } else {
+                                    let t = ((radius - d) / feather).clamp(0.0, 1.0);
+                                    t * t * (3.0 - 2.0 * t)
+                                };
+                                let sel_w = sel
+                                    .as_ref()
+                                    .map(|m| {
+                                        if (x as u32) < m.width && (y as u32) < m.height {
+                                            m.coverage[(y as u32 * m.width + x as u32) as usize]
+                                                as f32
+                                                / 255.0
+                                        } else {
+                                            0.0
+                                        }
+                                    })
+                                    .unwrap_or(1.0);
+                                let a = (falloff * opacity * sel_w).clamp(0.0, 1.0);
+                                if a <= 0.0 {
+                                    continue;
+                                }
+                                let p = ((y as u32 * w as u32 + x as u32) as usize) * 4;
+                                let nv = (b[p] as f32 * (1.0 - a) + target_v * a)
+                                    .round()
+                                    .clamp(0.0, 255.0)
+                                    as u8;
+                                b[p] = nv;
+                                b[p + 1] = nv;
+                                b[p + 2] = nv;
+                                b[p + 3] = 255;
+                            }
+                        }
+                        tab.doc.revision += 1;
+                        tab.dirty = true;
+                    }
+                }
+            }
+            return;
+        }
         let (ox, oy) = (layer.offset_x as f32, layer.offset_y as f32);
         let lx = pt.x - ox;
         let ly = pt.y - oy;
