@@ -219,6 +219,17 @@ struct MarqueeDrag {
     start_alt_for_mode: bool,
 }
 
+/// Pixel payload stored in the in-app clipboard for Photoshop-identical Copy/Cut/Paste onto a new layer.
+#[derive(Debug, Clone)]
+pub struct ClipboardLayer {
+    pub surface: Surface,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub src_doc_w: u32,
+    pub src_doc_h: u32,
+    pub name: String,
+}
+
 /// Complete UI-agnostic controller shared by macOS AppKit, Windows Win32/D2D, and Linux GTK4.
 pub struct RussetSession {
     pub engine: Arc<ComputeEngine>,
@@ -266,6 +277,7 @@ pub struct RussetSession {
     pub actions_panel: ActionsPanelState,
     pub custom_gradient: Option<GradientDefinition>,
     pub plugin_manager: russet_scripting::PluginManager,
+    pub clipboard: Option<ClipboardLayer>,
 
     // Interactive gesture state
     modifiers: Modifiers,
@@ -274,6 +286,7 @@ pub struct RussetSession {
     pub hovered_tab_uid: Option<u64>,
     marquee_drag: Option<MarqueeDrag>,
     lasso_points: Vec<Point2>,
+    lasso_mode: SelectionCombineMode,
     drag_start_canvas: Option<Point2>,
     drag_cur_canvas: Option<Point2>,
     zoom_drag: Option<(Point2, f32, bool)>,
@@ -351,12 +364,14 @@ impl RussetSession {
             actions_panel: ActionsPanelState::default(),
             custom_gradient: None,
             plugin_manager: russet_scripting::PluginManager::new(),
+            clipboard: None,
             modifiers: Modifiers::default(),
             pointer_down: false,
             last_pointer_screen: None,
             hovered_tab_uid: None,
             marquee_drag: None,
             lasso_points: Vec::new(),
+            lasso_mode: SelectionCombineMode::New,
             drag_start_canvas: None,
             drag_cur_canvas: None,
             zoom_drag: None,
@@ -771,6 +786,24 @@ impl RussetSession {
     }
 
     pub fn duplicate_active_layer(&mut self) -> Option<LayerId> {
+        let has_sel = self
+            .active_tab_ref()
+            .is_some_and(|t| t.doc.selection.is_some());
+        if has_sel {
+            // Photoshop Layer via Copy (Cmd+J with active selection): copy ONLY selected pixels
+            // onto a new raster layer at the exact same position and clear the selection.
+            let prev_clip = self.clipboard.clone();
+            let copied = self.copy_selection(false);
+            if copied {
+                let pasted = self.paste_clipboard_named(true, "Layer via Copy");
+                self.clipboard = prev_clip;
+                if pasted.is_some() {
+                    return pasted;
+                }
+            } else {
+                self.clipboard = prev_clip;
+            }
+        }
         let tab = self.active_tab_mut()?;
         let aid = tab.doc.active_layer_id?;
         let mut copy = tab.doc.layer(aid)?.clone();
@@ -789,6 +822,203 @@ impl RussetSession {
         tab.selected_layers.clear();
         tab.selected_layers.insert(new_id);
         tab.commit_state("Duplicate Layer");
+        Some(new_id)
+    }
+
+    /// Copies the active selection (or full active layer if no selection) into `self.clipboard`.
+    /// When `merged == true`, samples the full document composite (Photoshop Copy Merged `⇧⌘C`).
+    pub fn copy_selection(&mut self, merged: bool) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        let doc_w = tab.doc.width;
+        let doc_h = tab.doc.height;
+        let sel = tab.doc.selection.clone();
+
+        let (src_surf, src_ox, src_oy, base_name) = if merged {
+            let Some(comp) = tab.ensure_composite_rgba8().cloned() else {
+                return false;
+            };
+            (comp, 0i32, 0i32, "Merged".to_string())
+        } else {
+            let Some(aid) = tab.doc.active_layer_id else {
+                return false;
+            };
+            let Some(layer) = tab.doc.layer(aid) else {
+                return false;
+            };
+            let name = layer.name.clone();
+            let (ox, oy) = (layer.offset_x, layer.offset_y);
+            let surf = match layer.raster_surface() {
+                Some(s) => {
+                    if s.depth() == PixelDepth::U8 {
+                        s.clone()
+                    } else {
+                        s.converted(PixelDepth::U8, ColorEncoding::SRgb)
+                    }
+                }
+                None => match tab.ensure_composite_rgba8().cloned() {
+                    Some(c) => c,
+                    None => return false,
+                },
+            };
+            (surf, ox, oy, name)
+        };
+
+        let (sw, sh) = (src_surf.width(), src_surf.height());
+        let src_bytes = src_surf.bytes();
+
+        if let Some(mask) = sel {
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for y in 0..mask.height {
+                let row_off = (y * mask.width) as usize;
+                for x in 0..mask.width {
+                    if mask.coverage[row_off + x as usize] > 0 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            if min_x > max_x || min_y > max_y {
+                self.status_message = "Nothing selected to copy".into();
+                return false;
+            }
+            let bw = max_x - min_x + 1;
+            let bh = max_y - min_y + 1;
+            let mut out = vec![0u8; (bw as usize) * (bh as usize) * 4];
+            for dy in 0..bh {
+                let doc_y = min_y + dy;
+                let sy = doc_y as i32 - src_oy;
+                if sy < 0 || sy >= sh as i32 {
+                    continue;
+                }
+                for dx in 0..bw {
+                    let doc_x = min_x + dx;
+                    let sx = doc_x as i32 - src_ox;
+                    if sx < 0 || sx >= sw as i32 {
+                        continue;
+                    }
+                    let cov = mask.coverage[(doc_y * mask.width + doc_x) as usize] as u16;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let sp = ((sy as u32 * sw + sx as u32) as usize) * 4;
+                    let dp = ((dy * bw + dx) as usize) * 4;
+                    out[dp] = src_bytes[sp];
+                    out[dp + 1] = src_bytes[sp + 1];
+                    out[dp + 2] = src_bytes[sp + 2];
+                    out[dp + 3] = ((src_bytes[sp + 3] as u16 * cov + 127) / 255) as u8;
+                }
+            }
+            let Ok(crop) = Surface::from_rgba8(bw, bh, out) else {
+                return false;
+            };
+            self.clipboard = Some(ClipboardLayer {
+                surface: crop,
+                offset_x: min_x as i32,
+                offset_y: min_y as i32,
+                src_doc_w: doc_w,
+                src_doc_h: doc_h,
+                name: base_name,
+            });
+            self.status_message = format!("Copied {bw}×{bh} px selection to clipboard");
+            true
+        } else {
+            self.clipboard = Some(ClipboardLayer {
+                surface: src_surf,
+                offset_x: src_ox,
+                offset_y: src_oy,
+                src_doc_w: doc_w,
+                src_doc_h: doc_h,
+                name: base_name,
+            });
+            self.status_message = format!("Copied {sw}×{sh} px layer to clipboard");
+            true
+        }
+    }
+
+    /// Cuts the active selection (or full active layer) to the clipboard and clears the source pixels.
+    pub fn cut_selection(&mut self) -> bool {
+        if !self.copy_selection(false) {
+            return false;
+        }
+        self.clear_selection_pixels();
+        self.status_message = "Cut selection to clipboard".into();
+        true
+    }
+
+    /// Pastes `self.clipboard` onto a brand-new raster layer directly above the active layer
+    /// and clears any active marching ants selection (exact Photoshop `⌘V` / `⇧⌘V` behavior).
+    pub fn paste_clipboard(&mut self, in_place: bool) -> Option<LayerId> {
+        self.paste_clipboard_named(in_place, "Paste")
+    }
+
+    fn paste_clipboard_named(&mut self, in_place: bool, history_label: &str) -> Option<LayerId> {
+        let Some(cb) = self.clipboard.clone() else {
+            self.status_message = "Clipboard is empty".into();
+            return None;
+        };
+        let tab = self.active_tab_mut()?;
+        let (doc_w, doc_h) = (tab.doc.width, tab.doc.height);
+        let (cw, ch) = (cb.surface.width(), cb.surface.height());
+        let src_bytes = cb.surface.bytes();
+
+        let (dest_x, dest_y) = if in_place || (cb.src_doc_w == doc_w && cb.src_doc_h == doc_h) {
+            (cb.offset_x, cb.offset_y)
+        } else {
+            (
+                (doc_w as i32 - cw as i32) / 2,
+                (doc_h as i32 - ch as i32) / 2,
+            )
+        };
+
+        let mut layer_rgba = vec![0u8; (doc_w as usize) * (doc_h as usize) * 4];
+        for sy in 0..ch {
+            let dy = dest_y + sy as i32;
+            if dy < 0 || dy >= doc_h as i32 {
+                continue;
+            }
+            for sx in 0..cw {
+                let dx = dest_x + sx as i32;
+                if dx < 0 || dx >= doc_w as i32 {
+                    continue;
+                }
+                let sp = ((sy * cw + sx) as usize) * 4;
+                let dp = ((dy as u32 * doc_w + dx as u32) as usize) * 4;
+                layer_rgba[dp..dp + 4].copy_from_slice(&src_bytes[sp..sp + 4]);
+            }
+        }
+        let pasted_surf = Surface::from_rgba8(doc_w, doc_h, layer_rgba).ok()?;
+        let n = tab.doc.layers.len() + 1;
+        let new_id = tab.doc.alloc_layer_id();
+        let insert_idx = tab
+            .doc
+            .active_layer_id
+            .and_then(|aid| tab.doc.layers.iter().position(|l| l.id == aid))
+            .map(|i| i + 1)
+            .unwrap_or(tab.doc.layers.len());
+        let new_layer = russet_core::Layer::with_id(
+            new_id,
+            format!("Layer {n}"),
+            LayerContent::Raster(Arc::new(pasted_surf)),
+        );
+        tab.doc.layers.insert(insert_idx, new_layer);
+        tab.doc.active_layer_id = Some(new_id);
+        tab.selected_layers.clear();
+        tab.selected_layers.insert(new_id);
+        // Clear marching ants after pasting onto the new layer (standard Photoshop behavior).
+        if let Some(prev) = tab.doc.selection.take() {
+            tab.last_selection = Some((*prev).clone());
+        }
+        tab.selection_contour.clear();
+        tab.contour_ptr = 0;
+        tab.commit_state(history_label);
+        self.status_message = format!("Pasted {cw}×{ch} px onto Layer {n}");
         Some(new_id)
     }
 
@@ -1017,9 +1247,17 @@ impl RussetSession {
     }
 
     pub fn deselect(&mut self) {
+        self.marquee_drag = None;
+        self.lasso_points.clear();
+        self.sel_move_origin = None;
         if let Some(tab) = self.active_tab_mut() {
+            let had_sel = tab.doc.selection.is_some() || !tab.selection_contour.is_empty();
             if let Some(sel) = tab.doc.selection.take() {
                 tab.last_selection = Some((*sel).clone());
+            }
+            tab.selection_contour.clear();
+            tab.contour_ptr = 0;
+            if had_sel {
                 self.status_message = "Deselected".into();
             }
         }
@@ -1087,6 +1325,15 @@ impl RussetSession {
 
     pub fn clear_selection_pixels(&mut self) {
         let sel = self.active_tab_ref().and_then(|t| t.doc.selection.clone());
+        let (ox, oy) = self
+            .active_tab_ref()
+            .and_then(|t| {
+                t.doc
+                    .active_layer_id
+                    .and_then(|aid| t.doc.layer(aid))
+                    .map(|l| (l.offset_x, l.offset_y))
+            })
+            .unwrap_or((0, 0));
         self.apply_active_layer_op("Clear", move |_, s| {
             if s.depth() == PixelDepth::U8 {
                 let (w, h) = (s.width(), s.height());
@@ -1096,8 +1343,14 @@ impl RussetSession {
                         let clear_w = sel
                             .as_ref()
                             .map(|m| {
-                                if x < m.width && y < m.height {
-                                    m.coverage[(y * m.width + x) as usize]
+                                let mx = x as i32 + ox;
+                                let my = y as i32 + oy;
+                                if mx >= 0
+                                    && my >= 0
+                                    && (mx as u32) < m.width
+                                    && (my as u32) < m.height
+                                {
+                                    m.coverage[(my as u32 * m.width + mx as u32) as usize]
                                 } else {
                                     0
                                 }
@@ -1882,7 +2135,8 @@ impl RussetSession {
         UpdateHints {
             redraw_canvas: self.marquee_drag.is_some()
                 || self.drag_start_canvas.is_some()
-                || self.tool.is_brush_tool(),
+                || self.tool.is_brush_tool()
+                || self.tool.is_selection_tool(),
             update_cursor: true,
             ..Default::default()
         }
@@ -1979,7 +2233,7 @@ impl RussetSession {
                 let pts = std::mem::take(&mut self.lasso_points);
                 let (w, h) = (self.tabs[tab_idx].doc.width, self.tabs[tab_idx].doc.height);
                 let mask = rasterize_polygon_mask(w, h, &pts);
-                let mode = self.effective_selection_mode(mods);
+                let mode = self.lasso_mode;
                 self.combine_selection(mask, mode);
                 self.pointer_down = false;
                 hints.sync_panels = true;
@@ -2058,10 +2312,14 @@ impl RussetSession {
                 });
             }
             ActiveTool::Lasso | ActiveTool::MagneticLasso => {
+                self.lasso_mode = self.effective_selection_mode(mods);
                 self.lasso_points.clear();
                 self.lasso_points.push(pt);
             }
             ActiveTool::PolygonLasso => {
+                if self.lasso_points.is_empty() {
+                    self.lasso_mode = self.effective_selection_mode(mods);
+                }
                 // Closing loop by clicking near starting vertex
                 if self.lasso_points.len() >= 3 {
                     let first = self.lasso_points[0];
@@ -2070,13 +2328,13 @@ impl RussetSession {
                         let pts = std::mem::take(&mut self.lasso_points);
                         let (w, h) = (self.tabs[tab_idx].doc.width, self.tabs[tab_idx].doc.height);
                         let mask = rasterize_polygon_mask(w, h, &pts);
-                        let mode = self.effective_selection_mode(mods);
+                        let mode = self.lasso_mode;
                         self.combine_selection(mask, mode);
                         hints.sync_panels = true;
                         return (CommandOutcome::Handled, hints);
                     }
                 }
-                let next_pt = if mods.shift {
+                let next_pt = if mods.shift && !self.lasso_points.is_empty() {
                     self.lasso_points
                         .last()
                         .map(|&prev| snap_point_45(prev, pt))
@@ -2088,6 +2346,21 @@ impl RussetSession {
             }
             ActiveTool::MagicWand | ActiveTool::QuickSelection => {
                 let tol = self.sel_opts.tolerance;
+                let has_sel = self.tabs[tab_idx].doc.selection.is_some();
+                let mode = if self.tool == ActiveTool::QuickSelection
+                    && has_sel
+                    && !mods.shift
+                    && !mods.alt
+                {
+                    // Photoshop Quick Selection defaults to additive strokes when a selection exists
+                    if self.sel_opts.combine == SelectionCombineMode::New {
+                        SelectionCombineMode::Add
+                    } else {
+                        self.sel_opts.combine
+                    }
+                } else {
+                    self.effective_selection_mode(mods)
+                };
                 let mask_opt = self.tabs.get_mut(tab_idx).and_then(|tab| {
                     let comp = tab.ensure_composite_rgba8()?;
                     let ix = pt.x.floor() as i32;
@@ -2108,8 +2381,10 @@ impl RussetSession {
                     }
                 });
                 if let Some(m) = mask_opt {
-                    let mode = self.effective_selection_mode(mods);
                     self.combine_selection(m, mode);
+                    hints.sync_panels = true;
+                } else if mode == SelectionCombineMode::New {
+                    self.deselect();
                     hints.sync_panels = true;
                 }
             }
@@ -2373,7 +2648,11 @@ impl RussetSession {
             redraw_canvas: self.tool.is_brush_tool()
                 || self.pointer_down
                 || !self.lasso_points.is_empty()
-                || hover_changed,
+                || hover_changed
+                || (self.tool.is_selection_tool()
+                    && (mods.shift
+                        || mods.alt
+                        || self.sel_opts.combine != SelectionCombineMode::New)),
             ..Default::default()
         };
         if !self.pointer_down || tab_idx != self.active_tab || tab_idx >= self.tabs.len() {
@@ -2728,13 +3007,18 @@ impl RussetSession {
         }
 
         if matches!(self.tool, ActiveTool::Lasso | ActiveTool::MagneticLasso)
-            && self.lasso_points.len() >= 3
+            && !self.lasso_points.is_empty()
         {
             let pts = std::mem::take(&mut self.lasso_points);
-            if let Some((w, h)) = self.tabs.get(tab_idx).map(|t| (t.doc.width, t.doc.height)) {
-                let mask = rasterize_polygon_mask(w, h, &pts);
-                let mode = self.effective_selection_mode(mods);
-                self.combine_selection(mask, mode);
+            if pts.len() >= 3 {
+                if let Some((w, h)) = self.tabs.get(tab_idx).map(|t| (t.doc.width, t.doc.height)) {
+                    let mask = rasterize_polygon_mask(w, h, &pts);
+                    let mode = self.lasso_mode;
+                    self.combine_selection(mask, mode);
+                }
+            } else if self.lasso_mode == SelectionCombineMode::New {
+                // Single click without dragging deselects in Photoshop
+                self.deselect();
             }
             hints.sync_panels = true;
             return hints;
@@ -2921,9 +3205,17 @@ impl RussetSession {
                 KeyCode::Char('q') => (CommandOutcome::RequestQuit, UpdateHints::default()),
                 KeyCode::Char('z') if mods.shift => self.execute_command("ps.edit.redo"),
                 KeyCode::Char('z') => self.execute_command("ps.edit.undo"),
+                KeyCode::Char('x') => self.execute_command("edit.cut"),
+                KeyCode::Char('c') if mods.shift => self.execute_command("edit.copy_merged"),
+                KeyCode::Char('c') => self.execute_command("edit.copy"),
+                KeyCode::Char('v') if mods.shift => {
+                    self.execute_command("ps.edit.paste_special.paste_in_place")
+                }
+                KeyCode::Char('v') => self.execute_command("edit.paste"),
                 KeyCode::Char('j') => self.execute_command("ps.layer.duplicate_layer"),
                 KeyCode::Char('e') => self.execute_command("ps.layer.merge_down"),
                 KeyCode::Char('a') => self.execute_command("ps.select.all"),
+                KeyCode::Char('d') if mods.shift => self.execute_command("sel.reselect"),
                 KeyCode::Char('d') => self.execute_command("ps.select.deselect"),
                 KeyCode::Char('i') if mods.shift => self.execute_command("ps.select.inverse"),
                 KeyCode::Char('i') => self.execute_command("ps.image.adjustments.invert"),
@@ -3040,7 +3332,7 @@ impl RussetSession {
                     if let Some((w, h)) = self.active_tab_ref().map(|t| (t.doc.width, t.doc.height))
                     {
                         let mask = rasterize_polygon_mask(w, h, &pts);
-                        let mode = self.effective_selection_mode(mods);
+                        let mode = self.lasso_mode;
                         self.combine_selection(mask, mode);
                     }
                     return (CommandOutcome::Handled, UpdateHints::all());

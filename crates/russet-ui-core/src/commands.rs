@@ -197,18 +197,24 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             session.redo();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "edit.cut" => {
-            session.clear_selection_pixels();
-            session.status_message = "Cut selection to clipboard".to_string();
+        "edit.cut" | "ps.edit.cut" => {
+            session.cut_selection();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "edit.copy" | "edit.copy_merged" => {
-            session.status_message = "Copied pixels to clipboard".to_string();
+        "edit.copy" | "ps.edit.copy" => {
+            session.copy_selection(false);
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "edit.paste" => {
-            session.duplicate_active_layer();
-            session.status_message = "Pasted layer".to_string();
+        "edit.copy_merged" | "ps.edit.copy_merged" => {
+            session.copy_selection(true);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "edit.paste" | "ps.edit.paste" => {
+            session.paste_clipboard(false);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.edit.paste_special.paste_in_place" => {
+            session.paste_clipboard(true);
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "edit.clear" | "ps.edit.clear" => {
@@ -560,15 +566,15 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         }
 
         // ── 8. Selection Operations ─────────────────────────────────────────────────────────
-        "sel.all" | "ps.select.all" => {
+        "sel.all" | "ps.select.all" | "select.all" => {
             session.select_all();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "sel.deselect" | "ps.select.deselect" => {
+        "sel.deselect" | "ps.select.deselect" | "select.deselect" => {
             session.deselect();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "sel.reselect" => {
+        "sel.reselect" | "ps.select.reselect" | "select.reselect" => {
             if let Some(tab) = session.active_tab_mut() {
                 if let Some(prev) = tab.last_selection.clone() {
                     tab.doc.selection = Some(Arc::new(prev));
@@ -577,11 +583,11 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             }
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "sel.inverse" | "ps.select.inverse" => {
+        "sel.inverse" | "ps.select.inverse" | "select.inverse" => {
             session.invert_selection();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
-        "sel.feather" | "ps.select.modify.feather" => {
+        "sel.feather" | "ps.select.modify.feather" | "select.feather" => {
             return open_dlg(session, DialogKind::FeatherSelection);
         }
         "sel.expand" | "sel.contract" | "sel.border" | "ps.select.modify.smooth" => {

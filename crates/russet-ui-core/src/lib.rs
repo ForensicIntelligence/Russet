@@ -620,4 +620,232 @@ mod tests {
             assert!(s.overlay_frame(1, vp).brush_ring.is_none());
         }
     }
+
+    #[test]
+    fn deselect_clears_marching_ants_via_cmd_d_commands_and_clicks() {
+        let mut s = test_session();
+        let vp = Vec2::new(400.0, 400.0);
+        s.tabs[0].zoom = 1.0;
+        s.tabs[0].pan = Vec2::ZERO;
+
+        // 1. Cmd+D clears selection and cached marching ants contour
+        s.tabs[0].doc.selection = Some(Arc::new(russet_core::SelectionMask::rect(
+            64, 64, 8, 8, 24, 24,
+        )));
+        assert!(!s.overlay_frame(0, vp).selection_contour_screen.is_empty());
+        let cmd_mods = Modifiers {
+            cmd: true,
+            ..Default::default()
+        };
+        let _ = s.on_key_down(KeyCode::Char('d'), cmd_mods, vp);
+        assert!(s.tabs[0].doc.selection.is_none());
+        assert!(s.overlay_frame(0, vp).selection_contour_screen.is_empty());
+
+        // 2. Right-click context menu alias ("select.deselect") clears selection
+        s.tabs[0].doc.selection = Some(Arc::new(russet_core::SelectionMask::rect(
+            64, 64, 8, 8, 24, 24,
+        )));
+        let _ = s.execute_command("select.deselect");
+        assert!(s.tabs[0].doc.selection.is_none());
+
+        // 3. Single click with Marquee outside selection clears marching ants
+        s.select_tool(ActiveTool::Marquee);
+        s.tabs[0].doc.selection = Some(Arc::new(russet_core::SelectionMask::rect(
+            64, 64, 8, 8, 24, 24,
+        )));
+        let _ = s.on_pointer_down(
+            0,
+            Point2::new(225.0, 225.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(0, Point2::new(225.0, 225.0), vp, Modifiers::default());
+        assert!(
+            s.tabs[0].doc.selection.is_none(),
+            "single click outside with Marquee must deselect"
+        );
+
+        // 4. Single click without drag with Lasso clears marching ants
+        s.select_tool(ActiveTool::Lasso);
+        s.tabs[0].doc.selection = Some(Arc::new(russet_core::SelectionMask::rect(
+            64, 64, 8, 8, 24, 24,
+        )));
+        let _ = s.on_pointer_down(
+            0,
+            Point2::new(225.0, 225.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(0, Point2::new(225.0, 225.0), vp, Modifiers::default());
+        assert!(
+            s.tabs[0].doc.selection.is_none(),
+            "single click without drag with Lasso must deselect"
+        );
+    }
+
+    #[test]
+    fn copy_cut_paste_selection_creates_new_layer_with_only_selected_pixels() {
+        let mut s = test_session();
+        let vp = Vec2::new(400.0, 400.0);
+        // Select a 20x20 region [10..30, 15..35] on the 128x128 test_session() canvas
+        s.tabs[0].doc.selection = Some(Arc::new(russet_core::SelectionMask::rect(
+            128, 128, 10, 15, 20, 20,
+        )));
+        assert_eq!(s.tabs[0].doc.layers.len(), 1);
+
+        let cmd = Modifiers {
+            cmd: true,
+            ..Default::default()
+        };
+        // Cmd+C copies selection, Cmd+V pastes onto a NEW layer
+        let _ = s.on_key_down(KeyCode::Char('c'), cmd, vp);
+        assert!(s.clipboard.is_some(), "Cmd+C must populate clipboard");
+        let _ = s.on_key_down(KeyCode::Char('v'), cmd, vp);
+        assert_eq!(
+            s.tabs[0].doc.layers.len(),
+            2,
+            "Cmd+V must paste onto a brand-new layer"
+        );
+        assert!(
+            s.tabs[0].doc.selection.is_none(),
+            "Cmd+V should clear marching ants after pasting"
+        );
+
+        let pasted_id = s.tabs[0].doc.active_layer_id.unwrap();
+        let pasted_surf = s.tabs[0]
+            .doc
+            .layer(pasted_id)
+            .unwrap()
+            .raster_surface()
+            .unwrap();
+        let orig_surf = s.tabs[0].doc.layers[0].raster_surface().unwrap();
+        let p_bytes = pasted_surf.bytes();
+        let o_bytes = orig_surf.bytes();
+
+        // Inside [10..30, 15..35]: pasted pixel matches source pixel
+        let inside = ((20 * 128 + 18) as usize) * 4;
+        assert_eq!(&p_bytes[inside..inside + 4], &o_bytes[inside..inside + 4]);
+        assert_eq!(p_bytes[inside + 3], 255);
+
+        // Outside [10..30, 15..35]: pasted layer MUST be transparent (not full layer dup!)
+        let outside = ((4 * 128 + 4) as usize) * 4;
+        assert_eq!(p_bytes[outside + 3], 0);
+
+        // Cmd+X cuts selected pixels from active layer and copies them
+        s.tabs[0].doc.active_layer_id = Some(s.tabs[0].doc.layers[0].id);
+        s.tabs[0].doc.selection = Some(Arc::new(russet_core::SelectionMask::rect(
+            128, 128, 10, 15, 20, 20,
+        )));
+        let _ = s.on_key_down(KeyCode::Char('x'), cmd, vp);
+        let cut_src = s.tabs[0].doc.layers[0].raster_surface().unwrap().bytes();
+        assert_eq!(
+            cut_src[inside + 3],
+            0,
+            "Cmd+X must clear pixels inside selection"
+        );
+        assert_eq!(
+            cut_src[outside + 3],
+            255,
+            "Cmd+X must keep pixels outside selection"
+        );
+    }
+
+    #[test]
+    fn selection_modifier_keys_add_subtract_intersect_and_show_badges() {
+        let mut s = test_session();
+        let vp = Vec2::new(400.0, 400.0);
+        s.tabs[0].zoom = 1.0;
+        s.tabs[0].pan = Vec2::ZERO;
+        s.select_tool(ActiveTool::Marquee);
+        // 128x128 canvas origin in 400x400 viewport is (200 - 64, 200 - 64) = (136, 136)
+        let to_scr = |cx: f32, cy: f32| Point2::new(136.0 + cx, 136.0 + cy);
+
+        // Initial selection [10..30, 10..30]
+        let _ = s.on_pointer_down(
+            0,
+            to_scr(10.0, 10.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_move(0, to_scr(30.0, 30.0), vp, Modifiers::default());
+        let _ = s.on_pointer_up(0, to_scr(30.0, 30.0), vp, Modifiers::default());
+
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let shift_alt = Modifiers {
+            shift: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        // Visual feedback: Shift -> Add badge, Alt -> Subtract badge, Shift+Alt -> Intersect badge
+        let h_shift = s.on_modifiers_changed(shift);
+        assert!(h_shift.redraw_canvas);
+        assert_eq!(s.overlay_frame(0, vp).cursor_badge, CursorBadge::Add);
+        let _ = s.on_modifiers_changed(alt);
+        assert_eq!(s.overlay_frame(0, vp).cursor_badge, CursorBadge::Subtract);
+        let _ = s.on_modifiers_changed(shift_alt);
+        assert_eq!(s.overlay_frame(0, vp).cursor_badge, CursorBadge::Intersect);
+
+        // Shift+Drag [25..50, 10..30] ADDS to existing selection (even if Shift released on mouseUp!)
+        let _ = s.on_pointer_down(0, to_scr(25.0, 10.0), vp, PointerButton::Primary, shift);
+        let _ = s.on_pointer_move(0, to_scr(50.0, 30.0), vp, shift);
+        let _ = s.on_pointer_up(0, to_scr(50.0, 30.0), vp, Modifiers::default());
+        {
+            let sel = s.tabs[0].doc.selection.as_ref().unwrap();
+            assert_eq!(sel.coverage[(15 * 128 + 12) as usize], 255);
+            assert_eq!(sel.coverage[(15 * 128 + 45) as usize], 255);
+        }
+
+        // Option+Drag [20..40, 10..30] SUBTRACTS middle strip
+        let _ = s.on_pointer_down(0, to_scr(20.0, 10.0), vp, PointerButton::Primary, alt);
+        let _ = s.on_pointer_move(0, to_scr(40.0, 30.0), vp, alt);
+        let _ = s.on_pointer_up(0, to_scr(40.0, 30.0), vp, Modifiers::default());
+        {
+            let sel = s.tabs[0].doc.selection.as_ref().unwrap();
+            assert_eq!(sel.coverage[(15 * 128 + 12) as usize], 255);
+            assert_eq!(sel.coverage[(15 * 128 + 28) as usize], 0);
+            assert_eq!(sel.coverage[(15 * 128 + 45) as usize], 255);
+        }
+
+        // Shift+Option+Drag [0..20, 0..128] INTERSECTS (keeps left island only)
+        let _ = s.on_pointer_down(0, to_scr(0.0, 0.0), vp, PointerButton::Primary, shift_alt);
+        let _ = s.on_pointer_move(0, to_scr(20.0, 128.0), vp, shift_alt);
+        let _ = s.on_pointer_up(0, to_scr(20.0, 128.0), vp, Modifiers::default());
+        {
+            let sel = s.tabs[0].doc.selection.as_ref().unwrap();
+            assert_eq!(sel.coverage[(15 * 128 + 12) as usize], 255);
+            assert_eq!(sel.coverage[(15 * 128 + 45) as usize], 0);
+        }
+
+        // Lasso with Shift held on mouseDown, released BEFORE mouseUp still ADDS!
+        s.select_tool(ActiveTool::Lasso);
+        let _ = s.on_pointer_down(0, to_scr(40.0, 40.0), vp, PointerButton::Primary, shift);
+        let _ = s.on_pointer_move(0, to_scr(56.0, 40.0), vp, Modifiers::default());
+        let _ = s.on_pointer_move(0, to_scr(56.0, 56.0), vp, Modifiers::default());
+        let _ = s.on_pointer_move(0, to_scr(40.0, 56.0), vp, Modifiers::default());
+        let _ = s.on_pointer_up(0, to_scr(40.0, 56.0), vp, Modifiers::default());
+        {
+            let sel = s.tabs[0].doc.selection.as_ref().unwrap();
+            assert_eq!(
+                sel.coverage[(15 * 128 + 12) as usize],
+                255,
+                "Lasso Shift+Add must preserve original selection"
+            );
+            assert_eq!(
+                sel.coverage[(48 * 128 + 48) as usize],
+                255,
+                "Lasso Shift+Add must include newly drawn loop"
+            );
+        }
+    }
 }

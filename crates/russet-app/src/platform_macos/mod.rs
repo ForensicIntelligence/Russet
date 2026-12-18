@@ -837,7 +837,7 @@ define_class!(
                 2 => "view.actual",
                 3 => "view.rulers",
                 4 => "ps.image.crop",
-                5 => "select.deselect",
+                5 => "sel.deselect",
                 _ => return,
             };
             with_mac_app(|app| {
@@ -878,9 +878,9 @@ define_class!(
         #[unsafe(method(contextCommandTriggered:))]
         fn context_command_triggered(&self, sender: &NSMenuItem) {
             let cmd = match sender.tag() {
-                1 => "select.deselect",
-                2 => "select.inverse",
-                3 => "select.feather",
+                1 => "sel.deselect",
+                2 => "sel.inverse",
+                3 => "sel.feather",
                 4 => "edit.fill",
                 5 => "ps.edit.stroke",
                 6 => "layer.duplicate",
@@ -1864,6 +1864,31 @@ impl MacAppState {
         let Some(cmd_id) = self.menu_id_by_tag.get(tag).cloned() else {
             return;
         };
+        // If a modal/text dialog is currently key, let standard text field Copy/Cut/Paste/SelectAll work!
+        let dialog_is_key = self
+            .active_dialog_panel
+            .as_ref()
+            .is_some_and(|d| d.panel.isKeyWindow())
+            || self
+                .new_doc_panel
+                .as_ref()
+                .is_some_and(|d| d.panel.isKeyWindow());
+        if dialog_is_key {
+            let text_sel = match cmd_id.as_str() {
+                "edit.copy" | "ps.edit.copy" => Some(sel!(copy:)),
+                "edit.cut" | "ps.edit.cut" => Some(sel!(cut:)),
+                "edit.paste" | "ps.edit.paste" => Some(sel!(paste:)),
+                "sel.all" | "ps.select.all" => Some(sel!(selectAll:)),
+                _ => None,
+            };
+            if let Some(s) = text_sel {
+                let app = NSApplication::sharedApplication(self.mtm);
+                unsafe {
+                    app.sendAction_to_from(s, None, None);
+                }
+                return;
+            }
+        }
         match cmd_id.as_str() {
             "__toggle_global_menu__" => {
                 let cur = self.session.menu_prefs.show_global_menu;
@@ -4442,7 +4467,7 @@ fn populate_menu_nodes(
                 label,
                 shortcut,
             } => {
-                let (key_eq, mods) = parse_macos_shortcut(shortcut);
+                let (key_eq, mods) = macos_menu_shortcut_for_command(id, shortcut);
                 add_menu_action(mtm, menu, label, id, &key_eq, mods, target, id_table);
             }
             MenuNode::MenuBarToggle { is_global } => {
@@ -4503,6 +4528,47 @@ fn add_menu_action(
         item.setTarget(Some(target));
     }
     menu.addItem(&item);
+}
+
+fn macos_menu_shortcut_for_command(cmd_id: &str, shortcut: &str) -> (String, NSEventModifierFlags) {
+    let cmd = NSEventModifierFlags::Command;
+    let cmd_shift = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+    match cmd_id {
+        "file.new" | "ps.file.new" => ("n".into(), cmd),
+        "file.open" | "ps.file.open" => ("o".into(), cmd),
+        "file.close" | "ps.file.close" => ("w".into(), cmd),
+        "file.save" | "ps.file.save" => ("s".into(), cmd),
+        "file.save_as" | "ps.file.save_as" => ("s".into(), cmd_shift),
+        "app.quit" | "file.quit" => ("q".into(), cmd),
+        "edit.undo" | "ps.edit.undo" => ("z".into(), cmd),
+        "edit.redo" | "ps.edit.redo" => ("z".into(), cmd_shift),
+        "edit.cut" | "ps.edit.cut" => ("x".into(), cmd),
+        "edit.copy" | "ps.edit.copy" => ("c".into(), cmd),
+        "edit.copy_merged" | "ps.edit.copy_merged" => ("c".into(), cmd_shift),
+        "edit.paste" | "ps.edit.paste" => ("v".into(), cmd),
+        "ps.edit.paste_special.paste_in_place" => ("v".into(), cmd_shift),
+        "edit.free_transform" => ("t".into(), cmd),
+        "sel.all" | "ps.select.all" => ("a".into(), cmd),
+        "sel.deselect" | "ps.select.deselect" => ("d".into(), cmd),
+        "sel.reselect" | "ps.select.reselect" => ("d".into(), cmd_shift),
+        "sel.inverse" | "ps.select.inverse" => ("i".into(), cmd_shift),
+        "adj.levels" | "ps.image.adjustments.levels" => ("l".into(), cmd),
+        "adj.curves" | "ps.image.adjustments.curves" => ("m".into(), cmd),
+        "adj.hue_sat" | "ps.image.adjustments.hue_saturation" => ("u".into(), cmd),
+        "adj.color_bal" | "ps.image.adjustments.color_balance" => ("b".into(), cmd),
+        "adj.invert" | "ps.image.adjustments.invert" => ("i".into(), cmd),
+        "adj.desaturate" | "ps.image.adjustments.desaturate" => ("u".into(), cmd_shift),
+        "layer.duplicate" | "ps.layer.duplicate_layer" => ("j".into(), cmd),
+        "ps.layer.new.layer" => ("n".into(), cmd_shift),
+        "ps.layer.merge_down" => ("e".into(), cmd),
+        "ps.layer.group_layers" => ("g".into(), cmd),
+        "view.fit" | "ps.view.fit_on_screen" => ("0".into(), cmd),
+        "view.actual" | "ps.view.100" => ("1".into(), cmd),
+        "view.zoom_in" | "ps.view.zoom_in" => ("=".into(), cmd),
+        "view.zoom_out" | "ps.view.zoom_out" => ("-".into(), cmd),
+        "view.rulers" | "ps.view.rulers" => ("r".into(), cmd),
+        _ => parse_macos_shortcut(shortcut),
+    }
 }
 
 fn parse_macos_shortcut(shortcut: &str) -> (String, NSEventModifierFlags) {
