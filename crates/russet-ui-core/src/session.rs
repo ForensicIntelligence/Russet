@@ -17,6 +17,7 @@ use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{composite_document, paint_gradient_tool, GradientToolStroke};
 use russet_io::{open_document, save_document};
 
+use crate::canvas_gizmos::{FreeTransformState, LiquifyLiveState, PenPathState, TypeEditState};
 use crate::dialog_spec::{apply_dialog_surface_op, ActiveDialogState, ControlValue, DialogKind};
 use crate::interactive_studios::{
     ActionsPanelState, ChannelsPanelState, GradientEditorState, InteractiveCanvasKind,
@@ -276,6 +277,11 @@ pub struct RussetSession {
     pub quick_compare: bool,
     pub quick_compare_split: f32,
     pub free_transform_active: bool,
+    pub free_transform: Option<FreeTransformState>,
+    pub type_edit: Option<TypeEditState>,
+    pub pen_path: PenPathState,
+    pub liquify_live: Option<LiquifyLiveState>,
+    pub blur_gallery_pin: (f32, f32),
     pub color_samplers: Vec<Point2>,
     /// Persistent cyan Photoshop guides `(is_horizontal, doc_coord_px)`.
     pub guides: Vec<(bool, f32)>,
@@ -371,6 +377,11 @@ impl RussetSession {
             quick_compare: false,
             quick_compare_split: 0.5,
             free_transform_active: false,
+            free_transform: None,
+            type_edit: None,
+            pen_path: PenPathState::default(),
+            liquify_live: None,
+            blur_gallery_pin: (0.5, 0.5),
             color_samplers: Vec::new(),
             guides: Vec::new(),
             status_message,
@@ -1984,11 +1995,17 @@ impl RussetSession {
     }
 
     pub fn commit_dialog(&mut self) -> UpdateHints {
+        let had_liquify = self.liquify_live.take().is_some();
         let Some(dlg) = self.active_dialog.take() else {
             return UpdateHints::default();
         };
         if dlg.spec.previewable {
-            if self.dialog_backup.is_none() || !dlg.preview_enabled {
+            if had_liquify {
+                self.dialog_backup = None;
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.commit_state("Liquify");
+                }
+            } else if self.dialog_backup.is_none() || !dlg.preview_enabled {
                 // Apply fresh on commit when preview was disabled
                 self.restore_dialog_backup();
                 let engine = self.engine.clone();
@@ -2099,6 +2116,14 @@ impl RussetSession {
     }
 
     pub fn cancel_dialog(&mut self) -> UpdateHints {
+        if let Some(lq) = self.liquify_live.take() {
+            if let Some(tab) = self.tabs.get_mut(lq.tab_idx) {
+                if let Some(layer) = tab.doc.layer_mut(lq.layer_id) {
+                    layer.content = LayerContent::Raster(Arc::new(lq.orig_surface));
+                    tab.doc.revision += 1;
+                }
+            }
+        }
         if self.active_dialog.take().is_some() {
             self.restore_dialog_backup();
             return UpdateHints {
@@ -2239,10 +2264,9 @@ impl RussetSession {
 
         // 0b. Double-click inside Free Transform or Crop commits immediately (PS 27.2!)
         if click_count >= 2 {
-            if self.free_transform_active {
-                self.free_transform_active = false;
+            if self.free_transform.is_some() || self.free_transform_active {
+                self.commit_free_transform();
                 self.pointer_down = false;
-                self.status_message = "Free Transform committed".into();
                 return (CommandOutcome::Handled, UpdateHints::all());
             }
             if matches!(self.tool, ActiveTool::Crop | ActiveTool::PerspectiveCrop)
@@ -2261,6 +2285,23 @@ impl RussetSession {
                 hints.sync_panels = true;
                 return (CommandOutcome::Handled, hints);
             }
+        }
+
+        // 0c2. Interactive Free Transform (⌘T) handle/body/rotate/distort drag
+        if self.free_transform.is_some() {
+            let zoom = self.tabs[tab_idx].zoom;
+            if let Some(ft) = self.free_transform.as_mut() {
+                let h = ft.hit_test(pt, zoom, mods.cmd);
+                ft.drag_handle = Some(h);
+                ft.drag_start_pt = pt;
+                ft.drag_start_corners = ft.corners;
+            }
+            return (CommandOutcome::Handled, hints);
+        }
+
+        // 0c3. Interactive on-canvas Liquify brush or Blur Gallery focal pin drag when dialog is open
+        if self.handle_active_dialog_canvas_drag(tab_idx, pt, true) {
+            return (CommandOutcome::Handled, hints);
         }
 
         // 0c. Photoshop `Ctrl + Option + Drag` on any Brush tool: live Size (X) & Hardness (Y) Ruby HUD!
@@ -2593,16 +2634,15 @@ impl RussetSession {
             | ActiveTool::CurvaturePen
             | ActiveTool::PathSelection
             | ActiveTool::DirectSelection => {
-                self.lasso_points.push(pt);
-                self.status_message = format!(
-                    "{}: {} point(s) (Enter to close/fill path)",
-                    self.tool.title(),
-                    self.lasso_points.len()
+                self.pen_pointer_down(
+                    tab_idx,
+                    pt,
+                    self.tool == ActiveTool::DirectSelection,
+                    self.tool == ActiveTool::PathSelection,
                 );
                 hints.sync_panels = true;
             }
             ActiveTool::HorizontalType | ActiveTool::VerticalType | ActiveTool::TypeMask => {
-                let label = self.tool.title();
                 if self.tool == ActiveTool::TypeMask {
                     if let Some(tab) = self.tabs.get(tab_idx) {
                         let (w, h) = (tab.doc.width, tab.doc.height);
@@ -2623,16 +2663,7 @@ impl RussetSession {
                         self.combine_selection(m, mode);
                     }
                 } else {
-                    let sel_note = match click_count {
-                        2 => " (Double-click: Word selected)",
-                        3 => " (Triple-click: Line selected)",
-                        4.. => " (Paragraph selected)",
-                        _ => "",
-                    };
-                    self.status_message = format!(
-                        "{label} cursor placed at ({:.0}, {:.0}){sel_note}",
-                        pt.x, pt.y
-                    );
+                    self.begin_or_focus_type_at(tab_idx, pt);
                 }
                 hints.sync_panels = true;
             }
@@ -2683,6 +2714,33 @@ impl RussetSession {
         let Some(pt) = self.to_canvas_point(tab_idx, screen_pos, viewport) else {
             return hints;
         };
+
+        // 0a0. Interactive Free Transform handle drag
+        if self
+            .free_transform
+            .as_ref()
+            .is_some_and(|ft| ft.drag_handle.is_some())
+        {
+            if let Some(ft) = self.free_transform.as_mut() {
+                ft.update_drag(pt, mods);
+            }
+            self.update_free_transform_preview();
+            hints.redraw_canvas = true;
+            return hints;
+        }
+
+        // 0a1. Interactive Liquify / Blur Gallery on-canvas drag
+        if self.handle_active_dialog_canvas_drag(tab_idx, pt, false) {
+            hints.redraw_canvas = true;
+            return hints;
+        }
+
+        // 0a2. Interactive Bézier Pen / Direct Selection handle drag
+        if self.pen_path.drag.is_some() {
+            self.pen_pointer_drag(pt, mods);
+            hints.redraw_canvas = true;
+            return hints;
+        }
 
         // 0a. Live Ruler Guide drag (Option/Alt flips Horizontal <-> Vertical!)
         if let Some((mut is_horiz, _)) = self.guide_drag {
@@ -2907,6 +2965,21 @@ impl RussetSession {
             update_cursor: true,
             ..Default::default()
         };
+
+        // Finish live Free Transform handle drag / Pen drag / Liquify stroke
+        if let Some(ft) = self.free_transform.as_mut() {
+            if ft.drag_handle.take().is_some() {
+                return hints;
+            }
+        }
+        if self.pen_path.drag.is_some() {
+            self.pen_pointer_up();
+            return hints;
+        }
+        if let Some(lq) = self.liquify_live.as_mut() {
+            lq.last_pt = None;
+            return hints;
+        }
 
         // Finish live Eyedropper sampling ring / Brush HUD / Rotate Compass / Guide drag / Selection Move
         self.eyedropper_ring_state = None;
@@ -3169,6 +3242,60 @@ impl RussetSession {
             );
         }
 
+        // Direct on-canvas live Type layer keyboard input (when `type_edit` is active)
+        if self.type_edit.is_some() {
+            if key == KeyCode::Escape || (key == KeyCode::Enter && mods.cmd) {
+                self.commit_type_edit();
+                return (CommandOutcome::Handled, UpdateHints::all());
+            }
+            if !mods.cmd && !mods.ctrl {
+                match key {
+                    KeyCode::Backspace | KeyCode::Delete => {
+                        self.type_edit_backspace();
+                        return (CommandOutcome::Handled, UpdateHints::all());
+                    }
+                    KeyCode::Enter => {
+                        self.type_edit_insert_char('\n');
+                        return (CommandOutcome::Handled, UpdateHints::all());
+                    }
+                    KeyCode::Space => {
+                        self.type_edit_insert_char(' ');
+                        return (CommandOutcome::Handled, UpdateHints::all());
+                    }
+                    KeyCode::ArrowLeft => {
+                        self.type_edit_move_cursor(-1);
+                        return (
+                            CommandOutcome::Handled,
+                            UpdateHints {
+                                redraw_canvas: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    KeyCode::ArrowRight => {
+                        self.type_edit_move_cursor(1);
+                        return (
+                            CommandOutcome::Handled,
+                            UpdateHints {
+                                redraw_canvas: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    KeyCode::Char(ch) => {
+                        let out = if mods.shift {
+                            ch.to_ascii_uppercase()
+                        } else {
+                            ch
+                        };
+                        self.type_edit_insert_char(out);
+                        return (CommandOutcome::Handled, UpdateHints::all());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // While a movable dialog is open: Esc cancels, Enter commits, Cmd+/-/0/1 still zoom canvas!
         if self.active_dialog.is_some() {
             match key {
@@ -3206,12 +3333,15 @@ impl RussetSession {
                     (CommandOutcome::Handled, UpdateHints::all())
                 }
                 KeyCode::Char('t') => {
-                    self.free_transform_active = !self.free_transform_active;
-                    self.status_message = if self.free_transform_active {
-                        "Free Transform (drag handles, Enter to commit, Esc to cancel)".into()
+                    if self.free_transform.is_some() {
+                        self.commit_free_transform();
                     } else {
-                        "Free Transform committed".into()
-                    };
+                        self.begin_free_transform();
+                    }
+                    (CommandOutcome::Handled, UpdateHints::all())
+                }
+                KeyCode::Enter if !self.pen_path.knots.is_empty() => {
+                    self.commit_pen_path(true);
                     (CommandOutcome::Handled, UpdateHints::all())
                 }
                 KeyCode::Char('n') if mods.shift => self.execute_command("ps.layer.new.layer"),
@@ -3349,6 +3479,14 @@ impl RussetSession {
                 (CommandOutcome::Handled, UpdateHints::all())
             }
             KeyCode::Escape => {
+                if self.free_transform.is_some() {
+                    self.cancel_free_transform();
+                    return (CommandOutcome::Handled, UpdateHints::all());
+                }
+                if !self.pen_path.knots.is_empty() {
+                    self.pen_path = PenPathState::default();
+                    return (CommandOutcome::Handled, UpdateHints::all());
+                }
                 self.marquee_drag = None;
                 self.lasso_points.clear();
                 self.free_transform_active = false;
@@ -3365,9 +3503,12 @@ impl RussetSession {
                 )
             }
             KeyCode::Enter => {
-                if self.free_transform_active {
-                    self.free_transform_active = false;
-                    self.status_message = "Free Transform committed".into();
+                if self.free_transform.is_some() || self.free_transform_active {
+                    self.commit_free_transform();
+                    return (CommandOutcome::Handled, UpdateHints::all());
+                }
+                if !self.pen_path.knots.is_empty() {
+                    self.commit_pen_path(false);
                     return (CommandOutcome::Handled, UpdateHints::all());
                 }
                 if self.lasso_points.len() >= 3 {
@@ -3729,6 +3870,81 @@ impl RussetSession {
                 if let Some(hp) = self.last_pointer_screen {
                     frame.hud_pill = Some((hp, format!("{:.1}°", rot.to_degrees())));
                 }
+            }
+            // Live Free Transform (⌘T) 4-corner quad + live W/H/Angle HUD
+            if let Some(ref ft) = self.free_transform {
+                if ft.tab_idx == tab_idx {
+                    frame.transform_quad_screen = Some([
+                        c2s(ft.corners[0]),
+                        c2s(ft.corners[1]),
+                        c2s(ft.corners[2]),
+                        c2s(ft.corners[3]),
+                    ]);
+                    if ft.drag_handle.is_some() {
+                        if let Some(hp) = self.last_pointer_screen {
+                            let (w, h, deg) = ft.approx_width_height_deg();
+                            frame.hud_pill = Some((
+                                hp,
+                                format!("W: {:.0} px  H: {:.0} px  ∠: {:.1}°", w, h, deg),
+                            ));
+                        }
+                    }
+                }
+            }
+            // Live Cubic Bézier Pen & Direct Selection overlay
+            if !self.pen_path.knots.is_empty() {
+                frame.pen_path_screen = self
+                    .pen_path
+                    .flattened_canvas_points()
+                    .into_iter()
+                    .map(&c2s)
+                    .collect();
+                for (i, k) in self.pen_path.knots.iter().enumerate() {
+                    frame.pen_knots_screen.push((
+                        c2s(Point2::new(k.anchor[0], k.anchor[1])),
+                        c2s(Point2::new(k.handle_in[0], k.handle_in[1])),
+                        c2s(Point2::new(k.handle_out[0], k.handle_out[1])),
+                        self.pen_path.selected_knot == Some(i),
+                    ));
+                }
+            }
+            // Live On-Canvas Type Caret overlay
+            if let Some(ref te) = self.type_edit {
+                if te.tab_idx == tab_idx {
+                    if let Some(LayerContent::Text(ref td)) =
+                        tab.doc.layer(te.layer_id).map(|l| &l.content)
+                    {
+                        let prefix: String = td.text.chars().take(te.cursor_char).collect();
+                        let line_idx = prefix.matches('\n').count() as f32;
+                        let col_chars = prefix
+                            .rsplit('\n')
+                            .next()
+                            .map(|l| l.chars().count())
+                            .unwrap_or(0) as f32;
+                        let lh = td.leading.unwrap_or(td.font_size_pt * 1.2);
+                        let cx = td.position[0] + col_chars * td.font_size_pt * 0.56;
+                        let cy0 = td.position[1] + line_idx * lh;
+                        let cy1 = cy0 + td.font_size_pt;
+                        frame.text_caret_screen =
+                            Some((c2s(Point2::new(cx, cy0)), c2s(Point2::new(cx, cy1))));
+                    }
+                }
+            }
+            // Live Blur Gallery Focal Pin Gizmo
+            if self.active_dialog.as_ref().is_some_and(|d| {
+                matches!(
+                    d.spec.kind,
+                    DialogKind::FieldBlur | DialogKind::IrisBlur | DialogKind::TiltShiftBlur
+                )
+            }) {
+                let pin_c = Point2::new(
+                    self.blur_gallery_pin.0 * doc_w,
+                    self.blur_gallery_pin.1 * doc_h,
+                );
+                let pin_s = c2s(pin_c);
+                let outer_r = (doc_w.min(doc_h) * 0.22 * zoom).clamp(24.0, 260.0);
+                let inner_r = outer_r * 0.55;
+                frame.blur_pin_screen = Some((pin_s, outer_r, inner_r));
             }
         }
 

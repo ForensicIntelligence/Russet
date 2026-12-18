@@ -726,6 +726,79 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
             let _ = cr.stroke();
         }
 
+        // 10f. Live Pen Tool Bézier path + tangent handles
+        if ov.pen_path_screen.len() >= 2 {
+            cr.set_source_rgba(0.15, 0.56, 1.0, 0.95);
+            cr.set_line_width(1.5);
+            let p0 = ov.pen_path_screen[0];
+            cr.move_to(p0.x as f64, p0.y as f64);
+            for pt in &ov.pen_path_screen[1..] {
+                cr.line_to(pt.x as f64, pt.y as f64);
+            }
+            let _ = cr.stroke();
+        }
+        for &(anchor, h_in, h_out, selected) in &ov.pen_knots_screen {
+            let ax = anchor.x as f64;
+            let ay = anchor.y as f64;
+            cr.set_source_rgba(0.15, 0.56, 1.0, 0.90);
+            cr.set_line_width(1.0);
+            for h in [h_in, h_out] {
+                let hx = h.x as f64;
+                let hy = h.y as f64;
+                if (hx - ax).hypot(hy - ay) > 1.5 {
+                    cr.move_to(ax, ay);
+                    cr.line_to(hx, hy);
+                    let _ = cr.stroke();
+                    cr.arc(hx, hy, 3.0, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill();
+                }
+            }
+            if selected {
+                cr.set_source_rgb(0.15, 0.56, 1.0);
+            } else {
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+            }
+            cr.rectangle(ax - 3.5, ay - 3.5, 7.0, 7.0);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgb(0.15, 0.56, 1.0);
+            cr.set_line_width(1.2);
+            let _ = cr.stroke();
+        }
+
+        // 10g. Live On-Canvas Type Editing Caret
+        if let Some((a, b)) = ov.text_caret_screen {
+            cr.set_source_rgb(0.0, 0.0, 0.0);
+            cr.set_line_width(3.0);
+            cr.move_to(a.x as f64, a.y as f64);
+            cr.line_to(b.x as f64, b.y as f64);
+            let _ = cr.stroke();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.set_line_width(1.5);
+            cr.move_to(a.x as f64, a.y as f64);
+            cr.line_to(b.x as f64, b.y as f64);
+            let _ = cr.stroke();
+        }
+
+        // 10h. Live Blur Gallery Focal Pin Gizmo
+        if let Some((pin, outer_r, inner_r)) = ov.blur_pin_screen {
+            let cx = pin.x as f64;
+            let cy = pin.y as f64;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.90);
+            cr.set_line_width(1.5);
+            cr.arc(cx, cy, outer_r as f64, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+            cr.set_source_rgba(0.85, 0.92, 1.0, 0.70);
+            cr.set_line_width(1.0);
+            cr.arc(cx, cy, inner_r as f64, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+            cr.set_source_rgb(0.15, 0.56, 1.0);
+            cr.arc(cx, cy, 5.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.set_line_width(1.2);
+            let _ = cr.stroke();
+        }
+
         // 11. Live Adobe dark floating HUD readout pill (W/H, D/A, dX/dY, Zoom%)
         if let Some((pt, ref text)) = ov.hud_pill {
             let pw = (text.len() as f64 * 6.8 + 16.0).max(60.0);

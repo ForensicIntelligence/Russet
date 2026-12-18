@@ -804,6 +804,82 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
             let _ = DeleteObject(red_pen);
         }
 
+        // 10f. Live Pen Tool Bézier path + tangent handles
+        if ov.pen_path_screen.len() >= 2 {
+            let blue_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF9020));
+            let old_p = SelectObject(mem_dc, blue_pen);
+            let p0 = ov.pen_path_screen[0];
+            let _ = MoveToEx(mem_dc, p0.x.round() as i32, p0.y.round() as i32, None);
+            for pt in &ov.pen_path_screen[1..] {
+                let _ = LineTo(mem_dc, pt.x.round() as i32, pt.y.round() as i32);
+            }
+            SelectObject(mem_dc, old_p);
+            let _ = DeleteObject(blue_pen);
+        }
+        if !ov.pen_knots_screen.is_empty() {
+            let blue_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF9020));
+            let blue_br = CreateSolidBrush(COLORREF(0x00FF9020));
+            let white_br = CreateSolidBrush(COLORREF(0x00FFFFFF));
+            let old_p = SelectObject(mem_dc, blue_pen);
+            for &(anchor, h_in, h_out, selected) in &ov.pen_knots_screen {
+                let ax = anchor.x.round() as i32;
+                let ay = anchor.y.round() as i32;
+                for h in [h_in, h_out] {
+                    let hx = h.x.round() as i32;
+                    let hy = h.y.round() as i32;
+                    if (hx - ax).abs() > 1 || (hy - ay).abs() > 1 {
+                        let _ = MoveToEx(mem_dc, ax, ay, None);
+                        let _ = LineTo(mem_dc, hx, hy);
+                        let hr = RECT {
+                            left: hx - 3,
+                            top: hy - 3,
+                            right: hx + 4,
+                            bottom: hy + 4,
+                        };
+                        FillRect(mem_dc, &hr, blue_br);
+                    }
+                }
+                let ar = RECT {
+                    left: ax - 3,
+                    top: ay - 3,
+                    right: ax + 4,
+                    bottom: ay + 4,
+                };
+                FillRect(mem_dc, &ar, if selected { blue_br } else { white_br });
+                FrameRect(mem_dc, &ar, blue_br);
+            }
+            SelectObject(mem_dc, old_p);
+            let _ = DeleteObject(blue_pen);
+            let _ = DeleteObject(blue_br);
+            let _ = DeleteObject(white_br);
+        }
+
+        // 10g. Live On-Canvas Type Editing Caret
+        if let Some((a, b)) = ov.text_caret_screen {
+            let old_p = SelectObject(mem_dc, black_pen);
+            let _ = MoveToEx(mem_dc, a.x.round() as i32, a.y.round() as i32, None);
+            let _ = LineTo(mem_dc, b.x.round() as i32, b.y.round() as i32);
+            SelectObject(mem_dc, white_pen);
+            let _ = MoveToEx(mem_dc, a.x.round() as i32 + 1, a.y.round() as i32, None);
+            let _ = LineTo(mem_dc, b.x.round() as i32 + 1, b.y.round() as i32);
+            SelectObject(mem_dc, old_p);
+        }
+
+        // 10h. Live Blur Gallery Focal Pin Gizmo
+        if let Some((pin, outer_r, inner_r)) = ov.blur_pin_screen {
+            let cx = pin.x.round() as i32;
+            let cy = pin.y.round() as i32;
+            let or = outer_r.round() as i32;
+            let ir = inner_r.round() as i32;
+            let old_br = SelectObject(mem_dc, GetStockObject(HOLLOW_BRUSH));
+            let old_p = SelectObject(mem_dc, white_pen);
+            let _ = Ellipse(mem_dc, cx - or, cy - or, cx + or, cy + or);
+            let _ = Ellipse(mem_dc, cx - ir, cy - ir, cx + ir, cy + ir);
+            let _ = Ellipse(mem_dc, cx - 5, cy - 5, cx + 5, cy + 5);
+            SelectObject(mem_dc, old_p);
+            SelectObject(mem_dc, old_br);
+        }
+
         // 11. Live Adobe floating HUD readout pill (W/H, D/A, dX/dY, Zoom%)
         if let Some((pt, ref text)) = ov.hud_pill {
             let pw = ((text.len() as i32) * 7 + 16).max(60);

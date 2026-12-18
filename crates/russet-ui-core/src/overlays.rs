@@ -106,6 +106,14 @@ pub struct OverlayFrame {
     pub brush_hud_drag: Option<(Point2, f32, f32)>,
     /// Live Adobe Photoshop Rotate View on-canvas Compass HUD `(center_screen, rotation_rad)`.
     pub rotate_compass: Option<(Point2, f32)>,
+    /// Live cubic Bézier Pen / Direct Selection path polyline in screen coordinates.
+    pub pen_path_screen: Vec<Point2>,
+    /// Live Bézier knots `(anchor, handle_in, handle_out, selected)` in screen coordinates.
+    pub pen_knots_screen: Vec<(Point2, Point2, Point2, bool)>,
+    /// Live on-canvas Type tool blinking caret line `(top_screen, bottom_screen)`.
+    pub text_caret_screen: Option<(Point2, Point2)>,
+    /// Live Blur Gallery on-canvas focal pin `(center_screen, outer_radius_px, inner_radius_px)`.
+    pub blur_pin_screen: Option<(Point2, f32, f32)>,
 }
 
 /// Maps a viewport screen point into document pixel coordinates (zoom + pan + view rotation).

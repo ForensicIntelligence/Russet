@@ -1,6 +1,7 @@
 //! `russet-ui-core`: UI-agnostic pure-Rust application controller powering Russet's native
 //! macOS (AppKit), Windows (Win32/Direct2D/Mica), and Linux (GTK4/libadwaita) shells.
 
+pub mod canvas_gizmos;
 pub mod commands;
 pub mod dialog_spec;
 pub mod help_content;
@@ -13,6 +14,9 @@ pub mod session;
 pub mod theme;
 pub mod tools;
 
+pub use canvas_gizmos::{
+    FreeTransformState, LiquifyLiveState, PenDragKind, PenPathState, TransformHandle, TypeEditState,
+};
 pub use dialog_spec::{
     apply_dialog_surface_op, build_dialog_spec, ActiveDialogState, ControlValue, DialogControl,
     DialogKind, DialogSpec,
@@ -969,5 +973,135 @@ mod tests {
         ));
         let _ = s.execute_command("ps.edit.purge.clipboard");
         assert!(s.clipboard.is_none());
+    }
+
+    #[test]
+    fn wave_p2_free_transform_live_type_bezier_pen_and_liquify_gizmos() {
+        let mut s = test_session();
+        let vp = Vec2::new(400.0, 400.0);
+        s.tabs[0].zoom = 1.0;
+        s.tabs[0].pan = Vec2::ZERO;
+        // Canvas origin is (136, 136) for 128x128 in 400x400 viewport
+        let to_scr = |cx: f32, cy: f32| Point2::new(136.0 + cx, 136.0 + cy);
+
+        // 1. Interactive Free Transform (⌘T): drag BR corner inward -> shrinks layer, Enter commits, Undo restores
+        let orig = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        let cmd = Modifiers {
+            cmd: true,
+            ..Default::default()
+        };
+        let _ = s.on_key_down(KeyCode::Char('t'), cmd, vp);
+        assert!(s.free_transform.is_some());
+        assert!(s.overlay_frame(0, vp).transform_quad_screen.is_some());
+        // Drag BR corner (128, 128) to (64, 64)
+        let _ = s.on_pointer_down(
+            0,
+            to_scr(128.0, 128.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_move(0, to_scr(64.0, 64.0), vp, Modifiers::default());
+        let _ = s.on_pointer_up(0, to_scr(64.0, 64.0), vp, Modifiers::default());
+        let _ = s.on_key_down(KeyCode::Enter, Modifiers::default(), vp);
+        assert!(s.free_transform.is_none());
+        let after_ft = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_ne!(orig, after_ft, "Free Transform scale must modify pixels");
+        // Bottom-right corner (110, 110) is now transparent after scaling to top-left 64x64
+        assert_eq!(after_ft[(110 * 128 + 110) * 4 + 3], 0);
+        assert!(s.undo());
+        assert_eq!(
+            orig,
+            s.tabs[0].ensure_composite_rgba8().unwrap().bytes(),
+            "Undo after Free Transform must restore exact original pixels"
+        );
+
+        // 2. Direct On-Canvas Type Editing: click -> type "Hi!" -> Backspace -> Esc commits live Text layer
+        s.select_tool(ActiveTool::HorizontalType);
+        let _ = s.on_pointer_down(
+            0,
+            to_scr(20.0, 24.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(0, to_scr(20.0, 24.0), vp, Modifiers::default());
+        assert!(s.type_edit.is_some());
+        assert!(s.overlay_frame(0, vp).text_caret_screen.is_some());
+        let _ = s.on_key_down(
+            KeyCode::Char('h'),
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            vp,
+        );
+        let _ = s.on_key_down(KeyCode::Char('i'), Modifiers::default(), vp);
+        let _ = s.on_key_down(KeyCode::Char('!'), Modifiers::default(), vp);
+        let _ = s.on_key_down(KeyCode::Backspace, Modifiers::default(), vp);
+        let _ = s.on_key_down(KeyCode::Escape, Modifiers::default(), vp);
+        assert!(s.type_edit.is_none());
+        let active_l = s.tabs[0]
+            .doc
+            .layer(s.tabs[0].doc.active_layer_id.unwrap())
+            .unwrap();
+        match &active_l.content {
+            russet_core::LayerContent::Text(td) => assert_eq!(td.text, "Hi"),
+            other => panic!("expected live Text layer, got {other:?}"),
+        }
+
+        // 3. Interactive Cubic Bézier Pen: 3 knots with dragged handles -> Enter creates live VectorShape!
+        s.select_tool(ActiveTool::Pen);
+        let _ = s.on_pointer_down(
+            0,
+            to_scr(20.0, 20.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_move(0, to_scr(30.0, 15.0), vp, Modifiers::default());
+        let _ = s.on_pointer_up(0, to_scr(30.0, 15.0), vp, Modifiers::default());
+        let _ = s.on_pointer_down(
+            0,
+            to_scr(100.0, 20.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(0, to_scr(100.0, 20.0), vp, Modifiers::default());
+        let _ = s.on_pointer_down(
+            0,
+            to_scr(60.0, 100.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(0, to_scr(60.0, 100.0), vp, Modifiers::default());
+        let ov_pen = s.overlay_frame(0, vp);
+        assert!(!ov_pen.pen_path_screen.is_empty());
+        assert_eq!(ov_pen.pen_knots_screen.len(), 3);
+        let _ = s.on_key_down(KeyCode::Enter, Modifiers::default(), vp);
+        let shape_l = s.tabs[0]
+            .doc
+            .layer(s.tabs[0].doc.active_layer_id.unwrap())
+            .unwrap();
+        assert!(matches!(
+            shape_l.content,
+            russet_core::LayerContent::VectorShape(_)
+        ));
+
+        // 4. Blur Gallery focal pin overlay & drag
+        s.open_dialog(DialogKind::IrisBlur);
+        assert!(s.overlay_frame(0, vp).blur_pin_screen.is_some());
+        let _ = s.on_pointer_down(
+            0,
+            to_scr(32.0, 32.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(0, to_scr(32.0, 32.0), vp, Modifiers::default());
+        assert!((s.blur_gallery_pin.0 - 0.25).abs() < 0.05);
+        s.cancel_dialog();
     }
 }

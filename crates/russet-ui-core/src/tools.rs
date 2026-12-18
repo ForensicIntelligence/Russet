@@ -635,6 +635,10 @@ pub struct TypeOptions {
     pub text: String,
     pub font_family: String,
     pub size_pt: f32,
+    pub bold: bool,
+    pub italic: bool,
+    /// `0` = Left, `1` = Center, `2` = Right.
+    pub align: u8,
 }
 
 impl Default for TypeOptions {
@@ -643,6 +647,9 @@ impl Default for TypeOptions {
             text: "Russet".to_string(),
             font_family: "Helvetica Neue".to_string(),
             size_pt: 48.0,
+            bold: false,
+            italic: false,
+            align: 0,
         }
     }
 }

@@ -710,6 +710,96 @@ impl RussetCanvasView {
                 pivot.stroke();
             }
 
+            // Live Cubic Bézier Pen / Direct Selection path + anchor & tangent handle overlay
+            if ov.pen_path_screen.len() >= 2 {
+                let p = NSBezierPath::bezierPath();
+                p.setLineWidth(1.4);
+                p.moveToPoint(NSPoint::new(
+                    ov.pen_path_screen[0].x as f64,
+                    ov.pen_path_screen[0].y as f64,
+                ));
+                for pt in &ov.pen_path_screen[1..] {
+                    p.lineToPoint(NSPoint::new(pt.x as f64, pt.y as f64));
+                }
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.20, 0.62, 1.0, 0.96).setStroke();
+                p.stroke();
+            }
+            for &(an, hi, ho, selected) in &ov.pen_knots_screen {
+                let blue = NSColor::colorWithSRGBRed_green_blue_alpha(0.20, 0.62, 1.0, 1.0);
+                for hpt in [hi, ho] {
+                    if hpt.distance(an) > 1.5 {
+                        let lever = NSBezierPath::bezierPath();
+                        lever.moveToPoint(NSPoint::new(an.x as f64, an.y as f64));
+                        lever.lineToPoint(NSPoint::new(hpt.x as f64, hpt.y as f64));
+                        lever.setLineWidth(1.0);
+                        blue.setStroke();
+                        lever.stroke();
+                        let dot = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                            NSPoint::new(hpt.x as f64 - 3.0, hpt.y as f64 - 3.0),
+                            NSSize::new(6.0, 6.0),
+                        ));
+                        blue.setFill();
+                        dot.fill();
+                    }
+                }
+                let ar = NSRect::new(
+                    NSPoint::new(an.x as f64 - 3.5, an.y as f64 - 3.5),
+                    NSSize::new(7.0, 7.0),
+                );
+                if selected {
+                    blue.setFill();
+                } else {
+                    NSColor::whiteColor().setFill();
+                }
+                NSBezierPath::fillRect(ar);
+                blue.setStroke();
+                let abp = NSBezierPath::bezierPathWithRect(ar);
+                abp.setLineWidth(1.2);
+                abp.stroke();
+            }
+
+            // Live On-Canvas Type Caret
+            if let Some((top, bot)) = ov.text_caret_screen {
+                let caret = NSBezierPath::bezierPath();
+                caret.moveToPoint(NSPoint::new(top.x as f64, top.y as f64));
+                caret.lineToPoint(NSPoint::new(bot.x as f64, bot.y as f64));
+                caret.setLineWidth(2.6);
+                NSColor::blackColor().setStroke();
+                caret.stroke();
+                caret.setLineWidth(1.4);
+                NSColor::whiteColor().setStroke();
+                caret.stroke();
+            }
+
+            // Live Blur Gallery Focal Pin & Blur Ring Gizmo
+            if let Some((pin, outer_r, inner_r)) = ov.blur_pin_screen {
+                let cx = pin.x as f64;
+                let cy = pin.y as f64;
+                let outer = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(cx - outer_r as f64, cy - outer_r as f64),
+                    NSSize::new((outer_r * 2.0) as f64, (outer_r * 2.0) as f64),
+                ));
+                outer.setLineWidth(1.3);
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.85).setStroke();
+                outer.stroke();
+                let inner = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(cx - inner_r as f64, cy - inner_r as f64),
+                    NSSize::new((inner_r * 2.0) as f64, (inner_r * 2.0) as f64),
+                ));
+                inner.setLineWidth(1.0);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.20, 0.62, 1.0, 0.85).setStroke();
+                inner.stroke();
+                let pin_dot = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(cx - 6.0, cy - 6.0),
+                    NSSize::new(12.0, 12.0),
+                ));
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.20, 0.62, 1.0, 0.95).setFill();
+                pin_dot.fill();
+                NSColor::whiteColor().setStroke();
+                pin_dot.setLineWidth(1.5);
+                pin_dot.stroke();
+            }
+
             // Quick Mask (Q) ruby-red translucent overlay + badge
             if ov.quick_mask_active {
                 NSColor::colorWithSRGBRed_green_blue_alpha(0.85, 0.08, 0.12, 0.24).setFill();

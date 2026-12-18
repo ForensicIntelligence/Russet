@@ -228,13 +228,18 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "edit.free_transform"
         | "ps.edit.content_aware_scale"
         | "ps.edit.perspective_warp"
-        | "ps.edit.puppet_warp" => {
-            session.free_transform_active = !session.free_transform_active;
-            session.status_message = if session.free_transform_active {
-                "Free Transform active (drag handles, Enter to commit, Esc to cancel)".to_string()
+        | "ps.edit.puppet_warp"
+        | "ps.edit.transform.scale"
+        | "ps.edit.transform.rotate"
+        | "ps.edit.transform.skew"
+        | "ps.edit.transform.distort"
+        | "ps.edit.transform.perspective"
+        | "ps.edit.transform.warp" => {
+            if session.free_transform.is_some() {
+                session.commit_free_transform();
             } else {
-                "Free Transform committed".to_string()
-            };
+                session.begin_free_transform();
+            }
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.edit.fade" => return open_dlg(session, DialogKind::FadeLastOp),
