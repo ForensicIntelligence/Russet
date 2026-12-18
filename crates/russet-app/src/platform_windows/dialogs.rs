@@ -47,8 +47,8 @@ fn splash_artwork_bgra() -> Option<&'static (i32, i32, Vec<u8>)> {
     SPLASH_BGRA
         .get_or_init(|| {
             let dec = russet_io::decode_standard(SPLASH_JPG, russet_io::ImageFormat::Jpeg).ok()?;
-            let w = dec.surface.width as i32;
-            let h = dec.surface.height as i32;
+            let w = dec.surface.width() as i32;
+            let h = dec.surface.height() as i32;
             let src = dec.surface.bytes();
             let mut bgra = vec![0u8; src.len()];
             for (dst_px, src_px) in bgra.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
