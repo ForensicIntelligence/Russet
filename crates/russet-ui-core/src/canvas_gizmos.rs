@@ -900,7 +900,7 @@ impl RussetSession {
                         lq.last_pt = Some(pt);
                     }
                 }
-                let (mode_idx, radius, pressure) = self
+                let (mode_idx, radius, pressure, density, rate) = self
                     .active_dialog
                     .as_ref()
                     .map(|d| {
@@ -908,9 +908,11 @@ impl RussetSession {
                             d.choice("mode", 0),
                             d.float("brush_size", 120.0) * 0.5,
                             (d.float("pressure", 60.0) / 100.0).clamp(0.05, 1.0),
+                            d.float("density", 65.0).clamp(1.0, 100.0),
+                            d.float("rate", 80.0).clamp(1.0, 100.0),
                         )
                     })
-                    .unwrap_or((0, 60.0, 0.6));
+                    .unwrap_or((0, 60.0, 0.6, 65.0, 80.0));
                 let tool = match mode_idx {
                     1 => LiquifyTool::TwirlCw,
                     2 => LiquifyTool::Pucker,
@@ -924,9 +926,9 @@ impl RussetSession {
                     let stroke = LiquifyStroke {
                         tool,
                         size: (radius * 2.0).max(16.0),
-                        density: 65.0,
+                        density,
                         pressure: (pressure * 100.0).clamp(5.0, 100.0),
-                        rate: 80.0,
+                        rate,
                         amount: None,
                         points: vec![
                             [prev.x as f64, prev.y as f64, 1.0],

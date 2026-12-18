@@ -11,14 +11,13 @@ use russet_imaging::{
     apply_neural_filter, auto_color_calibrated, auto_contrast_calibrated, auto_tone_calibrated,
     blur_3x3, blur_more, clouds, composite_document, convert_color_mode, crystallize, de_interlace,
     defringe, desaturate, despeckle, diffuse, equalize, extrude, facet, fibers, find_edges,
-    fragment, hdr_toning, hsb_hsl, lens_blur, lens_flare, lighting_effects, maximum, mezzotint,
-    minimum, modern_clarity_dehaze, modern_color_vibrance, ntsc_colors, offset, pointillize,
-    radial_blur_spin, relight, remove_black_matte, remove_white_matte, shadows_highlights,
-    sharpen_3x3, sharpen_edges, sharpen_more_3x3, smart_sharpen, solarize, tiles, trace_contour,
-    wind, BitmapDitherMethod, ContourEdge, DeInterlaceCreation, DeInterlaceField, DiffuseMode,
-    ExtrudeDepthMode, ExtrudeType, HdrToningParams, HsbHslModel, LensBlurParams, LensFlareType,
-    LightingParams, MezzotintPattern, NeuralFilterKind, OffsetUndefined, PreserveShape,
-    RelightParams, ShadowsHighlightsParams, SmartSharpenParams, TilesFill, WindDirection,
+    fragment, hdr_toning, hsb_hsl, lens_flare, lighting_effects, maximum, mezzotint, minimum,
+    modern_clarity_dehaze, modern_color_vibrance, ntsc_colors, offset, pointillize,
+    radial_blur_spin, relight, remove_black_matte, remove_white_matte, sharpen_3x3, sharpen_edges,
+    sharpen_more_3x3, solarize, tiles, trace_contour, wind, BitmapDitherMethod, ContourEdge,
+    DeInterlaceCreation, DeInterlaceField, DiffuseMode, ExtrudeDepthMode, ExtrudeType,
+    HdrToningParams, HsbHslModel, LensFlareType, LightingParams, MezzotintPattern,
+    NeuralFilterKind, OffsetUndefined, PreserveShape, RelightParams, TilesFill, WindDirection,
     WindMethod,
 };
 
@@ -39,7 +38,33 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             "ps.russet.settings.workflow_guide" => {
                 return open_dlg(session, DialogKind::WorkflowGuide);
             }
-            _ => return open_dlg(session, DialogKind::Settings),
+            _ => {
+                let cat = match id {
+                    "ps.russet.settings.interface" => 1,
+                    "ps.russet.settings.workspace" => 2,
+                    "ps.russet.settings.notifications" => 3,
+                    "ps.russet.settings.tools" => 4,
+                    "ps.russet.settings.history" => 5,
+                    "ps.russet.settings.file_handling" => 6,
+                    "ps.russet.settings.export" => 7,
+                    "ps.russet.settings.performance" => 8,
+                    "ps.russet.settings.image_processing" => 9,
+                    "ps.russet.settings.scratch_disks" => 10,
+                    "ps.russet.settings.cursors" => 11,
+                    "ps.russet.settings.transparency_gamut" => 12,
+                    "ps.russet.settings.units_rulers" => 13,
+                    "ps.russet.settings.guides_grid_slices" => 14,
+                    "ps.russet.settings.plugins" => 15,
+                    "ps.russet.settings.type" => 16,
+                    "ps.russet.settings.enhanced_controls" => 17,
+                    "ps.russet.settings.technology_previews" => 18,
+                    "ps.russet.settings.product_improvement" => 19,
+                    "ps.russet.settings.camera_raw" => 20,
+                    _ => 0,
+                };
+                let hints = session.open_settings_category(cat);
+                return (CommandOutcome::Handled, hints);
+            }
         }
     }
 
@@ -345,11 +370,8 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "adj.selective_color" | "ps.image.adjustments.selective_color" => {
             return open_dlg(session, DialogKind::SelectiveColor);
         }
-        "adj.shadows_highlights" => {
-            session.apply_active_layer_op("Shadows/Highlights", |_, s| {
-                *s = shadows_highlights(s, ShadowsHighlightsParams::default());
-            });
-            return (CommandOutcome::Handled, UpdateHints::all());
+        "adj.shadows_highlights" | "ps.image.adjustments.shadows_highlights" => {
+            return open_dlg(session, DialogKind::ShadowsHighlights);
         }
         "adj.hdr_toning" => {
             session.apply_active_layer_op("HDR Toning", |_, s| {
@@ -455,6 +477,9 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "image.rot180" => {
             session.apply_active_layer_op("Rotate 180", |_, s| *s = rotate_surface_180(s));
             return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.image.image_rotation.arbitrary" | "image.rot_arbitrary" => {
+            return open_dlg(session, DialogKind::RotateArbitrary);
         }
         "image.trim" => {
             session.trim_document();
@@ -928,6 +953,14 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             session.merge_visible(false);
             return (CommandOutcome::Handled, UpdateHints::all());
         }
+        "ps.layer.stamp_visible" => {
+            session.merge_visible(true);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.layer.stamp_down" => {
+            session.stamp_down();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
         "ps.layer.merge_down" | "ps.layer.flatten_image" | "layer.flatten" => {
             session.merge_down();
             return (CommandOutcome::Handled, UpdateHints::all());
@@ -949,7 +982,16 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         _ if id.starts_with("ps.layer.layer_style.") => {
-            return open_dlg(session, DialogKind::LayerStyle);
+            let effect = match id {
+                "ps.layer.layer_style.drop_shadow" => Some("drop_shadow"),
+                "ps.layer.layer_style.stroke" => Some("stroke"),
+                "ps.layer.layer_style.outer_glow" => Some("outer_glow"),
+                "ps.layer.layer_style.bevel_and_emboss" => Some("bevel_emboss"),
+                "ps.layer.layer_style.color_overlay" => Some("color_overlay"),
+                _ => None,
+            };
+            let hints = session.open_layer_style_dialog(effect);
+            return (CommandOutcome::Handled, hints);
         }
         _ if id.starts_with("ps.layer.") => {
             session.status_message = format!("Executed {id}");
@@ -1070,11 +1112,8 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "filter.smart_blur" | "ps.filter.blur.smart_blur" => {
             return open_dlg(session, DialogKind::SmartBlur);
         }
-        "filter.lens_blur" => {
-            session.apply_active_layer_op("Lens Blur", |_, s| {
-                *s = lens_blur(s, LensBlurParams::default());
-            });
-            return (CommandOutcome::Handled, UpdateHints::all());
+        "filter.lens_blur" | "ps.filter.blur.lens_blur" => {
+            return open_dlg(session, DialogKind::LensBlur);
         }
         "filter.field_blur" => return open_dlg(session, DialogKind::FieldBlur),
         "filter.iris_blur" => return open_dlg(session, DialogKind::IrisBlur),
@@ -1103,11 +1142,8 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "filter.usm" | "ps.filter.sharpen.unsharp_mask" => {
             return open_dlg(session, DialogKind::UnsharpMask);
         }
-        "filter.smart_sharpen" => {
-            session.apply_active_layer_op("Smart Sharpen", |_, s| {
-                *s = smart_sharpen(s, SmartSharpenParams::default());
-            });
-            return (CommandOutcome::Handled, UpdateHints::all());
+        "filter.smart_sharpen" | "ps.filter.sharpen.smart_sharpen" => {
+            return open_dlg(session, DialogKind::SmartSharpen);
         }
         "filter.sharpen" => {
             session.apply_active_layer_op("Sharpen", |_, s| *s = sharpen_3x3(s));
@@ -1605,6 +1641,15 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "ps.window.history" => {
             session.show_right_dock = true;
             return (CommandOutcome::SwitchDockTab(5), UpdateHints::all());
+        }
+        "ps.window.timeline" => {
+            session.show_timeline = !session.show_timeline;
+            session.status_message = if session.show_timeline {
+                "Timeline panel shown".into()
+            } else {
+                "Timeline panel hidden".into()
+            };
+            return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.window.gradients" => {
             return open_dlg(session, DialogKind::GradientEditor);

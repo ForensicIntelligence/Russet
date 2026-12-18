@@ -1454,6 +1454,37 @@ define_class!(
             }
         }
 
+        #[unsafe(method(dialogFloatTextChanged:))]
+        fn dialog_float_text_changed(&self, sender: &NSTextField) {
+            let idx = sender.tag() as usize;
+            let s = sender.stringValue().to_string();
+            if let Ok(v) = s.trim().parse::<f64>() {
+                with_mac_app(|app| app.on_dialog_control_changed(idx, ControlValue::Float(v)));
+            }
+        }
+
+        #[unsafe(method(dialogResetClicked:))]
+        fn dialog_reset_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let hints = app.session.reset_active_dialog();
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(dialogSettingsCatClicked:))]
+        fn dialog_settings_cat_clicked(&self, sender: &NSButton) {
+            let cat = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                let hints = app
+                    .session
+                    .set_dialog_value("category", ControlValue::Choice(cat));
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..hints
+                });
+            });
+        }
+
         #[unsafe(method(dialogToggleChanged:))]
         fn dialog_toggle_changed(&self, sender: &NSButton) {
             let idx = sender.tag() as usize;
@@ -2464,7 +2495,15 @@ impl MacAppState {
             }
             let needs_rebuild = match self.active_dialog_panel.as_ref() {
                 None => true,
-                Some(existing) => existing.kind != dlg.spec.kind || !existing.panel.isVisible(),
+                Some(existing) => {
+                    existing.kind != dlg.spec.kind
+                        || !existing.panel.isVisible()
+                        || (dlg.spec.kind == DialogKind::Settings
+                            && existing.settings_cat != dlg.settings_category)
+                        || (dlg.spec.kind == DialogKind::KeyboardShortcuts
+                            && (existing.shortcuts_query != dlg.text("search", "")
+                                || existing.shortcuts_scope != dlg.choice("scope", 0)))
+                }
             };
             if needs_rebuild {
                 if let Some(old) = self.active_dialog_panel.take() {

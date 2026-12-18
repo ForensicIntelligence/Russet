@@ -23,6 +23,8 @@ pub enum InteractiveCanvasKind {
     CurvesGraph,
     LevelsHistogram,
     GradientBar,
+    ColorRangeMatte,
+    AnchorGrid3x3,
 }
 
 // ============================================================================
@@ -1622,5 +1624,363 @@ pub fn build_default_actions_set() -> AtnActionSet {
         name: "Default Actions".into(),
         expanded: true,
         actions,
+    }
+}
+
+// ============================================================================
+// 6. Interactive Color Range Selection Matte Studio
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ColorRangeStudioState {
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub thumb_rgba: Vec<u8>,
+    pub select_mode: usize, // 0=Sampled, 1=Reds, 2=Yellows, 3=Greens, 4=Cyans, 5=Blues, 6=Magentas, 7=Highlights, 8=Midtones, 9=Shadows
+    pub fuzziness: f32,     // 0..=200
+    pub target_rgb: [u8; 3],
+    pub preview_image: bool,
+    pub invert: bool,
+    pub sample_uv: (f32, f32),
+}
+
+impl Default for ColorRangeStudioState {
+    fn default() -> Self {
+        Self {
+            thumb_w: 0,
+            thumb_h: 0,
+            thumb_rgba: Vec::new(),
+            select_mode: 0,
+            fuzziness: 40.0,
+            target_rgb: [180, 140, 100],
+            preview_image: false,
+            invert: false,
+            sample_uv: (0.5, 0.5),
+        }
+    }
+}
+
+impl ColorRangeStudioState {
+    pub fn init_from_surface(&mut self, surface: &Surface) {
+        let sw = surface.width().max(1);
+        let sh = surface.height().max(1);
+        let max_dim = 220u32;
+        let scale = (max_dim as f32 / sw.max(sh) as f32).min(1.0);
+        let tw = ((sw as f32 * scale).round() as u32).max(1);
+        let th = ((sh as f32 * scale).round() as u32).max(1);
+        let mut buf = vec![0u8; (tw * th * 4) as usize];
+        let src = surface.bytes();
+        for y in 0..th {
+            let sy = ((y as f32 + 0.5) * sh as f32 / th as f32)
+                .floor()
+                .clamp(0.0, (sh - 1) as f32) as u32;
+            for x in 0..tw {
+                let sx = ((x as f32 + 0.5) * sw as f32 / tw as f32)
+                    .floor()
+                    .clamp(0.0, (sw - 1) as f32) as u32;
+                let si = ((sy * sw + sx) * 4) as usize;
+                let di = ((y * tw + x) * 4) as usize;
+                if si + 3 < src.len() {
+                    buf[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+        }
+        // Default sampled color from center pixel
+        let ci = (((th / 2) * tw + (tw / 2)) * 4) as usize;
+        if ci + 2 < buf.len() {
+            self.target_rgb = [buf[ci], buf[ci + 1], buf[ci + 2]];
+        }
+        self.thumb_w = tw;
+        self.thumb_h = th;
+        self.thumb_rgba = buf;
+    }
+
+    #[inline]
+    pub fn pixel_matte_u8(&self, r: u8, g: u8, b: u8) -> u8 {
+        let rf = r as f32;
+        let gf = g as f32;
+        let bf = b as f32;
+        let raw = match self.select_mode {
+            0 => {
+                // Sampled Colors: Photoshop Euclidean RGB distance against Fuzziness
+                let dr = rf - self.target_rgb[0] as f32;
+                let dg = gf - self.target_rgb[1] as f32;
+                let db = bf - self.target_rgb[2] as f32;
+                let dist = (dr * dr + dg * dg + db * db).sqrt();
+                let fuzz = self.fuzziness.max(1.0) * 1.15;
+                let inner = fuzz * 0.35;
+                if dist <= inner {
+                    1.0
+                } else if dist >= fuzz {
+                    0.0
+                } else {
+                    1.0 - (dist - inner) / (fuzz - inner).max(1e-4)
+                }
+            }
+            1..=6 => {
+                // Primary / Secondary hue ranges (Reds, Yellows, Greens, Cyans, Blues, Magentas)
+                let mx = rf.max(gf).max(bf);
+                let mn = rf.min(gf).min(bf);
+                let d = mx - mn;
+                if d < 1.0 {
+                    0.0
+                } else {
+                    let hue = if (mx - rf).abs() < 0.5 {
+                        60.0 * (((gf - bf) / d).rem_euclid(6.0))
+                    } else if (mx - gf).abs() < 0.5 {
+                        60.0 * ((bf - rf) / d + 2.0)
+                    } else {
+                        60.0 * ((rf - gf) / d + 4.0)
+                    };
+                    let center = match self.select_mode {
+                        1 => 0.0,
+                        2 => 60.0,
+                        3 => 120.0,
+                        4 => 180.0,
+                        5 => 240.0,
+                        _ => 300.0,
+                    };
+                    let mut diff = (hue - center).abs();
+                    if diff > 180.0 {
+                        diff = 360.0 - diff;
+                    }
+                    let sat = d / mx.max(1.0);
+                    let w = (1.0 - (diff / 60.0)).clamp(0.0, 1.0);
+                    (w * sat * 1.25).clamp(0.0, 1.0)
+                }
+            }
+            7 => {
+                // Highlights
+                let lum = (0.299 * rf + 0.587 * gf + 0.114 * bf) / 255.0;
+                let thresh = (1.0 - self.fuzziness / 250.0).clamp(0.2, 0.9);
+                ((lum - thresh) / (1.0 - thresh).max(0.05)).clamp(0.0, 1.0)
+            }
+            8 => {
+                // Midtones
+                let lum = (0.299 * rf + 0.587 * gf + 0.114 * bf) / 255.0;
+                let spread = (0.18 + self.fuzziness / 400.0).clamp(0.12, 0.55);
+                (1.0 - ((lum - 0.5).abs() / spread)).clamp(0.0, 1.0)
+            }
+            _ => {
+                // Shadows
+                let lum = (0.299 * rf + 0.587 * gf + 0.114 * bf) / 255.0;
+                let thresh = (self.fuzziness / 250.0).clamp(0.1, 0.8);
+                (1.0 - lum / thresh.max(0.05)).clamp(0.0, 1.0)
+            }
+        };
+        let v = if self.invert { 1.0 - raw } else { raw };
+        (v * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+
+    pub fn build_selection_mask(&self, surface: &Surface) -> Vec<u8> {
+        let n = (surface.width() as usize) * (surface.height() as usize);
+        let src = surface.bytes();
+        let mut mask = vec![0u8; n];
+        for (i, slot) in mask.iter_mut().enumerate() {
+            let o = i * 4;
+            if o + 3 < src.len() && src[o + 3] > 0 {
+                *slot = self.pixel_matte_u8(src[o], src[o + 1], src[o + 2]);
+            }
+        }
+        mask
+    }
+
+    pub fn pointer_pick(&mut self, x: f32, y: f32, w: u32, h: u32) -> Option<[u8; 3]> {
+        if self.thumb_w == 0 || self.thumb_h == 0 {
+            return None;
+        }
+        let u = (x / w.max(1) as f32).clamp(0.0, 1.0);
+        let v = (y / h.max(1) as f32).clamp(0.0, 1.0);
+        self.sample_uv = (u, v);
+        let tx = ((u * (self.thumb_w - 1) as f32).round() as u32).min(self.thumb_w - 1);
+        let ty = ((v * (self.thumb_h - 1) as f32).round() as u32).min(self.thumb_h - 1);
+        let o = ((ty * self.thumb_w + tx) * 4) as usize;
+        if o + 2 < self.thumb_rgba.len() {
+            let rgb = [
+                self.thumb_rgba[o],
+                self.thumb_rgba[o + 1],
+                self.thumb_rgba[o + 2],
+            ];
+            self.target_rgb = rgb;
+            self.select_mode = 0;
+            return Some(rgb);
+        }
+        None
+    }
+
+    pub fn render_rgba8(&self, w: u32, h: u32) -> Vec<u8> {
+        let mut c = Canvas2D::new(w, h, [22, 22, 25, 255]);
+        if self.thumb_w > 0 && self.thumb_h > 0 {
+            let pad = 4i32;
+            let iw = (w as i32 - pad * 2).max(4);
+            let ih = (h as i32 - pad * 2).max(4);
+            let aspect_src = self.thumb_w as f32 / self.thumb_h as f32;
+            let aspect_dst = iw as f32 / ih as f32;
+            let (dw, dh) = if aspect_src > aspect_dst {
+                (iw, ((iw as f32 / aspect_src).round() as i32).max(4))
+            } else {
+                (((ih as f32 * aspect_src).round() as i32).max(4), ih)
+            };
+            let ox = (w as i32 - dw) / 2;
+            let oy = (h as i32 - dh) / 2;
+            for py in 0..dh {
+                let ty = ((py as f32 + 0.5) * self.thumb_h as f32 / dh as f32)
+                    .floor()
+                    .clamp(0.0, (self.thumb_h - 1) as f32) as u32;
+                for px in 0..dw {
+                    let tx = ((px as f32 + 0.5) * self.thumb_w as f32 / dw as f32)
+                        .floor()
+                        .clamp(0.0, (self.thumb_w - 1) as f32) as u32;
+                    let o = ((ty * self.thumb_w + tx) * 4) as usize;
+                    if o + 2 < self.thumb_rgba.len() {
+                        let (r, g, b) = (
+                            self.thumb_rgba[o],
+                            self.thumb_rgba[o + 1],
+                            self.thumb_rgba[o + 2],
+                        );
+                        let col = if self.preview_image {
+                            [r, g, b, 255]
+                        } else {
+                            let m = self.pixel_matte_u8(r, g, b);
+                            [m, m, m, 255]
+                        };
+                        c.blend_px(ox + px, oy + py, col);
+                    }
+                }
+            }
+            c.stroke_rect(ox - 1, oy - 1, ox + dw + 1, oy + dh + 1, [92, 92, 98, 255]);
+            // Draw crosshair at sampled point when in Sampled Colors mode
+            if self.select_mode == 0 {
+                let cx = ox as f32 + self.sample_uv.0 * dw as f32;
+                let cy = oy as f32 + self.sample_uv.1 * dh as f32;
+                c.draw_line(cx - 7.0, cy, cx + 7.0, cy, 1.5, [255, 110, 64, 255]);
+                c.draw_line(cx, cy - 7.0, cx, cy + 7.0, 1.5, [255, 110, 64, 255]);
+                c.fill_circle(cx, cy, 2.5, [255, 255, 255, 255]);
+            }
+        }
+        c.stroke_rect(0, 0, w as i32, h as i32, [68, 68, 74, 255]);
+        c.buf
+    }
+}
+
+// ============================================================================
+// 7. Interactive 3x3 Canvas Size Anchor Grid
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct AnchorGridStudioState {
+    /// Matches Canvas Size anchor dropdown:
+    /// 0=Center, 1=TopLeft, 2=Top, 3=TopRight, 4=Left, 5=Right, 6=BottomLeft, 7=Bottom, 8=BottomRight
+    pub anchor: usize,
+}
+
+impl AnchorGridStudioState {
+    fn anchor_to_rc(anchor: usize) -> (usize, usize) {
+        match anchor {
+            1 => (0, 0),
+            2 => (0, 1),
+            3 => (0, 2),
+            4 => (1, 0),
+            5 => (1, 2),
+            6 => (2, 0),
+            7 => (2, 1),
+            8 => (2, 2),
+            _ => (1, 1),
+        }
+    }
+
+    fn rc_to_anchor(row: usize, col: usize) -> usize {
+        match (row, col) {
+            (0, 0) => 1,
+            (0, 1) => 2,
+            (0, 2) => 3,
+            (1, 0) => 4,
+            (1, 1) => 0,
+            (1, 2) => 5,
+            (2, 0) => 6,
+            (2, 1) => 7,
+            _ => 8,
+        }
+    }
+
+    pub fn pointer_down(&mut self, x: f32, y: f32, w: u32, h: u32) -> Option<usize> {
+        let side = (w.min(h) as f32 - 8.0).max(36.0);
+        let ox = (w as f32 - side) * 0.5;
+        let oy = (h as f32 - side) * 0.5;
+        if x < ox || x > ox + side || y < oy || y > oy + side {
+            return None;
+        }
+        let col = (((x - ox) / (side / 3.0)).floor() as usize).min(2);
+        let row = (((y - oy) / (side / 3.0)).floor() as usize).min(2);
+        let next = Self::rc_to_anchor(row, col);
+        self.anchor = next;
+        Some(next)
+    }
+
+    pub fn render_rgba8(&self, w: u32, h: u32) -> Vec<u8> {
+        let mut c = Canvas2D::new(w, h, [38, 38, 42, 255]);
+        let side = (w.min(h) as i32 - 8).max(36);
+        let cell = side / 3;
+        let total = cell * 3;
+        let ox = (w as i32 - total) / 2;
+        let oy = (h as i32 - total) / 2;
+        let (ar, ac) = Self::anchor_to_rc(self.anchor);
+
+        for r in 0..3usize {
+            for col in 0..3usize {
+                let x0 = ox + col as i32 * cell;
+                let y0 = oy + r as i32 * cell;
+                let x1 = x0 + cell - 2;
+                let y1 = y0 + cell - 2;
+                let is_active = r == ar && col == ac;
+                let fill = if is_active {
+                    [38, 128, 235, 255]
+                } else {
+                    [56, 56, 62, 255]
+                };
+                c.fill_rect(x0, y0, x1, y1, fill);
+                c.stroke_rect(x0, y0, x1, y1, [98, 98, 106, 255]);
+
+                let cx = (x0 + x1) as f32 * 0.5;
+                let cy = (y0 + y1) as f32 * 0.5;
+                if is_active {
+                    c.fill_circle(cx, cy, 4.5, [255, 255, 255, 255]);
+                } else {
+                    // Draw outward directional arrow from anchor cell toward (r, col)
+                    let dx = (col as i32 - ac as i32).signum() as f32;
+                    let dy = (r as i32 - ar as i32).signum() as f32;
+                    let len = (cell as f32 * 0.24).max(5.0);
+                    let norm = dx.hypot(dy).max(1.0);
+                    let ux = dx / norm;
+                    let uy = dy / norm;
+                    let sx = cx - ux * len * 0.6;
+                    let sy = cy - uy * len * 0.6;
+                    let ex = cx + ux * len * 0.85;
+                    let ey = cy + uy * len * 0.85;
+                    let arrow_col = [212, 214, 220, 255];
+                    c.draw_line(sx, sy, ex, ey, 1.5, arrow_col);
+                    // Arrowhead wings
+                    let px = -uy;
+                    let py = ux;
+                    c.draw_line(
+                        ex,
+                        ey,
+                        ex - ux * 4.0 + px * 3.0,
+                        ey - uy * 4.0 + py * 3.0,
+                        1.4,
+                        arrow_col,
+                    );
+                    c.draw_line(
+                        ex,
+                        ey,
+                        ex - ux * 4.0 - px * 3.0,
+                        ey - uy * 4.0 - py * 3.0,
+                        1.4,
+                        arrow_col,
+                    );
+                }
+            }
+        }
+        c.buf
     }
 }

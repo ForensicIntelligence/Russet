@@ -259,6 +259,11 @@ pub struct RussetSession {
     pub show_tools_rail: bool,
     pub show_options_bar: bool,
     pub show_right_dock: bool,
+    pub show_timeline: bool,
+    pub timeline_frame_count: usize,
+    pub active_timeline_frame: usize,
+    pub timeline_fps: u32,
+    pub timeline_playing: bool,
     pub show_rulers: bool,
     pub show_guides: bool,
     pub show_grid: bool,
@@ -288,6 +293,14 @@ pub struct RussetSession {
     pub status_message: String,
     pub active_dialog: Option<ActiveDialogState>,
     dialog_backup: Option<(usize, LayerId, Surface)>,
+    layer_style_backup: Option<(
+        usize,
+        LayerId,
+        Option<russet_core::LayerStyleSpec>,
+        russet_core::LayerBlendingOptions,
+        f32,
+        BlendMode,
+    )>,
     pub about_open: bool,
     pub show_home_screen: bool,
     pub new_doc_catalog: NewDocCatalog,
@@ -361,6 +374,11 @@ impl RussetSession {
             show_tools_rail: true,
             show_options_bar: true,
             show_right_dock: true,
+            show_timeline: false,
+            timeline_frame_count: 3,
+            active_timeline_frame: 0,
+            timeline_fps: 24,
+            timeline_playing: false,
             show_rulers: false,
             show_guides: true,
             show_grid: false,
@@ -389,6 +407,7 @@ impl RussetSession {
             status_message,
             active_dialog: None,
             dialog_backup: None,
+            layer_style_backup: None,
             about_open: false,
             show_home_screen: true,
             new_doc_catalog: NewDocCatalog::load(),
@@ -1138,6 +1157,36 @@ impl RussetSession {
         }
     }
 
+    pub fn set_layer_fill_opacity(&mut self, id: LayerId, fill_opacity: f32) {
+        if let Some(tab) = self.active_tab_mut() {
+            if let Some(l) = tab.doc.layer_mut(id) {
+                let fo = fill_opacity.clamp(0.0, 1.0);
+                l.blending.fill_opacity = fo;
+                if let Some(st) = l.styles.as_mut() {
+                    st.fill_opacity = fo;
+                }
+                tab.doc.revision += 1;
+                tab.dirty = true;
+            }
+        }
+    }
+
+    pub fn stamp_down(&mut self) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        if let Some(comp) = tab.ensure_composite_rgba8().cloned() {
+            let new_id = tab.doc.add_raster_layer("Stamped Layer", comp, None);
+            tab.doc.active_layer_id = Some(new_id);
+            tab.selected_layers.clear();
+            tab.selected_layers.insert(new_id);
+            tab.commit_state("Stamp Down");
+            self.status_message = "Stamped active composite onto new layer".into();
+            return true;
+        }
+        false
+    }
+
     pub fn set_layer_blend_mode(&mut self, id: LayerId, mode: BlendMode) {
         if let Some(tab) = self.active_tab_mut() {
             if let Some(l) = tab.doc.layer_mut(id) {
@@ -1473,6 +1522,52 @@ impl RussetSession {
 
     // --- Dialog Lifecycle (Movable Non-Blocking with Live Preview) ---
 
+    pub fn open_settings_category(&mut self, category: usize) -> UpdateHints {
+        let mut hints = self.open_dialog(DialogKind::Settings);
+        if let Some(dlg) = &mut self.active_dialog {
+            let cat = category.min(
+                crate::dialog_spec::SETTINGS_CATEGORIES
+                    .len()
+                    .saturating_sub(1),
+            );
+            dlg.settings_category = cat;
+            dlg.values
+                .insert("category".into(), ControlValue::Choice(cat));
+        }
+        hints.sync_dialogs = true;
+        hints
+    }
+
+    pub fn open_layer_style_dialog(&mut self, enable_effect: Option<&str>) -> UpdateHints {
+        let mut hints = self.open_dialog(DialogKind::LayerStyle);
+        if let Some(effect_key) = enable_effect {
+            let h2 = self.set_dialog_value(effect_key, ControlValue::Bool(true));
+            hints.merge(h2);
+        }
+        hints.sync_dialogs = true;
+        hints
+    }
+
+    pub fn reset_active_dialog(&mut self) -> UpdateHints {
+        if let Some(lq) = self.liquify_live.take() {
+            if let Some(tab) = self.tabs.get_mut(lq.tab_idx) {
+                if let Some(layer) = tab.doc.layer_mut(lq.layer_id) {
+                    layer.content = LayerContent::Raster(Arc::new(lq.orig_surface));
+                    tab.doc.revision += 1;
+                }
+            }
+        }
+        if let Some(dlg) = &mut self.active_dialog {
+            dlg.reset_to_defaults();
+        }
+        self.refresh_dialog_preview();
+        UpdateHints {
+            redraw_canvas: true,
+            sync_dialogs: true,
+            ..Default::default()
+        }
+    }
+
     pub fn open_dialog(&mut self, kind: DialogKind) -> UpdateHints {
         if kind == DialogKind::About {
             self.about_open = true;
@@ -1507,12 +1602,17 @@ impl RussetSession {
                 .insert("open_as_tabs".into(), ControlValue::Bool(self.open_as_tabs));
         } else if matches!(kind, DialogKind::ImageSize | DialogKind::CanvasSize) {
             if let Some(tab) = self.active_tab_ref() {
+                state.orig_doc_dims = (tab.doc.width.max(1), tab.doc.height.max(1));
                 state
                     .values
                     .insert("width".into(), ControlValue::Int(tab.doc.width as i64));
                 state
                     .values
                     .insert("height".into(), ControlValue::Int(tab.doc.height as i64));
+                state.values.insert(
+                    "resolution".into(),
+                    ControlValue::Int(tab.doc.dpi.round() as i64),
+                );
             }
         } else if matches!(kind, DialogKind::Curves | DialogKind::Levels) {
             let tab_idx = self.active_tab;
@@ -1522,6 +1622,136 @@ impl RussetSession {
                 .and_then(|t| t.ensure_composite_rgba8().cloned())
             {
                 state.init_histogram(&surf);
+            }
+        } else if kind == DialogKind::ColorRange {
+            let tab_idx = self.active_tab;
+            if let Some(surf) = self
+                .tabs
+                .get_mut(tab_idx)
+                .and_then(|t| t.ensure_composite_rgba8().cloned())
+            {
+                state.color_range_studio.init_from_surface(&surf);
+                state.values.insert(
+                    "target_rgb".into(),
+                    ControlValue::Rgb(state.color_range_studio.target_rgb),
+                );
+            }
+        } else if kind == DialogKind::LayerStyle {
+            let tab_idx = self.active_tab;
+            if let Some(tab) = self.tabs.get(tab_idx) {
+                let target_id = tab
+                    .doc
+                    .active_layer_id
+                    .or_else(|| tab.doc.layers.last().map(|l| l.id));
+                if let Some(aid) = target_id {
+                    if let Some(layer) = tab.doc.layer(aid) {
+                        self.layer_style_backup = Some((
+                            tab_idx,
+                            aid,
+                            layer.styles.clone(),
+                            layer.blending.clone(),
+                            layer.opacity,
+                            layer.blend_mode,
+                        ));
+                        let bm_idx = BlendMode::ALL
+                            .iter()
+                            .position(|m| *m == layer.blend_mode)
+                            .unwrap_or(0);
+                        state
+                            .values
+                            .insert("blend_mode".into(), ControlValue::Choice(bm_idx));
+                        state.values.insert(
+                            "opacity".into(),
+                            ControlValue::Float((layer.opacity * 100.0) as f64),
+                        );
+                        state.values.insert(
+                            "fill_opacity".into(),
+                            ControlValue::Float((layer.blending.fill_opacity * 100.0) as f64),
+                        );
+                        let ko_idx = match layer.blending.knockout {
+                            Some(russet_core::LayerKnockout::Shallow) => 1,
+                            Some(russet_core::LayerKnockout::Deep) => 2,
+                            None => 0,
+                        };
+                        state
+                            .values
+                            .insert("knockout".into(), ControlValue::Choice(ko_idx));
+                        if let Some(st) = &layer.styles {
+                            state
+                                .values
+                                .insert("enable_effects".into(), ControlValue::Bool(st.enabled));
+                            if let Some(ds) = st.drop_shadow {
+                                state
+                                    .values
+                                    .insert("drop_shadow".into(), ControlValue::Bool(ds.enabled));
+                                state
+                                    .values
+                                    .insert("ds_distance".into(), ControlValue::Float(ds.distance));
+                                state
+                                    .values
+                                    .insert("ds_size".into(), ControlValue::Float(ds.size));
+                                state.values.insert(
+                                    "ds_opacity".into(),
+                                    ControlValue::Float((ds.opacity * 100.0) as f64),
+                                );
+                                state
+                                    .values
+                                    .insert("ds_color".into(), ControlValue::Rgb(ds.color));
+                            }
+                            if let Some(sk) = &st.stroke {
+                                state
+                                    .values
+                                    .insert("stroke".into(), ControlValue::Bool(sk.enabled));
+                                state.values.insert(
+                                    "stroke_size".into(),
+                                    ControlValue::Int(sk.size as i64),
+                                );
+                                let sp = match sk.position {
+                                    russet_core::StrokePosition::Outside => 0,
+                                    russet_core::StrokePosition::Inside => 1,
+                                    russet_core::StrokePosition::Center => 2,
+                                };
+                                state
+                                    .values
+                                    .insert("stroke_pos".into(), ControlValue::Choice(sp));
+                                state
+                                    .values
+                                    .insert("stroke_color".into(), ControlValue::Rgb(sk.color));
+                            }
+                            if let Some(og) = st.outer_glow {
+                                state
+                                    .values
+                                    .insert("outer_glow".into(), ControlValue::Bool(og.enabled));
+                                state
+                                    .values
+                                    .insert("og_size".into(), ControlValue::Float(og.size));
+                                state
+                                    .values
+                                    .insert("og_color".into(), ControlValue::Rgb(og.color));
+                            }
+                            if let Some(bv) = st.bevel_emboss {
+                                state
+                                    .values
+                                    .insert("bevel_emboss".into(), ControlValue::Bool(bv.enabled));
+                                state
+                                    .values
+                                    .insert("bevel_size".into(), ControlValue::Float(bv.size));
+                            }
+                            if let Some(co) = st.color_overlay {
+                                state
+                                    .values
+                                    .insert("color_overlay".into(), ControlValue::Bool(co.enabled));
+                                state
+                                    .values
+                                    .insert("co_color".into(), ControlValue::Rgb(co.color));
+                                state.values.insert(
+                                    "co_opacity".into(),
+                                    ControlValue::Float((co.opacity * 100.0) as f64),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         } else if matches!(kind, DialogKind::GradientMap | DialogKind::GradientEditor) {
             let mut gs = GradientEditorState::default();
@@ -1668,7 +1898,200 @@ impl RussetSession {
                         }
                     }
                 }
+                DialogKind::HueSaturation => {
+                    if key == "range" {
+                        if let ControlValue::Choice(next_r) = value {
+                            let idx = next_r.min(6);
+                            let [h, s, l] = dlg.hue_sat_ranges[idx];
+                            dlg.values
+                                .insert("hue".into(), ControlValue::Float(h as f64));
+                            dlg.values
+                                .insert("saturation".into(), ControlValue::Float(s as f64));
+                            dlg.values
+                                .insert("lightness".into(), ControlValue::Float(l as f64));
+                            need_sync = true;
+                        }
+                    } else if matches!(key, "hue" | "saturation" | "lightness") {
+                        let r = dlg.choice("range", 0).min(6);
+                        dlg.hue_sat_ranges[r] = [
+                            dlg.float("hue", 0.0).round() as i32,
+                            dlg.float("saturation", 0.0).round() as i32,
+                            dlg.float("lightness", 0.0).round() as i32,
+                        ];
+                    }
+                }
+                DialogKind::ColorBalance => {
+                    if key == "tone" {
+                        if let ControlValue::Choice(next_t) = value {
+                            let idx = next_t.min(2);
+                            let [cr, mg, yb] = dlg.color_bal_tones[idx];
+                            dlg.values
+                                .insert("cyan_red".into(), ControlValue::Float(cr as f64));
+                            dlg.values
+                                .insert("magenta_green".into(), ControlValue::Float(mg as f64));
+                            dlg.values
+                                .insert("yellow_blue".into(), ControlValue::Float(yb as f64));
+                            need_sync = true;
+                        }
+                    } else if matches!(key, "cyan_red" | "magenta_green" | "yellow_blue") {
+                        let t = dlg.choice("tone", 1).min(2);
+                        dlg.color_bal_tones[t] = [
+                            dlg.float("cyan_red", 0.0).round() as i32,
+                            dlg.float("magenta_green", 0.0).round() as i32,
+                            dlg.float("yellow_blue", 0.0).round() as i32,
+                        ];
+                    }
+                }
+                DialogKind::ChannelMixer => {
+                    if key == "output_channel" {
+                        if let ControlValue::Choice(next_ch) = value {
+                            let idx = next_ch.min(2);
+                            let row = dlg.channel_mixer_rows[idx];
+                            dlg.values.insert("red".into(), ControlValue::Float(row[0]));
+                            dlg.values
+                                .insert("green".into(), ControlValue::Float(row[1]));
+                            dlg.values
+                                .insert("blue".into(), ControlValue::Float(row[2]));
+                            dlg.values
+                                .insert("constant".into(), ControlValue::Float(row[3]));
+                            need_sync = true;
+                        }
+                    } else if key == "monochrome" {
+                        if matches!(value, ControlValue::Bool(true)) {
+                            dlg.values.insert("red".into(), ControlValue::Float(40.0));
+                            dlg.values.insert("green".into(), ControlValue::Float(40.0));
+                            dlg.values.insert("blue".into(), ControlValue::Float(20.0));
+                            need_sync = true;
+                        }
+                    } else if matches!(key, "red" | "green" | "blue" | "constant") {
+                        let ch = dlg.choice("output_channel", 0).min(2);
+                        dlg.channel_mixer_rows[ch] = [
+                            dlg.float("red", 100.0),
+                            dlg.float("green", 0.0),
+                            dlg.float("blue", 0.0),
+                            dlg.float("constant", 0.0),
+                        ];
+                    }
+                }
+                DialogKind::PhotoFilter => {
+                    if key == "preset" {
+                        if let ControlValue::Choice(idx) = value {
+                            if let Some(&(_, rgb)) =
+                                crate::dialog_spec::PHOTO_FILTER_PRESETS.get(idx)
+                            {
+                                dlg.values.insert("rgb".into(), ControlValue::Rgb(rgb));
+                                need_sync = true;
+                            }
+                        }
+                    }
+                }
+                DialogKind::BrightnessContrast => {
+                    if key == "auto_bc" && matches!(value, ControlValue::Bool(true)) {
+                        dlg.values
+                            .insert("brightness".into(), ControlValue::Float(10.0));
+                        dlg.values
+                            .insert("contrast".into(), ControlValue::Float(18.0));
+                        dlg.values
+                            .insert("auto_bc".into(), ControlValue::Bool(false));
+                        need_sync = true;
+                    }
+                }
+                DialogKind::ImageSize => {
+                    if key == "fit_to" {
+                        if let ControlValue::Choice(idx) = value {
+                            let (nw, nh) = match idx {
+                                1 => (1920, 1080),
+                                2 => (3840, 2160),
+                                3 => (1024, 1024),
+                                4 => (2400, 3000),
+                                _ => (dlg.orig_doc_dims.0 as i64, dlg.orig_doc_dims.1 as i64),
+                            };
+                            dlg.values.insert("width".into(), ControlValue::Int(nw));
+                            dlg.values.insert("height".into(), ControlValue::Int(nh));
+                            need_sync = true;
+                        }
+                    } else if dlg.bool("constrain", true) {
+                        let (ow, oh) = dlg.orig_doc_dims;
+                        if key == "width" && ow > 0 {
+                            let nw = dlg.int("width", ow as i64).max(1);
+                            let nh = ((nw as f64 * oh as f64) / ow as f64).round().max(1.0) as i64;
+                            dlg.values.insert("height".into(), ControlValue::Int(nh));
+                            need_sync = true;
+                        } else if key == "height" && oh > 0 {
+                            let nh = dlg.int("height", oh as i64).max(1);
+                            let nw = ((nh as f64 * ow as f64) / oh as f64).round().max(1.0) as i64;
+                            dlg.values.insert("width".into(), ControlValue::Int(nw));
+                            need_sync = true;
+                        }
+                    }
+                }
+                DialogKind::CanvasSize => {
+                    if key == "anchor" {
+                        if let ControlValue::Choice(a) = value {
+                            dlg.anchor_grid_studio.anchor = a.min(8);
+                        }
+                    }
+                }
+                DialogKind::ColorRange => {
+                    if key == "select_mode" {
+                        if let ControlValue::Choice(m) = value {
+                            dlg.color_range_studio.select_mode = m;
+                        }
+                    } else if key == "fuzziness" {
+                        if let ControlValue::Float(f) = value {
+                            dlg.color_range_studio.fuzziness = f as f32;
+                        }
+                    } else if key == "target_rgb" {
+                        if let ControlValue::Rgb(rgb) = value {
+                            dlg.color_range_studio.target_rgb = rgb;
+                        }
+                    } else if key == "preview_mode" {
+                        if let ControlValue::Choice(m) = value {
+                            dlg.color_range_studio.preview_image = m == 1;
+                        }
+                    } else if key == "invert" {
+                        if let ControlValue::Bool(inv) = value {
+                            dlg.color_range_studio.invert = inv;
+                        }
+                    }
+                }
+                DialogKind::KeyboardShortcuts => {
+                    need_sync = true;
+                }
+                DialogKind::Settings => {
+                    if key == "category" {
+                        if let ControlValue::Choice(cat) = value {
+                            dlg.settings_category = cat;
+                            need_sync = true;
+                        }
+                    }
+                }
+                DialogKind::Liquify => {
+                    if key == "reset_mesh" && matches!(value, ControlValue::Bool(true)) {
+                        dlg.values
+                            .insert("reset_mesh".into(), ControlValue::Bool(false));
+                        need_sync = true;
+                        // Reset mesh immediately below once borrow of self.active_dialog ends
+                    }
+                }
                 _ => {}
+            }
+        }
+        // Handle Liquify mesh reset cleanly outside active_dialog borrow
+        if key == "reset_mesh"
+            && matches!(value, ControlValue::Bool(true))
+            && self
+                .active_dialog
+                .as_ref()
+                .is_some_and(|d| d.spec.kind == DialogKind::Liquify)
+        {
+            if let Some(lq) = self.liquify_live.take() {
+                if let Some(tab) = self.tabs.get_mut(lq.tab_idx) {
+                    if let Some(layer) = tab.doc.layer_mut(lq.layer_id) {
+                        layer.content = LayerContent::Raster(Arc::new(lq.orig_surface));
+                        tab.doc.revision += 1;
+                    }
+                }
             }
         }
         self.refresh_dialog_preview();
@@ -1743,6 +2166,25 @@ impl RussetSession {
                     if changed {
                         let sc = dlg.gradient_studio.selected_color();
                         dlg.values.insert("stop_rgb".into(), ControlValue::Rgb(sc));
+                    }
+                }
+                InteractiveCanvasKind::ColorRangeMatte => {
+                    if matches!(phase, 0 | 1) {
+                        if let Some(rgb) = dlg.color_range_studio.pointer_pick(x, y, w, h) {
+                            dlg.values
+                                .insert("target_rgb".into(), ControlValue::Rgb(rgb));
+                            dlg.values
+                                .insert("select_mode".into(), ControlValue::Choice(0));
+                            changed = true;
+                        }
+                    }
+                }
+                InteractiveCanvasKind::AnchorGrid3x3 => {
+                    if phase == 0 {
+                        if let Some(a) = dlg.anchor_grid_studio.pointer_down(x, y, w, h) {
+                            dlg.values.insert("anchor".into(), ControlValue::Choice(a));
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -2008,6 +2450,101 @@ impl RussetSession {
                 }
             }
         }
+        if let Some((tab_idx, lid, orig_styles, orig_blending, orig_op, orig_bm)) =
+            self.layer_style_backup.take()
+        {
+            if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                if let Some(layer) = tab.doc.layer_mut(lid) {
+                    layer.styles = orig_styles;
+                    layer.blending = orig_blending;
+                    layer.opacity = orig_op;
+                    layer.blend_mode = orig_bm;
+                    tab.doc.revision += 1;
+                }
+            }
+        }
+    }
+
+    fn apply_layer_style_dialog_to_active(&mut self, dlg: &ActiveDialogState) {
+        let Some((tab_idx, lid, _, _, _, _)) = self.layer_style_backup.as_ref() else {
+            return;
+        };
+        let tab_idx = *tab_idx;
+        let lid = *lid;
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let Some(layer) = tab.doc.layer_mut(lid) else {
+            return;
+        };
+        let bm = BlendMode::ALL
+            .get(dlg.choice("blend_mode", 0))
+            .copied()
+            .unwrap_or(BlendMode::Normal);
+        let op = (dlg.float("opacity", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
+        let fill_op = (dlg.float("fill_opacity", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
+        layer.blend_mode = bm;
+        layer.opacity = op;
+        layer.blending.fill_opacity = fill_op;
+        layer.blending.knockout = match dlg.choice("knockout", 0) {
+            1 => Some(russet_core::LayerKnockout::Shallow),
+            2 => Some(russet_core::LayerKnockout::Deep),
+            _ => None,
+        };
+        let mut st = layer.styles.clone().unwrap_or_default();
+        st.enabled = dlg.bool("enable_effects", true);
+        st.fill_opacity = fill_op;
+        st.layer_opacity = op;
+        st.layer_blend_mode = bm;
+
+        let ds_on = dlg.bool("drop_shadow", false);
+        if ds_on || st.drop_shadow.is_some() {
+            let mut ds = st.drop_shadow.unwrap_or_default();
+            ds.enabled = ds_on;
+            ds.distance = dlg.float("ds_distance", 8.0);
+            ds.size = dlg.float("ds_size", 10.0);
+            ds.opacity = (dlg.float("ds_opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32;
+            ds.color = dlg.rgb("ds_color", [0, 0, 0]);
+            st.drop_shadow = Some(ds);
+        }
+        let sk_on = dlg.bool("stroke", false);
+        if sk_on || st.stroke.is_some() {
+            let mut sk = st.stroke.clone().unwrap_or_default();
+            sk.enabled = sk_on;
+            sk.size = dlg.int("stroke_size", 4).clamp(1, 250) as u32;
+            sk.position = match dlg.choice("stroke_pos", 0) {
+                1 => russet_core::StrokePosition::Inside,
+                2 => russet_core::StrokePosition::Center,
+                _ => russet_core::StrokePosition::Outside,
+            };
+            sk.color = dlg.rgb("stroke_color", [255, 255, 255]);
+            st.stroke = Some(sk);
+        }
+        let og_on = dlg.bool("outer_glow", false);
+        if og_on || st.outer_glow.is_some() {
+            let mut og = st.outer_glow.unwrap_or_default();
+            og.enabled = og_on;
+            og.size = dlg.float("og_size", 12.0);
+            og.color = dlg.rgb("og_color", [255, 232, 140]);
+            st.outer_glow = Some(og);
+        }
+        let bv_on = dlg.bool("bevel_emboss", false);
+        if bv_on || st.bevel_emboss.is_some() {
+            let mut bv = st.bevel_emboss.unwrap_or_default();
+            bv.enabled = bv_on;
+            bv.size = dlg.float("bevel_size", 6.0);
+            st.bevel_emboss = Some(bv);
+        }
+        let co_on = dlg.bool("color_overlay", false);
+        if co_on || st.color_overlay.is_some() {
+            let mut co = st.color_overlay.unwrap_or_default();
+            co.enabled = co_on;
+            co.color = dlg.rgb("co_color", [232, 106, 44]);
+            co.opacity = (dlg.float("co_opacity", 50.0) / 100.0).clamp(0.0, 1.0) as f32;
+            st.color_overlay = Some(co);
+        }
+        layer.styles = if st.has_any_enabled() { Some(st) } else { None };
+        tab.doc.revision += 1;
     }
 
     fn refresh_dialog_preview(&mut self) {
@@ -2015,6 +2552,31 @@ impl RussetSession {
             return;
         };
         if !dlg.spec.previewable {
+            return;
+        }
+        // Liquify warps interactively on canvas drag; never clobber live warps on slider change.
+        if dlg.spec.kind == DialogKind::Liquify {
+            return;
+        }
+        // Layer Style previews non-destructively on Layer::styles / blending / opacity.
+        if dlg.spec.kind == DialogKind::LayerStyle {
+            if !dlg.preview_enabled {
+                if let Some((tab_idx, lid, orig_styles, orig_blending, orig_op, orig_bm)) =
+                    self.layer_style_backup.clone()
+                {
+                    if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                        if let Some(layer) = tab.doc.layer_mut(lid) {
+                            layer.styles = orig_styles;
+                            layer.blending = orig_blending;
+                            layer.opacity = orig_op;
+                            layer.blend_mode = orig_bm;
+                            tab.doc.revision += 1;
+                        }
+                    }
+                }
+            } else {
+                self.apply_layer_style_dialog_to_active(&dlg);
+            }
             return;
         }
         if !dlg.preview_enabled {
@@ -2053,11 +2615,22 @@ impl RussetSession {
         let Some(dlg) = self.active_dialog.take() else {
             return UpdateHints::default();
         };
+        if dlg.spec.kind == DialogKind::LayerStyle {
+            self.apply_layer_style_dialog_to_active(&dlg);
+            self.layer_style_backup = None;
+            if let Some(tab) = self.active_tab_mut() {
+                tab.commit_state("Layer Style");
+            }
+            self.status_message = "Applied Layer Style".into();
+            return UpdateHints::all();
+        }
         if dlg.spec.previewable {
-            if had_liquify {
+            if had_liquify || dlg.spec.kind == DialogKind::Liquify {
                 self.dialog_backup = None;
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.commit_state("Liquify");
+                if had_liquify {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.commit_state("Liquify");
+                    }
                 }
             } else if self.dialog_backup.is_none() || !dlg.preview_enabled {
                 // Apply fresh on commit when preview was disabled
@@ -2078,6 +2651,172 @@ impl RussetSession {
         }
 
         match dlg.spec.kind {
+            DialogKind::ColorRange => {
+                let tab_idx = self.active_tab;
+                if let Some(surf) = self
+                    .tabs
+                    .get_mut(tab_idx)
+                    .and_then(|t| t.ensure_composite_rgba8().cloned())
+                {
+                    let mask_bytes = dlg.color_range_studio.build_selection_mask(&surf);
+                    if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                        tab.doc.selection = Some(Arc::new(SelectionMask {
+                            width: surf.width(),
+                            height: surf.height(),
+                            coverage: mask_bytes,
+                        }));
+                        tab.clear_contour_cache();
+                        tab.doc.revision += 1;
+                        self.status_message = "Created Color Range selection".into();
+                    }
+                }
+            }
+            DialogKind::RotateArbitrary => {
+                let deg = dlg.float("angle", 15.0);
+                let signed_deg = if dlg.choice("dir", 0) == 1 { -deg } else { deg };
+                if signed_deg.abs() > 1e-3 {
+                    let rad = signed_deg.to_radians();
+                    let cos_a = rad.cos();
+                    let sin_a = rad.sin();
+                    if let Some(tab) = self.active_tab_mut() {
+                        let ow = tab.doc.width as f64;
+                        let oh = tab.doc.height as f64;
+                        let nw = (ow * cos_a.abs() + oh * sin_a.abs()).ceil().max(1.0) as u32;
+                        let nh = (ow * sin_a.abs() + oh * cos_a.abs()).ceil().max(1.0) as u32;
+                        let ocx = ow * 0.5;
+                        let ocy = oh * 0.5;
+                        let ncx = nw as f64 * 0.5;
+                        let ncy = nh as f64 * 0.5;
+                        // Forward mapping: src (x, y) -> dst (dx, dy) rotated by `rad` about center
+                        let tx = ncx - cos_a * ocx + sin_a * ocy;
+                        let ty = ncy - sin_a * ocx - cos_a * ocy;
+                        let xform = russet_core::AffineTransform {
+                            a: cos_a,
+                            b: sin_a,
+                            c: -sin_a,
+                            d: cos_a,
+                            tx,
+                            ty,
+                        };
+                        let doc_depth = tab.doc.depth;
+                        let doc_enc = tab.doc.color_encoding;
+                        for layer in &mut tab.doc.layers {
+                            if let LayerContent::Raster(ref s) = layer.content {
+                                let rot = russet_imaging::resample_affine(
+                                    s, xform, nw, nh, doc_depth, doc_enc,
+                                );
+                                layer.content = LayerContent::Raster(Arc::new(rot));
+                            }
+                        }
+                        tab.doc.width = nw;
+                        tab.doc.height = nh;
+                        tab.doc.selection = None;
+                        tab.clear_contour_cache();
+                        tab.commit_state("Rotate Canvas");
+                        self.status_message =
+                            format!("Rotated canvas {signed_deg:.1}° ({nw}x{nh})");
+                    }
+                }
+            }
+            DialogKind::ImageSize => {
+                let nw = dlg.int("width", 1920).clamp(1, 30000) as u32;
+                let nh = dlg.int("height", 1080).clamp(1, 30000) as u32;
+                let dpi = dlg.int("resolution", 72).clamp(1, 2400) as f32;
+                let method = match dlg.choice("resample", 0) {
+                    1 => russet_imaging::ResamplingMethod::BicubicSmoother,
+                    2 => russet_imaging::ResamplingMethod::BicubicSharper,
+                    3 => russet_imaging::ResamplingMethod::Bilinear,
+                    4 => russet_imaging::ResamplingMethod::Nearest,
+                    _ => russet_imaging::ResamplingMethod::Bicubic,
+                };
+                let do_resample = dlg.bool("do_resample", true);
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.doc.dpi = dpi;
+                    if do_resample && (nw != tab.doc.width || nh != tab.doc.height) {
+                        for layer in &mut tab.doc.layers {
+                            if let LayerContent::Raster(ref s) = layer.content {
+                                if let Ok(resized) = russet_imaging::resize(s, nw, nh, method) {
+                                    layer.content = LayerContent::Raster(Arc::new(resized));
+                                }
+                            }
+                        }
+                        tab.doc.width = nw;
+                        tab.doc.height = nh;
+                        tab.doc.selection = None;
+                        tab.clear_contour_cache();
+                    }
+                    tab.commit_state("Image Size");
+                    self.status_message = format!("Resized image to {nw}x{nh} @ {dpi:.0} ppi");
+                }
+            }
+            DialogKind::CanvasSize => {
+                let rel = dlg.bool("relative", false);
+                let anchor = dlg.choice("anchor", 0);
+                let ext = match dlg.choice("extension_color", 0) {
+                    1 => [self.bg_color[0], self.bg_color[1], self.bg_color[2], 255],
+                    2 => [self.fg_color[0], self.fg_color[1], self.fg_color[2], 255],
+                    3 => [255, 255, 255, 255],
+                    4 => [0, 0, 0, 255],
+                    5 => [128, 128, 128, 255],
+                    _ => [0, 0, 0, 0],
+                };
+                if let Some(tab) = self.active_tab_mut() {
+                    let ow = tab.doc.width as i64;
+                    let oh = tab.doc.height as i64;
+                    let w_in = dlg.int("width", ow);
+                    let h_in = dlg.int("height", oh);
+                    let nw = (if rel { ow + w_in } else { w_in }).clamp(1, 30000) as u32;
+                    let nh = (if rel { oh + h_in } else { h_in }).clamp(1, 30000) as u32;
+                    if nw != tab.doc.width || nh != tab.doc.height {
+                        let dx = match anchor {
+                            1 | 4 | 6 => 0i32,
+                            3 | 5 | 8 => nw as i32 - tab.doc.width as i32,
+                            _ => (nw as i32 - tab.doc.width as i32) / 2,
+                        };
+                        let dy = match anchor {
+                            1..=3 => 0i32,
+                            6..=8 => nh as i32 - tab.doc.height as i32,
+                            _ => (nh as i32 - tab.doc.height as i32) / 2,
+                        };
+                        for layer in &mut tab.doc.layers {
+                            if let LayerContent::Raster(ref s) = layer.content {
+                                let fill = if layer.is_background {
+                                    ext
+                                } else {
+                                    [0, 0, 0, 0]
+                                };
+                                let mut out = Surface::filled(nw, nh, fill);
+                                let sw = s.width() as i32;
+                                let sh = s.height() as i32;
+                                for sy in 0..sh {
+                                    let ty = sy + dy;
+                                    if ty < 0 || ty >= nh as i32 {
+                                        continue;
+                                    }
+                                    for sx in 0..sw {
+                                        let tx = sx + dx;
+                                        if tx < 0 || tx >= nw as i32 {
+                                            continue;
+                                        }
+                                        out.set_pixel(
+                                            tx as u32,
+                                            ty as u32,
+                                            s.get_pixel(sx as u32, sy as u32),
+                                        );
+                                    }
+                                }
+                                layer.content = LayerContent::Raster(Arc::new(out));
+                            }
+                        }
+                        tab.doc.width = nw;
+                        tab.doc.height = nh;
+                        tab.doc.selection = None;
+                        tab.clear_contour_cache();
+                        tab.commit_state("Canvas Size");
+                        self.status_message = format!("Canvas resized to {nw}x{nh}");
+                    }
+                }
+            }
             DialogKind::GradientEditor => {
                 let def = dlg
                     .gradient_studio

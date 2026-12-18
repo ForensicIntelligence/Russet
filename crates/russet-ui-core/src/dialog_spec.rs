@@ -7,19 +7,97 @@
 use std::collections::BTreeMap;
 
 use crate::interactive_studios::{
-    CurvesStudioState, GradientEditorState, Histogram256, InteractiveCanvasKind, LevelsStudioState,
+    AnchorGridStudioState, ColorRangeStudioState, CurvesStudioState, GradientEditorState,
+    Histogram256, InteractiveCanvasKind, LevelsStudioState,
 };
 use russet_core::{GradientInterpolationMethod, PixelDepth, Surface};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{
-    black_and_white_calibrated, box_blur, brightness_contrast, build_levels_lut8, channel_mixer,
-    color_balance, curves, dust_and_scratches, emboss, exposure, find_edges, gradient_map,
-    hue_saturation, levels, median, oil_paint, polar_coordinates, radial_blur_zoom, reduce_noise,
-    ripple, selective_color, smart_blur, zigzag, BlackWhiteWeights, ColorBalanceParams,
-    ColorBalanceTriplet, HueSatValues, HueSaturationParams, LevelsChannel, OilPaintParams,
-    PolarMode, ReduceNoiseParams, RippleSize, SmartBlurMode, SmartBlurQuality, SphereMode,
-    ZigZagStyle,
+    black_and_white_calibrated, blur_gallery, box_blur, brightness_contrast, build_levels_lut8,
+    channel_mixer, color_balance, color_halftone, crystallize, curves, develop_camera_raw,
+    dust_and_scratches, emboss, exposure, find_edges, gradient_map, hue_saturation, lens_blur,
+    levels, median, oil_paint, pointillize, polar_coordinates, radial_blur_spin, radial_blur_zoom,
+    reduce_noise, ripple, selective_color, shadows_highlights, smart_blur, smart_sharpen, wave,
+    zigzag, BlackWhiteWeights, BlurGalleryParams, CameraRawParams, ColorBalanceParams,
+    ColorBalanceTriplet, HueSatRange, HueSatValues, HueSaturationParams, LensBlurParams,
+    LevelsChannel, OilPaintParams, PolarMode, ReduceNoiseParams, RippleSize,
+    ShadowsHighlightsParams, SmartBlurMode, SmartBlurQuality, SmartSharpenParams, SphereMode,
+    WaveParams, WaveType, ZigZagStyle,
 };
+
+/// All 21 Photoshop 27.2.0 Settings / Preferences categories.
+pub const SETTINGS_CATEGORIES: &[&str] = &[
+    "General",
+    "Interface",
+    "Workspace",
+    "Notifications",
+    "Tools",
+    "History",
+    "File Handling",
+    "Export",
+    "Performance",
+    "Image Processing",
+    "Scratch Disks",
+    "Cursors",
+    "Transparency & Gamut",
+    "Units & Rulers",
+    "Guides, Grid & Slices",
+    "Plugins",
+    "Type",
+    "Enhanced Controls",
+    "Technology Previews",
+    "Product Improvement",
+    "Camera Raw",
+];
+
+/// Photoshop Photo Filter preset names & RGB values (matches PS 27.2.0 Photo Filter list).
+pub const PHOTO_FILTER_PRESETS: &[(&str, [u8; 3])] = &[
+    ("Warming Filter (85)", [236, 138, 0]),
+    ("Warming Filter (LBA)", [250, 150, 0]),
+    ("Warming Filter (81)", [235, 177, 19]),
+    ("Cooling Filter (80)", [0, 109, 255]),
+    ("Cooling Filter (LBB)", [0, 93, 255]),
+    ("Cooling Filter (82)", [0, 181, 255]),
+    ("Red", [234, 26, 26]),
+    ("Orange", [243, 132, 23]),
+    ("Yellow", [249, 227, 28]),
+    ("Green", [25, 201, 25]),
+    ("Cyan", [29, 203, 234]),
+    ("Blue", [29, 53, 234]),
+    ("Violet", [155, 29, 234]),
+    ("Magenta", [227, 24, 227]),
+    ("Sepia", [172, 122, 51]),
+    ("Deep Red", [255, 0, 0]),
+    ("Deep Blue", [0, 34, 205]),
+    ("Deep Emerald", [0, 141, 0]),
+    ("Deep Yellow", [255, 213, 0]),
+    ("Underwater", [0, 194, 177]),
+    ("Custom Color", [236, 138, 0]),
+];
+
+pub const PHOTO_FILTER_PRESET_NAMES: &[&str] = &[
+    "Warming Filter (85)",
+    "Warming Filter (LBA)",
+    "Warming Filter (81)",
+    "Cooling Filter (80)",
+    "Cooling Filter (LBB)",
+    "Cooling Filter (82)",
+    "Red",
+    "Orange",
+    "Yellow",
+    "Green",
+    "Cyan",
+    "Blue",
+    "Violet",
+    "Magenta",
+    "Sepia",
+    "Deep Red",
+    "Deep Blue",
+    "Deep Emerald",
+    "Deep Yellow",
+    "Underwater",
+    "Custom Color",
+];
 
 /// Every dialog supported across macOS, Windows, and Linux native shells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -302,11 +380,46 @@ pub struct ActiveDialogState {
     pub curves_studio: CurvesStudioState,
     pub levels_studio: LevelsStudioState,
     pub gradient_studio: GradientEditorState,
+    pub color_range_studio: ColorRangeStudioState,
+    pub anchor_grid_studio: AnchorGridStudioState,
+    /// Per-range `[hue, sat, lightness]` for Hue/Saturation (0=Master, 1..6=R,Y,G,C,B,M).
+    pub hue_sat_ranges: [[i32; 3]; 7],
+    /// Per-tone `[cyan_red, magenta_green, yellow_blue]` for Color Balance (0=Shadows, 1=Midtones, 2=Highlights).
+    pub color_bal_tones: [[i32; 3]; 3],
+    /// Per-output-channel `[red, green, blue, constant]` for Channel Mixer (0=R, 1=G, 2=B).
+    pub channel_mixer_rows: [[f64; 4]; 3],
+    /// Selected Preferences / Settings category index (`0..SETTINGS_CATEGORIES.len()`).
+    pub settings_category: usize,
+    /// Original aspect ratio `(width, height)` captured when opening Image Size.
+    pub orig_doc_dims: (u32, u32),
 }
 
 impl ActiveDialogState {
     pub fn open(kind: DialogKind) -> Self {
         let spec = build_dialog_spec(kind);
+        let values = Self::default_values_for(&spec);
+        Self {
+            preview_enabled: spec.previewable,
+            spec,
+            values,
+            curves_studio: CurvesStudioState::default(),
+            levels_studio: LevelsStudioState::default(),
+            gradient_studio: GradientEditorState::default(),
+            color_range_studio: ColorRangeStudioState::default(),
+            anchor_grid_studio: AnchorGridStudioState::default(),
+            hue_sat_ranges: [[0; 3]; 7],
+            color_bal_tones: [[0; 3]; 3],
+            channel_mixer_rows: [
+                [100.0, 0.0, 0.0, 0.0],
+                [0.0, 100.0, 0.0, 0.0],
+                [0.0, 0.0, 100.0, 0.0],
+            ],
+            settings_category: 0,
+            orig_doc_dims: (1920, 1080),
+        }
+    }
+
+    pub fn default_values_for(spec: &DialogSpec) -> BTreeMap<String, ControlValue> {
         let mut values = BTreeMap::new();
         for c in &spec.controls {
             match *c {
@@ -333,13 +446,36 @@ impl ActiveDialogState {
                 | DialogControl::Separator => {}
             }
         }
-        Self {
-            preview_enabled: spec.previewable,
-            spec,
-            values,
-            curves_studio: CurvesStudioState::default(),
-            levels_studio: LevelsStudioState::default(),
-            gradient_studio: GradientEditorState::default(),
+        values
+    }
+
+    pub fn reset_to_defaults(&mut self) {
+        self.values = Self::default_values_for(&self.spec);
+        self.curves_studio.reset_all();
+        self.levels_studio = LevelsStudioState {
+            histogram: self.levels_studio.histogram.clone(),
+            ..Default::default()
+        };
+        self.anchor_grid_studio.anchor = 0;
+        self.hue_sat_ranges = [[0; 3]; 7];
+        self.color_bal_tones = [[0; 3]; 3];
+        self.channel_mixer_rows = [
+            [100.0, 0.0, 0.0, 0.0],
+            [0.0, 100.0, 0.0, 0.0],
+            [0.0, 0.0, 100.0, 0.0],
+        ];
+        if matches!(
+            self.spec.kind,
+            DialogKind::ImageSize | DialogKind::CanvasSize
+        ) {
+            self.values.insert(
+                "width".into(),
+                ControlValue::Int(self.orig_doc_dims.0 as i64),
+            );
+            self.values.insert(
+                "height".into(),
+                ControlValue::Int(self.orig_doc_dims.1 as i64),
+            );
         }
     }
 
@@ -359,6 +495,8 @@ impl ActiveDialogState {
             InteractiveCanvasKind::CurvesGraph => self.curves_studio.render_rgba8(w, h),
             InteractiveCanvasKind::LevelsHistogram => self.levels_studio.render_rgba8(w, h),
             InteractiveCanvasKind::GradientBar => self.gradient_studio.render_rgba8(w, h),
+            InteractiveCanvasKind::ColorRangeMatte => self.color_range_studio.render_rgba8(w, h),
+            InteractiveCanvasKind::AnchorGrid3x3 => self.anchor_grid_studio.render_rgba8(w, h),
         }
     }
 
@@ -510,15 +648,35 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Image Size",
             ok_label: "OK",
-            width: 380.0,
+            width: 420.0,
             previewable: false,
             controls: vec![
+                dropdown(
+                    "fit_to",
+                    "Fit To",
+                    &[
+                        "Original Size",
+                        "1920 x 1080 px (HD)",
+                        "3840 x 2160 px (4K UHD)",
+                        "1024 x 1024 px (Square)",
+                        "8 x 10 in @ 300 ppi",
+                    ],
+                    0,
+                ),
                 int_field("width", "Width", 1, 30000, 1920, "px"),
                 int_field("height", "Height", 1, 30000, 1080, "px"),
+                dropdown(
+                    "units",
+                    "Units",
+                    &["Pixels", "Percent", "Inches", "Centimeters"],
+                    0,
+                ),
+                int_field("resolution", "Resolution", 1, 2400, 72, "ppi"),
                 toggle("constrain", "Constrain Proportions", true),
+                toggle("do_resample", "Resample", true),
                 dropdown(
                     "resample",
-                    "Resample",
+                    "Method",
                     &[
                         "Bicubic Automatic",
                         "Bicubic Smoother",
@@ -534,11 +692,25 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Canvas Size",
             ok_label: "OK",
-            width: 380.0,
+            width: 410.0,
             previewable: false,
             controls: vec![
                 int_field("width", "Width", 1, 30000, 1920, "px"),
                 int_field("height", "Height", 1, 30000, 1080, "px"),
+                dropdown(
+                    "units",
+                    "Units",
+                    &["Pixels", "Percent", "Inches", "Centimeters"],
+                    0,
+                ),
+                toggle("relative", "Relative", false),
+                Separator,
+                DialogControl::InteractiveCanvas {
+                    key: "anchor_grid",
+                    kind: InteractiveCanvasKind::AnchorGrid3x3,
+                    width: 112,
+                    height: 112,
+                },
                 dropdown(
                     "anchor",
                     "Anchor",
@@ -552,6 +724,19 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                         "Bottom Left",
                         "Bottom",
                         "Bottom Right",
+                    ],
+                    0,
+                ),
+                dropdown(
+                    "extension_color",
+                    "Canvas Extension",
+                    &[
+                        "Transparent",
+                        "Background",
+                        "Foreground",
+                        "White",
+                        "Black",
+                        "Gray",
                     ],
                     0,
                 ),
@@ -648,19 +833,20 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Brightness/Contrast",
             ok_label: "OK",
-            width: 360.0,
+            width: 390.0,
             previewable: true,
             controls: vec![
                 slider("brightness", "Brightness", -150.0, 150.0, 0.0, "", 0),
-                slider("contrast", "Contrast", -50.0, 100.0, 0.0, "", 0),
+                slider("contrast", "Contrast", -100.0, 100.0, 0.0, "", 0),
                 toggle("legacy", "Use Legacy", false),
+                toggle("auto_bc", "Auto Brightness/Contrast", false),
             ],
         },
         DialogKind::Exposure => DialogSpec {
             kind,
             title: "Exposure",
             ok_label: "OK",
-            width: 360.0,
+            width: 390.0,
             previewable: true,
             controls: vec![
                 slider("exposure", "Exposure", -20.0, 20.0, 0.0, "EV", 2),
@@ -672,7 +858,7 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Vibrance",
             ok_label: "OK",
-            width: 360.0,
+            width: 390.0,
             previewable: true,
             controls: vec![
                 slider("vibrance", "Vibrance", -100.0, 100.0, 0.0, "", 0),
@@ -683,9 +869,17 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Hue/Saturation",
             ok_label: "OK",
-            width: 380.0,
+            width: 400.0,
             previewable: true,
             controls: vec![
+                dropdown(
+                    "range",
+                    "Color Range",
+                    &[
+                        "Master", "Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas",
+                    ],
+                    0,
+                ),
                 slider("hue", "Hue", -180.0, 180.0, 0.0, "°", 0),
                 slider("saturation", "Saturation", -100.0, 100.0, 0.0, "", 0),
                 slider("lightness", "Lightness", -100.0, 100.0, 0.0, "", 0),
@@ -696,9 +890,10 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Color Balance",
             ok_label: "OK",
-            width: 380.0,
+            width: 400.0,
             previewable: true,
             controls: vec![
+                dropdown("tone", "Tone", &["Shadows", "Midtones", "Highlights"], 1),
                 slider("cyan_red", "Cyan / Red", -100.0, 100.0, 0.0, "", 0),
                 slider(
                     "magenta_green",
@@ -717,7 +912,7 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Black & White",
             ok_label: "OK",
-            width: 380.0,
+            width: 400.0,
             previewable: true,
             controls: vec![
                 slider("red", "Reds", -200.0, 300.0, 40.0, "%", 0),
@@ -738,12 +933,13 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Photo Filter",
             ok_label: "OK",
-            width: 360.0,
+            width: 400.0,
             previewable: true,
             controls: vec![
+                dropdown("preset", "Filter", PHOTO_FILTER_PRESET_NAMES, 0),
                 ColorRgb {
                     key: "rgb",
-                    label: "Filter Color",
+                    label: "Color",
                     default: [236, 138, 0],
                 },
                 slider("density", "Density", 1.0, 100.0, 25.0, "%", 0),
@@ -754,14 +950,15 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Channel Mixer",
             ok_label: "OK",
-            width: 380.0,
+            width: 400.0,
             previewable: true,
             controls: vec![
-                slider("red", "Red", -200.0, 200.0, 40.0, "%", 0),
-                slider("green", "Green", -200.0, 200.0, 40.0, "%", 0),
-                slider("blue", "Blue", -200.0, 200.0, 20.0, "%", 0),
+                dropdown("output_channel", "Output Channel", &["Red", "Green", "Blue"], 0),
+                slider("red", "Red", -200.0, 200.0, 100.0, "%", 0),
+                slider("green", "Green", -200.0, 200.0, 0.0, "%", 0),
+                slider("blue", "Blue", -200.0, 200.0, 0.0, "%", 0),
                 slider("constant", "Constant", -200.0, 200.0, 0.0, "%", 0),
-                toggle("monochrome", "Monochrome", true),
+                toggle("monochrome", "Monochrome", false),
             ],
         },
         DialogKind::Posterize => DialogSpec {
@@ -890,11 +1087,14 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Radial Blur",
             ok_label: "OK",
-            width: 360.0,
+            width: 390.0,
             previewable: true,
             controls: vec![
                 int_field("amount", "Amount", 1, 100, 15, ""),
                 dropdown("method", "Blur Method", &["Spin", "Zoom"], 1),
+                dropdown("quality", "Quality", &["Draft", "Good", "Best"], 2),
+                slider("center_x", "Blur Center X", 0.0, 100.0, 50.0, "%", 0),
+                slider("center_y", "Blur Center Y", 0.0, 100.0, 50.0, "%", 0),
             ],
         },
         DialogKind::SurfaceBlur => DialogSpec {
@@ -1193,21 +1393,50 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Settings",
             ok_label: "OK",
-            width: 440.0,
+            width: 520.0,
             previewable: false,
             controls: vec![
+                dropdown("category", "Category", SETTINGS_CATEGORIES, 0),
+                Separator,
                 dropdown(
                     "engine_mode",
                     "Imaging Engine Mode",
                     &["Photoshop 27.2 Calibrated", "Native / Legacy"],
                     0,
                 ),
+                dropdown(
+                    "color_picker",
+                    "Color Picker",
+                    &["Russet / Adobe Spectrum", "System Color Picker"],
+                    0,
+                ),
+                dropdown(
+                    "interpolation",
+                    "Image Interpolation",
+                    &[
+                        "Bicubic Automatic",
+                        "Bicubic Smoother",
+                        "Bicubic Sharper",
+                        "Bilinear",
+                        "Nearest Neighbor",
+                    ],
+                    0,
+                ),
                 toggle("show_global_menu", "Show Global OS Menu Bar", true),
                 toggle("show_in_app_menu", "Show In-App Menu Bar", false),
                 toggle("scrubby_zoom", "Scrubby Zoom", true),
                 toggle("open_as_tabs", "Open Documents as Tabs", true),
+                toggle("auto_show_home", "Auto-Show Home Screen", true),
+                toggle("legacy_new_doc", "Use Legacy New Document Interface", false),
+                toggle("gpu_accel", "Use Graphics Processor (Metal/Vulkan/DX12)", true),
                 int_field("history_states", "History States", 10, 1000, 50, ""),
                 int_field("grid_spacing", "Gridline Every", 8, 512, 64, "px"),
+                dropdown(
+                    "ruler_units",
+                    "Ruler Units",
+                    &["Pixels", "Inches", "Centimeters", "Millimeters", "Points"],
+                    0,
+                ),
             ],
         },
         DialogKind::ExportAs => DialogSpec {
@@ -1481,6 +1710,344 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 slider("detail", "Detail / Contrast", 0.0, 50.0, 10.0, "", 0),
             ],
         },
+        DialogKind::ShadowsHighlights => DialogSpec {
+            kind,
+            title: "Shadows/Highlights",
+            ok_label: "OK",
+            width: 420.0,
+            previewable: true,
+            controls: vec![
+                InfoText {
+                    text: "Shadows",
+                },
+                slider("shadow_amount", "Amount", 0.0, 100.0, 35.0, "%", 0),
+                slider("shadow_tone", "Tone", 0.0, 100.0, 50.0, "%", 0),
+                slider("shadow_radius", "Radius", 1.0, 2500.0, 30.0, "px", 0),
+                Separator,
+                InfoText {
+                    text: "Highlights",
+                },
+                slider("highlight_amount", "Amount", 0.0, 100.0, 0.0, "%", 0),
+                slider("highlight_tone", "Tone", 0.0, 100.0, 50.0, "%", 0),
+                slider("highlight_radius", "Radius", 1.0, 2500.0, 30.0, "px", 0),
+                Separator,
+                InfoText {
+                    text: "Adjustments",
+                },
+                slider("color_correction", "Color", -100.0, 100.0, 20.0, "", 0),
+                slider("midtone_contrast", "Midtone", -100.0, 100.0, 0.0, "", 0),
+            ],
+        },
+        DialogKind::LensBlur => DialogSpec {
+            kind,
+            title: "Lens Blur",
+            ok_label: "OK",
+            width: 420.0,
+            previewable: true,
+            controls: vec![
+                dropdown(
+                    "depth_source",
+                    "Depth Map Source",
+                    &["None", "Layer Mask", "Transparency"],
+                    0,
+                ),
+                slider("focal_distance", "Blur Focal Distance", 0.0, 255.0, 0.0, "", 0),
+                toggle("invert_depth", "Invert Depth Map", false),
+                Separator,
+                dropdown(
+                    "iris_shape",
+                    "Iris Shape",
+                    &[
+                        "Triangle (3)",
+                        "Square (4)",
+                        "Pentagon (5)",
+                        "Hexagon (6)",
+                        "Heptagon (7)",
+                        "Octagon (8)",
+                    ],
+                    3,
+                ),
+                slider("radius", "Radius", 0.0, 100.0, 12.0, "px", 0),
+                slider("blade_curvature", "Blade Curvature", 0.0, 100.0, 0.0, "", 0),
+                slider("rotation", "Rotation", 0.0, 360.0, 0.0, "°", 0),
+                Separator,
+                slider("specular_brightness", "Specular Brightness", 0.0, 100.0, 0.0, "", 0),
+                slider("specular_threshold", "Threshold", 0.0, 255.0, 255.0, "", 0),
+                slider("noise_amount", "Noise Amount", 0.0, 100.0, 0.0, "%", 0),
+                toggle("monochromatic", "Monochromatic", true),
+            ],
+        },
+        DialogKind::SmartSharpen => DialogSpec {
+            kind,
+            title: "Smart Sharpen",
+            ok_label: "OK",
+            width: 410.0,
+            previewable: true,
+            controls: vec![
+                slider("amount", "Amount", 1.0, 500.0, 100.0, "%", 0),
+                slider("radius", "Radius", 0.1, 64.0, 1.5, "px", 1),
+                slider("reduce_noise", "Reduce Noise", 0.0, 100.0, 10.0, "%", 0),
+                dropdown(
+                    "remove",
+                    "Remove",
+                    &["Lens Blur", "Gaussian Blur", "Motion Blur"],
+                    0,
+                ),
+                Separator,
+                slider("shadow_fade", "Fade Shadows", 0.0, 100.0, 0.0, "%", 0),
+                slider("highlight_fade", "Fade Highlights", 0.0, 100.0, 0.0, "%", 0),
+            ],
+        },
+        DialogKind::LayerStyle => DialogSpec {
+            kind,
+            title: "Layer Style",
+            ok_label: "OK",
+            width: 460.0,
+            previewable: true,
+            controls: vec![
+                toggle("enable_effects", "Enable Layer Effects (fx)", true),
+                dropdown(
+                    "blend_mode",
+                    "Blend Mode",
+                    &[
+                        "Normal",
+                        "Dissolve",
+                        "Darken",
+                        "Multiply",
+                        "Color Burn",
+                        "Linear Burn",
+                        "Darker Color",
+                        "Lighten",
+                        "Screen",
+                        "Color Dodge",
+                        "Linear Dodge (Add)",
+                        "Lighter Color",
+                        "Overlay",
+                        "Soft Light",
+                        "Hard Light",
+                        "Vivid Light",
+                        "Linear Light",
+                        "Pin Light",
+                        "Hard Mix",
+                        "Difference",
+                        "Exclusion",
+                        "Subtract",
+                        "Divide",
+                        "Hue",
+                        "Saturation",
+                        "Color",
+                        "Luminosity",
+                    ],
+                    0,
+                ),
+                slider("opacity", "Opacity", 0.0, 100.0, 100.0, "%", 0),
+                slider("fill_opacity", "Fill Opacity", 0.0, 100.0, 100.0, "%", 0),
+                dropdown("knockout", "Knockout", &["None", "Shallow", "Deep"], 0),
+                Separator,
+                toggle("drop_shadow", "Drop Shadow", false),
+                slider("ds_distance", "Shadow Distance", 0.0, 120.0, 8.0, "px", 0),
+                slider("ds_size", "Shadow Size", 0.0, 120.0, 10.0, "px", 0),
+                slider("ds_opacity", "Shadow Opacity", 0.0, 100.0, 75.0, "%", 0),
+                ColorRgb {
+                    key: "ds_color",
+                    label: "Shadow Color",
+                    default: [0, 0, 0],
+                },
+                Separator,
+                toggle("stroke", "Stroke", false),
+                int_field("stroke_size", "Stroke Size", 1, 100, 4, "px"),
+                dropdown("stroke_pos", "Stroke Position", &["Outside", "Inside", "Center"], 0),
+                ColorRgb {
+                    key: "stroke_color",
+                    label: "Stroke Color",
+                    default: [255, 255, 255],
+                },
+                Separator,
+                toggle("outer_glow", "Outer Glow", false),
+                slider("og_size", "Glow Size", 0.0, 120.0, 12.0, "px", 0),
+                ColorRgb {
+                    key: "og_color",
+                    label: "Glow Color",
+                    default: [255, 232, 140],
+                },
+                toggle("bevel_emboss", "Bevel & Emboss", false),
+                slider("bevel_size", "Bevel Size", 1.0, 80.0, 6.0, "px", 0),
+                toggle("color_overlay", "Color Overlay", false),
+                ColorRgb {
+                    key: "co_color",
+                    label: "Overlay Color",
+                    default: [232, 106, 44],
+                },
+                slider("co_opacity", "Overlay Opacity", 0.0, 100.0, 50.0, "%", 0),
+            ],
+        },
+        DialogKind::CameraRaw => DialogSpec {
+            kind,
+            title: "Camera Raw Filter",
+            ok_label: "OK",
+            width: 440.0,
+            previewable: true,
+            controls: vec![
+                InfoText {
+                    text: "Basic Light & Color",
+                },
+                slider("temperature", "Temperature", -100.0, 100.0, 0.0, "", 0),
+                slider("tint", "Tint", -100.0, 100.0, 0.0, "", 0),
+                slider("exposure", "Exposure", -5.0, 5.0, 0.0, "EV", 2),
+                slider("contrast", "Contrast", -100.0, 100.0, 0.0, "", 0),
+                slider("highlights", "Highlights", -100.0, 100.0, 0.0, "", 0),
+                slider("shadows", "Shadows", -100.0, 100.0, 0.0, "", 0),
+                slider("whites", "Whites", -100.0, 100.0, 0.0, "", 0),
+                slider("blacks", "Blacks", -100.0, 100.0, 0.0, "", 0),
+                Separator,
+                InfoText {
+                    text: "Presence & Detail",
+                },
+                slider("texture", "Texture", -100.0, 100.0, 0.0, "", 0),
+                slider("clarity", "Clarity", -100.0, 100.0, 0.0, "", 0),
+                slider("dehaze", "Dehaze", -100.0, 100.0, 0.0, "", 0),
+                slider("vibrance", "Vibrance", -100.0, 100.0, 0.0, "", 0),
+                slider("saturation", "Saturation", -100.0, 100.0, 0.0, "", 0),
+                slider("sharpening", "Sharpening", 0.0, 150.0, 0.0, "", 0),
+                slider("noise_reduction", "Noise Reduction", 0.0, 100.0, 0.0, "", 0),
+                slider("vignette_amount", "Vignetting", -100.0, 100.0, 0.0, "", 0),
+            ],
+        },
+        DialogKind::Liquify => DialogSpec {
+            kind,
+            title: "Liquify",
+            ok_label: "OK",
+            width: 390.0,
+            previewable: true,
+            controls: vec![
+                InfoText {
+                    text: "Drag directly on the canvas to warp pixels live.",
+                },
+                dropdown(
+                    "mode",
+                    "Liquify Tool",
+                    &[
+                        "Forward Warp (W)",
+                        "Twirl Clockwise (C)",
+                        "Pucker (S)",
+                        "Bloat (B)",
+                        "Push Left (O)",
+                        "Reconstruct (R)",
+                    ],
+                    0,
+                ),
+                slider("brush_size", "Brush Size", 10.0, 600.0, 120.0, "px", 0),
+                slider("pressure", "Brush Pressure", 1.0, 100.0, 60.0, "%", 0),
+                slider("density", "Brush Density", 1.0, 100.0, 65.0, "%", 0),
+                slider("rate", "Brush Rate", 1.0, 100.0, 80.0, "%", 0),
+                Separator,
+                toggle("reset_mesh", "Restore All (Reset Mesh)", false),
+            ],
+        },
+        DialogKind::ColorRange => DialogSpec {
+            kind,
+            title: "Color Range",
+            ok_label: "OK",
+            width: 420.0,
+            previewable: false,
+            controls: vec![
+                dropdown(
+                    "select_mode",
+                    "Select",
+                    &[
+                        "Sampled Colors",
+                        "Reds",
+                        "Yellows",
+                        "Greens",
+                        "Cyans",
+                        "Blues",
+                        "Magentas",
+                        "Highlights",
+                        "Midtones",
+                        "Shadows",
+                    ],
+                    0,
+                ),
+                slider("fuzziness", "Fuzziness", 0.0, 200.0, 40.0, "", 0),
+                ColorRgb {
+                    key: "target_rgb",
+                    label: "Sampled Color",
+                    default: [180, 140, 100],
+                },
+                DialogControl::InteractiveCanvas {
+                    key: "color_range_matte",
+                    kind: InteractiveCanvasKind::ColorRangeMatte,
+                    width: 368,
+                    height: 164,
+                },
+                InfoText {
+                    text: "Click preview matte to sample a new target color.",
+                },
+                dropdown("preview_mode", "Preview", &["Selection", "Image"], 0),
+                toggle("invert", "Invert", false),
+            ],
+        },
+        DialogKind::FieldBlur | DialogKind::IrisBlur | DialogKind::TiltShiftBlur => DialogSpec {
+            kind,
+            title: match kind {
+                DialogKind::FieldBlur => "Field Blur",
+                DialogKind::IrisBlur => "Iris Blur",
+                _ => "Tilt-Shift Blur",
+            },
+            ok_label: "OK",
+            width: 390.0,
+            previewable: true,
+            controls: vec![
+                slider("blur", "Blur", 0.0, 100.0, 15.0, "px", 0),
+                slider("center_x", "Pin Center X", 0.0, 100.0, 50.0, "%", 0),
+                slider("center_y", "Pin Center Y", 0.0, 100.0, 50.0, "%", 0),
+                slider("light_bokeh", "Light Bokeh", 0.0, 100.0, 0.0, "%", 0),
+                slider("bokeh_color", "Bokeh Color", 0.0, 100.0, 0.0, "%", 0),
+            ],
+        },
+        DialogKind::ColorHalftone => DialogSpec {
+            kind,
+            title: "Color Halftone",
+            ok_label: "OK",
+            width: 380.0,
+            previewable: true,
+            controls: vec![
+                int_field("max_radius", "Max Radius", 4, 127, 8, "px"),
+                slider("angle_c", "Channel 1 Angle", -360.0, 360.0, 108.0, "°", 0),
+                slider("angle_m", "Channel 2 Angle", -360.0, 360.0, 162.0, "°", 0),
+                slider("angle_y", "Channel 3 Angle", -360.0, 360.0, 90.0, "°", 0),
+                slider("angle_k", "Channel 4 Angle", -360.0, 360.0, 45.0, "°", 0),
+            ],
+        },
+        DialogKind::Crystallize => DialogSpec {
+            kind,
+            title: "Crystallize",
+            ok_label: "OK",
+            width: 360.0,
+            previewable: true,
+            controls: vec![int_field("cell_size", "Cell Size", 3, 300, 12, "px")],
+        },
+        DialogKind::Pointillize => DialogSpec {
+            kind,
+            title: "Pointillize",
+            ok_label: "OK",
+            width: 360.0,
+            previewable: true,
+            controls: vec![int_field("cell_size", "Cell Size", 3, 300, 10, "px")],
+        },
+        DialogKind::Wave => DialogSpec {
+            kind,
+            title: "Wave",
+            ok_label: "OK",
+            width: 380.0,
+            previewable: true,
+            controls: vec![
+                int_field("generators", "Number of Generators", 1, 99, 5, ""),
+                slider("wavelength", "Wavelength", 1.0, 999.0, 40.0, "px", 0),
+                slider("amplitude", "Amplitude", 1.0, 200.0, 12.0, "px", 0),
+                dropdown("wave_type", "Type", &["Sine", "Triangle", "Square"], 0),
+            ],
+        },
         // Remaining specialized dialogs all get clean movable native parameter panels
         other => {
             let (title, previewable) = match other {
@@ -1489,21 +2056,8 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 DialogKind::ContentAwareFill => ("Content-Aware Fill", true),
                 DialogKind::Trim => ("Trim", false),
                 DialogKind::ColorLookup => ("Color Lookup", true),
-                DialogKind::ShadowsHighlights => ("Shadows/Highlights", true),
-                DialogKind::LensBlur => ("Lens Blur", true),
-                DialogKind::FieldBlur => ("Field Blur", true),
-                DialogKind::IrisBlur => ("Iris Blur", true),
-                DialogKind::TiltShiftBlur => ("Tilt-Shift Blur", true),
-                DialogKind::SmartSharpen => ("Smart Sharpen", true),
-                DialogKind::ColorHalftone => ("Color Halftone", true),
-                DialogKind::Crystallize => ("Crystallize", true),
-                DialogKind::Pointillize => ("Pointillize", true),
-                DialogKind::Wave => ("Wave", true),
                 DialogKind::Displace => ("Displace", true),
-                DialogKind::Liquify => ("Liquify", true),
-                DialogKind::ColorRange => ("Color Range", false),
                 DialogKind::SelectAndMask => ("Select and Mask", false),
-                DialogKind::LayerStyle => ("Layer Style", true),
                 DialogKind::ScaleEffects => ("Scale Effects", false),
                 DialogKind::FadeLastOp => ("Fade Last Operation", true),
                 DialogKind::FindReplaceText => ("Find and Replace Text", false),
@@ -1513,7 +2067,6 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 DialogKind::LoadSelection => ("Load Selection", false),
                 DialogKind::Calculations => ("Calculations", false),
                 DialogKind::Trap => ("Trap", false),
-                DialogKind::CameraRaw => ("Camera Raw Filter", true),
                 DialogKind::SearchCommands => ("Search Commands", false),
                 DialogKind::AiStudio => ("AI Studio (OpenRouter / OpenUncensored)", false),
                 DialogKind::LocalApiServer => ("Local Automation API (/v1 & /v2)", false),
@@ -1598,27 +2151,83 @@ pub fn apply_dialog_surface_op(
             true
         }
         DialogKind::HueSaturation => {
+            const PS_RANGE_BOUNDS: [[i32; 4]; 6] = [
+                [315, 345, 15, 45],
+                [15, 45, 75, 105],
+                [75, 105, 135, 165],
+                [135, 165, 195, 225],
+                [195, 225, 255, 285],
+                [255, 285, 315, 345],
+            ];
+            let mut ranges = dlg.hue_sat_ranges;
+            let active_r = dlg.choice("range", 0).min(6);
+            ranges[active_r] = [
+                dlg.float("hue", 0.0).round() as i32,
+                dlg.float("saturation", 0.0).round() as i32,
+                dlg.float("lightness", 0.0).round() as i32,
+            ];
+            let master = HueSatValues {
+                hue: ranges[0][0],
+                saturation: ranges[0][1],
+                lightness: ranges[0][2],
+            };
+            let mut sub_ranges = Vec::new();
+            for (i, bounds) in PS_RANGE_BOUNDS.iter().enumerate() {
+                let v = HueSatValues {
+                    hue: ranges[i + 1][0],
+                    saturation: ranges[i + 1][1],
+                    lightness: ranges[i + 1][2],
+                };
+                if !v.is_neutral() {
+                    sub_ranges.push(HueSatRange {
+                        bounds: *bounds,
+                        values: v,
+                    });
+                }
+            }
+            let colorize = dlg.bool("colorize", false);
             let params = HueSaturationParams {
-                colorize: dlg.bool("colorize", false),
-                master: HueSatValues {
-                    hue: dlg.float("hue", 0.0).round() as i32,
-                    saturation: dlg.float("saturation", 0.0).round() as i32,
-                    lightness: dlg.float("lightness", 0.0).round() as i32,
+                colorize,
+                colorization: if colorize {
+                    HueSatValues {
+                        hue: master.hue.rem_euclid(360),
+                        saturation: master.saturation.clamp(0, 100),
+                        lightness: master.lightness,
+                    }
+                } else {
+                    HueSatValues::default()
                 },
-                ..Default::default()
+                master,
+                ranges: sub_ranges,
             };
             *surface = hue_saturation(surface, &params);
             true
         }
         DialogKind::ColorBalance => {
+            let mut tones = dlg.color_bal_tones;
+            let active_t = dlg.choice("tone", 1).min(2);
+            tones[active_t] = [
+                dlg.float("cyan_red", 0.0).round() as i32,
+                dlg.float("magenta_green", 0.0).round() as i32,
+                dlg.float("yellow_blue", 0.0).round() as i32,
+            ];
             let p = ColorBalanceParams {
+                shadows: ColorBalanceTriplet {
+                    cyan_red: tones[0][0],
+                    magenta_green: tones[0][1],
+                    yellow_blue: tones[0][2],
+                },
                 midtones: ColorBalanceTriplet {
-                    cyan_red: dlg.float("cyan_red", 0.0).round() as i32,
-                    magenta_green: dlg.float("magenta_green", 0.0).round() as i32,
-                    yellow_blue: dlg.float("yellow_blue", 0.0).round() as i32,
+                    cyan_red: tones[1][0],
+                    magenta_green: tones[1][1],
+                    yellow_blue: tones[1][2],
+                },
+                highlights: ColorBalanceTriplet {
+                    cyan_red: tones[2][0],
+                    magenta_green: tones[2][1],
+                    yellow_blue: tones[2][2],
                 },
                 preserve_luminosity: dlg.bool("preserve_luminosity", true),
-                ..Default::default()
             };
             *surface = color_balance(surface, p);
             true
@@ -1660,15 +2269,19 @@ pub fn apply_dialog_surface_op(
             true
         }
         DialogKind::ChannelMixer => {
-            let r = dlg.float("red", 40.0);
-            let g = dlg.float("green", 40.0);
-            let b = dlg.float("blue", 20.0);
+            let mut rows = dlg.channel_mixer_rows;
+            let out_ch = dlg.choice("output_channel", 0).min(2);
+            let r = dlg.float("red", 100.0);
+            let g = dlg.float("green", 0.0);
+            let b = dlg.float("blue", 0.0);
             let c = dlg.float("constant", 0.0);
-            *surface = channel_mixer(
-                surface,
-                [[r, g, b, c], [r, g, b, c], [r, g, b, c]],
-                dlg.bool("monochrome", true),
-            );
+            let mono = dlg.bool("monochrome", false);
+            if mono {
+                rows = [[r, g, b, c], [r, g, b, c], [r, g, b, c]];
+            } else {
+                rows[out_ch] = [r, g, b, c];
+            }
+            *surface = channel_mixer(surface, rows, mono);
             true
         }
         DialogKind::Posterize => {
@@ -1737,12 +2350,14 @@ pub fn apply_dialog_surface_op(
             true
         }
         DialogKind::RadialBlur => {
-            *surface = radial_blur_zoom(
-                surface,
-                dlg.int("amount", 15).clamp(1, 100) as f64,
-                0.5,
-                0.5,
-            );
+            let amt = dlg.int("amount", 15).clamp(1, 100) as f64;
+            let cx = (dlg.float("center_x", 50.0) / 100.0).clamp(0.0, 1.0);
+            let cy = (dlg.float("center_y", 50.0) / 100.0).clamp(0.0, 1.0);
+            if dlg.choice("method", 1) == 0 {
+                *surface = radial_blur_spin(surface, amt, cx, cy);
+            } else {
+                *surface = radial_blur_zoom(surface, amt, cx, cy);
+            }
             true
         }
         DialogKind::SurfaceBlur => {
@@ -1912,6 +2527,135 @@ pub fn apply_dialog_surface_op(
                 dlg.int("ridges", 5).clamp(1, 20) as f64,
                 style,
             );
+            true
+        }
+        DialogKind::ShadowsHighlights => {
+            let p = ShadowsHighlightsParams {
+                shadow_amount: dlg.float("shadow_amount", 35.0),
+                shadow_tone: dlg.float("shadow_tone", 50.0),
+                shadow_radius: dlg.float("shadow_radius", 30.0),
+                highlight_amount: dlg.float("highlight_amount", 0.0),
+                highlight_tone: dlg.float("highlight_tone", 50.0),
+                highlight_radius: dlg.float("highlight_radius", 30.0),
+                color_correction: dlg.float("color_correction", 20.0),
+                midtone_contrast: dlg.float("midtone_contrast", 0.0),
+                ..Default::default()
+            };
+            *surface = shadows_highlights(surface, p);
+            true
+        }
+        DialogKind::LensBlur => {
+            let blades = match dlg.choice("iris_shape", 3) {
+                0 => 3,
+                1 => 4,
+                2 => 5,
+                4 => 7,
+                5 => 8,
+                _ => 6,
+            };
+            let p = LensBlurParams {
+                radius: dlg.float("radius", 12.0),
+                blades,
+                blade_curvature: dlg.float("blade_curvature", 0.0),
+                rotation: dlg.float("rotation", 0.0),
+                brightness: dlg.float("specular_brightness", 0.0),
+                threshold: dlg.float("specular_threshold", 255.0),
+                noise_amount: dlg.float("noise_amount", 0.0),
+                monochromatic: dlg.bool("monochromatic", true),
+                seed: 1,
+            };
+            *surface = lens_blur(surface, p);
+            true
+        }
+        DialogKind::SmartSharpen => {
+            let p = SmartSharpenParams {
+                amount: dlg.float("amount", 100.0),
+                radius: dlg.float("radius", 1.5),
+                reduce_noise: dlg.float("reduce_noise", 10.0),
+                shadow_fade: dlg.float("shadow_fade", 0.0),
+                highlight_fade: dlg.float("highlight_fade", 0.0),
+                ..Default::default()
+            };
+            *surface = smart_sharpen(surface, p);
+            true
+        }
+        DialogKind::CameraRaw => {
+            let p = CameraRawParams {
+                temperature: dlg.float("temperature", 0.0) as f32,
+                tint: dlg.float("tint", 0.0) as f32,
+                exposure: dlg.float("exposure", 0.0) as f32,
+                contrast: dlg.float("contrast", 0.0) as f32,
+                highlights: dlg.float("highlights", 0.0) as f32,
+                shadows: dlg.float("shadows", 0.0) as f32,
+                whites: dlg.float("whites", 0.0) as f32,
+                blacks: dlg.float("blacks", 0.0) as f32,
+                texture: dlg.float("texture", 0.0) as f32,
+                clarity: dlg.float("clarity", 0.0) as f32,
+                dehaze: dlg.float("dehaze", 0.0) as f32,
+                vibrance: dlg.float("vibrance", 0.0) as f32,
+                saturation: dlg.float("saturation", 0.0) as f32,
+                sharpening: dlg.float("sharpening", 0.0) as f32,
+                noise_reduction: dlg.float("noise_reduction", 0.0) as f32,
+                vignette_amount: dlg.float("vignette_amount", 0.0) as f32,
+                ..Default::default()
+            };
+            *surface = develop_camera_raw(surface, &p);
+            true
+        }
+        DialogKind::FieldBlur | DialogKind::IrisBlur | DialogKind::TiltShiftBlur => {
+            let blur_px = dlg.float("blur", 15.0);
+            let mut p = match dlg.spec.kind {
+                DialogKind::FieldBlur => BlurGalleryParams::field(blur_px),
+                DialogKind::IrisBlur => BlurGalleryParams::iris(blur_px),
+                _ => BlurGalleryParams::tilt_shift(blur_px),
+            };
+            if let Some(pin) = p.pins.first_mut() {
+                pin.x = (dlg.float("center_x", 50.0) / 100.0).clamp(0.0, 1.0);
+                pin.y = (dlg.float("center_y", 50.0) / 100.0).clamp(0.0, 1.0);
+            }
+            p.light_bokeh = dlg.float("light_bokeh", 0.0);
+            p.bokeh_color = dlg.float("bokeh_color", 0.0);
+            *surface = blur_gallery(surface, &p);
+            true
+        }
+        DialogKind::ColorHalftone => {
+            let max_r = dlg.int("max_radius", 8).clamp(4, 127) as f64;
+            let angles = [
+                dlg.float("angle_c", 108.0),
+                dlg.float("angle_m", 162.0),
+                dlg.float("angle_y", 90.0),
+            ];
+            *surface = color_halftone(surface, max_r, angles);
+            true
+        }
+        DialogKind::Crystallize => {
+            let cell = dlg.int("cell_size", 12).clamp(3, 300) as f32;
+            *surface = crystallize(surface, cell, 1);
+            true
+        }
+        DialogKind::Pointillize => {
+            let cell = dlg.int("cell_size", 10).clamp(3, 300) as f32;
+            *surface = pointillize(surface, cell, [255, 255, 255, 255], 1);
+            true
+        }
+        DialogKind::Wave => {
+            let wl = dlg.float("wavelength", 40.0).clamp(1.0, 999.0);
+            let amp = dlg.float("amplitude", 12.0).clamp(1.0, 200.0);
+            let wt = match dlg.choice("wave_type", 0) {
+                1 => WaveType::Triangle,
+                2 => WaveType::Square,
+                _ => WaveType::Sine,
+            };
+            let p = WaveParams {
+                generators: dlg.int("generators", 5).clamp(1, 99) as usize,
+                wavelength_min: (wl * 0.5).max(1.0),
+                wavelength_max: wl.max(2.0),
+                amplitude_min: (amp * 0.4).max(1.0),
+                amplitude_max: amp.max(2.0),
+                wave_type: wt,
+                ..Default::default()
+            };
+            *surface = wave(surface, p);
             true
         }
         _ => false,

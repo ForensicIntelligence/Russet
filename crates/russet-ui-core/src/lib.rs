@@ -20,7 +20,7 @@ pub use canvas_gizmos::{
 };
 pub use dialog_spec::{
     apply_dialog_surface_op, build_dialog_spec, ActiveDialogState, ControlValue, DialogControl,
-    DialogKind, DialogSpec,
+    DialogKind, DialogSpec, PHOTO_FILTER_PRESETS, PHOTO_FILTER_PRESET_NAMES, SETTINGS_CATEGORIES,
 };
 pub use help_content::{
     search_help_topics, HelpTopic, OnboardingStep, WorkflowLesson, HELP_TOPICS, ONBOARDING_STEPS,
@@ -28,9 +28,10 @@ pub use help_content::{
 };
 pub use inspector::{InfoReadout, PropertiesSnapshot, PropertyControl, PropertyValue};
 pub use interactive_studios::{
-    build_default_actions_set, ActionFlatItem, ActionsPanelState, ChannelRowInfo,
-    ChannelsPanelState, CurvesStudioState, GradientEditorState, GradientStopKind, Histogram256,
-    InteractiveCanvasKind, LevelsHandle, LevelsStudioState,
+    build_default_actions_set, ActionFlatItem, ActionsPanelState, AnchorGridStudioState,
+    ChannelRowInfo, ChannelsPanelState, ColorRangeStudioState, CurvesStudioState,
+    GradientEditorState, GradientStopKind, Histogram256, InteractiveCanvasKind, LevelsHandle,
+    LevelsStudioState,
 };
 pub use layer_ops::{LayerAlignKind, LayerDistributeKind, LayerRowMeta, SmartStackMode};
 pub use menu_catalog::{build_full_menu_tree, collect_all_item_ids, MenuNode};
