@@ -185,6 +185,43 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                 },
             );
         }
+        AdjustmentSpec::CurvesMulti {
+            rgb,
+            red,
+            green,
+            blue,
+        } => {
+            let to_ch = |pts: &[(f32, f32)]| -> crate::adjustments::CurveChannel {
+                if pts.len() < 2 {
+                    crate::adjustments::CurveChannel::default()
+                } else {
+                    crate::adjustments::CurveChannel {
+                        points: pts
+                            .iter()
+                            .map(|&(x, y)| crate::adjustments::CurvePoint {
+                                input: x.round().clamp(0.0, 255.0) as u8,
+                                output: y.round().clamp(0.0, 255.0) as u8,
+                            })
+                            .collect(),
+                    }
+                }
+            };
+            return crate::adjustments::curves(
+                source,
+                &crate::adjustments::CurvesParams {
+                    rgb: to_ch(rgb),
+                    red: to_ch(red),
+                    green: to_ch(green),
+                    blue: to_ch(blue),
+                },
+            );
+        }
+        AdjustmentSpec::SelectiveColor {
+            adjustments,
+            relative,
+        } => {
+            return crate::adjustments::selective_color(source, *adjustments, *relative);
+        }
         AdjustmentSpec::HueSaturation {
             hue,
             saturation,

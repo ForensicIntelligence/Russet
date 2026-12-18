@@ -1,0 +1,2436 @@
+//! Native macOS AppKit shell for Russet (Wave N2).
+//!
+//! Zero Electron, zero WebView, zero egui. Pure Rust driving Apple AppKit (`NSApplication`,
+//! `NSWindow`, `NSPanel`, `NSMenu`, `NSView`, CoreGraphics, SF Symbols, native trackpad
+//! gestures, and child-window floating documents) backed by `russet-ui-core::RussetSession`.
+
+mod canvas_view;
+mod dialogs;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Sel};
+use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton,
+    NSButtonType, NSColor, NSColorSpace, NSColorWell, NSControl, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSImage, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSavePanel, NSScreen, NSScrollView,
+    NSSegmentedControl, NSSlider, NSTextAlignment, NSTextField, NSView, NSWindow,
+    NSWindowOrderingMode, NSWindowStyleMask,
+};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSTimer};
+
+use russet_core::{BlendMode, LayerId};
+use russet_gpu::{ComputeBackend, ComputeEngine};
+use russet_ui_core::{
+    build_full_menu_tree, ActiveTool, CommandOutcome, ControlValue, DialogKind, MenuBarPrefs,
+    MenuNode, RussetSession, SpectrumDark, UpdateHints,
+};
+
+use crate::state::LaunchConfig;
+
+use self::canvas_view::RussetCanvasView;
+use self::dialogs::{
+    build_native_dialog_panel, create_about_panel, make_label, update_dialog_value_label,
+    NativeDialogPanel, RussetAboutPanel,
+};
+
+thread_local! {
+    static MAC_APP: RefCell<Option<MacAppState>> = const { RefCell::new(None) };
+}
+
+pub fn with_mac_app<R>(f: impl FnOnce(&mut MacAppState) -> R) -> Option<R> {
+    MAC_APP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(f)
+    })
+}
+
+/// Flipped container `NSView` that calls back into `MacAppState::layout_all()` on resize.
+pub struct RootViewIvars;
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetRootView"]
+    #[ivars = RootViewIvars]
+    pub struct RussetRootView;
+
+    impl RussetRootView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews_with_old_size(&self, _old_size: NSSize) {
+            with_mac_app(|app| app.layout_all());
+        }
+    }
+);
+
+/// Flipped generic panel `NSView`.
+pub struct FlippedViewIvars;
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetFlippedView"]
+    #[ivars = FlippedViewIvars]
+    pub struct RussetFlippedView;
+
+    impl RussetFlippedView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+fn new_flipped_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<RussetFlippedView> {
+    let this = mtm.alloc::<RussetFlippedView>().set_ivars(FlippedViewIvars);
+    unsafe { msg_send![super(this), initWithFrame: frame] }
+}
+
+/// Custom tool button with right-click flyout for sub-tools in the group.
+pub struct ToolButtonIvars {
+    pub group_idx: usize,
+}
+
+define_class!(
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetToolButton"]
+    #[ivars = ToolButtonIvars]
+    pub struct RussetToolButton;
+
+    impl RussetToolButton {
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            let gidx = self.ivars().group_idx;
+            with_mac_app(|app| app.show_tool_group_flyout(gidx, self, event));
+        }
+    }
+);
+
+/// Objective-C target routing AppKit menu, button, slider, timer, and dialog events into `MacAppState`.
+pub struct ActionTargetIvars;
+
+define_class!(
+    #[unsafe(super(objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetMacActionTarget"]
+    #[ivars = ActionTargetIvars]
+    pub struct MacActionTarget;
+
+    impl MacActionTarget {
+        #[unsafe(method(menuCommandTriggered:))]
+        fn menu_command_triggered(&self, sender: &NSMenuItem) {
+            let tag = sender.tag() as usize;
+            with_mac_app(|app| app.on_menu_tag(tag));
+        }
+
+        #[unsafe(method(inAppMenuButtonClicked:))]
+        fn in_app_menu_button_clicked(&self, sender: &NSButton) {
+            let idx = sender.tag() as usize;
+            with_mac_app(|app| app.popup_in_app_menu(idx, sender));
+        }
+
+        #[unsafe(method(toolButtonClicked:))]
+        fn tool_button_clicked(&self, sender: &NSButton) {
+            let group_idx = sender.tag() as usize;
+            with_mac_app(|app| app.select_tool_group(group_idx));
+        }
+
+        #[unsafe(method(toolSubItemClicked:))]
+        fn tool_sub_item_clicked(&self, sender: &NSMenuItem) {
+            let packed = sender.tag() as usize;
+            let gidx = packed >> 8;
+            let sidx = packed & 0xFF;
+            if let Some(group) = ActiveTool::GROUPS.get(gidx) {
+                if let Some(&tool) = group.get(sidx) {
+                    with_mac_app(|app| {
+                        app.session.select_tool(tool);
+                        app.refresh_chrome();
+                        app.invalidate_all_canvases();
+                    });
+                }
+            }
+        }
+
+        #[unsafe(method(fgColorChanged:))]
+        fn fg_color_changed(&self, sender: &NSColorWell) {
+            let rgb = nscolor_to_rgb8(&sender.color());
+            with_mac_app(|app| {
+                app.session.fg_color = rgb;
+                app.refresh_chrome();
+            });
+        }
+
+        #[unsafe(method(bgColorChanged:))]
+        fn bg_color_changed(&self, sender: &NSColorWell) {
+            let rgb = nscolor_to_rgb8(&sender.color());
+            with_mac_app(|app| {
+                app.session.bg_color = rgb;
+                app.refresh_chrome();
+            });
+        }
+
+        #[unsafe(method(swapColorsClicked:))]
+        fn swap_colors_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                std::mem::swap(&mut app.session.fg_color, &mut app.session.bg_color);
+                app.refresh_chrome();
+            });
+        }
+
+        #[unsafe(method(resetColorsClicked:))]
+        fn reset_colors_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.session.fg_color = [0, 0, 0];
+                app.session.bg_color = [255, 255, 255];
+                app.refresh_chrome();
+            });
+        }
+
+        #[unsafe(method(tabButtonClicked:))]
+        fn tab_button_clicked(&self, sender: &NSButton) {
+            let uid = sender.tag() as u64;
+            with_mac_app(|app| {
+                if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
+                    app.session.active_tab = idx;
+                    app.refresh_chrome();
+                    app.invalidate_all_canvases();
+                }
+            });
+        }
+
+        #[unsafe(method(tabCloseClicked:))]
+        fn tab_close_clicked(&self, sender: &NSButton) {
+            let uid = sender.tag() as u64;
+            with_mac_app(|app| {
+                if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
+                    app.session.close_tab_force(idx);
+                    app.sync_floating_windows();
+                    app.refresh_chrome();
+                    app.invalidate_all_canvases();
+                }
+            });
+        }
+
+        #[unsafe(method(toggleFloatActiveTab:))]
+        fn toggle_float_active_tab(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                if let Some(tab) = app.session.active_tab_mut() {
+                    tab.floating = !tab.floating;
+                }
+                app.sync_floating_windows();
+                app.refresh_chrome();
+                app.invalidate_all_canvases();
+            });
+        }
+
+        #[unsafe(method(optionsBrushSizeChanged:))]
+        fn options_brush_size_changed(&self, sender: &NSSlider) {
+            let v = sender.doubleValue() as f32;
+            with_mac_app(|app| {
+                app.session.brush.size = v.clamp(1.0, 500.0);
+                app.refresh_options_labels();
+                app.invalidate_all_canvases();
+            });
+        }
+
+        #[unsafe(method(optionsHardnessChanged:))]
+        fn options_hardness_changed(&self, sender: &NSSlider) {
+            let v = sender.doubleValue() as f32;
+            with_mac_app(|app| {
+                app.session.brush.hardness = (v / 100.0).clamp(0.0, 1.0);
+                app.refresh_options_labels();
+            });
+        }
+
+        #[unsafe(method(optionsOpacityChanged:))]
+        fn options_opacity_changed(&self, sender: &NSSlider) {
+            let v = sender.doubleValue() as f32;
+            with_mac_app(|app| {
+                app.session.brush.opacity = (v / 100.0).clamp(0.01, 1.0);
+                app.refresh_options_labels();
+            });
+        }
+
+        #[unsafe(method(dockSegmentChanged:))]
+        fn dock_segment_changed(&self, sender: &NSSegmentedControl) {
+            let idx = sender.selectedSegment() as usize;
+            with_mac_app(|app| {
+                app.active_dock_tab = idx;
+                app.rebuild_dock_body();
+            });
+        }
+
+        #[unsafe(method(layerRowClicked:))]
+        fn layer_row_clicked(&self, sender: &NSButton) {
+            let id = LayerId(sender.tag() as u64);
+            let flags = NSEvent::modifierFlags_class();
+            let shift = flags.contains(NSEventModifierFlags::Shift);
+            let cmd = flags.contains(NSEventModifierFlags::Command);
+            with_mac_app(|app| {
+                app.session.select_layer(id, shift, cmd);
+                app.rebuild_dock_body();
+                app.invalidate_all_canvases();
+            });
+        }
+
+        #[unsafe(method(layerVisToggled:))]
+        fn layer_vis_toggled(&self, sender: &NSButton) {
+            let id = LayerId(sender.tag() as u64);
+            let visible = sender.state() == NSControlStateValueOn;
+            with_mac_app(|app| {
+                app.session.set_layer_visibility(id, visible);
+                app.invalidate_all_canvases();
+            });
+        }
+
+        #[unsafe(method(layerOpacityChanged:))]
+        fn layer_opacity_changed(&self, sender: &NSSlider) {
+            let v = (sender.doubleValue() / 100.0).clamp(0.0, 1.0) as f32;
+            with_mac_app(|app| {
+                if let Some(id) = app
+                    .session
+                    .active_tab_ref()
+                    .and_then(|t| t.doc.active_layer_id)
+                {
+                    app.session.set_layer_opacity(id, v);
+                    app.invalidate_all_canvases();
+                }
+            });
+        }
+
+        #[unsafe(method(layerBlendChanged:))]
+        fn layer_blend_changed(&self, sender: &NSPopUpButton) {
+            let idx = sender.indexOfSelectedItem() as usize;
+            let modes = blend_modes_list();
+            if let Some(&mode) = modes.get(idx) {
+                with_mac_app(|app| {
+                    if let Some(id) = app
+                        .session
+                        .active_tab_ref()
+                        .and_then(|t| t.doc.active_layer_id)
+                    {
+                        app.session.set_layer_blend_mode(id, mode);
+                        app.invalidate_all_canvases();
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(layerActionClicked:))]
+        fn layer_action_clicked(&self, sender: &NSButton) {
+            let cmd = match sender.tag() {
+                1 => "layer.new_layer",
+                2 => "layer.duplicate",
+                3 => "layer.delete",
+                4 => "layer.arrange.bring_forward",
+                5 => "layer.arrange.send_backward",
+                6 => "layer.flatten",
+                _ => return,
+            };
+            with_mac_app(|app| {
+                let (outcome, hints) = app.session.execute_command(cmd);
+                app.handle_command_outcome(outcome, hints);
+            });
+        }
+
+        #[unsafe(method(adjustButtonClicked:))]
+        fn adjust_button_clicked(&self, sender: &NSButton) {
+            let idx = sender.tag() as usize;
+            let list = quick_adjust_commands();
+            if let Some(&(_, cmd)) = list.get(idx) {
+                with_mac_app(|app| {
+                    let (outcome, hints) = app.session.execute_command(cmd);
+                    app.handle_command_outcome(outcome, hints);
+                });
+            }
+        }
+
+        #[unsafe(method(historyRowClicked:))]
+        fn history_row_clicked(&self, sender: &NSButton) {
+            let target_idx = sender.tag() as usize;
+            with_mac_app(|app| {
+                if let Some(tab) = app.session.active_tab_mut() {
+                    if let Some(doc) = tab.history.jump_to(target_idx).cloned() {
+                        tab.doc = doc;
+                        tab.dirty = true;
+                    }
+                }
+                app.refresh_chrome();
+                app.invalidate_all_canvases();
+            });
+        }
+
+        #[unsafe(method(swatchClicked:))]
+        fn swatch_clicked(&self, sender: &NSButton) {
+            let idx = sender.tag() as usize;
+            let swatches = spectrum_swatches();
+            if let Some(&rgb) = swatches.get(idx) {
+                with_mac_app(|app| {
+                    app.session.fg_color = rgb;
+                    app.refresh_chrome();
+                });
+            }
+        }
+
+        // ── DialogRenderer callbacks ────────────────────────────────────────────────────────
+        #[unsafe(method(dialogSliderChanged:))]
+        fn dialog_slider_changed(&self, sender: &NSSlider) {
+            let idx = sender.tag() as usize;
+            let val = sender.doubleValue();
+            with_mac_app(|app| app.on_dialog_control_changed(idx, ControlValue::Float(val)));
+        }
+
+        #[unsafe(method(dialogIntSliderChanged:))]
+        fn dialog_int_slider_changed(&self, sender: &NSSlider) {
+            let idx = sender.tag() as usize;
+            let val = sender.doubleValue().round() as i64;
+            with_mac_app(|app| app.on_dialog_control_changed(idx, ControlValue::Int(val)));
+        }
+
+        #[unsafe(method(dialogIntTextChanged:))]
+        fn dialog_int_text_changed(&self, sender: &NSTextField) {
+            let idx = sender.tag() as usize;
+            let s = sender.stringValue().to_string();
+            if let Ok(v) = s.trim().parse::<i64>() {
+                with_mac_app(|app| app.on_dialog_control_changed(idx, ControlValue::Int(v)));
+            }
+        }
+
+        #[unsafe(method(dialogToggleChanged:))]
+        fn dialog_toggle_changed(&self, sender: &NSButton) {
+            let idx = sender.tag() as usize;
+            let val = sender.state() == NSControlStateValueOn;
+            with_mac_app(|app| app.on_dialog_control_changed(idx, ControlValue::Bool(val)));
+        }
+
+        #[unsafe(method(dialogDropdownChanged:))]
+        fn dialog_dropdown_changed(&self, sender: &NSPopUpButton) {
+            let idx = sender.tag() as usize;
+            let sel_i = sender.indexOfSelectedItem().max(0) as usize;
+            with_mac_app(|app| app.on_dialog_control_changed(idx, ControlValue::Choice(sel_i)));
+        }
+
+        #[unsafe(method(dialogTextChanged:))]
+        fn dialog_text_changed(&self, sender: &NSTextField) {
+            let idx = sender.tag() as usize;
+            let val = sender.stringValue().to_string();
+            with_mac_app(|app| app.on_dialog_control_changed(idx, ControlValue::Text(val)));
+        }
+
+        #[unsafe(method(dialogColorChanged:))]
+        fn dialog_color_changed(&self, sender: &NSColorWell) {
+            let idx = sender.tag() as usize;
+            let rgb = nscolor_to_rgb8(&sender.color());
+            with_mac_app(|app| app.on_dialog_control_changed(idx, ControlValue::Rgb(rgb)));
+        }
+
+        #[unsafe(method(dialogPreviewToggled:))]
+        fn dialog_preview_toggled(&self, sender: &NSButton) {
+            let on = sender.state() == NSControlStateValueOn;
+            with_mac_app(|app| {
+                let hints = app.session.set_dialog_preview(on);
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(dialogCancelClicked:))]
+        fn dialog_cancel_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let hints = app.session.cancel_dialog();
+                app.close_active_dialog_panel();
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(dialogOkClicked:))]
+        fn dialog_ok_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let hints = app.session.commit_dialog();
+                app.close_active_dialog_panel();
+                app.apply_hints(hints);
+                app.sync_floating_windows();
+                app.refresh_chrome();
+            });
+        }
+
+        #[unsafe(method(antsTick:))]
+        fn ants_tick(&self, _timer: &NSTimer) {
+            with_mac_app(|app| app.tick_ants());
+        }
+    }
+);
+
+pub struct FloatingWindowEntry {
+    pub window: Retained<NSWindow>,
+    pub canvas: Retained<RussetCanvasView>,
+}
+
+pub struct MacAppState {
+    pub mtm: MainThreadMarker,
+    pub session: RussetSession,
+    pub target: Retained<MacActionTarget>,
+    pub main_window: Retained<NSWindow>,
+    pub root_view: Retained<RussetRootView>,
+    pub in_app_menu_bar: Retained<RussetFlippedView>,
+    pub options_bar: Retained<RussetFlippedView>,
+    pub tool_rail: Retained<RussetFlippedView>,
+    pub tab_bar: Retained<RussetFlippedView>,
+    pub main_canvas: Retained<RussetCanvasView>,
+    pub dock_container: Retained<RussetFlippedView>,
+    pub dock_segment: Retained<NSSegmentedControl>,
+    pub dock_body: Retained<RussetFlippedView>,
+    pub status_bar: Retained<RussetFlippedView>,
+    pub status_label: Retained<NSTextField>,
+    pub tool_buttons: Vec<(usize, Retained<RussetToolButton>, Retained<NSBox>)>,
+    pub fg_well: Retained<NSColorWell>,
+    pub bg_well: Retained<NSColorWell>,
+    pub opt_size_slider: Retained<NSSlider>,
+    pub opt_size_label: Retained<NSTextField>,
+    pub opt_hard_slider: Retained<NSSlider>,
+    pub opt_hard_label: Retained<NSTextField>,
+    pub opt_op_slider: Retained<NSSlider>,
+    pub opt_op_label: Retained<NSTextField>,
+    pub opt_tool_label: Retained<NSTextField>,
+    pub menu_id_by_tag: Vec<String>,
+    pub top_level_nsmenus: Vec<Retained<NSMenu>>,
+    pub global_main_menu: Retained<NSMenu>,
+    pub minimal_main_menu: Retained<NSMenu>,
+    pub floating_windows: HashMap<u64, FloatingWindowEntry>,
+    pub about_panel: Option<Retained<RussetAboutPanel>>,
+    pub active_dialog_panel: Option<NativeDialogPanel>,
+    pub active_dock_tab: usize,
+    pub start_time: Instant,
+    #[allow(dead_code)]
+    pub ants_timer: Option<Retained<NSTimer>>,
+}
+
+impl MacAppState {
+    pub fn resolve_tab_index(&self, uid: u64) -> Option<usize> {
+        if uid == 0 {
+            if self.session.tabs.is_empty() {
+                return None;
+            }
+            let idx = self.session.active_tab.min(self.session.tabs.len() - 1);
+            if self.session.tabs[idx].floating {
+                self.session.tabs.iter().position(|t| !t.floating)
+            } else {
+                Some(idx)
+            }
+        } else {
+            self.session.tabs.iter().position(|t| t.uid == uid)
+        }
+    }
+
+    pub fn ants_phase(&self) -> f64 {
+        (self.start_time.elapsed().as_secs_f64() * 14.0) % 8.0
+    }
+
+    pub fn tick_ants(&mut self) {
+        if self.session.has_live_ants() {
+            self.invalidate_all_canvases();
+        }
+    }
+
+    pub fn invalidate_all_canvases(&self) {
+        self.main_canvas.setNeedsDisplay(true);
+        for entry in self.floating_windows.values() {
+            entry.canvas.setNeedsDisplay(true);
+        }
+    }
+
+    pub fn apply_hints(&mut self, hints: UpdateHints) {
+        if hints.redraw_canvas || hints.update_cursor {
+            self.invalidate_all_canvases();
+        }
+        if hints.sync_panels || hints.sync_tabs {
+            self.refresh_chrome();
+            self.sync_floating_windows();
+        }
+        if hints.sync_dialogs {
+            self.sync_active_dialog();
+        }
+        if hints.sync_menus {
+            self.apply_menu_bar_prefs();
+        }
+    }
+
+    pub fn handle_command_outcome(&mut self, outcome: CommandOutcome, hints: UpdateHints) {
+        match outcome {
+            CommandOutcome::Handled | CommandOutcome::Unhandled => {}
+            CommandOutcome::RequestOpenFile => {
+                self.run_open_panel(true);
+            }
+            CommandOutcome::RequestSaveFile { save_as } => {
+                let existing = self
+                    .session
+                    .active_tab_ref()
+                    .and_then(|t| t.file_path.clone());
+                if !save_as {
+                    if let Some(p) = existing {
+                        if let Err(e) = self.session.save_active_to(&p) {
+                            self.session.status_message = format!("Save failed: {e}");
+                        }
+                        self.apply_hints(hints);
+                        return;
+                    }
+                }
+                let suggested = self
+                    .session
+                    .active_tab_ref()
+                    .map(|t| format!("{}.png", t.doc.name))
+                    .unwrap_or_else(|| "Untitled.png".to_string());
+                self.run_save_panel(&suggested);
+            }
+            CommandOutcome::OpenAbout => {
+                self.show_about_panel();
+            }
+            CommandOutcome::OpenDialog(kind) => {
+                let dh = self.session.open_dialog(kind);
+                self.apply_hints(dh);
+                self.sync_active_dialog();
+            }
+            CommandOutcome::CloseTab(idx) => {
+                self.session.close_tab_force(idx);
+                self.sync_floating_windows();
+                self.refresh_chrome();
+                self.invalidate_all_canvases();
+            }
+            CommandOutcome::MenuBarChanged => {
+                self.apply_menu_bar_prefs();
+            }
+            CommandOutcome::RequestQuit => {
+                let app = NSApplication::sharedApplication(self.mtm);
+                app.terminate(None);
+            }
+        }
+        self.apply_hints(hints);
+        self.sync_floating_windows();
+    }
+
+    fn on_menu_tag(&mut self, tag: usize) {
+        let Some(cmd_id) = self.menu_id_by_tag.get(tag).cloned() else {
+            return;
+        };
+        match cmd_id.as_str() {
+            "__toggle_global_menu__" => {
+                let cur = self.session.menu_prefs.show_global_menu;
+                if self.session.menu_prefs.set_global(!cur) {
+                    self.session.menu_prefs.save();
+                    self.apply_menu_bar_prefs();
+                } else {
+                    self.session.status_message =
+                        "At least one menu bar (Global or In-App) must stay enabled.".to_string();
+                    self.refresh_status_bar();
+                }
+                return;
+            }
+            "__toggle_in_app_menu__" => {
+                let cur = self.session.menu_prefs.show_in_app_menu;
+                if self.session.menu_prefs.set_in_app(!cur) {
+                    self.session.menu_prefs.save();
+                    self.apply_menu_bar_prefs();
+                } else {
+                    self.session.status_message =
+                        "At least one menu bar (Global or In-App) must stay enabled.".to_string();
+                    self.refresh_status_bar();
+                }
+                return;
+            }
+            _ => {}
+        }
+        let (outcome, hints) = self.session.execute_command(&cmd_id);
+        self.handle_command_outcome(outcome, hints);
+    }
+
+    fn popup_in_app_menu(&self, idx: usize, anchor: &NSButton) {
+        if let Some(menu) = self.top_level_nsmenus.get(idx) {
+            let b = anchor.bounds();
+            let loc = NSPoint::new(0.0, b.size.height + 2.0);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, loc, Some(anchor));
+        }
+    }
+
+    fn select_tool_group(&mut self, group_idx: usize) {
+        if let Some(group) = ActiveTool::GROUPS.get(group_idx) {
+            let current = self.session.tool;
+            let next = if let Some(pos) = group.iter().position(|&t| t == current) {
+                group[(pos + 1) % group.len()]
+            } else {
+                self.session
+                    .remembered_tools
+                    .get(&group_idx)
+                    .copied()
+                    .unwrap_or(group[0])
+            };
+            self.session.select_tool(next);
+            self.refresh_chrome();
+            self.invalidate_all_canvases();
+        }
+    }
+
+    fn show_tool_group_flyout(&self, group_idx: usize, anchor: &NSButton, _event: &NSEvent) {
+        let Some(group) = ActiveTool::GROUPS.get(group_idx) else {
+            return;
+        };
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm), &NSString::from_str("Tools"));
+        for (sidx, &tool) in group.iter().enumerate() {
+            let sc = tool.shortcut();
+            let title = if !sc.is_empty() {
+                format!("{}   ({})", tool.title(), sc)
+            } else {
+                tool.title().to_string()
+            };
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(self.mtm),
+                    &NSString::from_str(&title),
+                    Some(sel!(toolSubItemClicked:)),
+                    &NSString::from_str(""),
+                )
+            };
+            item.setTag(((group_idx << 8) | sidx) as isize);
+            if tool == self.session.tool {
+                item.setState(NSControlStateValueOn);
+            }
+            if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(tool.sf_symbol()),
+                None,
+            ) {
+                item.setImage(Some(&img));
+            }
+            unsafe {
+                item.setTarget(Some(&*self.target));
+            }
+            menu.addItem(&item);
+        }
+        let b = anchor.bounds();
+        menu.popUpMenuPositioningItem_atLocation_inView(
+            None,
+            NSPoint::new(b.size.width + 2.0, 0.0),
+            Some(anchor),
+        );
+    }
+
+    pub fn show_about_panel(&mut self) {
+        self.close_about_panel();
+        let gpu_summary = format!(
+            "{} ({})",
+            self.session.engine.kind().label(),
+            self.session.engine.device_name()
+        );
+        let panel = create_about_panel(self.mtm, &gpu_summary);
+        unsafe {
+            self.main_window
+                .addChildWindow_ordered(&panel, NSWindowOrderingMode::Above);
+        }
+        panel.makeKeyAndOrderFront(None);
+        self.about_panel = Some(panel);
+    }
+
+    pub fn close_about_panel(&mut self) {
+        if let Some(panel) = self.about_panel.take() {
+            self.main_window.removeChildWindow(&panel);
+            panel.orderOut(None);
+        }
+    }
+
+    pub fn sync_active_dialog(&mut self) {
+        if let Some(dlg) = self.session.active_dialog.as_ref() {
+            if self.active_dialog_panel.is_none() {
+                let panel =
+                    build_native_dialog_panel(self.mtm, &self.main_window, dlg, &self.target);
+                self.active_dialog_panel = Some(panel);
+            }
+        } else {
+            self.close_active_dialog_panel();
+        }
+    }
+
+    pub fn close_active_dialog_panel(&mut self) {
+        if let Some(nd) = self.active_dialog_panel.take() {
+            self.main_window.removeChildWindow(&nd.panel);
+            nd.panel.orderOut(None);
+        }
+    }
+
+    fn on_dialog_control_changed(&mut self, ctrl_idx: usize, value: ControlValue) {
+        let key = self
+            .active_dialog_panel
+            .as_ref()
+            .and_then(|p| p.control_keys.get(ctrl_idx).cloned());
+        let Some(key) = key else {
+            return;
+        };
+        if let Some(nd) = self.active_dialog_panel.as_ref() {
+            update_dialog_value_label(nd, &key, &value);
+        }
+        let hints = self.session.set_dialog_value(&key, value);
+        self.apply_hints(hints);
+    }
+
+    pub fn apply_menu_bar_prefs(&mut self) {
+        let app = NSApplication::sharedApplication(self.mtm);
+        if self.session.menu_prefs.show_global_menu {
+            app.setMainMenu(Some(&self.global_main_menu));
+        } else {
+            app.setMainMenu(Some(&self.minimal_main_menu));
+        }
+        self.in_app_menu_bar
+            .setHidden(!self.session.menu_prefs.show_in_app_menu);
+        self.layout_all();
+    }
+
+    /// Synchronizes floating `DocTab` entries with native child `NSWindow`s strictly above the main frame.
+    pub fn sync_floating_windows(&mut self) {
+        let floating_uids: Vec<(u64, String)> = self
+            .session
+            .tabs
+            .iter()
+            .filter(|t| t.floating)
+            .map(|t| (t.uid, t.display_title()))
+            .collect();
+
+        let stale: Vec<u64> = self
+            .floating_windows
+            .keys()
+            .copied()
+            .filter(|uid| !floating_uids.iter().any(|(u, _)| u == uid))
+            .collect();
+        for uid in stale {
+            if let Some(entry) = self.floating_windows.remove(&uid) {
+                self.main_window.removeChildWindow(&entry.window);
+                entry.window.orderOut(None);
+            }
+        }
+
+        for (i, (uid, title)) in floating_uids.into_iter().enumerate() {
+            if let Some(entry) = self.floating_windows.get(&uid) {
+                entry.window.setTitle(&NSString::from_str(&title));
+                entry.canvas.setNeedsDisplay(true);
+                continue;
+            }
+            let pf = self.main_window.frame();
+            let w = 840.0;
+            let h = 600.0;
+            let offset = (i as f64) * 26.0;
+            let rect = NSRect::new(
+                NSPoint::new(pf.origin.x + 110.0 + offset, pf.origin.y + 90.0 - offset),
+                NSSize::new(w, h),
+            );
+            let style = NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::Miniaturizable;
+            let win = unsafe {
+                NSWindow::initWithContentRect_styleMask_backing_defer(
+                    NSWindow::alloc(self.mtm),
+                    rect,
+                    style,
+                    NSBackingStoreType::Buffered,
+                    false,
+                )
+            };
+            win.setTitle(&NSString::from_str(&title));
+            if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
+                win.setAppearance(Some(&dark));
+            }
+            unsafe {
+                win.setReleasedWhenClosed(false);
+            }
+            let canvas = RussetCanvasView::new(
+                self.mtm,
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)),
+                uid,
+            );
+            win.setContentView(Some(&canvas));
+            unsafe {
+                self.main_window
+                    .addChildWindow_ordered(&win, NSWindowOrderingMode::Above);
+            }
+            win.makeKeyAndOrderFront(None);
+            self.floating_windows.insert(
+                uid,
+                FloatingWindowEntry {
+                    window: win,
+                    canvas,
+                },
+            );
+        }
+    }
+
+    fn run_open_panel(&mut self, multi: bool) {
+        let panel = NSOpenPanel::openPanel(self.mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(multi);
+        let resp = panel.runModal();
+        if resp == NSModalResponseOK {
+            let urls = panel.URLs();
+            let mut paths = Vec::new();
+            for i in 0..urls.count() {
+                let url = urls.objectAtIndex(i);
+                if let Some(p) = url.path() {
+                    paths.push(PathBuf::from(p.to_string()));
+                }
+            }
+            for p in paths {
+                if let Err(e) = self.session.open_file(&p) {
+                    self.session.status_message = format!("Open failed: {e}");
+                }
+            }
+            self.refresh_chrome();
+            self.invalidate_all_canvases();
+        }
+    }
+
+    fn run_save_panel(&mut self, suggested_name: &str) {
+        let panel = NSSavePanel::savePanel(self.mtm);
+        panel.setNameFieldStringValue(&NSString::from_str(suggested_name));
+        let resp = panel.runModal();
+        if resp == NSModalResponseOK {
+            if let Some(url) = panel.URL() {
+                if let Some(p) = url.path() {
+                    let path = PathBuf::from(p.to_string());
+                    if let Err(e) = self.session.save_active_to(&path) {
+                        self.session.status_message = format!("Save failed: {e}");
+                    }
+                    self.refresh_chrome();
+                }
+            }
+        }
+    }
+
+    pub fn layout_all(&self) {
+        let bounds = self.root_view.bounds();
+        let w = bounds.size.width.max(400.0);
+        let h = bounds.size.height.max(300.0);
+
+        let menu_h = if self.session.menu_prefs.show_in_app_menu {
+            24.0
+        } else {
+            0.0
+        };
+        let opt_h = if self.session.show_options_bar {
+            36.0
+        } else {
+            0.0
+        };
+        let tab_h = 28.0;
+        let status_h = 24.0;
+        let rail_w = if self.session.show_tools_rail {
+            46.0
+        } else {
+            0.0
+        };
+        let dock_w = if self.session.show_right_dock {
+            270.0
+        } else {
+            0.0
+        };
+
+        self.in_app_menu_bar
+            .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, menu_h)));
+        self.options_bar.setFrame(NSRect::new(
+            NSPoint::new(0.0, menu_h),
+            NSSize::new(w, opt_h),
+        ));
+        self.options_bar.setHidden(!self.session.show_options_bar);
+
+        let body_y = menu_h + opt_h;
+        let body_h = (h - body_y - status_h).max(100.0);
+
+        self.tool_rail.setFrame(NSRect::new(
+            NSPoint::new(0.0, body_y),
+            NSSize::new(rail_w, body_h),
+        ));
+        self.tool_rail.setHidden(!self.session.show_tools_rail);
+
+        let center_w = (w - rail_w - dock_w).max(160.0);
+        self.tab_bar.setFrame(NSRect::new(
+            NSPoint::new(rail_w, body_y),
+            NSSize::new(center_w, tab_h),
+        ));
+        self.main_canvas.setFrame(NSRect::new(
+            NSPoint::new(rail_w, body_y + tab_h),
+            NSSize::new(center_w, (body_h - tab_h).max(80.0)),
+        ));
+
+        self.dock_container.setFrame(NSRect::new(
+            NSPoint::new(rail_w + center_w, body_y),
+            NSSize::new(dock_w, body_h),
+        ));
+        self.dock_container.setHidden(!self.session.show_right_dock);
+        self.dock_segment.setFrame(NSRect::new(
+            NSPoint::new(8.0, 6.0),
+            NSSize::new((dock_w - 16.0).max(20.0), 24.0),
+        ));
+        self.dock_body.setFrame(NSRect::new(
+            NSPoint::new(0.0, 36.0),
+            NSSize::new(dock_w, (body_h - 36.0).max(40.0)),
+        ));
+
+        self.status_bar.setFrame(NSRect::new(
+            NSPoint::new(0.0, h - status_h),
+            NSSize::new(w, status_h),
+        ));
+        self.status_label.setFrame(NSRect::new(
+            NSPoint::new(10.0, 4.0),
+            NSSize::new(w - 20.0, 16.0),
+        ));
+    }
+
+    pub fn refresh_chrome(&mut self) {
+        self.layout_all();
+        self.refresh_tool_rail();
+        self.refresh_options_labels();
+        self.rebuild_tab_bar();
+        self.rebuild_dock_body();
+        self.refresh_status_bar();
+    }
+
+    fn refresh_tool_rail(&self) {
+        let active = self.session.tool;
+        for (gidx, btn, accent_box) in &self.tool_buttons {
+            let group = ActiveTool::GROUPS[*gidx];
+            let is_active = group.contains(&active);
+            let shown_tool = if is_active {
+                active
+            } else {
+                self.session
+                    .remembered_tools
+                    .get(gidx)
+                    .copied()
+                    .unwrap_or(group[0])
+            };
+            if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(shown_tool.sf_symbol()),
+                None,
+            ) {
+                btn.setImage(Some(&img));
+            }
+            let sc = shown_tool.shortcut();
+            let tip = if !sc.is_empty() {
+                format!(
+                    "{} ({}) - Right-click for sub-tools",
+                    shown_tool.title(),
+                    sc
+                )
+            } else {
+                format!("{} - Right-click for sub-tools", shown_tool.title())
+            };
+            btn.setToolTip(Some(&NSString::from_str(&tip)));
+            let tint = if is_active {
+                NSColor::whiteColor()
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.72, 0.73, 0.76, 1.0)
+            };
+            btn.setContentTintColor(Some(&tint));
+            accent_box.setHidden(!is_active);
+            if is_active {
+                accent_box.setFillColor(&rgba8_to_nscolor(SpectrumDark::SELECTED_WELL));
+                accent_box.setBorderColor(&rgba8_to_nscolor(SpectrumDark::ACCENT));
+            }
+        }
+        self.fg_well
+            .setColor(&rgb8_to_nscolor(self.session.fg_color));
+        self.bg_well
+            .setColor(&rgb8_to_nscolor(self.session.bg_color));
+    }
+
+    fn refresh_options_labels(&self) {
+        let tool = self.session.tool;
+        let sc = tool.shortcut();
+        let lbl = if !sc.is_empty() {
+            format!("{} ({})", tool.title(), sc)
+        } else {
+            tool.title().to_string()
+        };
+        self.opt_tool_label
+            .setStringValue(&NSString::from_str(&lbl));
+        self.opt_size_slider
+            .setDoubleValue(self.session.brush.size as f64);
+        self.opt_size_label
+            .setStringValue(&NSString::from_str(&format!(
+                "Size: {:.0} px",
+                self.session.brush.size
+            )));
+        self.opt_hard_slider
+            .setDoubleValue((self.session.brush.hardness * 100.0) as f64);
+        self.opt_hard_label
+            .setStringValue(&NSString::from_str(&format!(
+                "Hardness: {:.0}%",
+                self.session.brush.hardness * 100.0
+            )));
+        self.opt_op_slider
+            .setDoubleValue((self.session.brush.opacity * 100.0) as f64);
+        self.opt_op_label
+            .setStringValue(&NSString::from_str(&format!(
+                "Opacity: {:.0}%",
+                self.session.brush.opacity * 100.0
+            )));
+    }
+
+    fn rebuild_tab_bar(&self) {
+        clear_subviews(&self.tab_bar);
+        let mut x = 6.0;
+        let active_idx = self.session.active_tab;
+        for (i, tab) in self.session.tabs.iter().enumerate() {
+            let is_active = i == active_idx;
+            let float_tag = if tab.floating { " [Float]" } else { "" };
+            let title = format!("{}{}", tab.display_title(), float_tag);
+            let tw = (title.len() as f64 * 6.8 + 44.0).clamp(115.0, 260.0);
+
+            let pill = NSBox::initWithFrame(
+                NSBox::alloc(self.mtm),
+                NSRect::new(NSPoint::new(x, 3.0), NSSize::new(tw, 22.0)),
+            );
+            pill.setBoxType(NSBoxType::Custom);
+            pill.setCornerRadius(4.0);
+            pill.setFillColor(&rgba8_to_nscolor(if is_active {
+                SpectrumDark::TAB_ACTIVE
+            } else {
+                SpectrumDark::TAB
+            }));
+            let border_col = if is_active {
+                rgba8_to_nscolor(SpectrumDark::ACCENT)
+            } else {
+                rgba8_to_nscolor(SpectrumDark::LINE)
+            };
+            pill.setBorderColor(&border_col);
+            pill.setBorderWidth(if is_active { 1.0 } else { 0.5 });
+            self.tab_bar.addSubview(&pill);
+
+            let btn = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(x + 4.0, 3.0), NSSize::new(tw - 26.0, 22.0)),
+            );
+            btn.setBordered(false);
+            btn.setTitle(&NSString::from_str(&title));
+            btn.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+            btn.setTag(tab.uid as isize);
+            unsafe {
+                btn.setTarget(Some(&*self.target));
+                btn.setAction(Some(sel!(tabButtonClicked:)));
+            }
+            self.tab_bar.addSubview(&btn);
+
+            let close_btn = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(x + tw - 20.0, 4.0), NSSize::new(18.0, 20.0)),
+            );
+            close_btn.setBordered(false);
+            close_btn.setTitle(&NSString::from_str("×"));
+            close_btn.setFont(Some(&NSFont::boldSystemFontOfSize(12.0)));
+            close_btn.setTag(tab.uid as isize);
+            unsafe {
+                close_btn.setTarget(Some(&*self.target));
+                close_btn.setAction(Some(sel!(tabCloseClicked:)));
+            }
+            self.tab_bar.addSubview(&close_btn);
+
+            x += tw + 4.0;
+        }
+
+        let bar_w = self.tab_bar.bounds().size.width;
+        if !self.session.tabs.is_empty() && bar_w > 120.0 {
+            let is_floating = self
+                .session
+                .active_tab_ref()
+                .map(|t| t.floating)
+                .unwrap_or(false);
+            let fbtn = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(bar_w - 86.0, 3.0), NSSize::new(80.0, 22.0)),
+            );
+            fbtn.setBezelStyle(NSBezelStyle::Push);
+            fbtn.setTitle(&NSString::from_str(if is_floating {
+                "Dock Tab"
+            } else {
+                "Float Win"
+            }));
+            fbtn.setFont(Some(&NSFont::systemFontOfSize(10.5)));
+            unsafe {
+                fbtn.setTarget(Some(&*self.target));
+                fbtn.setAction(Some(sel!(toggleFloatActiveTab:)));
+            }
+            self.tab_bar.addSubview(&fbtn);
+        }
+    }
+
+    fn rebuild_dock_body(&self) {
+        clear_subviews(&self.dock_body);
+        let w = self.dock_body.bounds().size.width.max(240.0);
+        let h = self.dock_body.bounds().size.height.max(200.0);
+
+        match self.active_dock_tab {
+            0 => self.build_layers_inspector(w, h),
+            1 => self.build_color_inspector(w, h),
+            2 => self.build_adjust_inspector(w, h),
+            _ => self.build_history_inspector(w, h),
+        }
+    }
+
+    fn build_layers_inspector(&self, w: f64, h: f64) {
+        let Some(tab) = self.session.active_tab_ref() else {
+            let lbl = make_label(
+                self.mtm,
+                "No active document",
+                NSRect::new(NSPoint::new(12.0, 14.0), NSSize::new(w - 24.0, 20.0)),
+                12.0,
+                false,
+            );
+            self.dock_body.addSubview(&lbl);
+            return;
+        };
+
+        let active_layer = tab
+            .doc
+            .active_layer_id
+            .and_then(|id| tab.doc.layers.iter().find(|l| l.id == id));
+        let modes = blend_modes_list();
+
+        let pop = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(self.mtm),
+            NSRect::new(NSPoint::new(8.0, 6.0), NSSize::new(132.0, 24.0)),
+            false,
+        );
+        for m in &modes {
+            pop.addItemWithTitle(&NSString::from_str(&format!("{m:?}")));
+        }
+        if let Some(l) = active_layer {
+            if let Some(pos) = modes.iter().position(|m| *m == l.blend_mode) {
+                pop.selectItemAtIndex(pos as isize);
+            }
+        }
+        unsafe {
+            pop.setTarget(Some(&*self.target));
+            pop.setAction(Some(sel!(layerBlendChanged:)));
+        }
+        self.dock_body.addSubview(&pop);
+
+        let op_lbl = make_label(
+            self.mtm,
+            &format!(
+                "Op:{:.0}%",
+                active_layer.map(|l| l.opacity * 100.0).unwrap_or(100.0)
+            ),
+            NSRect::new(NSPoint::new(146.0, 9.0), NSSize::new(48.0, 16.0)),
+            10.5,
+            false,
+        );
+        self.dock_body.addSubview(&op_lbl);
+
+        let op_sl = NSSlider::initWithFrame(
+            NSSlider::alloc(self.mtm),
+            NSRect::new(NSPoint::new(194.0, 8.0), NSSize::new(w - 202.0, 20.0)),
+        );
+        op_sl.setMinValue(0.0);
+        op_sl.setMaxValue(100.0);
+        op_sl.setDoubleValue(
+            active_layer
+                .map(|l| (l.opacity * 100.0) as f64)
+                .unwrap_or(100.0),
+        );
+        op_sl.setContinuous(true);
+        unsafe {
+            op_sl.setTarget(Some(&*self.target));
+            op_sl.setAction(Some(sel!(layerOpacityChanged:)));
+        }
+        self.dock_body.addSubview(&op_sl);
+
+        let list_h = (h - 76.0).max(60.0);
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(self.mtm),
+            NSRect::new(NSPoint::new(4.0, 36.0), NSSize::new(w - 8.0, list_h)),
+        );
+        scroll.setHasVerticalScroller(true);
+        scroll.setDrawsBackground(false);
+
+        let row_h = 30.0;
+        let total_h = (tab.doc.layers.len() as f64 * row_h).max(list_h);
+        let content = new_flipped_view(
+            self.mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w - 20.0, total_h)),
+        );
+
+        let mut ry = 2.0;
+        for layer in tab.doc.layers.iter().rev() {
+            let selected = tab.doc.active_layer_id == Some(layer.id)
+                || tab.selected_layers.contains(&layer.id);
+            let row_bg = NSBox::initWithFrame(
+                NSBox::alloc(self.mtm),
+                NSRect::new(NSPoint::new(2.0, ry), NSSize::new(w - 24.0, row_h - 2.0)),
+            );
+            row_bg.setBoxType(NSBoxType::Custom);
+            row_bg.setCornerRadius(3.0);
+            let row_col = if selected {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.20, 0.34, 0.56, 0.85)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.20, 0.20, 0.22, 1.0)
+            };
+            row_bg.setFillColor(&row_col);
+            row_bg.setBorderWidth(0.0);
+            content.addSubview(&row_bg);
+
+            let eye = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(6.0, ry + 5.0), NSSize::new(20.0, 18.0)),
+            );
+            eye.setButtonType(NSButtonType::Switch);
+            eye.setTitle(&NSString::from_str(""));
+            eye.setState(if layer.visible {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            eye.setTag(layer.id.0 as isize);
+            unsafe {
+                eye.setTarget(Some(&*self.target));
+                eye.setAction(Some(sel!(layerVisToggled:)));
+            }
+            content.addSubview(&eye);
+
+            let name_btn = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(28.0, ry + 3.0), NSSize::new(w - 56.0, 22.0)),
+            );
+            name_btn.setBordered(false);
+            name_btn.setAlignment(NSTextAlignment::Left);
+            name_btn.setTitle(&NSString::from_str(&layer.name));
+            name_btn.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+            name_btn.setTag(layer.id.0 as isize);
+            unsafe {
+                name_btn.setTarget(Some(&*self.target));
+                name_btn.setAction(Some(sel!(layerRowClicked:)));
+            }
+            content.addSubview(&name_btn);
+
+            ry += row_h;
+        }
+        scroll.setDocumentView(Some(&content));
+        self.dock_body.addSubview(&scroll);
+
+        let bar_y = h - 34.0;
+        let actions: [(&str, isize); 6] = [
+            ("+", 1),
+            ("Dup", 2),
+            ("↑", 4),
+            ("↓", 5),
+            ("Flat", 6),
+            ("Del", 3),
+        ];
+        let bw = (w - 20.0) / 6.0;
+        for (i, (lbl, tag)) in actions.iter().enumerate() {
+            let b = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(
+                    NSPoint::new(8.0 + i as f64 * bw, bar_y),
+                    NSSize::new(bw - 3.0, 24.0),
+                ),
+            );
+            b.setBezelStyle(NSBezelStyle::Push);
+            b.setTitle(&NSString::from_str(lbl));
+            b.setFont(Some(&NSFont::systemFontOfSize(10.5)));
+            b.setTag(*tag);
+            unsafe {
+                b.setTarget(Some(&*self.target));
+                b.setAction(Some(sel!(layerActionClicked:)));
+            }
+            self.dock_body.addSubview(&b);
+        }
+    }
+
+    fn build_color_inspector(&self, w: f64, _h: f64) {
+        let fg = self.session.fg_color;
+        let bg = self.session.bg_color;
+        let hex = format!(
+            "FG #{:02X}{:02X}{:02X}   BG #{:02X}{:02X}{:02X}",
+            fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
+        );
+        let lbl = make_label(
+            self.mtm,
+            &hex,
+            NSRect::new(NSPoint::new(10.0, 10.0), NSSize::new(w - 20.0, 18.0)),
+            11.0,
+            true,
+        );
+        self.dock_body.addSubview(&lbl);
+
+        let fg_w = NSColorWell::initWithFrame(
+            NSColorWell::alloc(self.mtm),
+            NSRect::new(NSPoint::new(12.0, 34.0), NSSize::new(64.0, 36.0)),
+        );
+        fg_w.setColor(&rgb8_to_nscolor(fg));
+        unsafe {
+            fg_w.setTarget(Some(&*self.target));
+            fg_w.setAction(Some(sel!(fgColorChanged:)));
+        }
+        self.dock_body.addSubview(&fg_w);
+
+        let bg_w = NSColorWell::initWithFrame(
+            NSColorWell::alloc(self.mtm),
+            NSRect::new(NSPoint::new(84.0, 34.0), NSSize::new(64.0, 36.0)),
+        );
+        bg_w.setColor(&rgb8_to_nscolor(bg));
+        unsafe {
+            bg_w.setTarget(Some(&*self.target));
+            bg_w.setAction(Some(sel!(bgColorChanged:)));
+        }
+        self.dock_body.addSubview(&bg_w);
+
+        let swap = NSButton::initWithFrame(
+            NSButton::alloc(self.mtm),
+            NSRect::new(NSPoint::new(156.0, 38.0), NSSize::new(48.0, 26.0)),
+        );
+        swap.setBezelStyle(NSBezelStyle::Push);
+        swap.setTitle(&NSString::from_str("X"));
+        unsafe {
+            swap.setTarget(Some(&*self.target));
+            swap.setAction(Some(sel!(swapColorsClicked:)));
+        }
+        self.dock_body.addSubview(&swap);
+
+        let def = NSButton::initWithFrame(
+            NSButton::alloc(self.mtm),
+            NSRect::new(NSPoint::new(208.0, 38.0), NSSize::new(48.0, 26.0)),
+        );
+        def.setBezelStyle(NSBezelStyle::Push);
+        def.setTitle(&NSString::from_str("D"));
+        unsafe {
+            def.setTarget(Some(&*self.target));
+            def.setAction(Some(sel!(resetColorsClicked:)));
+        }
+        self.dock_body.addSubview(&def);
+
+        let sw_lbl = make_label(
+            self.mtm,
+            "Swatches",
+            NSRect::new(NSPoint::new(10.0, 82.0), NSSize::new(120.0, 16.0)),
+            11.0,
+            true,
+        );
+        self.dock_body.addSubview(&sw_lbl);
+
+        let swatches = spectrum_swatches();
+        let cols = 6;
+        let sz = 34.0;
+        for (i, rgb) in swatches.iter().enumerate() {
+            let r = i / cols;
+            let c = i % cols;
+            let bx = 12.0 + c as f64 * (sz + 6.0);
+            let by = 106.0 + r as f64 * (sz + 6.0);
+            let box_v = NSBox::initWithFrame(
+                NSBox::alloc(self.mtm),
+                NSRect::new(NSPoint::new(bx, by), NSSize::new(sz, sz)),
+            );
+            box_v.setBoxType(NSBoxType::Custom);
+            box_v.setCornerRadius(3.0);
+            box_v.setFillColor(&rgb8_to_nscolor(*rgb));
+            box_v.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.35, 0.35, 0.37, 1.0,
+            ));
+            self.dock_body.addSubview(&box_v);
+
+            let b = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(bx, by), NSSize::new(sz, sz)),
+            );
+            b.setBordered(false);
+            b.setTitle(&NSString::from_str(""));
+            b.setTag(i as isize);
+            unsafe {
+                b.setTarget(Some(&*self.target));
+                b.setAction(Some(sel!(swatchClicked:)));
+            }
+            self.dock_body.addSubview(&b);
+        }
+    }
+
+    fn build_adjust_inspector(&self, w: f64, h: f64) {
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(self.mtm),
+            NSRect::new(
+                NSPoint::new(4.0, 6.0),
+                NSSize::new(w - 8.0, (h - 12.0).max(60.0)),
+            ),
+        );
+        scroll.setHasVerticalScroller(true);
+        scroll.setDrawsBackground(false);
+
+        let list = quick_adjust_commands();
+        let row_h = 28.0;
+        let content = new_flipped_view(
+            self.mtm,
+            NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(w - 20.0, (list.len() as f64 * row_h + 10.0).max(h - 12.0)),
+            ),
+        );
+        for (i, (title, _)) in list.iter().enumerate() {
+            let b = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(
+                    NSPoint::new(6.0, 4.0 + i as f64 * row_h),
+                    NSSize::new(w - 32.0, 24.0),
+                ),
+            );
+            b.setBezelStyle(NSBezelStyle::Push);
+            b.setTitle(&NSString::from_str(title));
+            b.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+            b.setTag(i as isize);
+            unsafe {
+                b.setTarget(Some(&*self.target));
+                b.setAction(Some(sel!(adjustButtonClicked:)));
+            }
+            content.addSubview(&b);
+        }
+        scroll.setDocumentView(Some(&content));
+        self.dock_body.addSubview(&scroll);
+    }
+
+    fn build_history_inspector(&self, w: f64, h: f64) {
+        let Some(tab) = self.session.active_tab_ref() else {
+            return;
+        };
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(self.mtm),
+            NSRect::new(
+                NSPoint::new(4.0, 6.0),
+                NSSize::new(w - 8.0, (h - 12.0).max(60.0)),
+            ),
+        );
+        scroll.setHasVerticalScroller(true);
+        scroll.setDrawsBackground(false);
+
+        let entries = tab.history.entries();
+        let cur = tab.history.cursor();
+        let row_h = 24.0;
+        let content = new_flipped_view(
+            self.mtm,
+            NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(w - 20.0, (entries.len() as f64 * row_h + 8.0).max(h - 12.0)),
+            ),
+        );
+        for (i, entry) in entries.iter().enumerate() {
+            let b = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(
+                    NSPoint::new(4.0, 4.0 + i as f64 * row_h),
+                    NSSize::new(w - 28.0, 22.0),
+                ),
+            );
+            b.setBordered(i == cur);
+            b.setAlignment(NSTextAlignment::Left);
+            let marker = if i == cur { "● " } else { "   " };
+            b.setTitle(&NSString::from_str(&format!("{}{}", marker, entry.label)));
+            b.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            b.setTag(i as isize);
+            unsafe {
+                b.setTarget(Some(&*self.target));
+                b.setAction(Some(sel!(historyRowClicked:)));
+            }
+            content.addSubview(&b);
+        }
+        scroll.setDocumentView(Some(&content));
+        self.dock_body.addSubview(&scroll);
+    }
+
+    fn refresh_status_bar(&self) {
+        let doc_info = if let Some(tab) = self.session.active_tab_ref() {
+            format!(
+                "{:.0}%   |   Doc: {} × {} px ({:?})   |   Layers: {}   |   Tool: {}",
+                tab.zoom * 100.0,
+                tab.doc.width,
+                tab.doc.height,
+                tab.doc.depth,
+                tab.doc.layers.len(),
+                self.session.tool.title(),
+            )
+        } else {
+            format!("No Document   |   Tool: {}", self.session.tool.title())
+        };
+        let gpu = format!(
+            "{} ({})",
+            self.session.engine.kind().label(),
+            self.session.engine.device_name()
+        );
+        let text = if self.session.status_message.is_empty() {
+            format!("{doc_info}   |   {gpu}")
+        } else {
+            format!(
+                "{doc_info}   |   {}   |   {gpu}",
+                self.session.status_message
+            )
+        };
+        self.status_label.setStringValue(&NSString::from_str(&text));
+    }
+}
+
+/// Entry point: launches the native macOS AppKit desktop shell.
+pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), String> {
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| "Native macOS AppKit shell must run on the main thread".to_string())?;
+
+    if let Some(port) = cfg.api_port {
+        let token = cfg
+            .api_token
+            .clone()
+            .unwrap_or_else(|| format!("russet_{}", std::process::id()));
+        let api_engine =
+            ComputeEngine::with_preference(russet_gpu::BackendPreference::AutoHardware);
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Runtime::new() {
+                rt.block_on(async move {
+                    let st = russet_api::ApiState::with_token_and_engine(token, api_engine);
+                    if let Ok((_bound, handle)) = russet_api::bind_loopback(port, st).await {
+                        let _ = handle.await;
+                    }
+                });
+            }
+        });
+    }
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
+        app.setAppearance(Some(&dark));
+    }
+
+    let mut session = RussetSession::new(Arc::new(engine));
+    let mut prefs = MenuBarPrefs::load();
+    if let Some(g) = cfg.global_menu {
+        prefs.show_global_menu = g;
+    }
+    if let Some(i) = cfg.in_app_menu {
+        prefs.show_in_app_menu = i;
+    }
+    prefs.enforce_invariant();
+    session.menu_prefs = prefs;
+
+    for p in &cfg.open_paths {
+        let _ = session.open_file(p);
+    }
+
+    let target: Retained<MacActionTarget> = {
+        let this = mtm.alloc::<MacActionTarget>().set_ivars(ActionTargetIvars);
+        unsafe { msg_send![super(this), init] }
+    };
+
+    // Build native NSMenu tree (all 718 PS 27.2.0 + Russet commands)
+    let mut menu_id_by_tag: Vec<String> = Vec::new();
+    let (global_main_menu, top_level_nsmenus, top_level_titles) =
+        build_full_nsmenu_bar(mtm, &target, &mut menu_id_by_tag);
+    let minimal_main_menu = build_minimal_nsmenu_bar(mtm, &target, &mut menu_id_by_tag);
+
+    let (wx, wy, ww, wh) = compute_initial_window_frame(mtm, &cfg);
+    let rect = NSRect::new(NSPoint::new(wx, wy), NSSize::new(ww, wh));
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+    let main_window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            rect,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    main_window.setTitle(&NSString::from_str("Russet - Photato on Rust"));
+    if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
+        main_window.setAppearance(Some(&dark));
+    }
+    main_window.setBackgroundColor(Some(&rgba8_to_nscolor(SpectrumDark::CANVAS_BG)));
+
+    let root_view: Retained<RussetRootView> = {
+        let this = mtm.alloc::<RussetRootView>().set_ivars(RootViewIvars);
+        unsafe {
+            msg_send![
+                super(this),
+                initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(ww, wh))
+            ]
+        }
+    };
+
+    // 1. In-app menu bar strip
+    let in_app_menu_bar = new_flipped_view(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(ww, 24.0)),
+    );
+    in_app_menu_bar.addSubview(&make_bg_box(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(4000.0, 24.0)),
+        SpectrumDark::TAB,
+    ));
+    {
+        let mut mx = 8.0;
+        for (idx, title) in top_level_titles.iter().enumerate() {
+            let bw = (title.len() as f64 * 7.5 + 16.0).max(40.0);
+            let b = NSButton::initWithFrame(
+                NSButton::alloc(mtm),
+                NSRect::new(NSPoint::new(mx, 2.0), NSSize::new(bw, 20.0)),
+            );
+            b.setBordered(false);
+            b.setTitle(&NSString::from_str(title));
+            b.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+            b.setTag(idx as isize);
+            unsafe {
+                b.setTarget(Some(&*target));
+                b.setAction(Some(sel!(inAppMenuButtonClicked:)));
+            }
+            in_app_menu_bar.addSubview(&b);
+            mx += bw + 2.0;
+        }
+    }
+    root_view.addSubview(&in_app_menu_bar);
+
+    // 2. Tool Options bar
+    let options_bar = new_flipped_view(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 24.0), NSSize::new(ww, 36.0)),
+    );
+    options_bar.addSubview(&make_bg_box(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(4000.0, 36.0)),
+        SpectrumDark::CHROME,
+    ));
+
+    let opt_tool_label = make_label(
+        mtm,
+        "Move Tool (V)",
+        NSRect::new(NSPoint::new(12.0, 10.0), NSSize::new(175.0, 18.0)),
+        12.0,
+        true,
+    );
+    options_bar.addSubview(&opt_tool_label);
+
+    let opt_size_label = make_label(
+        mtm,
+        "Size: 28 px",
+        NSRect::new(NSPoint::new(196.0, 10.0), NSSize::new(84.0, 16.0)),
+        11.0,
+        false,
+    );
+    options_bar.addSubview(&opt_size_label);
+
+    let opt_size_slider = NSSlider::initWithFrame(
+        NSSlider::alloc(mtm),
+        NSRect::new(NSPoint::new(280.0, 8.0), NSSize::new(110.0, 20.0)),
+    );
+    opt_size_slider.setMinValue(1.0);
+    opt_size_slider.setMaxValue(300.0);
+    opt_size_slider.setDoubleValue(session.brush.size as f64);
+    opt_size_slider.setContinuous(true);
+    unsafe {
+        opt_size_slider.setTarget(Some(&*target));
+        opt_size_slider.setAction(Some(sel!(optionsBrushSizeChanged:)));
+    }
+    options_bar.addSubview(&opt_size_slider);
+
+    let opt_hard_label = make_label(
+        mtm,
+        "Hardness: 80%",
+        NSRect::new(NSPoint::new(404.0, 10.0), NSSize::new(92.0, 16.0)),
+        11.0,
+        false,
+    );
+    options_bar.addSubview(&opt_hard_label);
+
+    let opt_hard_slider = NSSlider::initWithFrame(
+        NSSlider::alloc(mtm),
+        NSRect::new(NSPoint::new(498.0, 8.0), NSSize::new(96.0, 20.0)),
+    );
+    opt_hard_slider.setMinValue(0.0);
+    opt_hard_slider.setMaxValue(100.0);
+    opt_hard_slider.setDoubleValue((session.brush.hardness * 100.0) as f64);
+    opt_hard_slider.setContinuous(true);
+    unsafe {
+        opt_hard_slider.setTarget(Some(&*target));
+        opt_hard_slider.setAction(Some(sel!(optionsHardnessChanged:)));
+    }
+    options_bar.addSubview(&opt_hard_slider);
+
+    let opt_op_label = make_label(
+        mtm,
+        "Opacity: 100%",
+        NSRect::new(NSPoint::new(608.0, 10.0), NSSize::new(90.0, 16.0)),
+        11.0,
+        false,
+    );
+    options_bar.addSubview(&opt_op_label);
+
+    let opt_op_slider = NSSlider::initWithFrame(
+        NSSlider::alloc(mtm),
+        NSRect::new(NSPoint::new(700.0, 8.0), NSSize::new(96.0, 20.0)),
+    );
+    opt_op_slider.setMinValue(1.0);
+    opt_op_slider.setMaxValue(100.0);
+    opt_op_slider.setDoubleValue((session.brush.opacity * 100.0) as f64);
+    opt_op_slider.setContinuous(true);
+    unsafe {
+        opt_op_slider.setTarget(Some(&*target));
+        opt_op_slider.setAction(Some(sel!(optionsOpacityChanged:)));
+    }
+    options_bar.addSubview(&opt_op_slider);
+    root_view.addSubview(&options_bar);
+
+    // 3. Left Tool Rail (all 21 Adobe tool groups + FG/BG swatches)
+    let tool_rail = new_flipped_view(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 60.0), NSSize::new(46.0, wh - 84.0)),
+    );
+    tool_rail.addSubview(&make_bg_box(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(46.0, 2400.0)),
+        SpectrumDark::CHROME,
+    ));
+
+    let mut tool_buttons = Vec::new();
+    for (gidx, group) in ActiveTool::GROUPS.iter().enumerate() {
+        let ty = 6.0 + gidx as f64 * 30.0;
+        let accent = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(3.0, ty), NSSize::new(40.0, 27.0)),
+        );
+        accent.setBoxType(NSBoxType::Custom);
+        accent.setCornerRadius(4.0);
+        accent.setFillColor(&rgba8_to_nscolor(SpectrumDark::SELECTED_WELL));
+        accent.setBorderColor(&rgba8_to_nscolor(SpectrumDark::ACCENT));
+        accent.setBorderWidth(1.5);
+        accent.setHidden(true);
+        tool_rail.addSubview(&accent);
+
+        let btn: Retained<RussetToolButton> = {
+            let this = mtm
+                .alloc::<RussetToolButton>()
+                .set_ivars(ToolButtonIvars { group_idx: gidx });
+            unsafe {
+                msg_send![
+                    super(this),
+                    initWithFrame: NSRect::new(NSPoint::new(5.0, ty + 1.0), NSSize::new(36.0, 25.0))
+                ]
+            }
+        };
+        btn.setBordered(false);
+        btn.setTitle(&NSString::from_str(""));
+        btn.setTag(gidx as isize);
+        if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(group[0].sf_symbol()),
+            None,
+        ) {
+            btn.setImage(Some(&img));
+        }
+        unsafe {
+            btn.setTarget(Some(&*target));
+            btn.setAction(Some(sel!(toolButtonClicked:)));
+        }
+        tool_rail.addSubview(&btn);
+        tool_buttons.push((gidx, btn, accent));
+    }
+
+    let sw_y = 6.0 + ActiveTool::GROUPS.len() as f64 * 30.0 + 10.0;
+    let bg_well = NSColorWell::initWithFrame(
+        NSColorWell::alloc(mtm),
+        NSRect::new(NSPoint::new(16.0, sw_y + 12.0), NSSize::new(24.0, 22.0)),
+    );
+    bg_well.setColor(&rgb8_to_nscolor(session.bg_color));
+    unsafe {
+        bg_well.setTarget(Some(&*target));
+        bg_well.setAction(Some(sel!(bgColorChanged:)));
+    }
+    tool_rail.addSubview(&bg_well);
+
+    let fg_well = NSColorWell::initWithFrame(
+        NSColorWell::alloc(mtm),
+        NSRect::new(NSPoint::new(6.0, sw_y), NSSize::new(24.0, 22.0)),
+    );
+    fg_well.setColor(&rgb8_to_nscolor(session.fg_color));
+    unsafe {
+        fg_well.setTarget(Some(&*target));
+        fg_well.setAction(Some(sel!(fgColorChanged:)));
+    }
+    tool_rail.addSubview(&fg_well);
+
+    let swap_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(4.0, sw_y + 38.0), NSSize::new(18.0, 16.0)),
+    );
+    swap_btn.setBordered(false);
+    swap_btn.setTitle(&NSString::from_str("⇄"));
+    swap_btn.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+    unsafe {
+        swap_btn.setTarget(Some(&*target));
+        swap_btn.setAction(Some(sel!(swapColorsClicked:)));
+    }
+    tool_rail.addSubview(&swap_btn);
+
+    let def_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(24.0, sw_y + 38.0), NSSize::new(18.0, 16.0)),
+    );
+    def_btn.setBordered(false);
+    def_btn.setTitle(&NSString::from_str("D"));
+    def_btn.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+    unsafe {
+        def_btn.setTarget(Some(&*target));
+        def_btn.setAction(Some(sel!(resetColorsClicked:)));
+    }
+    tool_rail.addSubview(&def_btn);
+    root_view.addSubview(&tool_rail);
+
+    // 4. Document Tab Bar
+    let tab_bar = new_flipped_view(
+        mtm,
+        NSRect::new(NSPoint::new(46.0, 60.0), NSSize::new(ww - 316.0, 28.0)),
+    );
+    root_view.addSubview(&tab_bar);
+
+    // 5. Main Native Canvas View
+    let main_canvas = RussetCanvasView::new(
+        mtm,
+        NSRect::new(
+            NSPoint::new(46.0, 88.0),
+            NSSize::new(ww - 316.0, wh - 112.0),
+        ),
+        0,
+    );
+    root_view.addSubview(&main_canvas);
+
+    // 6. Right Dock Inspector
+    let dock_container = new_flipped_view(
+        mtm,
+        NSRect::new(
+            NSPoint::new(ww - 270.0, 60.0),
+            NSSize::new(270.0, wh - 84.0),
+        ),
+    );
+    dock_container.addSubview(&make_bg_box(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(270.0, 2400.0)),
+        SpectrumDark::PANEL,
+    ));
+
+    let dock_segment = NSSegmentedControl::initWithFrame(
+        NSSegmentedControl::alloc(mtm),
+        NSRect::new(NSPoint::new(8.0, 6.0), NSSize::new(254.0, 24.0)),
+    );
+    dock_segment.setSegmentCount(4);
+    dock_segment.setLabel_forSegment(&NSString::from_str("Layers"), 0);
+    dock_segment.setLabel_forSegment(&NSString::from_str("Color"), 1);
+    dock_segment.setLabel_forSegment(&NSString::from_str("Adjust"), 2);
+    dock_segment.setLabel_forSegment(&NSString::from_str("History"), 3);
+    dock_segment.setSelectedSegment(0);
+    unsafe {
+        dock_segment.setTarget(Some(&*target));
+        dock_segment.setAction(Some(sel!(dockSegmentChanged:)));
+    }
+    dock_container.addSubview(&dock_segment);
+
+    let dock_body = new_flipped_view(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 36.0), NSSize::new(270.0, wh - 120.0)),
+    );
+    dock_container.addSubview(&dock_body);
+    root_view.addSubview(&dock_container);
+
+    // 7. Bottom Status Bar
+    let status_bar = new_flipped_view(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, wh - 24.0), NSSize::new(ww, 24.0)),
+    );
+    status_bar.addSubview(&make_bg_box(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(4000.0, 24.0)),
+        SpectrumDark::TAB,
+    ));
+    let status_label = make_label(
+        mtm,
+        "Russet Ready",
+        NSRect::new(NSPoint::new(10.0, 4.0), NSSize::new(ww - 20.0, 16.0)),
+        11.0,
+        false,
+    );
+    status_bar.addSubview(&status_label);
+    root_view.addSubview(&status_bar);
+
+    main_window.setContentView(Some(&root_view));
+
+    let ants_timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            1.0 / 30.0,
+            &target,
+            sel!(antsTick:),
+            None,
+            true,
+        )
+    };
+
+    let state = MacAppState {
+        mtm,
+        session,
+        target,
+        main_window: main_window.clone(),
+        root_view,
+        in_app_menu_bar,
+        options_bar,
+        tool_rail,
+        tab_bar,
+        main_canvas: main_canvas.clone(),
+        dock_container,
+        dock_segment,
+        dock_body,
+        status_bar,
+        status_label,
+        tool_buttons,
+        fg_well,
+        bg_well,
+        opt_size_slider,
+        opt_size_label,
+        opt_hard_slider,
+        opt_hard_label,
+        opt_op_slider,
+        opt_op_label,
+        opt_tool_label,
+        menu_id_by_tag,
+        top_level_nsmenus,
+        global_main_menu,
+        minimal_main_menu,
+        floating_windows: HashMap::new(),
+        about_panel: None,
+        active_dialog_panel: None,
+        active_dock_tab: 0,
+        start_time: Instant::now(),
+        ants_timer: Some(ants_timer),
+    };
+
+    MAC_APP.with(|cell| {
+        *cell.borrow_mut() = Some(state);
+    });
+
+    with_mac_app(|st| {
+        st.apply_menu_bar_prefs();
+        st.layout_all();
+        st.refresh_chrome();
+    });
+
+    main_window.makeKeyAndOrderFront(None);
+    let _ = main_window.makeFirstResponder(Some(&main_canvas));
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+
+    if !cfg.no_splash && cfg.open_paths.is_empty() {
+        with_mac_app(|st| st.show_about_panel());
+    }
+
+    app.run();
+    Ok(())
+}
+
+fn compute_initial_window_frame(mtm: MainThreadMarker, cfg: &LaunchConfig) -> (f64, f64, f64, f64) {
+    let screen = NSScreen::mainScreen(mtm)
+        .map(|s| s.visibleFrame())
+        .unwrap_or_else(|| NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0)));
+    let w = cfg
+        .window_size
+        .map(|s| s[0] as f64)
+        .unwrap_or_else(|| (screen.size.width * 0.90).clamp(1120.0, 1680.0));
+    let h = cfg
+        .window_size
+        .map(|s| s[1] as f64)
+        .unwrap_or_else(|| (screen.size.height * 0.90).clamp(720.0, 1080.0));
+    let x = cfg
+        .window_pos
+        .map(|p| p[0] as f64)
+        .unwrap_or_else(|| screen.origin.x + (screen.size.width - w) * 0.5);
+    let y = cfg
+        .window_pos
+        .map(|p| p[1] as f64)
+        .unwrap_or_else(|| screen.origin.y + (screen.size.height - h) * 0.5);
+    (x, y, w, h)
+}
+
+fn build_full_nsmenu_bar(
+    mtm: MainThreadMarker,
+    target: &MacActionTarget,
+    id_table: &mut Vec<String>,
+) -> (Retained<NSMenu>, Vec<Retained<NSMenu>>, Vec<String>) {
+    let root = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("MainMenu"));
+    let mut top_menus = Vec::new();
+    let mut top_titles = Vec::new();
+    let tree = build_full_menu_tree();
+
+    // macOS Application Menu (first item)
+    let app_item = NSMenuItem::new(mtm);
+    let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Russet"));
+    add_menu_action(
+        mtm,
+        &app_menu,
+        "About Russet…",
+        "help.about",
+        "",
+        NSEventModifierFlags::empty(),
+        target,
+        id_table,
+    );
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_action(
+        mtm,
+        &app_menu,
+        "Preferences…",
+        "edit.preferences.general",
+        ",",
+        NSEventModifierFlags::Command,
+        target,
+        id_table,
+    );
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_action(
+        mtm,
+        &app_menu,
+        "Toggle Global Menu Bar",
+        "__toggle_global_menu__",
+        "",
+        NSEventModifierFlags::empty(),
+        target,
+        id_table,
+    );
+    add_menu_action(
+        mtm,
+        &app_menu,
+        "Toggle In-App Menu Bar",
+        "__toggle_in_app_menu__",
+        "",
+        NSEventModifierFlags::empty(),
+        target,
+        id_table,
+    );
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_action(
+        mtm,
+        &app_menu,
+        "Quit Russet",
+        "file.quit",
+        "q",
+        NSEventModifierFlags::Command,
+        target,
+        id_table,
+    );
+    app_item.setSubmenu(Some(&app_menu));
+    root.addItem(&app_item);
+
+    for node in &tree {
+        if let MenuNode::Submenu { label, children } = node {
+            let sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(label));
+            populate_menu_nodes(mtm, &sub, children, target, id_table);
+            let item = NSMenuItem::new(mtm);
+            item.setTitle(&NSString::from_str(label));
+            item.setSubmenu(Some(&sub));
+            root.addItem(&item);
+            top_menus.push(sub);
+            top_titles.push((*label).to_string());
+        }
+    }
+
+    (root, top_menus, top_titles)
+}
+
+fn build_minimal_nsmenu_bar(
+    mtm: MainThreadMarker,
+    target: &MacActionTarget,
+    id_table: &mut Vec<String>,
+) -> Retained<NSMenu> {
+    let root = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("MainMenu"));
+    let app_item = NSMenuItem::new(mtm);
+    let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Russet"));
+    add_menu_action(
+        mtm,
+        &app_menu,
+        "Restore Global Menu Bar",
+        "__toggle_global_menu__",
+        "",
+        NSEventModifierFlags::empty(),
+        target,
+        id_table,
+    );
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_menu_action(
+        mtm,
+        &app_menu,
+        "Quit Russet",
+        "file.quit",
+        "q",
+        NSEventModifierFlags::Command,
+        target,
+        id_table,
+    );
+    app_item.setSubmenu(Some(&app_menu));
+    root.addItem(&app_item);
+    root
+}
+
+fn populate_menu_nodes(
+    mtm: MainThreadMarker,
+    menu: &NSMenu,
+    nodes: &[MenuNode],
+    target: &MacActionTarget,
+    id_table: &mut Vec<String>,
+) {
+    for node in nodes {
+        match node {
+            MenuNode::Separator => {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+            MenuNode::Item {
+                id,
+                label,
+                shortcut,
+            } => {
+                let (key_eq, mods) = parse_macos_shortcut(shortcut);
+                add_menu_action(mtm, menu, label, id, &key_eq, mods, target, id_table);
+            }
+            MenuNode::MenuBarToggle { is_global } => {
+                let (lbl, id) = if *is_global {
+                    ("Global OS Menu Bar", "__toggle_global_menu__")
+                } else {
+                    ("In-App Menu Bar", "__toggle_in_app_menu__")
+                };
+                add_menu_action(
+                    mtm,
+                    menu,
+                    lbl,
+                    id,
+                    "",
+                    NSEventModifierFlags::empty(),
+                    target,
+                    id_table,
+                );
+            }
+            MenuNode::Submenu { label, children } => {
+                let sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(label));
+                populate_menu_nodes(mtm, &sub, children, target, id_table);
+                let item = NSMenuItem::new(mtm);
+                item.setTitle(&NSString::from_str(label));
+                item.setSubmenu(Some(&sub));
+                menu.addItem(&item);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_menu_action(
+    mtm: MainThreadMarker,
+    menu: &NSMenu,
+    label: &str,
+    cmd_id: &str,
+    key_eq: &str,
+    mods: NSEventModifierFlags,
+    target: &MacActionTarget,
+    id_table: &mut Vec<String>,
+) {
+    let tag = id_table.len();
+    id_table.push(cmd_id.to_string());
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(label),
+            Some(sel!(menuCommandTriggered:)),
+            &NSString::from_str(key_eq),
+        )
+    };
+    if !key_eq.is_empty() {
+        item.setKeyEquivalentModifierMask(mods);
+    }
+    item.setTag(tag as isize);
+    unsafe {
+        item.setTarget(Some(target));
+    }
+    menu.addItem(&item);
+}
+
+fn parse_macos_shortcut(shortcut: &str) -> (String, NSEventModifierFlags) {
+    if shortcut.is_empty() {
+        return (String::new(), NSEventModifierFlags::empty());
+    }
+    let mut mods = NSEventModifierFlags::empty();
+    let mut key = String::new();
+    for part in shortcut.split('+') {
+        let p = part.trim();
+        match p {
+            "Cmd" | "Ctrl" | "CmdOrCtrl" | "⌘" => mods |= NSEventModifierFlags::Command,
+            "Shift" | "⇧" => mods |= NSEventModifierFlags::Shift,
+            "Alt" | "Opt" | "Option" | "⌥" => mods |= NSEventModifierFlags::Option,
+            "Control" | "⌃" => mods |= NSEventModifierFlags::Control,
+            "Plus" => key = "+".to_string(),
+            "Minus" => key = "-".to_string(),
+            "Space" => key = " ".to_string(),
+            "Enter" | "Return" => key = "\r".to_string(),
+            "Esc" | "Escape" => key = "\u{1b}".to_string(),
+            "Backspace" | "Delete" => key = "\u{8}".to_string(),
+            other => {
+                if other.len() == 1 {
+                    key = other.to_ascii_lowercase();
+                }
+            }
+        }
+    }
+    if mods.is_empty() {
+        (String::new(), NSEventModifierFlags::empty())
+    } else {
+        (key, mods)
+    }
+}
+
+fn make_bg_box(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    color: russet_ui_core::Rgba8,
+) -> Retained<NSBox> {
+    let b = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+    b.setBoxType(NSBoxType::Custom);
+    b.setBorderWidth(0.0);
+    b.setFillColor(&rgba8_to_nscolor(color));
+    b
+}
+
+fn clear_subviews(view: &NSView) {
+    let subs = view.subviews();
+    for i in (0..subs.count()).rev() {
+        let v = subs.objectAtIndex(i);
+        v.removeFromSuperview();
+    }
+}
+
+fn rgba8_to_nscolor(c: russet_ui_core::Rgba8) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        c.r as f64 / 255.0,
+        c.g as f64 / 255.0,
+        c.b as f64 / 255.0,
+        c.a as f64 / 255.0,
+    )
+}
+
+fn rgb8_to_nscolor(c: [u8; 3]) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        c[0] as f64 / 255.0,
+        c[1] as f64 / 255.0,
+        c[2] as f64 / 255.0,
+        1.0,
+    )
+}
+
+fn nscolor_to_rgb8(color: &NSColor) -> [u8; 3] {
+    let mut r = 0.0_f64;
+    let mut g = 0.0_f64;
+    let mut b = 0.0_f64;
+    let mut a = 1.0_f64;
+    if let Some(srgb) = color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) {
+        unsafe {
+            srgb.getRed_green_blue_alpha(&mut r, &mut g, &mut b, &mut a);
+        }
+    }
+    [
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn blend_modes_list() -> Vec<BlendMode> {
+    vec![
+        BlendMode::Normal,
+        BlendMode::Dissolve,
+        BlendMode::Darken,
+        BlendMode::Multiply,
+        BlendMode::ColorBurn,
+        BlendMode::LinearBurn,
+        BlendMode::DarkerColor,
+        BlendMode::Lighten,
+        BlendMode::Screen,
+        BlendMode::ColorDodge,
+        BlendMode::LinearDodge,
+        BlendMode::LighterColor,
+        BlendMode::Overlay,
+        BlendMode::SoftLight,
+        BlendMode::HardLight,
+        BlendMode::VividLight,
+        BlendMode::LinearLight,
+        BlendMode::PinLight,
+        BlendMode::HardMix,
+        BlendMode::Difference,
+        BlendMode::Exclusion,
+        BlendMode::Subtract,
+        BlendMode::Divide,
+        BlendMode::Hue,
+        BlendMode::Saturation,
+        BlendMode::Color,
+        BlendMode::Luminosity,
+    ]
+}
+
+fn quick_adjust_commands() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("Levels…", "image.adjustments.levels"),
+        ("Curves…", "image.adjustments.curves"),
+        (
+            "Brightness / Contrast…",
+            "image.adjustments.brightness_contrast",
+        ),
+        ("Hue / Saturation…", "image.adjustments.hue_saturation"),
+        ("Exposure…", "image.adjustments.exposure"),
+        ("Vibrance…", "image.adjustments.vibrance"),
+        ("Color Balance…", "image.adjustments.color_balance"),
+        ("Black & White…", "image.adjustments.black_and_white"),
+        ("Photo Filter…", "image.adjustments.photo_filter"),
+        ("Channel Mixer…", "image.adjustments.channel_mixer"),
+        ("Posterize…", "image.adjustments.posterize"),
+        ("Threshold…", "image.adjustments.threshold"),
+        ("Invert", "image.adjustments.invert"),
+        ("Gaussian Blur…", "filter.blur.gaussian"),
+        ("Unsharp Mask…", "filter.sharpen.unsharp_mask"),
+        ("Reduce Noise…", "filter.noise.reduce_noise"),
+        ("Camera Raw Filter…", "filter.camera_raw"),
+    ]
+}
+
+fn spectrum_swatches() -> &'static [[u8; 3]] {
+    &[
+        [0, 0, 0],
+        [64, 64, 64],
+        [128, 128, 128],
+        [192, 192, 192],
+        [255, 255, 255],
+        [38, 128, 235],
+        [235, 64, 52],
+        [245, 146, 39],
+        [247, 211, 49],
+        [72, 196, 110],
+        [45, 180, 214],
+        [152, 84, 235],
+        [140, 26, 26],
+        [156, 86, 18],
+        [163, 134, 18],
+        [26, 117, 57],
+        [20, 96, 138],
+        [89, 36, 150],
+    ]
+}
+
+#[allow(dead_code)]
+fn _unused_sel(_: Sel, _: DialogKind, _: &NSControl) {}

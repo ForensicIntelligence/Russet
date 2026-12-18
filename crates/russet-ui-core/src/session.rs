@@ -13,14 +13,10 @@ use russet_core::{
     LayerContent, LayerId, Pixel, PixelDepth, SelectionMask, Surface,
 };
 use russet_gpu::{ComputeBackend, ComputeEngine};
-use russet_imaging::{
-    composite_document, desaturate, paint_gradient_tool, GradientToolStroke,
-};
+use russet_imaging::{composite_document, desaturate, paint_gradient_tool, GradientToolStroke};
 use russet_io::{open_document, save_document};
 
-use crate::dialog_spec::{
-    apply_dialog_surface_op, ActiveDialogState, ControlValue, DialogKind,
-};
+use crate::dialog_spec::{apply_dialog_surface_op, ActiveDialogState, ControlValue, DialogKind};
 use crate::overlays::{
     apply_anchored_zoom, build_selection_contour, canvas_to_screen, compute_constrained_rect,
     ellipse_polyline, flood_fill_mask, rasterize_polygon_mask, rgb_to_hsv, sample_averaged_pixel,
@@ -312,6 +308,12 @@ impl RussetSession {
 
     pub fn active_tab_mut(&mut self) -> Option<&mut DocTab> {
         self.tabs.get_mut(self.active_tab)
+    }
+
+    pub fn has_live_ants(&self) -> bool {
+        self.marquee_drag.is_some()
+            || !self.lasso_points.is_empty()
+            || self.tabs.iter().any(|t| t.doc.selection.is_some())
     }
 
     pub fn new_document(
@@ -689,10 +691,7 @@ impl RussetSession {
 
     pub fn select_all(&mut self) {
         if let Some(tab) = self.active_tab_mut() {
-            tab.doc.selection = Some(Arc::new(SelectionMask::full(
-                tab.doc.width,
-                tab.doc.height,
-            )));
+            tab.doc.selection = Some(Arc::new(SelectionMask::full(tab.doc.width, tab.doc.height)));
             self.status_message = "Selected All".into();
         }
     }
@@ -712,9 +711,7 @@ impl RussetSession {
     }
 
     pub fn fill_active_layer(&mut self, rgb: [u8; 3], preserve_alpha: bool, label: &str) {
-        let sel = self
-            .active_tab_ref()
-            .and_then(|t| t.doc.selection.clone());
+        let sel = self.active_tab_ref().and_then(|t| t.doc.selection.clone());
         self.apply_active_layer_op(label, move |_, s| {
             let (w, h) = (s.width(), s.height());
             if s.depth() == PixelDepth::U8 {
@@ -753,9 +750,7 @@ impl RussetSession {
     }
 
     pub fn clear_selection_pixels(&mut self) {
-        let sel = self
-            .active_tab_ref()
-            .and_then(|t| t.doc.selection.clone());
+        let sel = self.active_tab_ref().and_then(|t| t.doc.selection.clone());
         self.apply_active_layer_op("Clear", move |_, s| {
             if s.depth() == PixelDepth::U8 {
                 let (w, h) = (s.width(), s.height());
@@ -828,14 +823,12 @@ impl RussetSession {
                 "show_in_app_menu".into(),
                 ControlValue::Bool(self.menu_prefs.show_in_app_menu),
             );
-            state.values.insert(
-                "scrubby_zoom".into(),
-                ControlValue::Bool(self.scrubby_zoom),
-            );
-            state.values.insert(
-                "open_as_tabs".into(),
-                ControlValue::Bool(self.open_as_tabs),
-            );
+            state
+                .values
+                .insert("scrubby_zoom".into(), ControlValue::Bool(self.scrubby_zoom));
+            state
+                .values
+                .insert("open_as_tabs".into(), ControlValue::Bool(self.open_as_tabs));
         } else if matches!(kind, DialogKind::ImageSize | DialogKind::CanvasSize) {
             if let Some(tab) = self.active_tab_ref() {
                 state
@@ -1014,17 +1007,28 @@ impl RussetSession {
         match id {
             "ps.russet.about_photato" | "ps.russet.about_russet" | "help.about" => {
                 self.about_open = true;
-                (CommandOutcome::OpenAbout, UpdateHints { sync_dialogs: true, ..Default::default() })
+                (
+                    CommandOutcome::OpenAbout,
+                    UpdateHints {
+                        sync_dialogs: true,
+                        ..Default::default()
+                    },
+                )
             }
             "ps.russet.quit" | "file.quit" => (CommandOutcome::RequestQuit, UpdateHints::default()),
             "ps.file.new" | "file.new" => {
                 let h = self.open_dialog(DialogKind::NewDocument);
                 (CommandOutcome::OpenDialog(DialogKind::NewDocument), h)
             }
-            "ps.file.open" | "file.open" => (CommandOutcome::RequestOpenFile, UpdateHints::default()),
+            "ps.file.open" | "file.open" => {
+                (CommandOutcome::RequestOpenFile, UpdateHints::default())
+            }
             "ps.file.close" | "file.close" => {
                 if !self.tabs.is_empty() {
-                    (CommandOutcome::CloseTab(self.active_tab), UpdateHints::default())
+                    (
+                        CommandOutcome::CloseTab(self.active_tab),
+                        UpdateHints::default(),
+                    )
                 } else {
                     (CommandOutcome::Handled, UpdateHints::default())
                 }
@@ -1079,7 +1083,10 @@ impl RussetSession {
             }
             "ps.image.adjustments.brightness_contrast" => {
                 let h = self.open_dialog(DialogKind::BrightnessContrast);
-                (CommandOutcome::OpenDialog(DialogKind::BrightnessContrast), h)
+                (
+                    CommandOutcome::OpenDialog(DialogKind::BrightnessContrast),
+                    h,
+                )
             }
             "ps.image.adjustments.exposure" => {
                 let h = self.open_dialog(DialogKind::Exposure);
@@ -1265,28 +1272,61 @@ impl RussetSession {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.zoom = (tab.zoom * 1.25).min(32.0);
                 }
-                (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_tabs: true, ..Default::default() })
+                (
+                    CommandOutcome::Handled,
+                    UpdateHints {
+                        redraw_canvas: true,
+                        sync_tabs: true,
+                        ..Default::default()
+                    },
+                )
             }
             "ps.view.zoom_out" => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.zoom = (tab.zoom / 1.25).max(0.05);
                 }
-                (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_tabs: true, ..Default::default() })
+                (
+                    CommandOutcome::Handled,
+                    UpdateHints {
+                        redraw_canvas: true,
+                        sync_tabs: true,
+                        ..Default::default()
+                    },
+                )
             }
             "ps.view.100" => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.zoom = 1.0;
                     tab.pan = Vec2::ZERO;
                 }
-                (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_tabs: true, ..Default::default() })
+                (
+                    CommandOutcome::Handled,
+                    UpdateHints {
+                        redraw_canvas: true,
+                        sync_tabs: true,
+                        ..Default::default()
+                    },
+                )
             }
             "ps.view.rulers" => {
                 self.show_rulers = !self.show_rulers;
-                (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, ..Default::default() })
+                (
+                    CommandOutcome::Handled,
+                    UpdateHints {
+                        redraw_canvas: true,
+                        ..Default::default()
+                    },
+                )
             }
             "ps.view.extras" => {
                 self.show_extras = !self.show_extras;
-                (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, ..Default::default() })
+                (
+                    CommandOutcome::Handled,
+                    UpdateHints {
+                        redraw_canvas: true,
+                        ..Default::default()
+                    },
+                )
             }
             "ps.window.arrange.float_in_window" => {
                 if let Some(tab) = self.active_tab_mut() {
@@ -1307,7 +1347,13 @@ impl RussetSession {
                 } else {
                     self.status_message = "At least one menu bar must remain active".into();
                 }
-                (CommandOutcome::MenuBarChanged, UpdateHints { sync_menus: true, ..Default::default() })
+                (
+                    CommandOutcome::MenuBarChanged,
+                    UpdateHints {
+                        sync_menus: true,
+                        ..Default::default()
+                    },
+                )
             }
             "russet.menu.toggle_in_app" => {
                 let next = !self.menu_prefs.show_in_app_menu;
@@ -1316,7 +1362,13 @@ impl RussetSession {
                 } else {
                     self.status_message = "At least one menu bar must remain active".into();
                 }
-                (CommandOutcome::MenuBarChanged, UpdateHints { sync_menus: true, ..Default::default() })
+                (
+                    CommandOutcome::MenuBarChanged,
+                    UpdateHints {
+                        sync_menus: true,
+                        ..Default::default()
+                    },
+                )
             }
             s if s.starts_with("ps.russet.settings.") => {
                 let h = self.open_dialog(DialogKind::Settings);
@@ -1334,7 +1386,9 @@ impl RussetSession {
     pub fn on_modifiers_changed(&mut self, mods: Modifiers) -> UpdateHints {
         self.modifiers = mods;
         UpdateHints {
-            redraw_canvas: self.marquee_drag.is_some() || self.drag_start_canvas.is_some() || self.tool.is_brush_tool(),
+            redraw_canvas: self.marquee_drag.is_some()
+                || self.drag_start_canvas.is_some()
+                || self.tool.is_brush_tool(),
             update_cursor: true,
             ..Default::default()
         }
@@ -1394,7 +1448,8 @@ impl RussetSession {
             return hints;
         }
         // 4. Cmd-hold temp Move or Move tool
-        if (mods.cmd && !mods.alt && self.tool != ActiveTool::Move) || self.tool == ActiveTool::Move {
+        if (mods.cmd && !mods.alt && self.tool != ActiveTool::Move) || self.tool == ActiveTool::Move
+        {
             let is_temp = self.tool != ActiveTool::Move;
             if let Some((ox, oy)) = self.active_layer_offset(tab_idx) {
                 self.move_origin = Some((pt, ox, oy, false, is_temp));
@@ -1433,7 +1488,11 @@ impl RussetSession {
                     let comp = tab.ensure_composite_rgba8()?;
                     let ix = pt.x.floor() as i32;
                     let iy = pt.y.floor() as i32;
-                    if ix >= 0 && iy >= 0 && (ix as u32) < comp.width() && (iy as u32) < comp.height() {
+                    if ix >= 0
+                        && iy >= 0
+                        && (ix as u32) < comp.width()
+                        && (iy as u32) < comp.height()
+                    {
                         let m = flood_fill_mask(comp, ix as u32, iy as u32, tol);
                         Some(SelectionMask {
                             width: comp.width(),
@@ -1463,12 +1522,20 @@ impl RussetSession {
                 let tol = self.sel_opts.tolerance;
                 let erase = self.tool == ActiveTool::MagicEraser;
                 self.apply_active_layer_op(
-                    if erase { "Magic Eraser" } else { "Paint Bucket" },
+                    if erase {
+                        "Magic Eraser"
+                    } else {
+                        "Paint Bucket"
+                    },
                     move |_, s| {
                         if s.depth() == PixelDepth::U8 {
                             let ix = pt.x.floor() as i32;
                             let iy = pt.y.floor() as i32;
-                            if ix >= 0 && iy >= 0 && (ix as u32) < s.width() && (iy as u32) < s.height() {
+                            if ix >= 0
+                                && iy >= 0
+                                && (ix as u32) < s.width()
+                                && (iy as u32) < s.height()
+                            {
                                 let m = flood_fill_mask(s, ix as u32, iy as u32, tol);
                                 let b = s.bytes_mut();
                                 for (idx, inside) in m.into_iter().enumerate() {
@@ -1493,7 +1560,8 @@ impl RussetSession {
             t if t.is_brush_tool() => {
                 if matches!(t, ActiveTool::CloneStamp | ActiveTool::HealingBrush) && mods.alt {
                     self.clone_source = Some(pt);
-                    self.status_message = format!("{} source set at ({:.0}, {:.0})", t.title(), pt.x, pt.y);
+                    self.status_message =
+                        format!("{} source set at ({:.0}, {:.0})", t.title(), pt.x, pt.y);
                 } else {
                     if matches!(t, ActiveTool::CloneStamp | ActiveTool::HealingBrush) {
                         if let Some(src) = self.clone_source {
@@ -1532,7 +1600,9 @@ impl RussetSession {
 
         let mut hints = UpdateHints {
             update_cursor: true,
-            redraw_canvas: self.tool.is_brush_tool() || self.pointer_down || !self.lasso_points.is_empty(),
+            redraw_canvas: self.tool.is_brush_tool()
+                || self.pointer_down
+                || !self.lasso_points.is_empty(),
             ..Default::default()
         };
         if !self.pointer_down || tab_idx != self.active_tab || tab_idx >= self.tabs.len() {
@@ -1575,13 +1645,20 @@ impl RussetSession {
                 self.move_origin = Some((origin, start_ox, start_oy, true, is_temp));
                 hints.sync_panels = true;
             }
-            let target = if mods.shift { snap_point_45(origin, pt) } else { pt };
+            let target = if mods.shift {
+                snap_point_45(origin, pt)
+            } else {
+                pt
+            };
             let nx = start_ox + (target.x - origin.x).round() as i32;
             let ny = start_oy + (target.y - origin.y).round() as i32;
             if let Some(tab) = self.tabs.get_mut(tab_idx) {
                 if let Some(aid) = tab.doc.active_layer_id {
                     if let Some(l) = tab.doc.layer_mut(aid) {
-                        if !l.locks.lock_position && !l.locks.lock_all && (l.offset_x != nx || l.offset_y != ny) {
+                        if !l.locks.lock_position
+                            && !l.locks.lock_all
+                            && (l.offset_x != nx || l.offset_y != ny)
+                        {
                             l.offset_x = nx;
                             l.offset_y = ny;
                             tab.doc.revision += 1;
@@ -1618,7 +1695,8 @@ impl RussetSession {
             if let Some(last) = self.last_paint_pos {
                 if mods.shift {
                     if self.brush_axis_lock.is_none() && cur.distance(last) >= 3.0 {
-                        self.brush_axis_lock = Some((cur.x - last.x).abs() >= (cur.y - last.y).abs());
+                        self.brush_axis_lock =
+                            Some((cur.x - last.x).abs() >= (cur.y - last.y).abs());
                     }
                     match self.brush_axis_lock {
                         Some(true) => cur.y = last.y,
@@ -1637,7 +1715,12 @@ impl RussetSession {
 
         // Freehand Lasso drag
         if matches!(self.tool, ActiveTool::Lasso | ActiveTool::MagneticLasso) {
-            if self.lasso_points.last().map(|&l| pt.distance(l) >= 3.0).unwrap_or(true) {
+            if self
+                .lasso_points
+                .last()
+                .map(|&l| pt.distance(l) >= 3.0)
+                .unwrap_or(true)
+            {
                 self.lasso_points.push(pt);
                 hints.redraw_canvas = true;
             }
@@ -1662,8 +1745,10 @@ impl RussetSession {
                     if let Some(tab) = self.tabs.get_mut(tab_idx) {
                         let rx = r.x.floor().max(0.0) as u32;
                         let ry = r.y.floor().max(0.0) as u32;
-                        let rw = (r.w.round().max(1.0) as u32).min(tab.doc.width.saturating_sub(rx));
-                        let rh = (r.h.round().max(1.0) as u32).min(tab.doc.height.saturating_sub(ry));
+                        let rw =
+                            (r.w.round().max(1.0) as u32).min(tab.doc.width.saturating_sub(rx));
+                        let rh =
+                            (r.h.round().max(1.0) as u32).min(tab.doc.height.saturating_sub(ry));
                         tab.crop_rect = Some([rx, ry, rw.max(1), rh.max(1)]);
                     }
                 }
@@ -1699,7 +1784,11 @@ impl RussetSession {
 
         if let Some((_, _, _, dup, _)) = self.move_origin.take() {
             if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                tab.commit_state(if dup { "Duplicate & Move Layer" } else { "Move Layer" });
+                tab.commit_state(if dup {
+                    "Duplicate & Move Layer"
+                } else {
+                    "Move Layer"
+                });
                 hints.sync_panels = true;
             }
             return hints;
@@ -1740,7 +1829,11 @@ impl RussetSession {
                                 }
                             }
                         }
-                        SelectionMask { width: dw, height: dh, coverage: cov }
+                        SelectionMask {
+                            width: dw,
+                            height: dh,
+                            coverage: cov,
+                        }
                     } else {
                         SelectionMask::rect(dw, dh, rx0, ry0, rw, rh)
                     }
@@ -1769,7 +1862,9 @@ impl RussetSession {
             return hints;
         }
 
-        if matches!(self.tool, ActiveTool::Lasso | ActiveTool::MagneticLasso) && self.lasso_points.len() >= 3 {
+        if matches!(self.tool, ActiveTool::Lasso | ActiveTool::MagneticLasso)
+            && self.lasso_points.len() >= 3
+        {
             let pts = std::mem::take(&mut self.lasso_points);
             if let Some((w, h)) = self.tabs.get(tab_idx).map(|t| (t.doc.width, t.doc.height)) {
                 let mask = rasterize_polygon_mask(w, h, &pts);
@@ -1787,7 +1882,11 @@ impl RussetSession {
                 .unwrap_or(start);
             self.drag_cur_canvas = None;
             if self.tool == ActiveTool::Gradient {
-                let end = if mods.shift { snap_point_45(start, end) } else { end };
+                let end = if mods.shift {
+                    snap_point_45(start, end)
+                } else {
+                    end
+                };
                 let style_kind = match self.grad_opts.style {
                     GradientStyleUi::Linear => GradientStyleKind::Linear,
                     GradientStyleUi::Radial => GradientStyleKind::Radial,
@@ -1796,7 +1895,10 @@ impl RussetSession {
                     GradientStyleUi::Diamond => GradientStyleKind::Diamond,
                 };
                 let mut def = if self.grad_opts.foreground_to_transparent {
-                    GradientDefinition::foreground_to_transparent("FG to Transparent", self.fg_color)
+                    GradientDefinition::foreground_to_transparent(
+                        "FG to Transparent",
+                        self.fg_color,
+                    )
                 } else {
                     GradientDefinition::two_color("FG to BG", self.fg_color, self.bg_color)
                 };
@@ -1843,12 +1945,19 @@ impl RussetSession {
                 (delta.y * 0.12).exp()
             };
             self.zoom_tab_at(tab_idx, viewport, anchor, factor);
-            UpdateHints { redraw_canvas: true, sync_tabs: true, ..Default::default() }
+            UpdateHints {
+                redraw_canvas: true,
+                sync_tabs: true,
+                ..Default::default()
+            }
         } else {
             let tab = &mut self.tabs[tab_idx];
             tab.pan.x += delta.x;
             tab.pan.y += delta.y;
-            UpdateHints { redraw_canvas: true, ..Default::default() }
+            UpdateHints {
+                redraw_canvas: true,
+                ..Default::default()
+            }
         }
     }
 
@@ -1860,16 +1969,31 @@ impl RussetSession {
         viewport: Vec2,
     ) -> UpdateHints {
         self.zoom_tab_at(tab_idx, viewport, anchor, magnification_factor);
-        UpdateHints { redraw_canvas: true, sync_tabs: true, ..Default::default() }
+        UpdateHints {
+            redraw_canvas: true,
+            sync_tabs: true,
+            ..Default::default()
+        }
     }
 
-    pub fn on_key_down(&mut self, key: KeyCode, mods: Modifiers, viewport: Vec2) -> (CommandOutcome, UpdateHints) {
+    pub fn on_key_down(
+        &mut self,
+        key: KeyCode,
+        mods: Modifiers,
+        viewport: Vec2,
+    ) -> (CommandOutcome, UpdateHints) {
         self.modifiers = mods;
 
         // About box Escape
         if self.about_open && key == KeyCode::Escape {
             self.about_open = false;
-            return (CommandOutcome::Handled, UpdateHints { sync_dialogs: true, ..Default::default() });
+            return (
+                CommandOutcome::Handled,
+                UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                },
+            );
         }
 
         // While a movable dialog is open: Esc cancels, Enter commits, Cmd+/-/0/1 still zoom canvas!
@@ -1881,7 +2005,14 @@ impl RussetSession {
                 KeyCode::Minus if mods.cmd => return self.execute_command("ps.view.zoom_out"),
                 KeyCode::Char('0') if mods.cmd => {
                     self.fit_tab_to_viewport(self.active_tab, viewport);
-                    return (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_tabs: true, ..Default::default() });
+                    return (
+                        CommandOutcome::Handled,
+                        UpdateHints {
+                            redraw_canvas: true,
+                            sync_tabs: true,
+                            ..Default::default()
+                        },
+                    );
                 }
                 KeyCode::Char('1') if mods.cmd => return self.execute_command("ps.view.100"),
                 _ => return (CommandOutcome::Unhandled, UpdateHints::default()),
@@ -1895,7 +2026,9 @@ impl RussetSession {
                 KeyCode::Char('n') => self.execute_command("ps.file.new"),
                 KeyCode::Char('o') => self.execute_command("ps.file.open"),
                 KeyCode::Char('s') => (
-                    CommandOutcome::RequestSaveFile { save_as: mods.shift },
+                    CommandOutcome::RequestSaveFile {
+                        save_as: mods.shift,
+                    },
                     UpdateHints::default(),
                 ),
                 KeyCode::Char('w') => self.execute_command("ps.file.close"),
@@ -1910,14 +2043,23 @@ impl RussetSession {
                 KeyCode::Char('i') => self.execute_command("ps.image.adjustments.invert"),
                 KeyCode::Char('l') => self.execute_command("ps.image.adjustments.levels"),
                 KeyCode::Char('m') => self.execute_command("ps.image.adjustments.curves"),
-                KeyCode::Char('u') if mods.shift => self.execute_command("ps.image.adjustments.desaturate"),
+                KeyCode::Char('u') if mods.shift => {
+                    self.execute_command("ps.image.adjustments.desaturate")
+                }
                 KeyCode::Char('u') => self.execute_command("ps.image.adjustments.hue_saturation"),
                 KeyCode::Char('b') => self.execute_command("ps.image.adjustments.color_balance"),
                 KeyCode::Char('r') => self.execute_command("ps.view.rulers"),
                 KeyCode::Char('h') => self.execute_command("ps.view.extras"),
                 KeyCode::Char('0') => {
                     self.fit_tab_to_viewport(self.active_tab, viewport);
-                    (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_tabs: true, ..Default::default() })
+                    (
+                        CommandOutcome::Handled,
+                        UpdateHints {
+                            redraw_canvas: true,
+                            sync_tabs: true,
+                            ..Default::default()
+                        },
+                    )
                 }
                 KeyCode::Char('1') => self.execute_command("ps.view.100"),
                 KeyCode::Plus | KeyCode::Char('=') => self.execute_command("ps.view.zoom_in"),
@@ -1941,7 +2083,10 @@ impl RussetSession {
                 return (CommandOutcome::Handled, UpdateHints::all());
             } else if mods.shift {
                 return self.execute_command("ps.edit.fill");
-            } else if self.active_tab_ref().is_some_and(|t| t.doc.selection.is_some()) {
+            } else if self
+                .active_tab_ref()
+                .is_some_and(|t| t.doc.selection.is_some())
+            {
                 self.clear_selection_pixels();
                 return (CommandOutcome::Handled, UpdateHints::all());
             } else {
@@ -1977,12 +2122,19 @@ impl RussetSession {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.crop_rect = None;
                 }
-                (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, ..Default::default() })
+                (
+                    CommandOutcome::Handled,
+                    UpdateHints {
+                        redraw_canvas: true,
+                        ..Default::default()
+                    },
+                )
             }
             KeyCode::Enter => {
                 if self.lasso_points.len() >= 3 {
                     let pts = std::mem::take(&mut self.lasso_points);
-                    if let Some((w, h)) = self.active_tab_ref().map(|t| (t.doc.width, t.doc.height)) {
+                    if let Some((w, h)) = self.active_tab_ref().map(|t| (t.doc.width, t.doc.height))
+                    {
                         let mask = rasterize_polygon_mask(w, h, &pts);
                         let mode = self.effective_selection_mode(mods);
                         self.combine_selection(mask, mode);
@@ -1998,7 +2150,14 @@ impl RussetSession {
                     let step = (self.brush.size * 0.15).max(1.0);
                     self.brush.size = (self.brush.size - step).round().max(1.0);
                 }
-                (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_panels: true, ..Default::default() })
+                (
+                    CommandOutcome::Handled,
+                    UpdateHints {
+                        redraw_canvas: true,
+                        sync_panels: true,
+                        ..Default::default()
+                    },
+                )
             }
             KeyCode::CloseBracket => {
                 if mods.shift {
@@ -2007,7 +2166,14 @@ impl RussetSession {
                     let step = (self.brush.size * 0.15).max(1.0);
                     self.brush.size = (self.brush.size + step).round().min(500.0);
                 }
-                (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_panels: true, ..Default::default() })
+                (
+                    CommandOutcome::Handled,
+                    UpdateHints {
+                        redraw_canvas: true,
+                        sync_panels: true,
+                        ..Default::default()
+                    },
+                )
             }
             KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown => {
                 let step = if mods.shift { 10 } else { 1 };
@@ -2029,7 +2195,14 @@ impl RussetSession {
                             }
                         }
                     }
-                    return (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_panels: true, ..Default::default() });
+                    return (
+                        CommandOutcome::Handled,
+                        UpdateHints {
+                            redraw_canvas: true,
+                            sync_panels: true,
+                            ..Default::default()
+                        },
+                    );
                 }
                 (CommandOutcome::Unhandled, UpdateHints::default())
             }
@@ -2037,23 +2210,49 @@ impl RussetSession {
                 let lc = ch.to_ascii_lowercase();
                 if lc.is_ascii_digit() && !mods.shift {
                     self.apply_opacity_digit((lc as u8) - b'0');
-                    return (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_panels: true, ..Default::default() });
+                    return (
+                        CommandOutcome::Handled,
+                        UpdateHints {
+                            redraw_canvas: true,
+                            sync_panels: true,
+                            ..Default::default()
+                        },
+                    );
                 }
                 match lc {
                     'd' => {
                         self.fg_color = [0, 0, 0];
                         self.bg_color = [255, 255, 255];
                         self.color_hsv = rgb_to_hsv(self.fg_color);
-                        (CommandOutcome::Handled, UpdateHints { sync_panels: true, ..Default::default() })
+                        (
+                            CommandOutcome::Handled,
+                            UpdateHints {
+                                sync_panels: true,
+                                ..Default::default()
+                            },
+                        )
                     }
                     'x' => {
                         std::mem::swap(&mut self.fg_color, &mut self.bg_color);
                         self.color_hsv = rgb_to_hsv(self.fg_color);
-                        (CommandOutcome::Handled, UpdateHints { sync_panels: true, ..Default::default() })
+                        (
+                            CommandOutcome::Handled,
+                            UpdateHints {
+                                sync_panels: true,
+                                ..Default::default()
+                            },
+                        )
                     }
                     'q' => {
                         self.quick_mask_mode = !self.quick_mask_mode;
-                        (CommandOutcome::Handled, UpdateHints { redraw_canvas: true, sync_panels: true, ..Default::default() })
+                        (
+                            CommandOutcome::Handled,
+                            UpdateHints {
+                                redraw_canvas: true,
+                                sync_panels: true,
+                                ..Default::default()
+                            },
+                        )
                     }
                     'f' => {
                         self.screen_mode = self.screen_mode.next();
@@ -2065,7 +2264,15 @@ impl RussetSession {
                         let prev = self.tool;
                         self.select_tool_by_shortcut(&s, mods.shift);
                         if self.tool != prev || mods.shift {
-                            (CommandOutcome::Handled, UpdateHints { update_cursor: true, sync_panels: true, redraw_canvas: true, ..Default::default() })
+                            (
+                                CommandOutcome::Handled,
+                                UpdateHints {
+                                    update_cursor: true,
+                                    sync_panels: true,
+                                    redraw_canvas: true,
+                                    ..Default::default()
+                                },
+                            )
                         } else {
                             (CommandOutcome::Unhandled, UpdateHints::default())
                         }
@@ -2147,7 +2354,11 @@ impl RussetSession {
             }
             if matches!(self.tool, ActiveTool::Gradient | ActiveTool::Ruler) {
                 if let (Some(a), Some(b)) = (self.drag_start_canvas, self.drag_cur_canvas) {
-                    let b = if self.modifiers.shift { snap_point_45(a, b) } else { b };
+                    let b = if self.modifiers.shift {
+                        snap_point_45(a, b)
+                    } else {
+                        b
+                    };
                     frame.vector_line = Some((c2s(a), c2s(b)));
                 }
             }
@@ -2162,14 +2373,25 @@ impl RussetSession {
         let temp_move = !mods.space && mods.cmd && !mods.alt && self.tool != ActiveTool::Move;
 
         frame.cursor = if temp_zoom || self.tool == ActiveTool::Zoom {
-            if mods.alt { CursorKind::ZoomOut } else { CursorKind::ZoomIn }
+            if mods.alt {
+                CursorKind::ZoomOut
+            } else {
+                CursorKind::ZoomIn
+            }
         } else if temp_hand {
-            if self.pointer_down { CursorKind::ClosedHand } else { CursorKind::OpenHand }
+            if self.pointer_down {
+                CursorKind::ClosedHand
+            } else {
+                CursorKind::OpenHand
+            }
         } else if temp_move || self.tool == ActiveTool::Move {
             CursorKind::Move
         } else if temp_eye || self.tool == ActiveTool::Eyedropper {
             CursorKind::Eyedropper
-        } else if matches!(self.tool, ActiveTool::HorizontalType | ActiveTool::VerticalType | ActiveTool::TypeMask) {
+        } else if matches!(
+            self.tool,
+            ActiveTool::HorizontalType | ActiveTool::VerticalType | ActiveTool::TypeMask
+        ) {
             CursorKind::Text
         } else if self.tool == ActiveTool::RotateView {
             CursorKind::Rotate
@@ -2181,7 +2403,8 @@ impl RussetSession {
             CursorBadge::SampleColor
         } else if (temp_move || self.tool == ActiveTool::Move) && mods.alt {
             CursorBadge::Duplicate
-        } else if matches!(self.tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush) && mods.alt {
+        } else if matches!(self.tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush) && mods.alt
+        {
             CursorBadge::CloneSource
         } else if self.tool.is_selection_tool() && !temp_hand && !temp_zoom {
             match self.effective_selection_mode(mods) {
@@ -2262,14 +2485,26 @@ impl RussetSession {
             if now.duration_since(ts).as_millis() < 650 {
                 self.opacity_key_buf = None;
                 let combined = prev.saturating_mul(10).saturating_add(digit);
-                if combined == 0 { 100 } else { combined.min(100) }
+                if combined == 0 {
+                    100
+                } else {
+                    combined.min(100)
+                }
             } else {
                 self.opacity_key_buf = Some((digit, now));
-                if digit == 0 { 100 } else { digit * 10 }
+                if digit == 0 {
+                    100
+                } else {
+                    digit * 10
+                }
             }
         } else {
             self.opacity_key_buf = Some((digit, now));
-            if digit == 0 { 100 } else { digit * 10 }
+            if digit == 0 {
+                100
+            } else {
+                digit * 10
+            }
         };
         let frac = (pct as f32 / 100.0).clamp(0.01, 1.0);
         if self.tool.is_brush_tool() {
@@ -2408,7 +2643,8 @@ impl RussetSession {
                     b[idx] = (b[idx] as f32 * inv + col[0] as f32 * a).round() as u8;
                     b[idx + 1] = (b[idx + 1] as f32 * inv + col[1] as f32 * a).round() as u8;
                     b[idx + 2] = (b[idx + 2] as f32 * inv + col[2] as f32 * a).round() as u8;
-                    b[idx + 3] = (b[idx + 3] as f32 + (255.0 - b[idx + 3] as f32) * a).round() as u8;
+                    b[idx + 3] =
+                        (b[idx + 3] as f32 + (255.0 - b[idx + 3] as f32) * a).round() as u8;
                 }
             }
         }

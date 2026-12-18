@@ -8,6 +8,8 @@ mod menu_actions;
 mod menu_catalog;
 mod menus;
 mod panels;
+#[cfg(target_os = "macos")]
+mod platform_macos;
 mod state;
 mod trackpad;
 mod typography;
@@ -94,6 +96,7 @@ fn print_usage() {
     println!("      --no-global-menu      Disable native OS global menu bar");
     println!("      --in-app-menu         Enable in-app menu bar");
     println!("      --no-in-app-menu      Disable in-app menu bar");
+    println!("      --legacy-egui         Use legacy egui shell (temporary fallback)");
 }
 
 fn main() {
@@ -215,7 +218,19 @@ fn main() {
         }
     }
 
-    // Default: Launch the native pure-Rust desktop GUI (zero Electron, zero WebView!)
+    // Default: Launch the true OS-native pure-Rust desktop GUI (zero Electron, zero WebView!)
+    let use_legacy = args.iter().any(|a| a == "--legacy-egui");
+    #[cfg(target_os = "macos")]
+    if !use_legacy {
+        if let Err(e) = platform_macos::run_native_macos(engine, cfg) {
+            eprintln!("Failed to launch Russet native macOS GUI: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = use_legacy;
+
     if let Err(e) = gui::launch_desktop(engine, cfg) {
         eprintln!("Failed to launch Russet desktop GUI: {e}");
         std::process::exit(1);

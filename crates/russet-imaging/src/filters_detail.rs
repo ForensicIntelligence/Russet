@@ -1098,27 +1098,38 @@ fn rn_lab_d50_to_srgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
 
 fn rn_box3(src: &[f64], w: usize, h: usize) -> Vec<f64> {
     let mut tmp = vec![0.0f64; w * h];
-    tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let base = y * w;
-        for (x, slot) in row.iter_mut().enumerate() {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            *slot = (src[base + xm] + src[base + x] + src[base + xp]) * (1.0 / 3.0);
-        }
-    });
+    tmp.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let base = y * w;
+            for (x, slot) in row.iter_mut().enumerate() {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(w - 1);
+                *slot = (src[base + xm] + src[base + x] + src[base + xp]) * (1.0 / 3.0);
+            }
+        });
     let mut out = vec![0.0f64; w * h];
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let ym = y.saturating_sub(1) * w;
-        let yc = y * w;
-        let yp = (y + 1).min(h - 1) * w;
-        for (x, slot) in row.iter_mut().enumerate() {
-            *slot = (tmp[ym + x] + tmp[yc + x] + tmp[yp + x]) * (1.0 / 3.0);
-        }
-    });
+    out.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let ym = y.saturating_sub(1) * w;
+            let yc = y * w;
+            let yp = (y + 1).min(h - 1) * w;
+            for (x, slot) in row.iter_mut().enumerate() {
+                *slot = (tmp[ym + x] + tmp[yc + x] + tmp[yp + x]) * (1.0 / 3.0);
+            }
+        });
     out
 }
 
-fn rn_diffuse_level(u0: &[f64], w: usize, h: usize, k_scale: f64, n_iter: usize, alpha: f64) -> Vec<f64> {
+fn rn_diffuse_level(
+    u0: &[f64],
+    w: usize,
+    h: usize,
+    k_scale: f64,
+    n_iter: usize,
+    alpha: f64,
+) -> Vec<f64> {
     if n_iter == 0 || w == 0 || h == 0 {
         return u0.to_vec();
     }
@@ -1167,21 +1178,23 @@ fn rn_diffuse_level(u0: &[f64], w: usize, h: usize, k_scale: f64, n_iter: usize,
     let mut u = u0.to_vec();
     let mut next = vec![0.0f64; n];
     for _ in 0..n_iter {
-        next.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-            let ym = y.saturating_sub(1) * w;
-            let yc = y * w;
-            let yp = (y + 1).min(h - 1) * w;
-            for (x, slot) in row.iter_mut().enumerate() {
-                let xm = x.saturating_sub(1);
-                let xp = (x + 1).min(w - 1);
-                let uc = u[yc + x];
-                let uxx = u[yc + xp] - 2.0 * uc + u[yc + xm];
-                let uyy = u[yp + x] - 2.0 * uc + u[ym + x];
-                let uxy = 0.25 * (u[yp + xp] - u[yp + xm] - u[ym + xp] + u[ym + xm]);
-                let i = yc + x;
-                *slot = uc + DT * (a_c[i] * uxx + 2.0 * b_c[i] * uxy + c_c[i] * uyy);
-            }
-        });
+        next.par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let ym = y.saturating_sub(1) * w;
+                let yc = y * w;
+                let yp = (y + 1).min(h - 1) * w;
+                for (x, slot) in row.iter_mut().enumerate() {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(w - 1);
+                    let uc = u[yc + x];
+                    let uxx = u[yc + xp] - 2.0 * uc + u[yc + xm];
+                    let uyy = u[yp + x] - 2.0 * uc + u[ym + x];
+                    let uxy = 0.25 * (u[yp + xp] - u[yp + xm] - u[ym + xp] + u[ym + xm]);
+                    let i = yc + x;
+                    *slot = uc + DT * (a_c[i] * uxx + 2.0 * b_c[i] * uxy + c_c[i] * uyy);
+                }
+            });
         std::mem::swap(&mut u, &mut next);
     }
     u
@@ -1197,8 +1210,8 @@ fn rn_down2(u: &[f64], w: usize, h: usize) -> (Vec<f64>, usize, usize) {
         for x in 0..cw {
             let x0 = (x * 2).min(w - 1);
             let x1 = (x * 2 + 1).min(w - 1);
-            out[y * cw + x] = 0.25
-                * (u[y0 * w + x0] + u[y0 * w + x1] + u[y1 * w + x0] + u[y1 * w + x1]);
+            out[y * cw + x] =
+                0.25 * (u[y0 * w + x0] + u[y0 * w + x1] + u[y1 * w + x0] + u[y1 * w + x1]);
         }
     }
     (out, cw, ch)
@@ -1243,10 +1256,18 @@ fn rn_preserve_alpha(strength: f64, preserve: f64) -> f64 {
     }
     // Calibrated against live Photoshop 27.2.0 across p = 0..100% and s = 1..10.
     // Smooth quadratic-onset curve at p=0..25% (p=10 -> 0.055, p=20 -> 0.224 at s=1).
-    const PK: [f64; 11] = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0];
-    const A_S1: [f64; 11] = [0.0, 0.055, 0.16, 0.29, 0.43, 0.57, 0.73, 0.90, 1.08, 1.28, 1.48];
-    const A_S5: [f64; 11] = [0.0, 0.065, 0.20, 0.37, 0.55, 0.75, 1.00, 1.30, 1.68, 2.22, 2.91];
-    const A_S10: [f64; 11] = [0.0, 0.085, 0.26, 0.50, 0.80, 1.13, 1.72, 2.48, 3.30, 4.15, 5.00];
+    const PK: [f64; 11] = [
+        0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0,
+    ];
+    const A_S1: [f64; 11] = [
+        0.0, 0.055, 0.16, 0.29, 0.43, 0.57, 0.73, 0.90, 1.08, 1.28, 1.48,
+    ];
+    const A_S5: [f64; 11] = [
+        0.0, 0.065, 0.20, 0.37, 0.55, 0.75, 1.00, 1.30, 1.68, 2.22, 2.91,
+    ];
+    const A_S10: [f64; 11] = [
+        0.0, 0.085, 0.26, 0.50, 0.80, 1.13, 1.72, 2.48, 3.30, 4.15, 5.00,
+    ];
     let interp = |tbl: &[f64; 11]| -> f64 {
         for i in 0..10 {
             if p <= PK[i + 1] {
@@ -1313,16 +1334,18 @@ fn rn_pyramid_denoise(l: &[f64], w: usize, h: usize, strength: f64, preserve: f6
 
 fn rn_k_cross(x: &[f64], w: usize, h: usize) -> Vec<f64> {
     let mut out = vec![0.0f64; w * h];
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let ym = y.saturating_sub(1) * w;
-        let yc = y * w;
-        let yp = (y + 1).min(h - 1) * w;
-        for (xi, slot) in row.iter_mut().enumerate() {
-            let xm = xi.saturating_sub(1);
-            let xp = (xi + 1).min(w - 1);
-            *slot = 0.25 * (x[ym + xi] + x[yp + xi] + x[yc + xm] + x[yc + xp]);
-        }
-    });
+    out.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let ym = y.saturating_sub(1) * w;
+            let yc = y * w;
+            let yp = (y + 1).min(h - 1) * w;
+            for (xi, slot) in row.iter_mut().enumerate() {
+                let xm = xi.saturating_sub(1);
+                let xp = (xi + 1).min(w - 1);
+                *slot = 0.25 * (x[ym + xi] + x[yp + xi] + x[yc + xm] + x[yc + xp]);
+            }
+        });
     out
 }
 
@@ -1340,10 +1363,8 @@ fn rn_remove_jpeg_artifact(l: &[f64], w: usize, h: usize) -> Vec<f64> {
     let mut by = 8usize;
     while by + 1 < h {
         for x in 0..w {
-            r[(by - 1) * w + x] +=
-                l[(by - 2) * w + x] - 2.0 * l[(by - 1) * w + x] + l[by * w + x];
-            r[by * w + x] +=
-                l[(by - 1) * w + x] - 2.0 * l[by * w + x] + l[(by + 1) * w + x];
+            r[(by - 1) * w + x] += l[(by - 2) * w + x] - 2.0 * l[(by - 1) * w + x] + l[by * w + x];
+            r[by * w + x] += l[(by - 1) * w + x] - 2.0 * l[by * w + x] + l[(by + 1) * w + x];
         }
         by += 8;
     }
@@ -1356,16 +1377,18 @@ fn rn_remove_jpeg_artifact(l: &[f64], w: usize, h: usize) -> Vec<f64> {
 
 fn rn_lap4(x: &[f64], w: usize, h: usize) -> Vec<f64> {
     let mut out = vec![0.0f64; w * h];
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let ym = y.saturating_sub(1) * w;
-        let yc = y * w;
-        let yp = (y + 1).min(h - 1) * w;
-        for (xi, slot) in row.iter_mut().enumerate() {
-            let xm = xi.saturating_sub(1);
-            let xp = (xi + 1).min(w - 1);
-            *slot = 4.0 * x[yc + xi] - x[ym + xi] - x[yp + xi] - x[yc + xm] - x[yc + xp];
-        }
-    });
+    out.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let ym = y.saturating_sub(1) * w;
+            let yc = y * w;
+            let yp = (y + 1).min(h - 1) * w;
+            for (xi, slot) in row.iter_mut().enumerate() {
+                let xm = xi.saturating_sub(1);
+                let xp = (xi + 1).min(w - 1);
+                *slot = 4.0 * x[yc + xi] - x[ym + xi] - x[yp + xi] - x[yc + xm] - x[yc + xp];
+            }
+        });
     out
 }
 
@@ -1389,29 +1412,31 @@ fn rn_surface_blur_plane(plane: &[f64], w: usize, h: usize, rad: usize, t_range:
     let inv_t = 1.0 / t_range.max(1e-9);
     let r = rad as isize;
     let mut out = vec![0.0f64; w * h];
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let yi = y as isize;
-        for (x, slot) in row.iter_mut().enumerate() {
-            let xi = x as isize;
-            let ctr = plane[y * w + x];
-            let mut sum_w = 0.0f64;
-            let mut sum_v = 0.0f64;
-            for dy in -r..=r {
-                let yy = (yi + dy).clamp(0, h as isize - 1) as usize;
-                let base = yy * w;
-                for dx in -r..=r {
-                    let xx = (xi + dx).clamp(0, w as isize - 1) as usize;
-                    let v = plane[base + xx];
-                    let wt = 1.0 - (v - ctr).abs() * inv_t;
-                    if wt > 0.0 {
-                        sum_w += wt;
-                        sum_v += wt * v;
+    out.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let yi = y as isize;
+            for (x, slot) in row.iter_mut().enumerate() {
+                let xi = x as isize;
+                let ctr = plane[y * w + x];
+                let mut sum_w = 0.0f64;
+                let mut sum_v = 0.0f64;
+                for dy in -r..=r {
+                    let yy = (yi + dy).clamp(0, h as isize - 1) as usize;
+                    let base = yy * w;
+                    for dx in -r..=r {
+                        let xx = (xi + dx).clamp(0, w as isize - 1) as usize;
+                        let v = plane[base + xx];
+                        let wt = 1.0 - (v - ctr).abs() * inv_t;
+                        if wt > 0.0 {
+                            sum_w += wt;
+                            sum_v += wt * v;
+                        }
                     }
                 }
+                *slot = if sum_w > 0.0 { sum_v / sum_w } else { ctr };
             }
-            *slot = if sum_w > 0.0 { sum_v / sum_w } else { ctr };
-        }
-    });
+        });
     out
 }
 
@@ -2283,7 +2308,9 @@ mod reduce_noise_tests {
         assert_eq!(id.bytes(), flat.bytes());
 
         // 2. Live Photoshop 27.2.0 16-bit portrait oracle (when captures exist in /tmp)
-        let Some(src) = read_uncompressed_rgb16_tiff("/tmp/reduce_noise_probe/exp8/photo_noisy_16bit.tif") else {
+        let Some(src) =
+            read_uncompressed_rgb16_tiff("/tmp/reduce_noise_probe/exp8/photo_noisy_16bit.tif")
+        else {
             return;
         };
         let cases = [
@@ -2325,7 +2352,9 @@ mod reduce_noise_tests {
             ),
         ];
         for (name, params, max_mae, min_within1) in cases {
-            let Some(ps) = read_uncompressed_rgb16_tiff(&format!("/tmp/reduce_noise_probe/exp8/{name}.tif")) else {
+            let Some(ps) =
+                read_uncompressed_rgb16_tiff(&format!("/tmp/reduce_noise_probe/exp8/{name}.tif"))
+            else {
                 continue;
             };
             let out = reduce_noise(&src, params);
@@ -2356,7 +2385,10 @@ mod reduce_noise_tests {
             let pct1 = 100.0 * within1 as f64 / cnt as f64;
             eprintln!("Russet ReduceNoise {name}: MAE={mae:.4} LSB, <=1 LSB={pct1:.2}%");
             assert!(mae <= max_mae, "{name} MAE {mae:.4} > {max_mae}");
-            assert!(pct1 >= min_within1, "{name} <=1 LSB {pct1:.2}% < {min_within1}%");
+            assert!(
+                pct1 >= min_within1,
+                "{name} <=1 LSB {pct1:.2}% < {min_within1}%"
+            );
         }
     }
 }

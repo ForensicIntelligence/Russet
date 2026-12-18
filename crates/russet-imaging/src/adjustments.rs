@@ -983,90 +983,55 @@ pub fn color_balance(surface: &Surface, params: ColorBalanceParams) -> Surface {
         0.0
     };
 
-    let stage_channels = |c: usize| -> Vec<LevelsChannel> {
-        let mut stages = Vec::new();
+    let combined_channel = |c: usize| -> LevelsChannel {
+        let mut ch = LevelsChannel::default();
         if !params.shadows.is_neutral() {
             let v = (sh[c] - sh_shift).round() as i32;
             if v < 0 {
-                stages.push(LevelsChannel {
-                    input_black: (-v).min(253) as u8,
-                    input_white: 255,
-                    gamma: 1.0,
-                    output_black: 0,
-                    output_white: 255,
-                });
+                ch.input_black = (-v).min(253) as u8;
             } else if v > 0 {
-                stages.push(LevelsChannel {
-                    input_black: 0,
-                    input_white: 255,
-                    gamma: 1.0,
-                    output_black: v.min(255) as u8,
-                    output_white: 255,
-                });
+                ch.output_black = v.min(255) as u8;
             }
         }
         if !params.midtones.is_neutral() {
             let g = ((2.0f64.powf((md[c] - md_shift) / 100.0) * 100.0).round() / 100.0).max(0.01);
-            if (g - 1.0).abs() > 1e-6 {
-                stages.push(LevelsChannel {
-                    input_black: 0,
-                    input_white: 255,
-                    gamma: g as f32,
-                    output_black: 0,
-                    output_white: 255,
-                });
-            }
+            ch.gamma = g as f32;
         }
         if !params.highlights.is_neutral() {
             let v = hi[c] - hi_shift;
-            let g = ((2.0f64.powf(v / 200.0) * 100.0).round() / 100.0).max(0.01);
-            let in_w = if v > 0.0 {
-                (255 - v.round() as i32).max(2) as u8
+            if pres {
+                let vi = v.round() as i32;
+                if vi > 0 {
+                    ch.input_white = (255 - vi).max(ch.input_black as i32 + 2).min(255) as u8;
+                }
             } else {
-                255
-            };
-            if in_w < 255 || (g - 1.0).abs() > 1e-6 {
-                stages.push(LevelsChannel {
-                    input_black: 0,
-                    input_white: in_w,
-                    gamma: g as f32,
-                    output_black: 0,
-                    output_white: 255,
-                });
+                let g = ((2.0f64.powf(v / 200.0) * 100.0).round() / 100.0).max(0.01);
+                ch.gamma = ((ch.gamma as f64 * g * 100.0).round() / 100.0).max(0.01) as f32;
+                if v > 0.0 {
+                    ch.input_white = (255 - v.round() as i32)
+                        .max(ch.input_black as i32 + 2)
+                        .min(255) as u8;
+                }
             }
         }
-        stages
+        ch
     };
 
     match surface.depth() {
         PixelDepth::U8 => {
-            let mut luts = [[0u8; 256]; 3];
-            for (c, lut) in luts.iter_mut().enumerate() {
-                for (i, slot) in lut.iter_mut().enumerate() {
-                    *slot = i as u8;
-                }
-                for st in stage_channels(c) {
-                    let st_lut = build_levels_lut8(st);
-                    for v in lut.iter_mut() {
-                        *v = st_lut[*v as usize];
-                    }
-                }
-            }
+            let luts = [
+                build_levels_lut8(combined_channel(0)),
+                build_levels_lut8(combined_channel(1)),
+                build_levels_lut8(combined_channel(2)),
+            ];
             apply_lut_rgb8(surface, &luts[0], &luts[1], &luts[2])
         }
         PixelDepth::U16 | PixelDepth::F32 => {
-            let mut luts = [[0i32; 4097]; 3];
-            for (c, lut) in luts.iter_mut().enumerate() {
-                for (k, slot) in lut.iter_mut().enumerate() {
-                    *slot = (k as i32) * 8;
-                }
-                for st in stage_channels(c) {
-                    let st_lut = build_levels_lut4097(st);
-                    for v in lut.iter_mut() {
-                        *v = eval_lut_4097(&st_lut, *v);
-                    }
-                }
-            }
+            let luts = [
+                build_levels_lut4097(combined_channel(0)),
+                build_levels_lut4097(combined_channel(1)),
+                build_levels_lut4097(combined_channel(2)),
+            ];
             if surface.depth() == PixelDepth::U16 {
                 apply_lut_rgb16(surface, &luts[0], &luts[1], &luts[2], None)
             } else {

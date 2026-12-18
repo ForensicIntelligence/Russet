@@ -63,6 +63,18 @@ pub enum AdjustmentSpec {
     Curves {
         points: Vec<(f32, f32)>,
     },
+    /// Multi-channel Photoshop Curves (`RGB` + optional per-channel `Red`/`Green`/`Blue` control points).
+    CurvesMulti {
+        rgb: Vec<(f32, f32)>,
+        red: Vec<(f32, f32)>,
+        green: Vec<(f32, f32)>,
+        blue: Vec<(f32, f32)>,
+    },
+    /// Non-destructive Selective Color adjustment (`9` color ranges × `[C%, M%, Y%, K%]`, Relative or Absolute).
+    SelectiveColor {
+        adjustments: [[i32; 4]; 9],
+        relative: bool,
+    },
     HueSaturation {
         hue: f32,
         saturation: f32,
@@ -459,6 +471,38 @@ impl Document {
     ) -> LayerId {
         let id = self.alloc_layer_id();
         let mut layer = Layer::with_id(id, name, LayerContent::Adjustment(spec));
+        layer.parent_id = parent_id;
+        self.layers.push(layer);
+        self.active_layer_id = Some(id);
+        self.revision += 1;
+        id
+    }
+
+    /// Appends a non-destructive Solid Color Fill layer (`solidColorLayer`).
+    pub fn add_solid_fill_layer(
+        &mut self,
+        name: impl Into<String>,
+        color: Pixel,
+        parent_id: Option<LayerId>,
+    ) -> LayerId {
+        let id = self.alloc_layer_id();
+        let mut layer = Layer::with_id(id, name, LayerContent::SolidFill(color));
+        layer.parent_id = parent_id;
+        self.layers.push(layer);
+        self.active_layer_id = Some(id);
+        self.revision += 1;
+        id
+    }
+
+    /// Appends a non-destructive Gradient Fill layer (`gradientLayer`).
+    pub fn add_gradient_fill_layer(
+        &mut self,
+        name: impl Into<String>,
+        spec: GradientFillSpec,
+        parent_id: Option<LayerId>,
+    ) -> LayerId {
+        let id = self.alloc_layer_id();
+        let mut layer = Layer::with_id(id, name, LayerContent::GradientFill(Box::new(spec)));
         layer.parent_id = parent_id;
         self.layers.push(layer);
         self.active_layer_id = Some(id);

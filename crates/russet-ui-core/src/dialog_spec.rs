@@ -420,7 +420,11 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             width: 440.0,
             previewable: false,
             controls: vec![
-                TextField { key: "name", label: "Name", default: "Untitled-1" },
+                TextField {
+                    key: "name",
+                    label: "Name",
+                    default: "Untitled-1",
+                },
                 int_field("width", "Width", 1, 30000, 1920, "px"),
                 int_field("height", "Height", 1, 30000, 1080, "px"),
                 int_field("dpi", "Resolution", 1, 2400, 72, "ppi"),
@@ -428,10 +432,20 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 dropdown(
                     "background",
                     "Background Contents",
-                    &["Transparent", "White", "Black", "Background Color", "Custom Color"],
+                    &[
+                        "Transparent",
+                        "White",
+                        "Black",
+                        "Background Color",
+                        "Custom Color",
+                    ],
                     0,
                 ),
-                ColorRgb { key: "custom_bg", label: "Custom Color", default: [40, 40, 40] },
+                ColorRgb {
+                    key: "custom_bg",
+                    label: "Custom Color",
+                    default: [40, 40, 40],
+                },
             ],
         },
         DialogKind::ImageSize => DialogSpec {
@@ -447,7 +461,13 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 dropdown(
                     "resample",
                     "Resample",
-                    &["Bicubic Automatic", "Bicubic Smoother", "Bicubic Sharper", "Bilinear", "Nearest Neighbor"],
+                    &[
+                        "Bicubic Automatic",
+                        "Bicubic Smoother",
+                        "Bicubic Sharper",
+                        "Bilinear",
+                        "Nearest Neighbor",
+                    ],
                     0,
                 ),
             ],
@@ -464,7 +484,17 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 dropdown(
                     "anchor",
                     "Anchor",
-                    &["Center", "Top Left", "Top", "Top Right", "Left", "Right", "Bottom Left", "Bottom", "Bottom Right"],
+                    &[
+                        "Center",
+                        "Top Left",
+                        "Top",
+                        "Top Right",
+                        "Left",
+                        "Right",
+                        "Bottom Left",
+                        "Bottom",
+                        "Bottom Right",
+                    ],
                     0,
                 ),
             ],
@@ -479,7 +509,14 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 dropdown(
                     "contents",
                     "Contents",
-                    &["Foreground Color", "Background Color", "50% Gray", "White", "Black", "Content-Aware"],
+                    &[
+                        "Foreground Color",
+                        "Background Color",
+                        "50% Gray",
+                        "White",
+                        "Black",
+                        "Content-Aware",
+                    ],
                     0,
                 ),
                 slider("opacity", "Opacity", 1.0, 100.0, 100.0, "%", 0),
@@ -494,7 +531,11 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: false,
             controls: vec![
                 int_field("width", "Width", 1, 250, 4, "px"),
-                ColorRgb { key: "color", label: "Color", default: [0, 0, 0] },
+                ColorRgb {
+                    key: "color",
+                    label: "Color",
+                    default: [0, 0, 0],
+                },
                 dropdown("location", "Location", &["Inside", "Center", "Outside"], 1),
                 slider("opacity", "Opacity", 1.0, 100.0, 100.0, "%", 0),
             ],
@@ -582,7 +623,15 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: true,
             controls: vec![
                 slider("cyan_red", "Cyan / Red", -100.0, 100.0, 0.0, "", 0),
-                slider("magenta_green", "Magenta / Green", -100.0, 100.0, 0.0, "", 0),
+                slider(
+                    "magenta_green",
+                    "Magenta / Green",
+                    -100.0,
+                    100.0,
+                    0.0,
+                    "",
+                    0,
+                ),
                 slider("yellow_blue", "Yellow / Blue", -100.0, 100.0, 0.0, "", 0),
                 toggle("preserve_luminosity", "Preserve Luminosity", true),
             ],
@@ -601,7 +650,11 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 slider("blue", "Blues", -200.0, 300.0, 20.0, "%", 0),
                 slider("magenta", "Magentas", -200.0, 300.0, 80.0, "%", 0),
                 toggle("tint", "Tint", false),
-                ColorRgb { key: "tint_rgb", label: "Tint Color", default: [225, 204, 173] },
+                ColorRgb {
+                    key: "tint_rgb",
+                    label: "Tint Color",
+                    default: [225, 204, 173],
+                },
             ],
         },
         DialogKind::PhotoFilter => DialogSpec {
@@ -611,7 +664,11 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             width: 360.0,
             previewable: true,
             controls: vec![
-                ColorRgb { key: "rgb", label: "Filter Color", default: [236, 138, 0] },
+                ColorRgb {
+                    key: "rgb",
+                    label: "Filter Color",
+                    default: [236, 138, 0],
+                },
                 slider("density", "Density", 1.0, 100.0, 25.0, "%", 0),
                 toggle("preserve_luminosity", "Preserve Luminosity", true),
             ],
@@ -653,8 +710,16 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             width: 360.0,
             previewable: true,
             controls: vec![
-                ColorRgb { key: "start_rgb", label: "Shadow Color", default: [20, 20, 40] },
-                ColorRgb { key: "end_rgb", label: "Highlight Color", default: [255, 225, 180] },
+                ColorRgb {
+                    key: "start_rgb",
+                    label: "Shadow Color",
+                    default: [20, 20, 40],
+                },
+                ColorRgb {
+                    key: "end_rgb",
+                    label: "Highlight Color",
+                    default: [255, 225, 180],
+                },
                 toggle("reverse", "Reverse", false),
             ],
         },
@@ -665,7 +730,15 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             width: 380.0,
             previewable: true,
             controls: vec![
-                dropdown("range", "Colors", &["Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas", "Whites", "Neutrals", "Blacks"], 0),
+                dropdown(
+                    "range",
+                    "Colors",
+                    &[
+                        "Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas", "Whites",
+                        "Neutrals", "Blacks",
+                    ],
+                    0,
+                ),
                 slider("cyan", "Cyan", -100.0, 100.0, 0.0, "%", 0),
                 slider("magenta", "Magenta", -100.0, 100.0, 0.0, "%", 0),
                 slider("yellow", "Yellow", -100.0, 100.0, 0.0, "%", 0),
@@ -753,9 +826,33 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: true,
             controls: vec![
                 int_field("strength", "Strength", 0, 10, 6, ""),
-                slider("preserve_details", "Preserve Details", 0.0, 100.0, 25.0, "%", 0),
-                slider("reduce_color_noise", "Reduce Color Noise", 0.0, 100.0, 40.0, "%", 0),
-                slider("sharpen_details", "Sharpen Details", 0.0, 100.0, 20.0, "%", 0),
+                slider(
+                    "preserve_details",
+                    "Preserve Details",
+                    0.0,
+                    100.0,
+                    25.0,
+                    "%",
+                    0,
+                ),
+                slider(
+                    "reduce_color_noise",
+                    "Reduce Color Noise",
+                    0.0,
+                    100.0,
+                    40.0,
+                    "%",
+                    0,
+                ),
+                slider(
+                    "sharpen_details",
+                    "Sharpen Details",
+                    0.0,
+                    100.0,
+                    20.0,
+                    "%",
+                    0,
+                ),
                 toggle("remove_jpeg", "Remove JPEG Artifact", false),
             ],
         },
@@ -816,7 +913,9 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             ok_label: "OK",
             width: 320.0,
             previewable: true,
-            controls: vec![InfoText { text: "Highlights areas of high contrast (PS 27.2.0 Sobel calibrated)." }],
+            controls: vec![InfoText {
+                text: "Highlights areas of high contrast (PS 27.2.0 Sobel calibrated).",
+            }],
         },
         DialogKind::OilPaint => DialogSpec {
             kind,
@@ -882,7 +981,12 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: true,
             controls: vec![
                 slider("amount", "Amount", -100.0, 100.0, 50.0, "%", 0),
-                dropdown("mode", "Mode", &["Normal", "Horizontal Only", "Vertical Only"], 0),
+                dropdown(
+                    "mode",
+                    "Mode",
+                    &["Normal", "Horizontal Only", "Vertical Only"],
+                    0,
+                ),
             ],
         },
         DialogKind::Twirl => DialogSpec {
@@ -902,7 +1006,12 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             controls: vec![
                 slider("amount", "Amount", -100.0, 100.0, 30.0, "%", 0),
                 int_field("ridges", "Ridges", 1, 20, 5, ""),
-                dropdown("style", "Style", &["Around Center", "Out From Center", "Pond Ripples"], 2),
+                dropdown(
+                    "style",
+                    "Style",
+                    &["Around Center", "Out From Center", "Pond Ripples"],
+                    2,
+                ),
             ],
         },
         DialogKind::FeatherSelection => DialogSpec {
@@ -920,7 +1029,12 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             width: 360.0,
             previewable: false,
             controls: vec![
-                dropdown("op", "Operation", &["Expand", "Contract", "Border", "Smooth"], 0),
+                dropdown(
+                    "op",
+                    "Operation",
+                    &["Expand", "Contract", "Border", "Smooth"],
+                    0,
+                ),
                 int_field("radius", "Pixels", 1, 200, 8, "px"),
             ],
         },
@@ -932,7 +1046,12 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: false,
             controls: vec![
                 slider("angle", "Angle", 0.0, 360.0, 15.0, "°", 1),
-                dropdown("dir", "Direction", &["Clockwise (CW)", "Counter-Clockwise (CCW)"], 0),
+                dropdown(
+                    "dir",
+                    "Direction",
+                    &["Clockwise (CW)", "Counter-Clockwise (CCW)"],
+                    0,
+                ),
             ],
         },
         DialogKind::FitImage => DialogSpec {
@@ -979,7 +1098,12 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             width: 420.0,
             previewable: false,
             controls: vec![
-                dropdown("format", "Format", &["PNG", "JPEG", "TIFF", "WebP", "PSD"], 0),
+                dropdown(
+                    "format",
+                    "Format",
+                    &["PNG", "JPEG", "TIFF", "WebP", "PSD"],
+                    0,
+                ),
                 slider("quality", "Quality", 1.0, 100.0, 92.0, "%", 0),
                 slider("scale", "Scale", 10.0, 400.0, 100.0, "%", 0),
                 toggle("convert_srgb", "Convert to sRGB", true),
@@ -992,9 +1116,15 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             width: 580.0,
             previewable: false,
             controls: vec![
-                InfoText { text: "Russet — Photato on Rust (Native OS UI + Universal GPU Compute)" },
-                InfoText { text: "Zero Electron · Zero WebView · Native AppKit / Win32 Direct2D / GTK4" },
-                InfoText { text: "© 2026 FI Forensic Intelligence, Ltd. · MIT OR Apache-2.0" },
+                InfoText {
+                    text: "Russet — Photato on Rust (Native OS UI + Universal GPU Compute)",
+                },
+                InfoText {
+                    text: "Zero Electron · Zero WebView · Native AppKit / Win32 Direct2D / GTK4",
+                },
+                InfoText {
+                    text: "© 2026 FI Forensic Intelligence, Ltd. · MIT OR Apache-2.0",
+                },
             ],
         },
         // Remaining specialized dialogs all get clean movable native parameter panels
@@ -1084,11 +1214,26 @@ pub fn apply_dialog_surface_op(
             let params = CurvesParams {
                 rgb: CurveChannel {
                     points: vec![
-                        CurvePoint { input: 0, output: 0 },
-                        CurvePoint { input: 64, output: dlg.int("shadow_out", 64).clamp(0, 255) as u8 },
-                        CurvePoint { input: 128, output: dlg.int("mid_out", 128).clamp(0, 255) as u8 },
-                        CurvePoint { input: 192, output: dlg.int("highlight_out", 192).clamp(0, 255) as u8 },
-                        CurvePoint { input: 255, output: 255 },
+                        CurvePoint {
+                            input: 0,
+                            output: 0,
+                        },
+                        CurvePoint {
+                            input: 64,
+                            output: dlg.int("shadow_out", 64).clamp(0, 255) as u8,
+                        },
+                        CurvePoint {
+                            input: 128,
+                            output: dlg.int("mid_out", 128).clamp(0, 255) as u8,
+                        },
+                        CurvePoint {
+                            input: 192,
+                            output: dlg.int("highlight_out", 192).clamp(0, 255) as u8,
+                        },
+                        CurvePoint {
+                            input: 255,
+                            output: 255,
+                        },
                     ],
                 },
                 ..Default::default()
@@ -1115,7 +1260,11 @@ pub fn apply_dialog_surface_op(
             true
         }
         DialogKind::Vibrance => {
-            engine.vibrance(surface, dlg.float("vibrance", 0.0), dlg.float("saturation", 0.0));
+            engine.vibrance(
+                surface,
+                dlg.float("vibrance", 0.0),
+                dlg.float("saturation", 0.0),
+            );
             true
         }
         DialogKind::HueSaturation => {
@@ -1206,7 +1355,8 @@ pub fn apply_dialog_surface_op(
             let t = dlg.int("level", 128).clamp(1, 255) as u8;
             if surface.depth() == PixelDepth::U8 {
                 for px in surface.bytes_mut().chunks_exact_mut(4) {
-                    let lum = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8;
+                    let lum =
+                        ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8;
                     let v = if lum >= t { 255 } else { 0 };
                     px[0] = v;
                     px[1] = v;
@@ -1219,8 +1369,14 @@ pub fn apply_dialog_surface_op(
             let s0 = dlg.rgb("start_rgb", [20, 20, 40]);
             let s1 = dlg.rgb("end_rgb", [255, 225, 180]);
             let stops = [
-                GradientStop { location: 0.0, rgb: s0 },
-                GradientStop { location: 1.0, rgb: s1 },
+                GradientStop {
+                    location: 0.0,
+                    rgb: s0,
+                },
+                GradientStop {
+                    location: 1.0,
+                    rgb: s1,
+                },
             ];
             *surface = gradient_map(surface, &stops, dlg.bool("reverse", false));
             true

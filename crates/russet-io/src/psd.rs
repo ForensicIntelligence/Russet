@@ -1063,6 +1063,33 @@ fn encode_adjustment_tag(spec: &AdjustmentSpec) -> (&'static [u8; 4], Vec<u8>) {
             }
             (b"grdm", buf)
         }
+        AdjustmentSpec::CurvesMulti {
+            rgb,
+            red,
+            green,
+            blue,
+        } => {
+            for ch in [rgb, red, green, blue] {
+                buf.extend_from_slice(&(ch.len() as u16).to_be_bytes());
+                for &(x, y) in ch {
+                    buf.extend_from_slice(&x.to_be_bytes());
+                    buf.extend_from_slice(&y.to_be_bytes());
+                }
+            }
+            (b"crvm", buf)
+        }
+        AdjustmentSpec::SelectiveColor {
+            adjustments,
+            relative,
+        } => {
+            buf.push(u8::from(*relative));
+            for row in adjustments {
+                for v in *row {
+                    buf.extend_from_slice(&(v as i16).to_be_bytes());
+                }
+            }
+            (b"selc", buf)
+        }
         AdjustmentSpec::ModernColorVibrance { .. }
         | AdjustmentSpec::ModernLight { .. }
         | AdjustmentSpec::ModernClarityDehaze { .. }
@@ -1159,6 +1186,48 @@ fn decode_adjustment_tag(key: &[u8; 4], data: &[u8]) -> Option<AdjustmentSpec> {
                 stops.push((f32_at(off)?, [data[off + 4], data[off + 5], data[off + 6]]));
             }
             Some(AdjustmentSpec::GradientMap { stops, reverse })
+        }
+        b"crvm" if data.len() >= 8 => {
+            let mut off = 0usize;
+            let mut chs: [Vec<(f32, f32)>; 4] = Default::default();
+            for slot in &mut chs {
+                if off + 2 > data.len() {
+                    return None;
+                }
+                let n = u16::from_be_bytes([data[off], data[off + 1]]) as usize;
+                off += 2;
+                let mut pts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    if off + 8 > data.len() {
+                        break;
+                    }
+                    pts.push((f32_at(off)?, f32_at(off + 4)?));
+                    off += 8;
+                }
+                *slot = pts;
+            }
+            let [rgb, red, green, blue] = chs;
+            Some(AdjustmentSpec::CurvesMulti {
+                rgb,
+                red,
+                green,
+                blue,
+            })
+        }
+        b"selc" if data.len() >= 73 => {
+            let relative = data[0] != 0;
+            let mut adjustments = [[0i32; 4]; 9];
+            let mut off = 1usize;
+            for row in &mut adjustments {
+                for slot in row {
+                    *slot = i16::from_be_bytes([data[off], data[off + 1]]) as i32;
+                    off += 2;
+                }
+            }
+            Some(AdjustmentSpec::SelectiveColor {
+                adjustments,
+                relative,
+            })
         }
         _ => None,
     }

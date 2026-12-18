@@ -3489,7 +3489,8 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 let seen_key = egui::Id::new("russet_about_last_seen_frame");
                 let cur_frame = ctx.cumulative_pass_nr();
                 let last_seen: u64 = ctx.data(|d| d.get_temp(seen_key)).unwrap_or(0);
-                let opened_frame: u64 = if last_seen == 0 || cur_frame > last_seen.saturating_add(1) {
+                let opened_frame: u64 = if last_seen == 0 || cur_frame > last_seen.saturating_add(1)
+                {
                     ctx.data_mut(|d| d.insert_temp(opened_key, cur_frame));
                     cur_frame
                 } else {
@@ -3498,10 +3499,8 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 ctx.data_mut(|d| d.insert_temp(seen_key, cur_frame));
 
                 let center = ctx.screen_rect().center();
-                let default_pos = egui::pos2(
-                    (center.x - 290.0).max(24.0),
-                    (center.y - 245.0).max(48.0),
-                );
+                let default_pos =
+                    egui::pos2((center.x - 290.0).max(24.0), (center.y - 245.0).max(48.0));
                 let win_resp = egui::Window::new("About Russet")
                     .id(about_id)
                     .collapsible(false)

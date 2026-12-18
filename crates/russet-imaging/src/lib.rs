@@ -2,6 +2,9 @@
 //! ported from Photato Build 1089.
 
 pub mod adjustments;
+pub mod atn_descriptors;
+pub mod atn_geometry;
+pub mod atn_player;
 pub mod blend;
 pub mod blend_if;
 pub mod blur_gallery;
@@ -39,6 +42,8 @@ pub use adjustments::{
     CurvesParams, GradientStop, HueSatRange, HueSatValues, HueSaturationParams, LevelsChannel,
     LevelsParams,
 };
+pub use atn_descriptors::map_ps_blend_mode;
+pub use atn_player::{play_atn_action, AtnActiveChannel, AtnPlaybackReport, AtnSession};
 pub use blend::{
     attenuate_pass_through, blend_channel_u8, blend_integer_channel, blend_integer_pixel,
     blend_integer_rgb, blend_linear_hdr_pixel, blend_rgba8, blend_rgba8_with_options, clip_int,

@@ -244,7 +244,11 @@ impl ActiveTool {
             Self::Ruler => "ruler",
             Self::Note => "note.text",
             Self::Count => "number.circle",
-            Self::SpotHealing | Self::Remove | Self::HealingBrush | Self::Patch | Self::ContentAwareMove => "bandage",
+            Self::SpotHealing
+            | Self::Remove
+            | Self::HealingBrush
+            | Self::Patch
+            | Self::ContentAwareMove => "bandage",
             Self::RedEye => "eye",
             Self::Brush | Self::ColorReplacement | Self::MixerBrush => "paintbrush.pointed",
             Self::Pencil => "pencil",

@@ -1,0 +1,723 @@
+//! Native macOS AppKit `RussetCanvasView` (`NSView` subclass).
+//!
+//! Features 100% Adobe Photoshop 27.2 feel:
+//! - `acceptsFirstMouse` ALWAYS returns `true` (never eats first click on any tool)
+//! - `NSTrackingArea` uses `ActiveInActiveApp` (instant hover cursors on docked & floating windows)
+//! - Native CoreGraphics Retina HiDPI compositing + transparency checkerboard
+//! - Crisp 60fps animated 4px black-and-white Adobe Photoshop marching ants
+//! - Live zoom-scaled circular brush ring + center crosshair + Adobe modifier badges (`+`, `-`, `x`)
+//! - Native `NSCursor` switching + native macOS trackpad pinch-zoom & 2-finger smooth inertial pan
+
+use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, AnyThread, DeclaredClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSBezierPath, NSColor, NSCursor, NSEvent, NSEventModifierFlags, NSFont, NSGraphicsContext,
+    NSTrackingArea, NSTrackingAreaOptions, NSView,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSAttributedString, NSDictionary, NSPoint, NSRect, NSSize, NSString,
+};
+
+use russet_ui_core::{
+    CursorBadge, CursorKind, KeyCode, Modifiers, Point2, PointerButton, ScreenMode, SpectrumDark,
+    Vec2,
+};
+
+use super::{with_mac_app, MacAppState};
+
+pub struct CanvasViewIvars {
+    /// `0` means this canvas displays the active docked tab; non-zero is a specific floating `DocTab.uid`.
+    pub tab_uid: Cell<u64>,
+    pub tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    pub space_held: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetCanvasView"]
+    #[ivars = CanvasViewIvars]
+    pub struct RussetCanvasView;
+
+    impl RussetCanvasView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
+                self.removeTrackingArea(&old);
+            }
+            let opts = NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::CursorUpdate
+                | NSTrackingAreaOptions::ActiveInActiveApp
+                | NSTrackingAreaOptions::InVisibleRect;
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    NSTrackingArea::alloc(),
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                    opts,
+                    Some(self),
+                    None,
+                )
+            };
+            self.addTrackingArea(&area);
+            *self.ivars().tracking_area.borrow_mut() = Some(area);
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            self.render_canvas();
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.handle_hover(event);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.handle_hover(event);
+        }
+
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor_update(&self, event: &NSEvent) {
+            self.handle_hover(event);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            NSCursor::arrowCursor().set();
+            self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if let Some(win) = self.window() {
+                win.makeKeyAndOrderFront(None);
+                let _ = win.makeFirstResponder(Some(self));
+            }
+            let pos = self.local_point(event);
+            let vp = self.viewport_size();
+            let mods = self.modifiers_from_event(event);
+            let uid = self.ivars().tab_uid.get();
+            with_mac_app(|app| {
+                if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    let hints = app.session.on_pointer_down(
+                        tab_idx,
+                        pos,
+                        vp,
+                        PointerButton::Primary,
+                        mods,
+                    );
+                    app.apply_hints(hints);
+                }
+            });
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            let pos = self.local_point(event);
+            let vp = self.viewport_size();
+            let mods = self.modifiers_from_event(event);
+            let uid = self.ivars().tab_uid.get();
+            with_mac_app(|app| {
+                if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    let hints = app.session.on_pointer_down(
+                        tab_idx,
+                        pos,
+                        vp,
+                        PointerButton::Secondary,
+                        mods,
+                    );
+                    app.apply_hints(hints);
+                }
+            });
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            let pos = self.local_point(event);
+            let vp = self.viewport_size();
+            let mods = self.modifiers_from_event(event);
+            let uid = self.ivars().tab_uid.get();
+            with_mac_app(|app| {
+                if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    let hints = app.session.on_pointer_move(tab_idx, pos, vp, mods);
+                    app.apply_hints(hints);
+                }
+            });
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            let pos = self.local_point(event);
+            let vp = self.viewport_size();
+            let mods = self.modifiers_from_event(event);
+            let uid = self.ivars().tab_uid.get();
+            with_mac_app(|app| {
+                if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    let hints = app.session.on_pointer_up(tab_idx, pos, vp, mods);
+                    app.apply_hints(hints);
+                }
+            });
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let pos = self.local_point(event);
+            let vp = self.viewport_size();
+            let mods = self.modifiers_from_event(event);
+            let dx = event.scrollingDeltaX() as f32;
+            let dy = event.scrollingDeltaY() as f32;
+            let is_pixel = event.hasPreciseScrollingDeltas();
+            let uid = self.ivars().tab_uid.get();
+            with_mac_app(|app| {
+                if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    let hints = app.session.on_scroll(
+                        tab_idx,
+                        Vec2::new(dx, dy),
+                        pos,
+                        vp,
+                        mods,
+                        is_pixel,
+                    );
+                    app.apply_hints(hints);
+                }
+            });
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, event: &NSEvent) {
+            let pos = self.local_point(event);
+            let vp = self.viewport_size();
+            let factor = (1.0 + event.magnification() as f32).clamp(0.25, 4.0);
+            let uid = self.ivars().tab_uid.get();
+            with_mac_app(|app| {
+                if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    let hints = app.session.on_pinch(tab_idx, factor, pos, vp);
+                    app.apply_hints(hints);
+                }
+            });
+        }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            let mods = self.modifiers_from_event(event);
+            let vp = self.viewport_size();
+            let uid = self.ivars().tab_uid.get();
+            with_mac_app(|app| {
+                let hints = app.session.on_modifiers_changed(mods);
+                if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    let ov = app.session.overlay_frame(tab_idx, vp);
+                    apply_native_cursor(ov.cursor);
+                }
+                app.apply_hints(hints);
+            });
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let key_code = event.keyCode();
+            if key_code == 49 {
+                self.ivars().space_held.set(true);
+                let mods = self.modifiers_from_event(event);
+                let vp = self.viewport_size();
+                let uid = self.ivars().tab_uid.get();
+                with_mac_app(|app| {
+                    let hints = app.session.on_modifiers_changed(mods);
+                    if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                        let ov = app.session.overlay_frame(tab_idx, vp);
+                        apply_native_cursor(ov.cursor);
+                    }
+                    app.apply_hints(hints);
+                });
+                return;
+            }
+            if let Some(kc) = map_nsevent_key(event) {
+                let mods = self.modifiers_from_event(event);
+                let vp = self.viewport_size();
+                with_mac_app(|app| {
+                    let (outcome, hints) = app.session.on_key_down(kc, mods, vp);
+                    app.handle_command_outcome(outcome, hints);
+                });
+            }
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            if event.keyCode() == 49 {
+                self.ivars().space_held.set(false);
+                let mods = self.modifiers_from_event(event);
+                let vp = self.viewport_size();
+                let uid = self.ivars().tab_uid.get();
+                with_mac_app(|app| {
+                    let hints = app.session.on_modifiers_changed(mods);
+                    if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                        let ov = app.session.overlay_frame(tab_idx, vp);
+                        apply_native_cursor(ov.cursor);
+                    }
+                    app.apply_hints(hints);
+                });
+            }
+        }
+    }
+);
+
+impl RussetCanvasView {
+    pub fn new(mtm: MainThreadMarker, frame: NSRect, tab_uid: u64) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(CanvasViewIvars {
+            tab_uid: Cell::new(tab_uid),
+            tracking_area: RefCell::new(None),
+            space_held: Cell::new(false),
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.setWantsLayer(true);
+        view
+    }
+
+    fn viewport_size(&self) -> Vec2 {
+        let b = self.bounds();
+        Vec2::new(b.size.width as f32, b.size.height as f32)
+    }
+
+    fn local_point(&self, event: &NSEvent) -> Point2 {
+        let p = self.convertPoint_fromView(event.locationInWindow(), None);
+        Point2::new(p.x as f32, p.y as f32)
+    }
+
+    fn modifiers_from_event(&self, event: &NSEvent) -> Modifiers {
+        let f = event.modifierFlags();
+        Modifiers {
+            shift: f.contains(NSEventModifierFlags::Shift),
+            alt: f.contains(NSEventModifierFlags::Option),
+            cmd: f.contains(NSEventModifierFlags::Command),
+            ctrl: f.contains(NSEventModifierFlags::Control),
+            space: self.ivars().space_held.get(),
+        }
+    }
+
+    fn handle_hover(&self, event: &NSEvent) {
+        let pos = self.local_point(event);
+        let vp = self.viewport_size();
+        let mods = self.modifiers_from_event(event);
+        let uid = self.ivars().tab_uid.get();
+        with_mac_app(|app| {
+            if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                let hints = app.session.on_pointer_move(tab_idx, pos, vp, mods);
+                let ov = app.session.overlay_frame(tab_idx, vp);
+                apply_native_cursor(ov.cursor);
+                if hints.redraw_canvas {
+                    self.setNeedsDisplay(true);
+                }
+            }
+        });
+    }
+
+    fn render_canvas(&self) {
+        let bounds = self.bounds();
+        let vp = Vec2::new(bounds.size.width as f32, bounds.size.height as f32);
+        let uid = self.ivars().tab_uid.get();
+
+        // Fill Adobe Photoshop dark canvas surround
+        let bg = with_mac_app(|app| {
+            if app.session.screen_mode == ScreenMode::FullScreen {
+                (0.0, 0.0, 0.0, 1.0)
+            } else {
+                SpectrumDark::CANVAS_BG.to_f64_rgba()
+            }
+        })
+        .unwrap_or_else(|| SpectrumDark::CANVAS_BG.to_f64_rgba());
+        let bg_col = NSColor::colorWithSRGBRed_green_blue_alpha(bg.0, bg.1, bg.2, bg.3);
+        bg_col.setFill();
+        NSBezierPath::fillRect(bounds);
+
+        with_mac_app(|app| {
+            let Some(tab_idx) = app.resolve_tab_index(uid) else {
+                draw_empty_workspace_welcome(bounds);
+                return;
+            };
+            let ov = app.session.overlay_frame(tab_idx, vp);
+            let phase = app.ants_phase();
+
+            let dest = NSRect::new(
+                NSPoint::new(
+                    (ov.canvas_center.x - ov.canvas_size.x * 0.5) as f64,
+                    (ov.canvas_center.y - ov.canvas_size.y * 0.5) as f64,
+                ),
+                NSSize::new(ov.canvas_size.x as f64, ov.canvas_size.y as f64),
+            );
+
+            // Subtle dark studio border + 8px transparency checkerboard
+            draw_checkerboard(dest);
+
+            // Blit live GPU/CPU composite via CoreGraphics CGImage
+            if let Some(surf) = app.session.tabs[tab_idx].ensure_composite_rgba8() {
+                draw_rgba8_surface(surf.bytes(), surf.width(), surf.height(), dest);
+            }
+
+            // Crisp 1px dark frame hairline around document
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.08, 0.09, 0.9).setStroke();
+            let frame_path = NSBezierPath::bezierPathWithRect(dest);
+            frame_path.setLineWidth(1.0);
+            frame_path.stroke();
+
+            // Committed marching ants (45-degree screen-space alternating white/black dashes)
+            if !ov.selection_contour_screen.is_empty() {
+                let white_path = NSBezierPath::bezierPath();
+                let black_path = NSBezierPath::bezierPath();
+                white_path.setLineWidth(1.2);
+                black_path.setLineWidth(1.2);
+                for &(a, b) in &ov.selection_contour_screen {
+                    let diag = (a.x + a.y + phase as f32).rem_euclid(8.0);
+                    let target = if diag < 4.0 { &white_path } else { &black_path };
+                    target.moveToPoint(NSPoint::new(a.x as f64, a.y as f64));
+                    target.lineToPoint(NSPoint::new(b.x as f64, b.y as f64));
+                }
+                NSColor::whiteColor().setStroke();
+                white_path.stroke();
+                NSColor::blackColor().setStroke();
+                black_path.stroke();
+            }
+
+            // Live Marquee / Elliptical Marquee / Lasso marching ants (60fps crisp 4px dashes!)
+            for (pts, closed) in &ov.live_ants_polylines {
+                if pts.len() < 2 {
+                    continue;
+                }
+                let p = NSBezierPath::bezierPath();
+                p.setLineWidth(1.25);
+                p.moveToPoint(NSPoint::new(pts[0].x as f64, pts[0].y as f64));
+                for pt in &pts[1..] {
+                    p.lineToPoint(NSPoint::new(pt.x as f64, pt.y as f64));
+                }
+                if *closed {
+                    p.closePath();
+                }
+                // Solid white base
+                NSColor::whiteColor().setStroke();
+                p.stroke();
+                // Animated 4px black dashes
+                let dashes: [f64; 2] = [4.0, 4.0];
+                unsafe {
+                    p.setLineDash_count_phase(dashes.as_ptr(), 2, phase);
+                }
+                NSColor::blackColor().setStroke();
+                p.stroke();
+            }
+
+            // Live Crop Rule-of-Thirds overlay
+            if let Some(cr) = ov.crop_rect_screen {
+                let r = NSRect::new(
+                    NSPoint::new(cr.x as f64, cr.y as f64),
+                    NSSize::new(cr.w as f64, cr.h as f64),
+                );
+                NSColor::whiteColor().setStroke();
+                let bp = NSBezierPath::bezierPathWithRect(r);
+                bp.setLineWidth(1.5);
+                bp.stroke();
+                let grid = NSBezierPath::bezierPath();
+                grid.setLineWidth(0.75);
+                for k in 1..=2 {
+                    let f = k as f64 / 3.0;
+                    grid.moveToPoint(NSPoint::new(r.origin.x + r.size.width * f, r.origin.y));
+                    grid.lineToPoint(NSPoint::new(
+                        r.origin.x + r.size.width * f,
+                        r.origin.y + r.size.height,
+                    ));
+                    grid.moveToPoint(NSPoint::new(r.origin.x, r.origin.y + r.size.height * f));
+                    grid.lineToPoint(NSPoint::new(
+                        r.origin.x + r.size.width,
+                        r.origin.y + r.size.height * f,
+                    ));
+                }
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.45).setStroke();
+                grid.stroke();
+            }
+
+            // Live Gradient / Ruler drag vector line
+            if let Some((a, b)) = ov.vector_line {
+                let p = NSBezierPath::bezierPath();
+                p.moveToPoint(NSPoint::new(a.x as f64, a.y as f64));
+                p.lineToPoint(NSPoint::new(b.x as f64, b.y as f64));
+                p.setLineWidth(2.0);
+                NSColor::blackColor().setStroke();
+                p.stroke();
+                p.setLineWidth(1.2);
+                NSColor::whiteColor().setStroke();
+                p.stroke();
+            }
+
+            // Live zoom-scaled circular Brush Outline + center crosshair
+            if let Some((c, r)) = ov.brush_ring {
+                let rr = NSRect::new(
+                    NSPoint::new((c.x - r) as f64, (c.y - r) as f64),
+                    NSSize::new((r * 2.0) as f64, (r * 2.0) as f64),
+                );
+                let outer = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(rr.origin.x - 0.6, rr.origin.y - 0.6),
+                    NSSize::new(rr.size.width + 1.2, rr.size.height + 1.2),
+                ));
+                outer.setLineWidth(1.2);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.78).setStroke();
+                outer.stroke();
+                let inner = NSBezierPath::bezierPathWithOvalInRect(rr);
+                inner.setLineWidth(1.0);
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.92).setStroke();
+                inner.stroke();
+                if r >= 7.0 {
+                    let ch = NSBezierPath::bezierPath();
+                    ch.setLineWidth(0.9);
+                    ch.moveToPoint(NSPoint::new((c.x - 3.0) as f64, c.y as f64));
+                    ch.lineToPoint(NSPoint::new((c.x + 3.0) as f64, c.y as f64));
+                    ch.moveToPoint(NSPoint::new(c.x as f64, (c.y - 3.0) as f64));
+                    ch.lineToPoint(NSPoint::new(c.x as f64, (c.y + 3.0) as f64));
+                    ch.stroke();
+                }
+            }
+
+            // Live Adobe Photoshop modifier cursor badge (+, -, x, Copy, Eyedropper)
+            if ov.cursor_badge != CursorBadge::None {
+                if let Some(cp) = ov.cursor_pos {
+                    let glyph = match ov.cursor_badge {
+                        CursorBadge::Add => "+",
+                        CursorBadge::Subtract => "−",
+                        CursorBadge::Intersect => "×",
+                        CursorBadge::Duplicate => "❐",
+                        CursorBadge::SampleColor => "◉",
+                        CursorBadge::CloneSource => "⊕",
+                        CursorBadge::None => "",
+                    };
+                    if !glyph.is_empty() {
+                        let br = NSRect::new(
+                            NSPoint::new((cp.x + 8.0) as f64, (cp.y + 8.0) as f64),
+                            NSSize::new(15.0, 15.0),
+                        );
+                        let bg = NSBezierPath::bezierPathWithOvalInRect(br);
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.09, 0.12, 0.88)
+                            .setFill();
+                        bg.fill();
+                        NSColor::whiteColor().setStroke();
+                        bg.setLineWidth(1.0);
+                        bg.stroke();
+                        draw_centered_label(glyph, br, 10.5);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn draw_checkerboard(rect: NSRect) {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.80, 0.80, 0.80, 1.0).setFill();
+    NSBezierPath::fillRect(rect);
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.64, 0.64, 0.64, 1.0).setFill();
+    let cell = 8.0;
+    let cols = (rect.size.width / cell).ceil() as i32;
+    let rows = (rect.size.height / cell).ceil() as i32;
+    let path = NSBezierPath::bezierPath();
+    for r in 0..rows.min(240) {
+        for c in 0..cols.min(240) {
+            if (r + c) % 2 == 1 {
+                let x = rect.origin.x + c as f64 * cell;
+                let y = rect.origin.y + r as f64 * cell;
+                let w = cell.min(rect.origin.x + rect.size.width - x);
+                let h = cell.min(rect.origin.y + rect.size.height - y);
+                if w > 0.0 && h > 0.0 {
+                    path.appendBezierPathWithRect(NSRect::new(
+                        NSPoint::new(x, y),
+                        NSSize::new(w, h),
+                    ));
+                }
+            }
+        }
+    }
+    path.fill();
+}
+
+fn draw_rgba8_surface(bytes: &[u8], width: u32, height: u32, dest: NSRect) {
+    if width == 0 || height == 0 || bytes.len() < (width as usize * height as usize * 4) {
+        return;
+    }
+    let Some(gc) = NSGraphicsContext::currentContext() else {
+        return;
+    };
+    let cg_ctx = gc.CGContext();
+    let Some(cs) = CGColorSpace::new_device_rgb() else {
+        return;
+    };
+    let data = objc2_core_foundation::CFData::from_bytes(bytes);
+    let Some(provider) = CGDataProvider::with_cf_data(Some(&data)) else {
+        return;
+    };
+    let bitmap_info = CGBitmapInfo(CGImageAlphaInfo::Last.0);
+    let img = unsafe {
+        CGImage::new(
+            width as usize,
+            height as usize,
+            8,
+            32,
+            (width as usize) * 4,
+            Some(&cs),
+            bitmap_info,
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    };
+    let Some(img) = img else {
+        return;
+    };
+    // Compensate for flipped NSView coordinate space when blitting CGImage
+    objc2_core_graphics::CGContext::save_g_state(Some(&cg_ctx));
+    objc2_core_graphics::CGContext::translate_ctm(
+        Some(&cg_ctx),
+        dest.origin.x,
+        dest.origin.y + dest.size.height,
+    );
+    objc2_core_graphics::CGContext::scale_ctm(Some(&cg_ctx), 1.0, -1.0);
+    let local_rect = CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(dest.size.width, dest.size.height),
+    );
+    objc2_core_graphics::CGContext::draw_image(Some(&cg_ctx), local_rect, Some(&img));
+    objc2_core_graphics::CGContext::restore_g_state(Some(&cg_ctx));
+}
+
+fn draw_empty_workspace_welcome(bounds: NSRect) {
+    let cx = bounds.size.width * 0.5;
+    let cy = bounds.size.height * 0.44;
+    let title_rect = NSRect::new(
+        NSPoint::new(cx - 220.0, cy - 30.0),
+        NSSize::new(440.0, 36.0),
+    );
+    draw_centered_label("Russet", title_rect, 28.0);
+    let sub_rect = NSRect::new(
+        NSPoint::new(cx - 260.0, cy + 12.0),
+        NSSize::new(520.0, 22.0),
+    );
+    draw_centered_muted_label(
+        "⌘N New Document   ·   ⌘O Open Image / PSD / PSB   ·   Native macOS AppKit + Metal",
+        sub_rect,
+        12.5,
+    );
+}
+
+fn draw_centered_label(text: &str, rect: NSRect, size: f64) {
+    let s = NSString::from_str(text);
+    let font = NSFont::systemFontOfSize(size);
+    let color = NSColor::whiteColor();
+    let keys: [&NSString; 2] = unsafe {
+        [
+            objc2_app_kit::NSFontAttributeName,
+            objc2_app_kit::NSForegroundColorAttributeName,
+        ]
+    };
+    let vals: [&AnyObject; 2] = [font.as_ref(), color.as_ref()];
+    let attrs = NSDictionary::from_slices(&keys, &vals);
+    let attr_str = unsafe {
+        NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &s, Some(&attrs))
+    };
+    let sz: NSSize = unsafe { msg_send![&*attr_str, size] };
+    let draw_pt = NSPoint::new(
+        rect.origin.x + (rect.size.width - sz.width) * 0.5,
+        rect.origin.y + (rect.size.height - sz.height) * 0.5,
+    );
+    let _: () = unsafe { msg_send![&*attr_str, drawAtPoint: draw_pt] };
+}
+
+fn draw_centered_muted_label(text: &str, rect: NSRect, size: f64) {
+    let s = NSString::from_str(text);
+    let font = NSFont::systemFontOfSize(size);
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.65, 0.67, 0.70, 1.0);
+    let keys: [&NSString; 2] = unsafe {
+        [
+            objc2_app_kit::NSFontAttributeName,
+            objc2_app_kit::NSForegroundColorAttributeName,
+        ]
+    };
+    let vals: [&AnyObject; 2] = [font.as_ref(), color.as_ref()];
+    let attrs = NSDictionary::from_slices(&keys, &vals);
+    let attr_str = unsafe {
+        NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &s, Some(&attrs))
+    };
+    let sz: NSSize = unsafe { msg_send![&*attr_str, size] };
+    let draw_pt = NSPoint::new(
+        rect.origin.x + (rect.size.width - sz.width) * 0.5,
+        rect.origin.y + (rect.size.height - sz.height) * 0.5,
+    );
+    let _: () = unsafe { msg_send![&*attr_str, drawAtPoint: draw_pt] };
+}
+
+#[allow(deprecated)]
+pub fn apply_native_cursor(kind: CursorKind) {
+    let cursor = match kind {
+        CursorKind::Crosshair
+        | CursorKind::Eyedropper
+        | CursorKind::ZoomIn
+        | CursorKind::ZoomOut => NSCursor::crosshairCursor(),
+        CursorKind::OpenHand => NSCursor::openHandCursor(),
+        CursorKind::ClosedHand => NSCursor::closedHandCursor(),
+        CursorKind::Text => NSCursor::IBeamCursor(),
+        CursorKind::ResizeEW => NSCursor::resizeLeftRightCursor(),
+        CursorKind::ResizeNS => NSCursor::resizeUpDownCursor(),
+        CursorKind::Move
+        | CursorKind::Default
+        | CursorKind::Rotate
+        | CursorKind::ResizeNWSE
+        | CursorKind::ResizeNESW => NSCursor::arrowCursor(),
+    };
+    cursor.set();
+}
+
+pub fn map_nsevent_key(event: &NSEvent) -> Option<KeyCode> {
+    match event.keyCode() {
+        36 | 76 => return Some(KeyCode::Enter),
+        53 => return Some(KeyCode::Escape),
+        48 => return Some(KeyCode::Tab),
+        49 => return Some(KeyCode::Space),
+        51 => return Some(KeyCode::Backspace),
+        117 => return Some(KeyCode::Delete),
+        123 => return Some(KeyCode::ArrowLeft),
+        124 => return Some(KeyCode::ArrowRight),
+        126 => return Some(KeyCode::ArrowUp),
+        125 => return Some(KeyCode::ArrowDown),
+        33 => return Some(KeyCode::OpenBracket),
+        30 => return Some(KeyCode::CloseBracket),
+        24 => return Some(KeyCode::Plus),
+        27 => return Some(KeyCode::Minus),
+        41 => return Some(KeyCode::Semicolon),
+        39 => return Some(KeyCode::Quote),
+        _ => {}
+    }
+    let chars = event.charactersIgnoringModifiers()?;
+    let s = chars.to_string();
+    let ch = s.chars().next()?;
+    Some(KeyCode::Char(ch))
+}
+
+#[allow(dead_code)]
+fn _assert_nonnull_unused(_p: Option<NonNull<MacAppState>>) {}

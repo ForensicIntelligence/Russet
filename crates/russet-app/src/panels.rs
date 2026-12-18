@@ -1440,6 +1440,27 @@ fn ui_properties_panel(app: &mut RussetApp, ui: &mut egui::Ui) {
                         AdjustmentSpec::GradientMap { reverse, .. } => {
                             changed |= ui.checkbox(reverse, "Reverse").changed();
                         }
+                        AdjustmentSpec::CurvesMulti {
+                            rgb,
+                            red,
+                            green,
+                            blue,
+                        } => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Multi-Channel Curves (RGB:{} R:{} G:{} B:{})",
+                                    rgb.len(),
+                                    red.len(),
+                                    green.len(),
+                                    blue.len()
+                                ))
+                                .weak()
+                                .size(11.0),
+                            );
+                        }
+                        AdjustmentSpec::SelectiveColor { relative, .. } => {
+                            changed |= ui.checkbox(relative, "Relative").changed();
+                        }
                         AdjustmentSpec::ModernColorVibrance {
                             temperature,
                             tint,

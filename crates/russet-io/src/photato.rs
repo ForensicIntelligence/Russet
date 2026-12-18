@@ -232,6 +232,16 @@ enum AdjustmentDto {
     Curves {
         points: Vec<(f32, f32)>,
     },
+    CurvesMulti {
+        rgb: Vec<(f32, f32)>,
+        red: Vec<(f32, f32)>,
+        green: Vec<(f32, f32)>,
+        blue: Vec<(f32, f32)>,
+    },
+    SelectiveColor {
+        adjustments: [[i32; 4]; 9],
+        relative: bool,
+    },
     HueSaturation {
         hue: f32,
         saturation: f32,
@@ -660,6 +670,24 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
                 AdjustmentSpec::GradientMap { stops, reverse } => AdjustmentDto::GradientMap {
                     stops: stops.clone(),
                     reverse: *reverse,
+                },
+                AdjustmentSpec::CurvesMulti {
+                    rgb,
+                    red,
+                    green,
+                    blue,
+                } => AdjustmentDto::CurvesMulti {
+                    rgb: rgb.clone(),
+                    red: red.clone(),
+                    green: green.clone(),
+                    blue: blue.clone(),
+                },
+                AdjustmentSpec::SelectiveColor {
+                    adjustments,
+                    relative,
+                } => AdjustmentDto::SelectiveColor {
+                    adjustments: *adjustments,
+                    relative: *relative,
                 },
                 AdjustmentSpec::ModernColorVibrance {
                     temperature,
@@ -1320,6 +1348,24 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
                 AdjustmentDto::GradientMap { stops, reverse } => {
                     AdjustmentSpec::GradientMap { stops, reverse }
                 }
+                AdjustmentDto::CurvesMulti {
+                    rgb,
+                    red,
+                    green,
+                    blue,
+                } => AdjustmentSpec::CurvesMulti {
+                    rgb,
+                    red,
+                    green,
+                    blue,
+                },
+                AdjustmentDto::SelectiveColor {
+                    adjustments,
+                    relative,
+                } => AdjustmentSpec::SelectiveColor {
+                    adjustments,
+                    relative,
+                },
                 AdjustmentDto::ModernColorVibrance {
                     temperature,
                     tint,

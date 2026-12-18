@@ -969,6 +969,41 @@ impl GradientFillField {
         let mut off_x = spec.offset_x as f64;
         let mut off_y = spec.offset_y as f64;
 
+        // Photoshop whole-pixel endpoint snapping for Radial fill layers:
+        // start = floor(center), end = floor(center + half_chord_vec), radius = hypot(end - start).
+        if spec.style == GradientStyleKind::Radial {
+            let cx = frame_x + frame_w * 0.5 + off_x * frame_w;
+            let cy = frame_y + frame_h * 0.5 + off_y * frame_h;
+            let a = angle_deg.to_radians();
+            let u_chord = (frame_w / a.cos().abs().max(1e-6))
+                .min(frame_h / a.sin().abs().max(1e-6))
+                .max(1.0);
+            let half = u_chord * scale * 0.5;
+            let dx = a.cos() * half;
+            let dy = -a.sin() * half;
+            let snap_trunc = |v: f64| {
+                if v >= 0.0 {
+                    (v + 1e-4).trunc()
+                } else {
+                    (v - 1e-4).trunc()
+                }
+            };
+            let start_x = snap_trunc(cx);
+            let start_y = snap_trunc(cy);
+            let radius = snap_trunc(dx).hypot(snap_trunc(dy)).max(0.5);
+            return Self {
+                style: spec.style,
+                reverse: spec.reverse,
+                angle: a,
+                sine: a.sin(),
+                cosine: a.cos(),
+                center_x: start_x,
+                center_y: start_y,
+                chord: radius * 2.0,
+                length: radius * 2.0,
+            };
+        }
+
         // Photoshop whole-pixel endpoint snapping for Linear & Reflected fill layers
         if matches!(
             spec.style,

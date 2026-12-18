@@ -52,7 +52,11 @@ mod tests {
         let tree = build_full_menu_tree();
         let mut items = Vec::new();
         collect_all_item_ids(&tree, &mut items, "");
-        assert!(items.len() >= 718, "Expected >= 718 menu commands, got {}", items.len());
+        assert!(
+            items.len() >= 718,
+            "Expected >= 718 menu commands, got {}",
+            items.len()
+        );
     }
 
     #[test]
@@ -84,8 +88,17 @@ mod tests {
         s.select_tool(ActiveTool::Marquee);
         let vp = Vec2::new(400.0, 400.0);
         // Shift constrains to 1:1 square on empty canvas
-        let mods = Modifiers { shift: true, ..Default::default() };
-        s.on_pointer_down(0, Point2::new(160.0, 160.0), vp, PointerButton::Primary, mods);
+        let mods = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        s.on_pointer_down(
+            0,
+            Point2::new(160.0, 160.0),
+            vp,
+            PointerButton::Primary,
+            mods,
+        );
         s.on_pointer_move(0, Point2::new(220.0, 190.0), vp, mods);
         let ov = s.overlay_frame(0, vp);
         assert_eq!(ov.live_ants_polylines.len(), 1);
@@ -113,11 +126,31 @@ mod tests {
         s.fg_color = [200, 10, 20];
         s.bg_color = [5, 220, 15];
         let vp = Vec2::new(400.0, 400.0);
-        s.on_key_down(KeyCode::Backspace, Modifiers { alt: true, ..Default::default() }, vp);
-        let px = s.tabs[0].ensure_composite_rgba8().unwrap().get_pixel(10, 10);
+        s.on_key_down(
+            KeyCode::Backspace,
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            vp,
+        );
+        let px = s.tabs[0]
+            .ensure_composite_rgba8()
+            .unwrap()
+            .get_pixel(10, 10);
         assert_eq!(px, [200, 10, 20, 255]);
-        s.on_key_down(KeyCode::Backspace, Modifiers { cmd: true, ..Default::default() }, vp);
-        let px2 = s.tabs[0].ensure_composite_rgba8().unwrap().get_pixel(10, 10);
+        s.on_key_down(
+            KeyCode::Backspace,
+            Modifiers {
+                cmd: true,
+                ..Default::default()
+            },
+            vp,
+        );
+        let px2 = s.tabs[0]
+            .ensure_composite_rgba8()
+            .unwrap()
+            .get_pixel(10, 10);
         assert_eq!(px2, [5, 220, 15, 255]);
     }
 }

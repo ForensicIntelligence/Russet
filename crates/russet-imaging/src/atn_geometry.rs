@@ -85,10 +85,22 @@ pub fn combine_selections(
             vec![0u8; n]
         }
         (Some(cur), SelectionCombineOp::Add) => (0..n)
-            .map(|i| cur.coverage.get(i).copied().unwrap_or(0).saturating_add(incoming.coverage[i]))
+            .map(|i| {
+                cur.coverage
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(incoming.coverage[i])
+            })
             .collect(),
         (Some(cur), SelectionCombineOp::Subtract) => (0..n)
-            .map(|i| cur.coverage.get(i).copied().unwrap_or(0).saturating_sub(incoming.coverage[i]))
+            .map(|i| {
+                cur.coverage
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(incoming.coverage[i])
+            })
             .collect(),
         (Some(cur), SelectionCombineOp::Intersect) => (0..n)
             .map(|i| {
@@ -165,7 +177,13 @@ pub fn expand_selection(sel: &SelectionMask, radius: f64) -> SelectionMask {
 }
 
 /// Builds a selection mask from a surface's alpha channel.
-pub fn selection_from_alpha(surface: &Surface, canvas_w: u32, canvas_h: u32, ox: i32, oy: i32) -> SelectionMask {
+pub fn selection_from_alpha(
+    surface: &Surface,
+    canvas_w: u32,
+    canvas_h: u32,
+    ox: i32,
+    oy: i32,
+) -> SelectionMask {
     let mut coverage = vec![0u8; (canvas_w as usize) * (canvas_h as usize)];
     let u8_surf = if surface.depth() == PixelDepth::U8 {
         None
@@ -198,7 +216,11 @@ pub fn selection_from_alpha(surface: &Surface, canvas_w: u32, canvas_h: u32, ox:
 }
 
 /// Builds a selection mask from a grayscale mask/channel surface (red channel = coverage).
-pub fn selection_from_channel_surface(surface: &Surface, canvas_w: u32, canvas_h: u32) -> SelectionMask {
+pub fn selection_from_channel_surface(
+    surface: &Surface,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> SelectionMask {
     let mut coverage = vec![0u8; (canvas_w as usize) * (canvas_h as usize)];
     let u8_surf = if surface.depth() == PixelDepth::U8 {
         None
@@ -269,7 +291,12 @@ pub fn selection_bounds(sel: &SelectionMask) -> Option<(u32, u32, u32, u32)> {
         }
     }
     if any {
-        Some((min_x as u32, min_y as u32, (max_x + 1) as u32, (max_y + 1) as u32))
+        Some((
+            min_x as u32,
+            min_y as u32,
+            (max_x + 1) as u32,
+            (max_y + 1) as u32,
+        ))
     } else {
         None
     }
@@ -311,14 +338,25 @@ pub fn surface_alpha_bounds(surface: &Surface) -> Option<(u32, u32, u32, u32)> {
         }
     }
     if any {
-        Some((min_x as u32, min_y as u32, (max_x + 1) as u32, (max_y + 1) as u32))
+        Some((
+            min_x as u32,
+            min_y as u32,
+            (max_x + 1) as u32,
+            (max_y + 1) as u32,
+        ))
     } else {
         None
     }
 }
 
 /// Contiguous flood-fill Magic Wand selection from seed `(sx, sy)` with tolerance `tol`.
-pub fn magic_wand_select(surface: &Surface, sx: i32, sy: i32, tol: u8, contiguous: bool) -> SelectionMask {
+pub fn magic_wand_select(
+    surface: &Surface,
+    sx: i32,
+    sy: i32,
+    tol: u8,
+    contiguous: bool,
+) -> SelectionMask {
     let w = surface.width();
     let h = surface.height();
     let mut coverage = vec![0u8; (w as usize) * (h as usize)];
@@ -350,7 +388,11 @@ pub fn magic_wand_select(surface: &Surface, sx: i32, sy: i32, tol: u8, contiguou
     };
 
     if !contiguous {
-        for (i, slot) in coverage.iter_mut().enumerate().take((w as usize) * (h as usize)) {
+        for (i, slot) in coverage
+            .iter_mut()
+            .enumerate()
+            .take((w as usize) * (h as usize))
+        {
             if matches(i) {
                 *slot = 255;
             }
@@ -434,7 +476,8 @@ pub fn fill_surface(
         .enumerate()
         .for_each(|(y, row)| {
             for x in 0..w {
-                let scov = sel_cov.map_or(255i32, |c| c.get(y * w + x).copied().unwrap_or(0) as i32);
+                let scov =
+                    sel_cov.map_or(255i32, |c| c.get(y * w + x).copied().unwrap_or(0) as i32);
                 if scov <= 0 {
                     continue;
                 }
@@ -448,7 +491,12 @@ pub fn fill_surface(
                     let ph = p.height().max(1) as usize;
                     let po = ((y % ph) * pw + (x % pw)) * 4;
                     let pb = p.bytes();
-                    (pb[po] as i32, pb[po + 1] as i32, pb[po + 2] as i32, pb[po + 3] as i32)
+                    (
+                        pb[po] as i32,
+                        pb[po + 1] as i32,
+                        pb[po + 2] as i32,
+                        pb[po + 3] as i32,
+                    )
                 } else {
                     (color[0] as i32, color[1] as i32, color[2] as i32, 255i32)
                 };
@@ -763,7 +811,11 @@ pub fn transform_surface(surface: &Surface, spec: &TransformSpec) -> Surface {
                         if denom.abs() > 1e-9 {
                             let sx = (h_inv[0] * x + h_inv[1] * y + h_inv[2]) / denom - 0.5;
                             let sy = (h_inv[3] * x + h_inv[4] * y + h_inv[5]) / denom - 0.5;
-                            if sx >= bx0 - 0.5 && sx <= bx1 - 0.5 && sy >= by0 - 0.5 && sy <= by1 - 0.5 {
+                            if sx >= bx0 - 0.5
+                                && sx <= bx1 - 0.5
+                                && sy >= by0 - 0.5
+                                && sy <= by1 - 0.5
+                            {
                                 let px = sample_bilinear_rgba8(src, wi, hi, sx, sy);
                                 let o = xu * 4;
                                 row[o..o + 4].copy_from_slice(&px);
@@ -783,8 +835,16 @@ pub fn transform_surface(surface: &Surface, spec: &TransformSpec) -> Surface {
     }
 
     // Standard affine transform: translate(-anchor) -> scale -> skew -> rotate -> translate(anchor + offset)
-    let sx = if spec.scale_x.abs() < 1e-5 { 1e-5 } else { spec.scale_x };
-    let sy = if spec.scale_y.abs() < 1e-5 { 1e-5 } else { spec.scale_y };
+    let sx = if spec.scale_x.abs() < 1e-5 {
+        1e-5
+    } else {
+        spec.scale_x
+    };
+    let sy = if spec.scale_y.abs() < 1e-5 {
+        1e-5
+    } else {
+        spec.scale_y
+    };
     let rad = spec.angle_deg.to_radians();
     let cos_a = rad.cos();
     let sin_a = rad.sin();
@@ -883,9 +943,21 @@ fn warp_surface_bicubic_mesh(
             let s01 = (bx0 + u0 * bw, by0 + v1 * bh);
 
             let min_x = d00.0.min(d10.0).min(d11.0).min(d01.0).floor().max(0.0) as i32;
-            let max_x = d00.0.max(d10.0).max(d11.0).max(d01.0).ceil().min((w as f64) - 1.0) as i32;
+            let max_x = d00
+                .0
+                .max(d10.0)
+                .max(d11.0)
+                .max(d01.0)
+                .ceil()
+                .min((w as f64) - 1.0) as i32;
             let min_y = d00.1.min(d10.1).min(d11.1).min(d01.1).floor().max(0.0) as i32;
-            let max_y = d00.1.max(d10.1).max(d11.1).max(d01.1).ceil().min((h as f64) - 1.0) as i32;
+            let max_y = d00
+                .1
+                .max(d10.1)
+                .max(d11.1)
+                .max(d01.1)
+                .ceil()
+                .min((h as f64) - 1.0) as i32;
             if min_x > max_x || min_y > max_y {
                 continue;
             }
@@ -991,7 +1063,14 @@ pub fn resize_canvas(
             } else {
                 [0, 0, 0, 0]
             };
-            let reframed = reframe_surface(arc_s, new_w, new_h, dx + layer.offset_x, dy + layer.offset_y, fill);
+            let reframed = reframe_surface(
+                arc_s,
+                new_w,
+                new_h,
+                dx + layer.offset_x,
+                dy + layer.offset_y,
+                fill,
+            );
             *arc_s = Arc::new(reframed);
             layer.offset_x = 0;
             layer.offset_y = 0;
@@ -1269,9 +1348,15 @@ pub fn align_layers(doc: &mut Document, target_ids: &[LayerId], align_key: &str)
     let w = doc.width;
     let h = doc.height;
     for &lid in target_ids {
-        let Some(layer) = doc.layer_mut(lid) else { continue };
-        let Some(surf) = layer.raster_surface() else { continue };
-        let Some((lx0, ly0, lx1, ly1)) = surface_alpha_bounds(surf) else { continue };
+        let Some(layer) = doc.layer_mut(lid) else {
+            continue;
+        };
+        let Some(surf) = layer.raster_surface() else {
+            continue;
+        };
+        let Some((lx0, ly0, lx1, ly1)) = surface_alpha_bounds(surf) else {
+            continue;
+        };
         let bx0 = lx0 as i32 + layer.offset_x;
         let by0 = ly0 as i32 + layer.offset_y;
         let bx1 = lx1 as i32 + layer.offset_x;
@@ -1351,7 +1436,13 @@ pub fn reframe_surface(
     }
 }
 
-fn reframe_selection(sel: &SelectionMask, new_w: u32, new_h: u32, ox: i32, oy: i32) -> SelectionMask {
+fn reframe_selection(
+    sel: &SelectionMask,
+    new_w: u32,
+    new_h: u32,
+    ox: i32,
+    oy: i32,
+) -> SelectionMask {
     let sw = sel.width as i32;
     let sh = sel.height as i32;
     let nw = new_w as i32;
@@ -1399,8 +1490,9 @@ pub fn rasterize_single_layer(doc: &Document, layer: &Layer) -> Surface {
     l.vector_mask = None;
     l.vector_mask_data = None;
     tmp.layers.push(l);
-    crate::compositor::composite_document(&tmp)
-        .unwrap_or_else(|_| Surface::new_with_depth(doc.width, doc.height, doc.depth, doc.color_encoding))
+    crate::compositor::composite_document(&tmp).unwrap_or_else(|_| {
+        Surface::new_with_depth(doc.width, doc.height, doc.depth, doc.color_encoding)
+    })
 }
 
 /// Ensures `layer` has a canvas-sized `LayerContent::Raster`, rasterizing non-raster layers in place.
@@ -1460,8 +1552,9 @@ pub fn composite_layer_subset(doc: &Document, layer_ids: &[LayerId]) -> Surface 
             tmp.layers.push(copy);
         }
     }
-    crate::compositor::composite_document(&tmp)
-        .unwrap_or_else(|_| Surface::new_with_depth(doc.width, doc.height, doc.depth, doc.color_encoding))
+    crate::compositor::composite_document(&tmp).unwrap_or_else(|_| {
+        Surface::new_with_depth(doc.width, doc.height, doc.depth, doc.color_encoding)
+    })
 }
 
 /// Helper to create a `Pixel` from `[u8; 3]`.

@@ -1,6 +1,7 @@
 //! Core document model, multi-depth/tiled `Surface`, all 27 Photoshop blend modes,
 //! `Blend If`, `Knockout`, and RAM-scaled Undo history for Russet (Photato on Rust).
 
+pub mod atn;
 pub mod blend_options;
 pub mod color;
 pub mod comps_timeline;
@@ -13,6 +14,9 @@ pub mod surface;
 pub mod text;
 pub mod vector;
 
+pub use atn::{
+    AtnAction, AtnActionSet, AtnParseError, AtnStep, PsDescriptor, PsReference, PsValue,
+};
 pub use blend_options::{
     BlendIfBand, BlendIfChannel, BlendIfRange, BlendIfSettings, ChannelRestrictions,
     LayerBlendingOptions, LayerKnockout, MaskProperties,
