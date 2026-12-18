@@ -533,7 +533,22 @@ pub struct BrushOptions {
     pub flow: f32,
     pub spacing: f32,
     pub blend_mode: BlendMode,
+    /// `0` = Point Sample, `1` = 3×3, `2` = 5×5, `3` = 11×11, `4` = 31×31, `5` = 51×51, `6` = 101×101.
     pub eyedropper_sample_size: usize,
+    /// Brush stroke smoothing `0.0..=1.0`.
+    pub smoothing: f32,
+    /// Brush tip angle in degrees `-180..=180`.
+    pub angle_deg: f32,
+    /// Live Brush Symmetry: `0` = Off, `1` = Vertical, `2` = Horizontal, `3` = Dual Axis, `4` = Radial 4.
+    pub symmetry_mode: u8,
+    /// Clone / Healing Stamp Aligned sampling.
+    pub clone_aligned: bool,
+    /// Sample All Layers (Clone/Healing/Wand/Eyedropper).
+    pub sample_all_layers: bool,
+    /// Dodge/Burn tonal range: `0` = Shadows, `1` = Midtones, `2` = Highlights.
+    pub dodge_burn_range: u8,
+    /// Dodge/Burn exposure `0.01..=1.0`.
+    pub dodge_burn_exposure: f32,
 }
 
 impl Default for BrushOptions {
@@ -546,6 +561,13 @@ impl Default for BrushOptions {
             spacing: 0.25,
             blend_mode: BlendMode::Normal,
             eyedropper_sample_size: 0,
+            smoothing: 0.0,
+            angle_deg: 0.0,
+            symmetry_mode: 0,
+            clone_aligned: true,
+            sample_all_layers: false,
+            dodge_burn_range: 1,
+            dodge_burn_exposure: 0.5,
         }
     }
 }
@@ -557,6 +579,11 @@ pub struct SelectionOptions {
     pub anti_alias: bool,
     pub tolerance: u8,
     pub contiguous: bool,
+    pub sample_all_layers: bool,
+    /// Marquee style: `0` = Normal, `1` = Fixed Ratio, `2` = Fixed Size.
+    pub marquee_style: u8,
+    pub fixed_w: f32,
+    pub fixed_h: f32,
 }
 
 impl Default for SelectionOptions {
@@ -567,6 +594,10 @@ impl Default for SelectionOptions {
             anti_alias: true,
             tolerance: 32,
             contiguous: true,
+            sample_all_layers: false,
+            marquee_style: 0,
+            fixed_w: 1.0,
+            fixed_h: 1.0,
         }
     }
 }

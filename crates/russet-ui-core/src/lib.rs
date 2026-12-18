@@ -5,6 +5,7 @@ pub mod canvas_gizmos;
 pub mod commands;
 pub mod dialog_spec;
 pub mod help_content;
+pub mod inspector;
 pub mod interactive_studios;
 pub mod layer_ops;
 pub mod menu_catalog;
@@ -25,6 +26,7 @@ pub use help_content::{
     search_help_topics, HelpTopic, OnboardingStep, WorkflowLesson, HELP_TOPICS, ONBOARDING_STEPS,
     WORKFLOW_LESSONS,
 };
+pub use inspector::{InfoReadout, PropertiesSnapshot, PropertyControl, PropertyValue};
 pub use interactive_studios::{
     build_default_actions_set, ActionFlatItem, ActionsPanelState, ChannelRowInfo,
     ChannelsPanelState, CurvesStudioState, GradientEditorState, GradientStopKind, Histogram256,
@@ -1103,5 +1105,106 @@ mod tests {
         let _ = s.on_pointer_up(0, to_scr(32.0, 32.0), vp, Modifiers::default());
         assert!((s.blur_gallery_pin.0 - 0.25).abs() < 0.05);
         s.cancel_dialog();
+    }
+
+    #[test]
+    fn wave_p3_properties_info_options_paged_surface_and_engine_mode() {
+        let mut s = test_session();
+        let vp = Vec2::new(600.0, 600.0);
+
+        // 1. Live Info panel telemetry (cursor X/Y, RGBA, CMYK, HSB, Hex, EngineMode)
+        s.cursor_doc = Some(Point2::new(32.0, 32.0));
+        let info = s.info_readout();
+        assert!(info.has_doc);
+        assert_eq!(info.rgba, Some([40, 60, 80, 255]));
+        assert_eq!(info.hex.as_deref(), Some("#283C50"));
+        assert!(info.cmyk.is_some());
+        assert!(info.hsb.is_some());
+        assert_eq!(info.engine_mode, "PS 27.2 Calibrated");
+
+        // 2. Non-destructive Adjustment Layer + Mask Properties live editing
+        assert!(s
+            .add_adjustment_layer(
+                "Brightness/Contrast 1",
+                russet_core::AdjustmentSpec::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    legacy: false,
+                }
+            )
+            .is_some());
+        assert!(s.add_layer_mask(0));
+        let snap = s.active_layer_properties();
+        assert!(snap.controls.len() >= 7);
+        assert!(s.set_active_layer_property("adj.brightness", PropertyValue::Float(60.0)));
+        assert!(s.set_active_layer_property("mask.density", PropertyValue::Float(50.0)));
+        assert!(s.set_active_layer_property("mask.feather", PropertyValue::Float(4.0)));
+        let comp = russet_imaging::composite_document(&s.active_tab_ref().unwrap().doc).unwrap();
+        assert!(
+            comp.bytes()[0] > 40,
+            "live Brightness property edit must brighten composite"
+        );
+
+        // 3. PagedSurface (256x256 CoW tile) & 16-bit / 32-bit document conversion
+        let base_id = s.active_tab_ref().unwrap().doc.layers[0].id;
+        s.select_layer(base_id, false, false);
+        assert!(s.convert_active_layer_to_paged());
+        assert_eq!(s.info_readout().paged_layers, 1);
+        assert!(s.convert_document_depth(PixelDepth::U16));
+        assert_eq!(s.active_tab_ref().unwrap().doc.depth, PixelDepth::U16);
+        assert!(s.convert_document_depth(PixelDepth::F32));
+        assert_eq!(s.active_tab_ref().unwrap().doc.depth, PixelDepth::F32);
+        assert!(s.convert_document_depth(PixelDepth::U8));
+        assert!(s.materialize_active_layer_dense());
+        assert_eq!(s.info_readout().paged_layers, 0);
+
+        // 4. EngineMode parity via Settings dialog
+        s.open_dialog(DialogKind::Settings);
+        s.active_dialog
+            .as_mut()
+            .unwrap()
+            .values
+            .insert("engine_mode".into(), ControlValue::Choice(1));
+        s.commit_dialog();
+        assert_eq!(s.engine_mode, russet_core::EngineMode::Native);
+        assert_eq!(
+            s.active_tab_ref().unwrap().doc.engine_mode,
+            russet_core::EngineMode::Native
+        );
+
+        // 5. Brush Vertical Symmetry mirroring across canvas centerline
+        s.select_tool(ActiveTool::Brush);
+        s.fg_color = [255, 0, 0];
+        s.brush.size = 10.0;
+        s.brush.symmetry_mode = 1; // Vertical symmetry
+        let tab_idx = 0;
+        let tab = &s.tabs[0];
+        let center = Point2::new(vp.x * 0.5 + tab.pan.x, vp.y * 0.5 + tab.pan.y);
+        let p_left = canvas_to_screen(
+            20.0,
+            64.0,
+            center,
+            128.0,
+            128.0,
+            tab.zoom,
+            tab.view_rotation_rad,
+        );
+        let _ = s.on_pointer_down(
+            tab_idx,
+            p_left,
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(tab_idx, p_left, vp, Modifiers::default());
+        let surf = s.active_tab_ref().unwrap().doc.layers[0]
+            .raster_surface()
+            .unwrap();
+        let px_left = surf.bytes()[((64 * 128) + 20) * 4];
+        let px_right = surf.bytes()[((64 * 128) + 108) * 4];
+        assert!(
+            px_left > 200 && px_right > 200,
+            "vertical symmetry must mirror paint to opposite side (L={px_left}, R={px_right})"
+        );
     }
 }

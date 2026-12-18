@@ -398,17 +398,15 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "image.depth_8" => {
-            if let Some(tab) = session.active_tab_mut() {
-                tab.doc.depth = PixelDepth::U8;
-                tab.commit_state("8 Bits/Channel");
-            }
+            session.convert_document_depth(PixelDepth::U8);
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "image.depth_16" => {
-            if let Some(tab) = session.active_tab_mut() {
-                tab.doc.depth = PixelDepth::U16;
-                tab.commit_state("16 Bits/Channel");
-            }
+            session.convert_document_depth(PixelDepth::U16);
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "image.depth_32" => {
+            session.convert_document_depth(PixelDepth::F32);
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "image.mode_rgb"

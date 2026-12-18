@@ -1196,6 +1196,12 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             width: 440.0,
             previewable: false,
             controls: vec![
+                dropdown(
+                    "engine_mode",
+                    "Imaging Engine Mode",
+                    &["Photoshop 27.2 Calibrated", "Native / Legacy"],
+                    0,
+                ),
                 toggle("show_global_menu", "Show Global OS Menu Bar", true),
                 toggle("show_in_app_menu", "Show In-App Menu Bar", false),
                 toggle("scrubby_zoom", "Scrubby Zoom", true),
@@ -1535,6 +1541,16 @@ pub fn apply_dialog_surface_op(
     engine: &ComputeEngine,
     surface: &mut Surface,
 ) -> bool {
+    if surface.depth() != PixelDepth::U8 {
+        let orig_depth = surface.depth();
+        let orig_enc = surface.color_encoding();
+        let mut s8 = surface.converted(PixelDepth::U8, russet_core::ColorEncoding::SRgb);
+        let ok = apply_dialog_surface_op(dlg, engine, &mut s8);
+        if ok {
+            *surface = s8.converted(orig_depth, orig_enc);
+        }
+        return ok;
+    }
     match dlg.spec.kind {
         DialogKind::Levels => {
             let params = dlg.levels_studio.to_levels_params();

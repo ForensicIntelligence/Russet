@@ -299,6 +299,8 @@ pub struct RussetSession {
     pub plugin_manager: russet_scripting::PluginManager,
     pub clipboard: Option<ClipboardLayer>,
     pub style_clipboard: Option<russet_core::LayerStyleSpec>,
+    pub engine_mode: russet_core::EngineMode,
+    pub cursor_doc: Option<Point2>,
 
     // Interactive gesture state
     modifiers: Modifiers,
@@ -398,6 +400,8 @@ impl RussetSession {
             plugin_manager: russet_scripting::PluginManager::new(),
             clipboard: None,
             style_clipboard: None,
+            engine_mode: russet_core::EngineMode::Photoshop2026Calibrated,
+            cursor_doc: None,
             modifiers: Modifiers::default(),
             pointer_down: false,
             last_pointer_screen: None,
@@ -481,6 +485,7 @@ impl RussetSession {
         doc.dpi = draft.ppi() as f32;
         doc.color_mode = draft.color_mode.to_color_mode();
         doc.depth = depth;
+        doc.engine_mode = self.engine_mode;
         let layer_name = if bg_rgba[3] == 0 {
             "Layer 1"
         } else {
@@ -532,12 +537,21 @@ impl RussetSession {
     ) -> usize {
         let mut doc = Document::new(name, width.max(1), height.max(1));
         doc.depth = depth;
+        doc.engine_mode = self.engine_mode;
         let layer_name = if bg_rgba[3] == 0 {
             "Layer 1"
         } else {
             "Background"
         };
-        let surf = Surface::filled(width.max(1), height.max(1), bg_rgba);
+        let mut surf = Surface::filled(width.max(1), height.max(1), bg_rgba);
+        if depth != PixelDepth::U8 {
+            let enc = if depth == PixelDepth::F32 {
+                ColorEncoding::LinearRgb
+            } else {
+                ColorEncoding::SRgb
+            };
+            surf = surf.converted(depth, enc);
+        }
         let lid = doc.add_raster_layer(layer_name, surf, None);
         doc.active_layer_id = Some(lid);
         let mut tab = DocTab::from_document(doc, None);
@@ -1170,6 +1184,7 @@ impl RussetSession {
             tab.selected_layers.insert(id);
         }
         tab.doc.active_layer_id = Some(id);
+        tab.editing_mask = false;
     }
 
     pub fn arrange_active_layer(&mut self, delta: isize) {
@@ -1202,6 +1217,7 @@ impl RussetSession {
             tab.doc.layers.clear();
             let id = tab.doc.add_raster_layer(name, flat, None);
             tab.doc.active_layer_id = Some(id);
+            tab.editing_mask = false;
             tab.selected_layers.clear();
             tab.selected_layers.insert(id);
             tab.commit_state("Merge Layers");
@@ -1415,11 +1431,42 @@ impl RussetSession {
         let Some(layer) = tab.doc.layer_mut(aid) else {
             return false;
         };
-        if let LayerContent::Raster(ref mut arc_surf) = layer.content {
-            let surf = Arc::make_mut(arc_surf);
-            op(&engine, surf);
-            tab.commit_state(label);
-            return true;
+        match &mut layer.content {
+            LayerContent::Raster(ref mut arc_surf) => {
+                let surf = Arc::make_mut(arc_surf);
+                if surf.depth() == PixelDepth::U8 {
+                    op(&engine, surf);
+                } else {
+                    let orig_depth = surf.depth();
+                    let orig_enc = surf.color_encoding();
+                    let mut s8 = surf.converted(PixelDepth::U8, ColorEncoding::SRgb);
+                    op(&engine, &mut s8);
+                    *surf = s8.converted(orig_depth, orig_enc);
+                }
+                tab.commit_state(label);
+                return true;
+            }
+            LayerContent::PagedRaster(ref mut arc_paged) => {
+                if let Ok(mut dense) = arc_paged.to_dense() {
+                    if dense.depth() == PixelDepth::U8 {
+                        op(&engine, &mut dense);
+                    } else {
+                        let orig_depth = dense.depth();
+                        let orig_enc = dense.color_encoding();
+                        let mut s8 = dense.converted(PixelDepth::U8, ColorEncoding::SRgb);
+                        op(&engine, &mut s8);
+                        dense = s8.converted(orig_depth, orig_enc);
+                    }
+                    if let Ok(p) =
+                        russet_core::PagedSurface::from_dense(&dense, Pixel::TRANSPARENT_WHITE)
+                    {
+                        *arc_paged = Arc::new(p);
+                        tab.commit_state(label);
+                        return true;
+                    }
+                }
+            }
+            _ => {}
         }
         false
     }
@@ -1437,6 +1484,13 @@ impl RussetSession {
         self.cancel_dialog();
         let mut state = ActiveDialogState::open(kind);
         if kind == DialogKind::Settings {
+            state.values.insert(
+                "engine_mode".into(),
+                ControlValue::Choice(match self.engine_mode {
+                    russet_core::EngineMode::Photoshop2026Calibrated => 0,
+                    russet_core::EngineMode::Native => 1,
+                }),
+            );
             state.values.insert(
                 "show_global_menu".into(),
                 ControlValue::Bool(self.menu_prefs.show_global_menu),
@@ -2099,6 +2153,12 @@ impl RussetSession {
                 self.fill_active_layer(rgb, preserve, "Fill");
             }
             DialogKind::Settings => {
+                let mode = if dlg.choice("engine_mode", 0) == 1 {
+                    russet_core::EngineMode::Native
+                } else {
+                    russet_core::EngineMode::Photoshop2026Calibrated
+                };
+                self.set_engine_mode(mode);
                 let g = dlg.bool("show_global_menu", self.menu_prefs.show_global_menu);
                 let a = dlg.bool("show_in_app_menu", self.menu_prefs.show_in_app_menu);
                 self.menu_prefs.show_global_menu = g;
@@ -2695,6 +2755,7 @@ impl RussetSession {
         let hover_changed = self.hovered_tab_uid != new_hover_uid;
         self.hovered_tab_uid = new_hover_uid;
         self.modifiers = mods;
+        self.cursor_doc = self.to_canvas_point(tab_idx, screen_pos, viewport);
 
         let mut hints = UpdateHints {
             update_cursor: true,
@@ -4270,6 +4331,43 @@ impl RussetSession {
     }
 
     fn stamp_dab(&mut self, pt: Point2) {
+        self.stamp_dab_single(pt);
+        let sym = self.brush.symmetry_mode;
+        if sym == 0 {
+            return;
+        }
+        let Some((dw, dh)) = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| (t.doc.width as f32, t.doc.height as f32))
+        else {
+            return;
+        };
+        let mx = dw - pt.x;
+        let my = dh - pt.y;
+        match sym {
+            1 => self.stamp_dab_single(Point2::new(mx, pt.y)), // Vertical axis
+            2 => self.stamp_dab_single(Point2::new(pt.x, my)), // Horizontal axis
+            3 => {
+                // Dual axis
+                self.stamp_dab_single(Point2::new(mx, pt.y));
+                self.stamp_dab_single(Point2::new(pt.x, my));
+                self.stamp_dab_single(Point2::new(mx, my));
+            }
+            _ => {
+                // Radial 4-way
+                let cx = dw * 0.5;
+                let cy = dh * 0.5;
+                let dx = pt.x - cx;
+                let dy = pt.y - cy;
+                self.stamp_dab_single(Point2::new(cx - dy, cy + dx));
+                self.stamp_dab_single(Point2::new(cx - dx, cy - dy));
+                self.stamp_dab_single(Point2::new(cx + dy, cy - dx));
+            }
+        }
+    }
+
+    fn stamp_dab_single(&mut self, pt: Point2) {
         let tool = self.tool;
         let radius = (self.brush.size * 0.5).max(0.5);
         let hardness = if tool == ActiveTool::Pencil {
