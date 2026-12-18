@@ -10,6 +10,7 @@ mod dialogs;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,9 @@ use russet_ui_core::{
 use crate::launch::LaunchConfig;
 
 use self::canvas::build_canvas_widget;
-use self::dialogs::{build_gtk_about_window, build_gtk_dialog_window, GtkDialogHandle};
+use self::dialogs::{
+    build_gtk_about_window, build_gtk_dialog_window, build_gtk_splash_window, GtkDialogHandle,
+};
 
 const SPECTRUM_CSS: &str = r#"
 window, .russet-root {
@@ -127,9 +130,20 @@ thread_local! {
 
 pub fn with_linux_app<R>(f: impl FnOnce(&mut LinuxAppState) -> R) -> Option<R> {
     LINUX_APP.with(|cell| {
-        let mut b = cell.borrow_mut();
+        let Ok(mut b) = cell.try_borrow_mut() else {
+            return None;
+        };
         b.as_mut().map(f)
     })
+}
+
+/// Safely closes `About Russet` outside `LINUX_APP`'s `RefCell` borrow so synchronous
+/// focus-leave signals cannot re-enter and panic.
+pub fn close_about_window_safe() {
+    let win = with_linux_app(|app| app.about_window.take()).flatten();
+    if let Some(w) = win {
+        w.close();
+    }
 }
 
 pub struct FloatingGtkWindow {
@@ -1217,6 +1231,14 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
             );
         }
 
+        let show_splash = !cfg.no_splash && cfg.open_paths.is_empty();
+        let startup_splash = if show_splash {
+            let gpu = format!("{} ({})", engine.kind().label(), engine.device_name());
+            Some(build_gtk_splash_window(&gpu))
+        } else {
+            None
+        };
+
         let mut session = RussetSession::new(Arc::new(engine));
         let mut prefs = MenuBarPrefs::load();
         if let Some(g) = cfg.global_menu {
@@ -1734,8 +1756,6 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
 
         window.set_content(Some(&root));
 
-        let show_splash = !cfg.no_splash && cfg.open_paths.is_empty();
-
         LINUX_APP.with(|cell| {
             *cell.borrow_mut() = Some(LinuxAppState {
                 app: app.clone(),
@@ -1812,8 +1832,29 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         });
 
         window.present();
-        if show_splash {
-            with_linux_app(|st| st.show_about_window());
+        if let Some((splash_win, dismiss_now)) = startup_splash {
+            splash_win.set_transient_for(Some(&window));
+            let ready_at = Instant::now();
+            let fade_started: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
+            glib::timeout_add_local(Duration::from_millis(16), move || {
+                if !splash_win.is_visible() {
+                    return glib::ControlFlow::Break;
+                }
+                let mut fs = fade_started.borrow_mut();
+                if fs.is_none() && (dismiss_now.get() || ready_at.elapsed().as_secs_f64() >= 0.16) {
+                    *fs = Some(Instant::now());
+                }
+                if let Some(t0) = *fs {
+                    let p = (t0.elapsed().as_secs_f64() / 0.30).clamp(0.0, 1.0);
+                    let alpha = (1.0 - p) * (1.0 - p);
+                    splash_win.set_opacity(alpha);
+                    if p >= 1.0 {
+                        splash_win.close();
+                        return glib::ControlFlow::Break;
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
         }
     });
 

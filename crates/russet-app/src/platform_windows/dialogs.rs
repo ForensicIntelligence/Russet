@@ -9,30 +9,33 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-    SetBkColor, SetBkMode, SetTextColor, DT_LEFT, HBRUSH, HDC, PAINTSTRUCT, TRANSPARENT,
+    SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_LEFT, HBRUSH, HDC, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowRect, GetWindowTextW, SendMessageW,
-    SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    EN_CHANGE, ES_AUTOHSCROLL, HMENU, HTCAPTION, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, GetWindowRect,
+    GetWindowTextW, SendMessageW, SetLayeredWindowAttributes, SetWindowTextW, ShowWindow,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, EN_CHANGE, ES_AUTOHSCROLL, HMENU,
+    HTCAPTION, LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WA_INACTIVE, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFONT, WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const TBM_GETPOS: u32 = WM_USER;
 
 use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl, SpectrumDark};
 
-use super::{utf16_null, utf16_slice, with_win_app};
+use super::{close_about_window_safe, dismiss_splash_now, utf16_null, utf16_slice, with_win_app};
 
 pub const DIALOG_CLASS_NAME: &str = "RussetWinDialog";
 pub const ABOUT_CLASS_NAME: &str = "RussetWinAbout";
+pub const SPLASH_CLASS_NAME: &str = "RussetWinSplash";
 
 const ID_OK: isize = 9001;
 const ID_CANCEL: isize = 9002;
@@ -58,6 +61,155 @@ pub unsafe fn enable_dark_titlebar(hwnd: HWND) {
         (&dark as *const i32).cast(),
         std::mem::size_of::<i32>() as u32,
     );
+}
+
+pub unsafe fn create_win_splash_card(hinst: HINSTANCE, gpu_summary: &str) -> Option<HWND> {
+    let w = 620;
+    let h = 380;
+    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let sh = GetSystemMetrics(SM_CYSCREEN);
+    let x = ((sw - w) / 2).max(0);
+    let y = ((sh - h) / 2).max(0);
+
+    let cls = utf16_null(SPLASH_CLASS_NAME);
+    let title = utf16_null(&format!("Russet - {gpu_summary}"));
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_LAYERED.0),
+        PCWSTR(cls.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0),
+        x,
+        y,
+        w,
+        h,
+        None,
+        None,
+        hinst,
+        None,
+    )
+    .ok()?;
+    enable_dark_titlebar(hwnd);
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = UpdateWindow(hwnd);
+    Some(hwnd)
+}
+
+pub unsafe extern "system" fn splash_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_KEYDOWN => {
+            if (wparam.0 & 0xFFFF) as u16 == VK_ESCAPE.0 {
+                dismiss_splash_now();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            with_win_app(|app| {
+                app.about_drag.down_pt = Some((x, y));
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let start_drag = with_win_app(|app| {
+                if let Some((dx, dy)) = app.about_drag.down_pt {
+                    if ((x - dx).abs() >= 3) || ((y - dy).abs() >= 3) {
+                        app.about_drag.down_pt = None;
+                        return true;
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+            if start_drag {
+                let _ = ReleaseCapture();
+                SendMessageW(
+                    hwnd,
+                    WM_NCLBUTTONDOWN,
+                    WPARAM(HTCAPTION as usize),
+                    LPARAM(0),
+                );
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let was_click =
+                with_win_app(|app| app.about_drag.down_pt.take().is_some()).unwrap_or(true);
+            if was_click {
+                dismiss_splash_now();
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let bg = CreateSolidBrush(COLORREF(SpectrumDark::PANEL.to_win32_colorref()));
+            FillRect(hdc, &rc, bg);
+            let _ = DeleteObject(bg);
+            let border = CreateSolidBrush(COLORREF(SpectrumDark::ACCENT.to_win32_colorref()));
+            FrameRect(hdc, &rc, border);
+            let _ = DeleteObject(border);
+
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(
+                hdc,
+                COLORREF(SpectrumDark::TEXT_PRIMARY.to_win32_colorref()),
+            );
+            let mut title_rc = RECT {
+                left: 24,
+                top: 44,
+                right: rc.right - 24,
+                bottom: 94,
+            };
+            let mut t1 = utf16_slice("Russet - Photato on Rust");
+            DrawTextW(hdc, &mut t1, &mut title_rc, DT_LEFT);
+
+            SetTextColor(hdc, COLORREF(SpectrumDark::TEXT_MUTED.to_win32_colorref()));
+            let mut title_buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut title_buf) as usize;
+            let gpu_text = if len > 0 {
+                String::from_utf16_lossy(&title_buf[..len])
+            } else {
+                "Native Win32 Pure-Rust Shell".to_string()
+            };
+            let sub_line = format!(
+                "Version {}  |  {}  |  718 PS 27.2.0 Commands",
+                env!("CARGO_PKG_VERSION"),
+                gpu_text
+            );
+            let mut sub_rc = RECT {
+                left: 24,
+                top: 108,
+                right: rc.right - 24,
+                bottom: 164,
+            };
+            let mut t2 = utf16_slice(&sub_line);
+            DrawTextW(hdc, &mut t2, &mut sub_rc, DT_LEFT);
+
+            let mut hint_rc = RECT {
+                left: 24,
+                top: rc.bottom - 52,
+                right: rc.right - 24,
+                bottom: rc.bottom - 18,
+            };
+            let mut t3 = utf16_slice("Starting workspace...");
+            DrawTextW(hdc, &mut t3, &mut hint_rc, DT_LEFT);
+
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 pub unsafe fn create_win_about_card(
@@ -103,13 +255,13 @@ pub unsafe extern "system" fn about_wnd_proc(
     match msg {
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                with_win_app(|app| app.close_about_window());
+                close_about_window_safe();
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if (wparam.0 & 0xFFFF) as u16 == VK_ESCAPE.0 {
-                with_win_app(|app| app.close_about_window());
+                close_about_window_safe();
             }
             LRESULT(0)
         }
@@ -149,7 +301,7 @@ pub unsafe extern "system" fn about_wnd_proc(
             let was_click =
                 with_win_app(|app| app.about_drag.down_pt.take().is_some()).unwrap_or(false);
             if was_click {
-                with_win_app(|app| app.close_about_window());
+                close_about_window_safe();
             }
             LRESULT(0)
         }

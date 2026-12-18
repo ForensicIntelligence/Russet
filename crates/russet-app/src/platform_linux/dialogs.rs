@@ -15,12 +15,109 @@ use gtk4::{
 
 use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl};
 
-use super::with_linux_app;
+use super::{close_about_window_safe, with_linux_app};
 
 const SPLASH_JPG: &[u8] = include_bytes!("../../assets/russet_splash.jpg");
 
 pub struct GtkDialogHandle {
     pub window: Window,
+}
+
+/// Builds the native movable borderless startup splash card (shown until app is ready,
+/// then smoothly faded out; clicking or pressing `Esc` accelerates fade-out without quitting).
+pub fn build_gtk_splash_window(gpu_summary: &str) -> (Window, Rc<Cell<bool>>) {
+    let win = Window::builder()
+        .title("Russet")
+        .decorated(false)
+        .resizable(false)
+        .modal(false)
+        .default_width(620)
+        .default_height(460)
+        .build();
+    win.add_css_class("russet-about-card");
+
+    let root = GtkBox::new(Orientation::Vertical, 8);
+    root.set_margin_top(16);
+    root.set_margin_bottom(14);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+
+    let bytes = gtk4::glib::Bytes::from_static(SPLASH_JPG);
+    if let Ok(tex) = gdk::Texture::from_bytes(&bytes) {
+        let pic = Picture::for_paintable(&tex);
+        pic.set_size_request(584, 316);
+        pic.set_can_shrink(true);
+        root.append(&pic);
+    }
+
+    let title = Label::new(Some("Russet - Photato on Rust"));
+    title.set_halign(Align::Start);
+    title.add_css_class("title-2");
+    root.append(&title);
+
+    let ver = Label::new(Some(&format!(
+        "Version {}  |  Native Linux GTK4/libadwaita + {}  |  718 PS 27.2.0 Commands",
+        env!("CARGO_PKG_VERSION"),
+        gpu_summary
+    )));
+    ver.set_halign(Align::Start);
+    ver.add_css_class("dim-label");
+    root.append(&ver);
+
+    let hint = Label::new(Some("Starting workspace..."));
+    hint.set_halign(Align::Start);
+    hint.add_css_class("caption");
+    root.append(&hint);
+
+    win.set_child(Some(&root));
+
+    let dismiss_now = Rc::new(Cell::new(false));
+
+    let key_ctrl = EventControllerKey::new();
+    let dn_key = dismiss_now.clone();
+    key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            dn_key.set(true);
+            return gtk4::glib::Propagation::Stop;
+        }
+        gtk4::glib::Propagation::Proceed
+    });
+    win.add_controller(key_ctrl);
+
+    let dragged = Rc::new(Cell::new(false));
+    let drag = GestureDrag::new();
+    let d_begin = dragged.clone();
+    drag.connect_drag_begin(move |_, _, _| {
+        d_begin.set(false);
+    });
+    let d_upd = dragged.clone();
+    let win_move = win.clone();
+    drag.connect_drag_update(move |g, ox, oy| {
+        if !d_upd.get() && ox.hypot(oy) >= 3.0 {
+            d_upd.set(true);
+            if let (Some(surface), Some(dev)) = (win_move.surface(), g.device()) {
+                if let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() {
+                    let (sx, sy) = g.start_point().unwrap_or((0.0, 0.0));
+                    toplevel.begin_move(&dev, 1, sx, sy, g.current_event_time());
+                }
+            }
+        }
+    });
+    win.add_controller(drag);
+
+    let click = GestureClick::new();
+    let d_clk = dragged.clone();
+    let dn_clk = dismiss_now.clone();
+    click.connect_released(move |_, _, _, _| {
+        if !d_clk.get() {
+            dn_clk.set(true);
+        }
+    });
+    win.add_controller(click);
+
+    win.set_opacity(1.0);
+    win.present();
+    (win, dismiss_now)
 }
 
 /// Builds the native movable borderless `About Russet` Spectrum card.
@@ -78,7 +175,7 @@ pub fn build_gtk_about_window(parent: &impl IsA<Window>, gpu_summary: &str) -> W
     let key_ctrl = EventControllerKey::new();
     key_ctrl.connect_key_pressed(move |_, key, _, _| {
         if key == gdk::Key::Escape {
-            with_linux_app(|app| app.close_about_window());
+            close_about_window_safe();
             return gtk4::glib::Propagation::Stop;
         }
         gtk4::glib::Propagation::Proceed
@@ -88,7 +185,7 @@ pub fn build_gtk_about_window(parent: &impl IsA<Window>, gpu_summary: &str) -> W
     // Focus-out closes
     let focus_ctrl = EventControllerFocus::new();
     focus_ctrl.connect_leave(move |_| {
-        with_linux_app(|app| app.close_about_window());
+        close_about_window_safe();
     });
     win.add_controller(focus_ctrl);
 
@@ -118,7 +215,7 @@ pub fn build_gtk_about_window(parent: &impl IsA<Window>, gpu_summary: &str) -> W
     let d_clk = dragged.clone();
     click.connect_released(move |_, _, _, _| {
         if !d_clk.get() {
-            with_linux_app(|app| app.close_about_window());
+            close_about_window_safe();
         }
     });
     win.add_controller(click);

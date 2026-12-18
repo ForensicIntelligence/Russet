@@ -1,7 +1,7 @@
 //! Native macOS AppKit movable modeless `NSPanel` DialogRenderer (all 80 `DialogSpec` dialogs)
 //! AND native movable borderless `About Russet` Spectrum card (drag to move, click-in/out & Esc to close).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -17,11 +17,13 @@ use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSStri
 
 use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl, SpectrumDark};
 
-use super::{with_mac_app, MacActionTarget};
+use super::{close_about_panel_safe, dismiss_splash_now, MacActionTarget};
 
 const SPLASH_JPG: &[u8] = include_bytes!("../../assets/russet_splash.jpg");
 
 pub struct AboutPanelIvars {
+    pub is_splash: bool,
+    pub is_closing: Cell<bool>,
     pub pending_drag_down: RefCell<Option<Retained<NSEvent>>>,
 }
 
@@ -46,15 +48,19 @@ define_class!(
         #[unsafe(method(resignKeyWindow))]
         fn resign_key_window(&self) {
             let _: () = unsafe { msg_send![super(self), resignKeyWindow] };
-            with_mac_app(|app| {
-                app.close_about_panel();
-            });
+            if !self.ivars().is_splash && !self.ivars().is_closing.get() {
+                close_about_panel_safe();
+            }
         }
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             if event.keyCode() == 53 {
-                with_mac_app(|app| app.close_about_panel());
+                if self.ivars().is_splash {
+                    dismiss_splash_now();
+                } else {
+                    close_about_panel_safe();
+                }
                 return;
             }
             let _: () = unsafe { msg_send![super(self), keyDown: event] };
@@ -90,7 +96,11 @@ define_class!(
                 NSEventType::LeftMouseUp => {
                     let was_plain_click = self.ivars().pending_drag_down.borrow_mut().take().is_some();
                     if was_plain_click {
-                        with_mac_app(|app| app.close_about_panel());
+                        if self.ivars().is_splash {
+                            dismiss_splash_now();
+                        } else {
+                            close_about_panel_safe();
+                        }
                         return;
                     }
                 }
@@ -101,12 +111,30 @@ define_class!(
     }
 );
 
+/// Builds the native macOS startup splash card (floating, shown until app is ready, then fades out).
+pub fn create_splash_panel(mtm: MainThreadMarker, gpu_summary: &str) -> Retained<RussetAboutPanel> {
+    let panel = create_card_panel(mtm, gpu_summary, true);
+    panel.setLevel(3); // NSFloatingWindowLevel
+    panel.setAlphaValue(1.0);
+    panel
+}
+
 /// Builds the native macOS movable borderless `About Russet` card.
 pub fn create_about_panel(mtm: MainThreadMarker, gpu_summary: &str) -> Retained<RussetAboutPanel> {
+    create_card_panel(mtm, gpu_summary, false)
+}
+
+fn create_card_panel(
+    mtm: MainThreadMarker,
+    gpu_summary: &str,
+    is_splash: bool,
+) -> Retained<RussetAboutPanel> {
     let w = 640.0;
     let h = 470.0;
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h));
     let this = mtm.alloc::<RussetAboutPanel>().set_ivars(AboutPanelIvars {
+        is_splash,
+        is_closing: Cell::new(false),
         pending_drag_down: RefCell::new(None),
     });
     let panel: Retained<RussetAboutPanel> = unsafe {
@@ -173,9 +201,14 @@ pub fn create_about_panel(mtm: MainThreadMarker, gpu_summary: &str) -> Retained<
     );
     content.addSubview(&sub);
 
+    let foot_text = if is_splash {
+        "© 2026 FI Forensic Intelligence, Ltd.  ·  Starting workspace..."
+    } else {
+        "© 2026 FI Forensic Intelligence, Ltd.  ·  Click anywhere or press Esc to close · Drag to move"
+    };
     let foot = make_label(
         mtm,
-        "© 2026 FI Forensic Intelligence, Ltd.  ·  Click anywhere or press Esc to close · Drag to move",
+        foot_text,
         NSRect::new(NSPoint::new(22.0, 18.0), NSSize::new(596.0, 16.0)),
         10.0,
         false,

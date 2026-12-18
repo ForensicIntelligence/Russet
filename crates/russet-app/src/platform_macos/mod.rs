@@ -40,8 +40,8 @@ use crate::launch::LaunchConfig;
 
 use self::canvas_view::RussetCanvasView;
 use self::dialogs::{
-    build_native_dialog_panel, create_about_panel, make_label, update_dialog_value_label,
-    NativeDialogPanel, RussetAboutPanel,
+    build_native_dialog_panel, create_about_panel, create_splash_panel, make_label,
+    update_dialog_value_label, NativeDialogPanel, RussetAboutPanel,
 };
 
 thread_local! {
@@ -50,9 +50,32 @@ thread_local! {
 
 pub fn with_mac_app<R>(f: impl FnOnce(&mut MacAppState) -> R) -> Option<R> {
     MAC_APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return None;
+        };
         borrow.as_mut().map(f)
     })
+}
+
+/// Safely closes `About Russet` without holding `MAC_APP`'s `RefCell` across `orderOut`,
+/// preventing re-entrant `resignKeyWindow` panics.
+pub fn close_about_panel_safe() {
+    let pair =
+        with_mac_app(|app| app.about_panel.take().map(|p| (p, app.main_window.clone()))).flatten();
+    if let Some((panel, main_window)) = pair {
+        panel.ivars().is_closing.set(true);
+        main_window.removeChildWindow(&panel);
+        panel.orderOut(None);
+    }
+}
+
+/// Immediately starts fading out the startup splash (e.g. on click or Esc), never quitting.
+pub fn dismiss_splash_now() {
+    with_mac_app(|app| {
+        if app.splash_panel.is_some() && app.splash_fade_started.is_none() {
+            app.splash_fade_started = Some(Instant::now());
+        }
+    });
 }
 
 /// Flipped container `NSView` that calls back into `MacAppState::layout_all()` on resize.
@@ -909,7 +932,16 @@ define_class!(
 
         #[unsafe(method(antsTick:))]
         fn ants_tick(&self, _timer: &NSTimer) {
-            with_mac_app(|app| app.tick_ants());
+            let finished_splash = with_mac_app(|app| {
+                app.tick_ants();
+                app.tick_splash_fade()
+            })
+            .flatten();
+            if let Some((panel, main_window)) = finished_splash {
+                panel.ivars().is_closing.set(true);
+                panel.orderOut(None);
+                main_window.makeKeyAndOrderFront(None);
+            }
         }
     }
 );
@@ -967,6 +999,9 @@ pub struct MacAppState {
     pub global_main_menu: Retained<NSMenu>,
     pub minimal_main_menu: Retained<NSMenu>,
     pub floating_windows: HashMap<u64, FloatingWindowEntry>,
+    pub splash_panel: Option<Retained<RussetAboutPanel>>,
+    pub splash_ready_at: Option<Instant>,
+    pub splash_fade_started: Option<Instant>,
     pub about_panel: Option<Retained<RussetAboutPanel>>,
     pub active_dialog_panel: Option<NativeDialogPanel>,
     pub active_dock_tab: usize,
@@ -1000,6 +1035,31 @@ impl MacAppState {
         if self.session.has_live_ants() {
             self.invalidate_all_canvases();
         }
+    }
+
+    pub fn tick_splash_fade(&mut self) -> Option<(Retained<RussetAboutPanel>, Retained<NSWindow>)> {
+        let panel = self.splash_panel.as_ref()?;
+        if self.splash_fade_started.is_none() {
+            if let Some(ready_at) = self.splash_ready_at {
+                if ready_at.elapsed().as_secs_f64() >= 0.16 {
+                    self.splash_fade_started = Some(Instant::now());
+                }
+            }
+        }
+        if let Some(t0) = self.splash_fade_started {
+            let p = (t0.elapsed().as_secs_f64() / 0.30).clamp(0.0, 1.0);
+            let alpha = (1.0 - p) * (1.0 - p);
+            panel.setAlphaValue(alpha);
+            if p >= 1.0 {
+                self.splash_ready_at = None;
+                self.splash_fade_started = None;
+                return self
+                    .splash_panel
+                    .take()
+                    .map(|p| (p, self.main_window.clone()));
+            }
+        }
+        None
     }
 
     pub fn invalidate_all_canvases(&self) {
@@ -1452,6 +1512,12 @@ impl MacAppState {
     }
 
     pub fn show_about_panel(&mut self) {
+        if let Some(splash) = self.splash_panel.take() {
+            self.splash_ready_at = None;
+            self.splash_fade_started = None;
+            splash.ivars().is_closing.set(true);
+            splash.orderOut(None);
+        }
         self.close_about_panel();
         let gpu_summary = format!(
             "{} ({})",
@@ -1469,6 +1535,7 @@ impl MacAppState {
 
     pub fn close_about_panel(&mut self) {
         if let Some(panel) = self.about_panel.take() {
+            panel.ivars().is_closing.set(true);
             self.main_window.removeChildWindow(&panel);
             panel.orderOut(None);
         }
@@ -2585,6 +2652,20 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         app.setAppearance(Some(&dark));
     }
 
+    // Show startup splash immediately before building the workspace & menus,
+    // keep it visible until the app is ready, then smoothly fade it out.
+    let startup_splash = if !cfg.no_splash && cfg.open_paths.is_empty() {
+        let gpu_summary = format!("{} ({})", engine.kind().label(), engine.device_name());
+        let splash = create_splash_panel(mtm, &gpu_summary);
+        splash.orderFrontRegardless();
+        splash.displayIfNeeded();
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        Some(splash)
+    } else {
+        None
+    };
+
     let mut session = RussetSession::new(Arc::new(engine));
     let mut prefs = MenuBarPrefs::load();
     if let Some(g) = cfg.global_menu {
@@ -3130,7 +3211,7 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
 
     let ants_timer = unsafe {
         NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-            1.0 / 30.0,
+            1.0 / 50.0,
             &target,
             sel!(antsTick:),
             None,
@@ -3186,6 +3267,9 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         global_main_menu,
         minimal_main_menu,
         floating_windows: HashMap::new(),
+        splash_panel: startup_splash,
+        splash_ready_at: None,
+        splash_fade_started: None,
         about_panel: None,
         active_dialog_panel: None,
         active_dock_tab: 0,
@@ -3208,9 +3292,13 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
 
-    if !cfg.no_splash && cfg.open_paths.is_empty() {
-        with_mac_app(|st| st.show_about_panel());
-    }
+    // Application is now ready: keep splash floating on top for a brief settle frame, then fade out.
+    with_mac_app(|st| {
+        if let Some(splash) = st.splash_panel.as_ref() {
+            splash.orderFrontRegardless();
+            st.splash_ready_at = Some(Instant::now());
+        }
+    });
 
     app.run();
     Ok(())

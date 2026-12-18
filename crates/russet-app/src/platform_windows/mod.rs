@@ -30,16 +30,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ME
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, DrawMenuBar, GetClientRect, GetDlgCtrlID, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, LoadCursorW, MessageBoxW, MoveWindow, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE,
-    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWLP_USERDATA, HMENU, IDC_ARROW, IDNO, IDYES, MB_ICONWARNING, MB_YESNO,
-    MB_YESNOCANCEL, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOW,
-    TPM_LEFTALIGN, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, MessageBoxW, MoveWindow,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetLayeredWindowAttributes, SetMenu, SetTimer,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+    BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HMENU,
+    IDC_ARROW, IDNO, IDYES, LWA_ALPHA, MB_ICONWARNING, MB_YESNO, MB_YESNOCANCEL, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 
 const TBM_GETPOS: u32 = WM_USER;
@@ -55,9 +56,9 @@ use crate::launch::LaunchConfig;
 
 use self::canvas::{canvas_wnd_proc, CANVAS_CLASS_NAME};
 use self::dialogs::{
-    about_wnd_proc, create_win_about_card, create_win_dialog_window, dialog_wnd_proc,
-    enable_dark_titlebar, update_win_dialog_label, WinAboutDragState, WinDialogState,
-    ABOUT_CLASS_NAME, DIALOG_CLASS_NAME,
+    about_wnd_proc, create_win_about_card, create_win_dialog_window, create_win_splash_card,
+    dialog_wnd_proc, enable_dark_titlebar, splash_wnd_proc, update_win_dialog_label,
+    WinAboutDragState, WinDialogState, ABOUT_CLASS_NAME, DIALOG_CLASS_NAME, SPLASH_CLASS_NAME,
 };
 
 const MAIN_CLASS_NAME: &str = "RussetWinMain";
@@ -67,6 +68,7 @@ const TABBAR_CLASS_NAME: &str = "RussetWinTabBar";
 const INAPP_MENU_CLASS_NAME: &str = "RussetWinInAppMenu";
 
 const TIMER_ANTS: usize = 1;
+const TIMER_SPLASH: usize = 2;
 const MENU_CMD_BASE: usize = 20000;
 const TOOL_SUB_CMD_BASE: usize = 40000;
 const CTX_CMD_BASE: usize = 45000;
@@ -97,9 +99,31 @@ thread_local! {
 
 pub fn with_win_app<R>(f: impl FnOnce(&mut WinAppState) -> R) -> Option<R> {
     WIN_APP.with(|cell| {
-        let mut b = cell.borrow_mut();
+        let Ok(mut b) = cell.try_borrow_mut() else {
+            return None;
+        };
         b.as_mut().map(f)
     })
+}
+
+/// Safely destroys `About Russet` outside `WIN_APP`'s `RefCell` borrow so synchronous
+/// `WM_ACTIVATE(WA_INACTIVE)` cannot re-enter and panic.
+pub fn close_about_window_safe() {
+    let hwnd = with_win_app(|app| app.about_hwnd.take()).flatten();
+    if let Some(h) = hwnd {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+/// Starts fading out the startup splash immediately (e.g. on click or Esc), never quitting.
+pub fn dismiss_splash_now() {
+    with_win_app(|app| {
+        if app.splash_hwnd.is_some() && app.splash_fade_started.is_none() {
+            app.splash_fade_started = Some(Instant::now());
+        }
+    });
 }
 
 pub fn utf16_null(s: &str) -> Vec<u16> {
@@ -149,6 +173,9 @@ pub struct WinAppState {
     pub top_level_popups: Vec<(String, HMENU)>,
     pub menu_id_by_cmd: Vec<String>,
     pub floating_windows: HashMap<u64, FloatingWinEntry>,
+    pub splash_hwnd: Option<HWND>,
+    pub splash_ready_at: Option<Instant>,
+    pub splash_fade_started: Option<Instant>,
     pub about_hwnd: Option<HWND>,
     pub about_drag: WinAboutDragState,
     pub active_dialog: Option<WinDialogState>,
@@ -491,6 +518,14 @@ impl WinAppState {
     }
 
     pub fn show_about_window(&mut self) {
+        if let Some(h) = self.splash_hwnd.take() {
+            self.splash_ready_at = None;
+            self.splash_fade_started = None;
+            unsafe {
+                let _ = KillTimer(self.main_hwnd, TIMER_SPLASH);
+                let _ = DestroyWindow(h);
+            }
+        }
         self.close_about_window();
         let gpu = format!(
             "{} ({})",
@@ -1301,6 +1336,22 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
             panel_brush,
             arrow,
         );
+        register_class(
+            hinst,
+            SPLASH_CLASS_NAME,
+            Some(splash_wnd_proc),
+            panel_brush,
+            arrow,
+        );
+
+        // Show startup splash immediately before constructing workspace/menus;
+        // once the main workspace is ready, fade it out smoothly.
+        let startup_splash_hwnd = if !cfg.no_splash && cfg.open_paths.is_empty() {
+            let gpu = format!("{} ({})", engine.kind().label(), engine.device_name());
+            create_win_splash_card(hinst, &gpu)
+        } else {
+            None
+        };
 
         let font_face = utf16_null("Segoe UI");
         let ui_font = CreateFontW(
@@ -1681,6 +1732,9 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
                 top_level_popups,
                 menu_id_by_cmd,
                 floating_windows: HashMap::new(),
+                splash_hwnd: startup_splash_hwnd,
+                splash_ready_at: startup_splash_hwnd.map(|_| Instant::now()),
+                splash_fade_started: None,
                 about_hwnd: None,
                 about_drag: WinAboutDragState { down_pt: None },
                 active_dialog: None,
@@ -1695,12 +1749,15 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
         with_win_app(|app| {
             app.apply_menu_bar_prefs();
             app.refresh_chrome();
-            if !cfg.no_splash && cfg.open_paths.is_empty() {
-                app.show_about_window();
+            if app.splash_hwnd.is_some() {
+                app.splash_ready_at = Some(Instant::now());
             }
         });
 
         let _ = SetTimer(main_hwnd, TIMER_ANTS, 33, None);
+        if startup_splash_hwnd.is_some() {
+            let _ = SetTimer(main_hwnd, TIMER_SPLASH, 16, None);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1845,6 +1902,35 @@ unsafe extern "system" fn main_wnd_proc(
                         app.invalidate_all_canvases();
                     }
                 });
+            } else if wparam.0 == TIMER_SPLASH {
+                let mut destroy_splash: Option<HWND> = None;
+                with_win_app(|app| {
+                    let Some(sh) = app.splash_hwnd else {
+                        let _ = KillTimer(hwnd, TIMER_SPLASH);
+                        return;
+                    };
+                    if app.splash_fade_started.is_none() {
+                        if let Some(ready_at) = app.splash_ready_at {
+                            if ready_at.elapsed().as_secs_f64() >= 0.16 {
+                                app.splash_fade_started = Some(Instant::now());
+                            }
+                        }
+                    }
+                    if let Some(t0) = app.splash_fade_started {
+                        let p = (t0.elapsed().as_secs_f64() / 0.30).clamp(0.0, 1.0);
+                        let alpha = ((1.0 - p) * (1.0 - p) * 255.0).round() as u8;
+                        let _ = SetLayeredWindowAttributes(sh, COLORREF(0), alpha, LWA_ALPHA);
+                        if p >= 1.0 {
+                            app.splash_ready_at = None;
+                            app.splash_fade_started = None;
+                            destroy_splash = app.splash_hwnd.take();
+                            let _ = KillTimer(hwnd, TIMER_SPLASH);
+                        }
+                    }
+                });
+                if let Some(sh) = destroy_splash {
+                    let _ = DestroyWindow(sh);
+                }
             }
             LRESULT(0)
         }
