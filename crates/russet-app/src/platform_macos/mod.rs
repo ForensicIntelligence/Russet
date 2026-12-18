@@ -23,10 +23,14 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox,
     NSBoxType, NSButton, NSColor, NSColorSpace, NSColorWell, NSControl, NSControlStateValueOn,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSFont, NSImage, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPanel, NSPopUpButton, NSSavePanel, NSScreen, NSScrollView,
-    NSSegmentedControl, NSSlider, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView,
+    NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel, NSPopUpButton, NSSavePanel,
+    NSScreen, NSScrollView, NSSegmentedControl, NSSlider, NSTextAlignment, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowOrderingMode,
+    NSWindowStyleMask,
+};
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
 };
 use objc2_foundation::{
     MainThreadMarker, NSData, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString,
@@ -619,6 +623,20 @@ define_class!(
             });
         }
 
+        #[unsafe(method(fgSwatchClicked:))]
+        fn fg_swatch_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.fg_well.activate(true);
+            });
+        }
+
+        #[unsafe(method(bgSwatchClicked:))]
+        fn bg_swatch_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.bg_well.activate(true);
+            });
+        }
+
         #[unsafe(method(swapColorsClicked:))]
         fn swap_colors_clicked(&self, _sender: &AnyObject) {
             with_mac_app(|app| {
@@ -838,6 +856,12 @@ define_class!(
                 3 => "view.rulers",
                 4 => "ps.image.crop",
                 5 => "sel.deselect",
+                10 => "ps.layer.align.left_edges",
+                11 => "ps.layer.align.horizontal_centers",
+                12 => "ps.layer.align.right_edges",
+                13 => "ps.layer.align.top_edges",
+                14 => "ps.layer.align.vertical_centers",
+                15 => "ps.layer.align.bottom_edges",
                 _ => return,
             };
             with_mac_app(|app| {
@@ -1530,6 +1554,10 @@ pub struct MacAppState {
     pub rail_col_toggle: Retained<NSButton>,
     pub fg_well: Retained<NSColorWell>,
     pub bg_well: Retained<NSColorWell>,
+    pub fg_swatch_box: Retained<NSBox>,
+    pub bg_swatch_box: Retained<NSBox>,
+    pub fg_swatch_btn: Retained<NSButton>,
+    pub bg_swatch_btn: Retained<NSButton>,
     pub swap_btn: Retained<NSButton>,
     pub def_btn: Retained<NSButton>,
     pub quick_mask_btn: Retained<NSButton>,
@@ -2852,20 +2880,24 @@ impl MacAppState {
         };
         let sw_y = start_y + rows as f64 * step_y + 8.0;
         let sw_x = if dbl { 18.0 } else { 6.0 };
-        self.bg_well.setFrame(NSRect::new(
-            NSPoint::new(sw_x + 12.0, sw_y + 12.0),
-            NSSize::new(24.0, 22.0),
-        ));
-        self.fg_well.setFrame(NSRect::new(
-            NSPoint::new(sw_x, sw_y),
-            NSSize::new(24.0, 22.0),
-        ));
+        let bg_rect = NSRect::new(
+            NSPoint::new(sw_x + 12.0, sw_y + 11.0),
+            NSSize::new(20.0, 20.0),
+        );
+        let fg_rect = NSRect::new(
+            NSPoint::new(sw_x + 2.0, sw_y + 1.0),
+            NSSize::new(20.0, 20.0),
+        );
+        self.bg_swatch_box.setFrame(bg_rect);
+        self.bg_swatch_btn.setFrame(bg_rect);
+        self.fg_swatch_box.setFrame(fg_rect);
+        self.fg_swatch_btn.setFrame(fg_rect);
         self.swap_btn.setFrame(NSRect::new(
-            NSPoint::new(sw_x - 2.0, sw_y + 38.0),
+            NSPoint::new(sw_x - 2.0, sw_y + 36.0),
             NSSize::new(18.0, 16.0),
         ));
         self.def_btn.setFrame(NSRect::new(
-            NSPoint::new(sw_x + 18.0, sw_y + 38.0),
+            NSPoint::new(sw_x + 18.0, sw_y + 36.0),
             NSSize::new(18.0, 16.0),
         ));
         let util_y = sw_y + 58.0;
@@ -2931,10 +2963,12 @@ impl MacAppState {
             NSView::setNeedsDisplay(btn, true);
             accent_box.setHidden(true);
         }
-        self.fg_well
-            .setColor(&rgb8_to_nscolor(self.session.fg_color));
-        self.bg_well
-            .setColor(&rgb8_to_nscolor(self.session.bg_color));
+        let fg_c = rgb8_to_nscolor(self.session.fg_color);
+        let bg_c = rgb8_to_nscolor(self.session.bg_color);
+        self.fg_well.setColor(&fg_c);
+        self.bg_well.setColor(&bg_c);
+        self.fg_swatch_box.setFillColor(&fg_c);
+        self.bg_swatch_box.setFillColor(&bg_c);
 
         // Quick Mask (Q) visual indicator
         let qm_tint = if self.session.quick_mask_mode {
@@ -3101,6 +3135,8 @@ impl MacAppState {
                 | ActiveTool::CustomShape
         ) {
             192.0
+        } else if tool == ActiveTool::Move {
+            512.0
         } else if matches!(tool, ActiveTool::Marquee | ActiveTool::EllipticalMarquee) {
             600.0
         } else if matches!(
@@ -3171,7 +3207,49 @@ impl MacAppState {
             self.opt_extra_box.addSubview(&cb);
         };
 
-        if matches!(
+        if tool == ActiveTool::Move {
+            let align_specs: [(&str, &str, isize); 6] = [
+                ("align.horizontal.left", "Align Left Edges", 10),
+                ("align.horizontal.center", "Align Horizontal Centers", 11),
+                ("align.horizontal.right", "Align Right Edges", 12),
+                ("align.vertical.top", "Align Top Edges", 13),
+                ("align.vertical.center", "Align Vertical Centers", 14),
+                ("align.vertical.bottom", "Align Bottom Edges", 15),
+            ];
+            let sep = make_bg_box(
+                self.mtm,
+                NSRect::new(NSPoint::new(0.0, 7.0), NSSize::new(1.0, 21.0)),
+                SpectrumDark::LINE,
+            );
+            self.opt_extra_box.addSubview(&sep);
+            for (i, &(sym, tip, tag)) in align_specs.iter().enumerate() {
+                let b = NSButton::initWithFrame(
+                    NSButton::alloc(self.mtm),
+                    NSRect::new(
+                        NSPoint::new(10.0 + i as f64 * 28.0, 6.0),
+                        NSSize::new(25.0, 23.0),
+                    ),
+                );
+                b.setBordered(false);
+                b.setTitle(&NSString::from_str(""));
+                if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str(sym),
+                    None,
+                ) {
+                    b.setImage(Some(&img));
+                }
+                b.setContentTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.82, 0.84, 0.88, 1.0,
+                )));
+                b.setToolTip(Some(&NSString::from_str(tip)));
+                b.setTag(tag);
+                unsafe {
+                    b.setTarget(Some(&*self.target));
+                    b.setAction(Some(sel!(optionsQuickCmdClicked:)));
+                }
+                self.opt_extra_box.addSubview(&b);
+            }
+        } else if matches!(
             tool,
             ActiveTool::Brush | ActiveTool::Pencil | ActiveTool::Eraser | ActiveTool::MixerBrush
         ) {
@@ -3910,7 +3988,7 @@ impl MacAppState {
 
         let pop = NSPopUpButton::initWithFrame_pullsDown(
             NSPopUpButton::alloc(self.mtm),
-            NSRect::new(NSPoint::new(8.0, 6.0), NSSize::new(132.0, 24.0)),
+            NSRect::new(NSPoint::new(8.0, 6.0), NSSize::new(120.0, 24.0)),
             false,
         );
         for m in &modes {
@@ -3933,7 +4011,7 @@ impl MacAppState {
                 "Op:{:.0}%",
                 active_layer.map(|l| l.opacity * 100.0).unwrap_or(100.0)
             ),
-            NSRect::new(NSPoint::new(146.0, 9.0), NSSize::new(48.0, 16.0)),
+            NSRect::new(NSPoint::new(134.0, 9.0), NSSize::new(50.0, 16.0)),
             10.5,
             false,
         );
@@ -3941,7 +4019,10 @@ impl MacAppState {
 
         let op_sl = NSSlider::initWithFrame(
             NSSlider::alloc(self.mtm),
-            NSRect::new(NSPoint::new(194.0, 8.0), NSSize::new(w - 202.0, 20.0)),
+            NSRect::new(
+                NSPoint::new(186.0, 8.0),
+                NSSize::new((w - 198.0).max(40.0), 20.0),
+            ),
         );
         op_sl.setMinValue(0.0);
         op_sl.setMaxValue(100.0);
@@ -3957,15 +4038,21 @@ impl MacAppState {
         }
         self.dock_body.addSubview(&op_sl);
 
-        let list_h = (h - 76.0).max(60.0);
+        self.dock_body.addSubview(&make_bg_box(
+            self.mtm,
+            NSRect::new(NSPoint::new(0.0, 34.0), NSSize::new(w, 1.0)),
+            SpectrumDark::LINE,
+        ));
+
+        let list_h = (h - 78.0).max(60.0);
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(self.mtm),
-            NSRect::new(NSPoint::new(4.0, 36.0), NSSize::new(w - 8.0, list_h)),
+            NSRect::new(NSPoint::new(4.0, 38.0), NSSize::new(w - 8.0, list_h)),
         );
         scroll.setHasVerticalScroller(true);
         scroll.setDrawsBackground(false);
 
-        let row_h = 30.0;
+        let row_h = 38.0;
         let vis_rows = self.session.visible_layer_rows();
         let total_h = (vis_rows.len() as f64 * row_h).max(list_h);
         let content = new_flipped_view(
@@ -3997,7 +4084,7 @@ impl MacAppState {
 
             let eye = NSButton::initWithFrame(
                 NSButton::alloc(self.mtm),
-                NSRect::new(NSPoint::new(6.0, ry + 4.0), NSSize::new(22.0, 20.0)),
+                NSRect::new(NSPoint::new(6.0, ry + 8.0), NSSize::new(22.0, 20.0)),
             );
             eye.setBordered(false);
             eye.setTitle(&NSString::from_str(""));
@@ -4022,11 +4109,11 @@ impl MacAppState {
             }
             content.addSubview(&eye);
 
-            let mut x_off = 28.0 + (meta.depth as f64) * 12.0;
+            let mut x_off = 30.0 + (meta.depth as f64) * 12.0;
             if meta.is_group {
                 let disc = NSButton::initWithFrame(
                     NSButton::alloc(self.mtm),
-                    NSRect::new(NSPoint::new(x_off, ry + 4.0), NSSize::new(16.0, 20.0)),
+                    NSRect::new(NSPoint::new(x_off, ry + 8.0), NSSize::new(16.0, 20.0)),
                 );
                 disc.setBordered(false);
                 disc.setTitle(&NSString::from_str(if meta.group_expanded {
@@ -4043,6 +4130,35 @@ impl MacAppState {
                 content.addSubview(&disc);
                 x_off += 16.0;
             }
+
+            // Live 34x26 layer thumbnail preview (Photoshop/Photato style)
+            let thumb_frame = NSBox::initWithFrame(
+                NSBox::alloc(self.mtm),
+                NSRect::new(NSPoint::new(x_off, ry + 5.0), NSSize::new(34.0, 26.0)),
+            );
+            thumb_frame.setBoxType(NSBoxType::Custom);
+            thumb_frame.setCornerRadius(1.5);
+            thumb_frame.setBorderWidth(1.0);
+            thumb_frame.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.42, 0.44, 0.48, 0.9,
+            ));
+            thumb_frame.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.14, 0.14, 0.16, 1.0,
+            ));
+            content.addSubview(&thumb_frame);
+
+            let iv = NSImageView::initWithFrame(
+                NSImageView::alloc(self.mtm),
+                NSRect::new(NSPoint::new(x_off + 1.0, ry + 6.0), NSSize::new(32.0, 24.0)),
+            );
+            iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            if let Some(thumb_img) =
+                make_layer_thumbnail_image(layer, tab.doc.width, tab.doc.height)
+            {
+                iv.setImage(Some(&thumb_img));
+            }
+            content.addSubview(&iv);
+            x_off += 40.0;
 
             let mask_reserve = if meta.has_mask { 30.0 } else { 0.0 };
             let prefix = format!(
@@ -4068,7 +4184,7 @@ impl MacAppState {
                     msg_send![
                         super(this),
                         initWithFrame: NSRect::new(
-                            NSPoint::new(x_off, ry + 3.0),
+                            NSPoint::new(x_off, ry + 7.0),
                             NSSize::new((w - 28.0 - x_off - mask_reserve).max(40.0), 22.0)
                         )
                     ]
@@ -4092,7 +4208,7 @@ impl MacAppState {
                 let is_mask_editing = tab.editing_mask && tab.doc.active_layer_id == Some(layer.id);
                 let mbtn = NSButton::initWithFrame(
                     NSButton::alloc(self.mtm),
-                    NSRect::new(NSPoint::new(w - 54.0, ry + 4.0), NSSize::new(26.0, 20.0)),
+                    NSRect::new(NSPoint::new(w - 54.0, ry + 8.0), NSSize::new(26.0, 20.0)),
                 );
                 mbtn.setBezelStyle(NSBezelStyle::Push);
                 mbtn.setTitle(&NSString::from_str(if !meta.mask_enabled {
@@ -4824,9 +4940,10 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     let sw_y = 18.0 + ActiveTool::GROUPS.len() as f64 * 27.0 + 8.0;
     let bg_well = NSColorWell::initWithFrame(
         NSColorWell::alloc(mtm),
-        NSRect::new(NSPoint::new(16.0, sw_y + 12.0), NSSize::new(24.0, 22.0)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
     );
     bg_well.setColor(&rgb8_to_nscolor(session.bg_color));
+    bg_well.setHidden(true);
     unsafe {
         bg_well.setTarget(Some(&*target));
         bg_well.setAction(Some(sel!(bgColorChanged:)));
@@ -4835,14 +4952,54 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
 
     let fg_well = NSColorWell::initWithFrame(
         NSColorWell::alloc(mtm),
-        NSRect::new(NSPoint::new(6.0, sw_y), NSSize::new(24.0, 22.0)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
     );
     fg_well.setColor(&rgb8_to_nscolor(session.fg_color));
+    fg_well.setHidden(true);
     unsafe {
         fg_well.setTarget(Some(&*target));
         fg_well.setAction(Some(sel!(fgColorChanged:)));
     }
     tool_rail.addSubview(&fg_well);
+
+    let make_swatch_box = |frame: NSRect, rgb: [u8; 3]| -> Retained<NSBox> {
+        let bx = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+        bx.setBoxType(NSBoxType::Custom);
+        bx.setCornerRadius(1.5);
+        bx.setBorderWidth(1.5);
+        bx.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.78, 0.80, 0.84, 0.95,
+        ));
+        bx.setFillColor(&rgb8_to_nscolor(rgb));
+        bx
+    };
+    let bg_rect = NSRect::new(NSPoint::new(18.0, sw_y + 11.0), NSSize::new(20.0, 20.0));
+    let fg_rect = NSRect::new(NSPoint::new(8.0, sw_y + 1.0), NSSize::new(20.0, 20.0));
+    let bg_swatch_box = make_swatch_box(bg_rect, session.bg_color);
+    tool_rail.addSubview(&bg_swatch_box);
+    let bg_swatch_btn = NSButton::initWithFrame(NSButton::alloc(mtm), bg_rect);
+    bg_swatch_btn.setBordered(false);
+    bg_swatch_btn.setTransparent(true);
+    bg_swatch_btn.setTitle(&NSString::from_str(""));
+    bg_swatch_btn.setToolTip(Some(&NSString::from_str("Set Background Color")));
+    unsafe {
+        bg_swatch_btn.setTarget(Some(&*target));
+        bg_swatch_btn.setAction(Some(sel!(bgSwatchClicked:)));
+    }
+    tool_rail.addSubview(&bg_swatch_btn);
+
+    let fg_swatch_box = make_swatch_box(fg_rect, session.fg_color);
+    tool_rail.addSubview(&fg_swatch_box);
+    let fg_swatch_btn = NSButton::initWithFrame(NSButton::alloc(mtm), fg_rect);
+    fg_swatch_btn.setBordered(false);
+    fg_swatch_btn.setTransparent(true);
+    fg_swatch_btn.setTitle(&NSString::from_str(""));
+    fg_swatch_btn.setToolTip(Some(&NSString::from_str("Set Foreground Color")));
+    unsafe {
+        fg_swatch_btn.setTarget(Some(&*target));
+        fg_swatch_btn.setAction(Some(sel!(fgSwatchClicked:)));
+    }
+    tool_rail.addSubview(&fg_swatch_btn);
 
     let swap_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
@@ -5051,6 +5208,10 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         rail_col_toggle,
         fg_well,
         bg_well,
+        fg_swatch_box,
+        bg_swatch_box,
+        fg_swatch_btn,
+        bg_swatch_btn,
         swap_btn,
         def_btn,
         quick_mask_btn,
@@ -5576,6 +5737,152 @@ fn spectrum_swatches() -> &'static [[u8; 3]] {
         [20, 96, 138],
         [89, 36, 150],
     ]
+}
+
+fn make_layer_thumbnail_image(
+    layer: &russet_core::Layer,
+    _doc_w: u32,
+    _doc_h: u32,
+) -> Option<Retained<NSImage>> {
+    use russet_core::LayerContent;
+
+    let sym_icon = |name: &str| {
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+    };
+
+    let tw: usize = 64;
+    let th: usize = 48;
+    let mut rgba = vec![0u8; tw * th * 4];
+
+    // Fill 8px Photoshop checkerboard backdrop first
+    for y in 0..th {
+        for x in 0..tw {
+            let light = ((x / 8) + (y / 8)) % 2 == 0;
+            let c = if light { 204u8 } else { 153u8 };
+            let i = (y * tw + x) * 4;
+            rgba[i] = c;
+            rgba[i + 1] = c;
+            rgba[i + 2] = c;
+            rgba[i + 3] = 255;
+        }
+    }
+
+    let composite_pixel = |buf: &mut [u8], idx: usize, p: russet_core::Pixel| {
+        let a = p.a.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        let br = buf[idx] as f32 / 255.0;
+        let bg = buf[idx + 1] as f32 / 255.0;
+        let bb = buf[idx + 2] as f32 / 255.0;
+        buf[idx] = ((p.r.clamp(0.0, 1.0) * a + br * inv) * 255.0).round() as u8;
+        buf[idx + 1] = ((p.g.clamp(0.0, 1.0) * a + bg * inv) * 255.0).round() as u8;
+        buf[idx + 2] = ((p.b.clamp(0.0, 1.0) * a + bb * inv) * 255.0).round() as u8;
+        buf[idx + 3] = 255;
+    };
+
+    match &layer.content {
+        LayerContent::Raster(surf) => {
+            let sw = surf.width().max(1);
+            let sh = surf.height().max(1);
+            for y in 0..th {
+                let sy = ((y as u64 * sh as u64) / th as u64).min(sh as u64 - 1) as u32;
+                for x in 0..tw {
+                    let sx = ((x as u64 * sw as u64) / tw as u64).min(sw as u64 - 1) as u32;
+                    let p = surf.get_pixel_f32(sx, sy);
+                    composite_pixel(&mut rgba, (y * tw + x) * 4, p);
+                }
+            }
+        }
+        LayerContent::PagedRaster(paged) => {
+            let sw = paged.width().max(1);
+            let sh = paged.height().max(1);
+            for y in 0..th {
+                let sy = ((y as u64 * sh as u64) / th as u64).min(sh as u64 - 1) as u32;
+                for x in 0..tw {
+                    let sx = ((x as u64 * sw as u64) / tw as u64).min(sw as u64 - 1) as u32;
+                    let p = paged.get_pixel_f32(sx, sy);
+                    composite_pixel(&mut rgba, (y * tw + x) * 4, p);
+                }
+            }
+        }
+        LayerContent::SolidFill(px) => {
+            for y in 0..th {
+                for x in 0..tw {
+                    composite_pixel(&mut rgba, (y * tw + x) * 4, *px);
+                }
+            }
+        }
+        LayerContent::GradientFill(g) => {
+            let c0 = g
+                .gradient
+                .color_stops
+                .first()
+                .map(|s| s.rgb)
+                .unwrap_or([0, 0, 0]);
+            let c1 = g
+                .gradient
+                .color_stops
+                .last()
+                .map(|s| s.rgb)
+                .unwrap_or([255, 255, 255]);
+            for y in 0..th {
+                for x in 0..tw {
+                    let t = x as f32 / (tw - 1) as f32;
+                    let p = russet_core::Pixel::new(
+                        (c0[0] as f32 * (1.0 - t) + c1[0] as f32 * t) / 255.0,
+                        (c0[1] as f32 * (1.0 - t) + c1[1] as f32 * t) / 255.0,
+                        (c0[2] as f32 * (1.0 - t) + c1[2] as f32 * t) / 255.0,
+                        1.0,
+                    );
+                    composite_pixel(&mut rgba, (y * tw + x) * 4, p);
+                }
+            }
+        }
+        LayerContent::SmartObject(so) => {
+            if let Some(surf) = so.raster_cache.as_ref() {
+                let sw = surf.width().max(1);
+                let sh = surf.height().max(1);
+                for y in 0..th {
+                    let sy = ((y as u64 * sh as u64) / th as u64).min(sh as u64 - 1) as u32;
+                    for x in 0..tw {
+                        let sx = ((x as u64 * sw as u64) / tw as u64).min(sw as u64 - 1) as u32;
+                        let p = surf.get_pixel_f32(sx, sy);
+                        composite_pixel(&mut rgba, (y * tw + x) * 4, p);
+                    }
+                }
+            } else {
+                return sym_icon("doc.on.doc");
+            }
+        }
+        LayerContent::Adjustment(_) => return sym_icon("circle.lefthalf.filled"),
+        LayerContent::Text(_) => return sym_icon("textformat"),
+        LayerContent::VectorShape(_) => return sym_icon("square.on.circle"),
+        LayerContent::Group { .. } => return sym_icon("folder"),
+    }
+
+    let cs = CGColorSpace::new_device_rgb()?;
+    let data = objc2_core_foundation::CFData::from_bytes(&rgba);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    let bitmap_info = CGBitmapInfo(CGImageAlphaInfo::Last.0);
+    let cg = unsafe {
+        CGImage::new(
+            tw,
+            th,
+            8,
+            32,
+            tw * 4,
+            Some(&cs),
+            bitmap_info,
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }?;
+    Some(NSImage::initWithCGImage_size(
+        NSImage::alloc(),
+        &cg,
+        NSSize::new(32.0, 24.0),
+    ))
 }
 
 #[allow(dead_code)]
