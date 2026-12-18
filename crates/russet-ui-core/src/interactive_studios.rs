@@ -296,8 +296,8 @@ impl CurvesStudioState {
     }
 
     pub fn reset_all(&mut self) {
-        for ch in 0..4 {
-            self.points[ch] = vec![(0.0, 0.0), (1.0, 1.0)];
+        for pts in &mut self.points {
+            *pts = vec![(0.0, 0.0), (1.0, 1.0)];
         }
         self.selected_idx = None;
         self.dragging = false;
