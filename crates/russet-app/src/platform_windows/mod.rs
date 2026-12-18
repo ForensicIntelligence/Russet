@@ -50,8 +50,8 @@ use russet_core::{BlendMode, LayerId};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
     build_full_menu_tree, ActiveTool, CommandOutcome, ControlValue, DialogKind, GradientStyleUi,
-    MenuBarPrefs, MenuNode, NewDocCategory, Point2, RussetSession, SelectionCombineMode,
-    SpectrumDark, UpdateHints,
+    MenuBarPrefs, MenuNode, NewDocCategory, Point2, PropertyControl, PropertyValue, RussetSession,
+    SelectionCombineMode, SpectrumDark, UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -106,6 +106,10 @@ const ID_CHAN_DEL: isize = 6903;
 const ID_ACTION_ROW_BASE: isize = 7000;
 const ID_ACTION_PLAY: isize = 7401;
 const ID_ACTION_LOAD: isize = 7402;
+const ID_PROP_SLIDER_BASE: isize = 7500;
+const ID_PROP_TOGGLE_BASE: isize = 7600;
+const ID_PROP_CHOICE_BASE: isize = 7700;
+const ID_PROP_ACTION_BASE: isize = 7800;
 
 thread_local! {
     static WIN_APP: RefCell<Option<WinAppState>> = const { RefCell::new(None) };
@@ -198,6 +202,8 @@ pub struct WinAppState {
     pub active_dock_tab: usize,
     pub dock_children: Vec<HWND>,
     pub layer_ids_by_row: Vec<LayerId>,
+    pub prop_keys: Vec<String>,
+    pub prop_slider_ranges: Vec<(f64, f64)>,
     pub space_held: bool,
     pub start_time: Instant,
 }
@@ -308,7 +314,7 @@ impl WinAppState {
                 self.sync_active_dialog();
             }
             CommandOutcome::SwitchDockTab(idx) => {
-                self.active_dock_tab = idx.min(5);
+                self.active_dock_tab = idx.min(7);
                 self.rebuild_dock_body();
             }
             CommandOutcome::RequestLoadAtn => {
@@ -849,9 +855,9 @@ impl WinAppState {
             let _ = MoveWindow(
                 self.dock_body_hwnd,
                 0,
-                34,
+                62,
                 dock_w,
-                (body_h - 34).max(40),
+                (body_h - 62).max(40),
                 true,
             );
             let _ = MoveWindow(self.status_hwnd, 0, h - status_h, w, status_h, true);
@@ -973,6 +979,8 @@ impl WinAppState {
                 let _ = DestroyWindow(h);
             }
             self.layer_ids_by_row.clear();
+            self.prop_keys.clear();
+            self.prop_slider_ranges.clear();
 
             let font_wp = WPARAM(self.ui_font.0 as usize);
             let btn_cls = utf16_null("BUTTON");
@@ -1063,9 +1071,13 @@ impl WinAppState {
                         self.dock_children.push(sl);
                     }
 
+                    let visible_rows = self.session.visible_layer_rows();
                     let mut ry = 36;
-                    for layer in tab.doc.layers.iter().rev() {
-                        if ry > h - 64 {
+                    for meta in &visible_rows {
+                        let Some(layer) = tab.doc.layers.iter().find(|l| l.id == meta.id) else {
+                            continue;
+                        };
+                        if ry > h - 88 {
                             break;
                         }
                         let row_idx = self.layer_ids_by_row.len();
@@ -1094,11 +1106,37 @@ impl WinAppState {
                         }
                         let selected = tab.doc.active_layer_id == Some(layer.id)
                             || tab.selected_layers.contains(&layer.id);
-                        let lbl = if selected {
-                            format!("> {}", layer.name)
+                        let indent = "  ".repeat(meta.depth as usize);
+                        let grp_mark = if meta.is_group {
+                            if meta.group_expanded {
+                                "v "
+                            } else {
+                                "> "
+                            }
                         } else {
-                            layer.name.clone()
+                            ""
                         };
+                        let clip_mark = if meta.clipped { "-> " } else { "" };
+                        let tag = if meta.kind_tag.is_empty() {
+                            String::new()
+                        } else {
+                            format!("[{}] ", meta.kind_tag)
+                        };
+                        let mask_tag = if meta.has_mask {
+                            if meta.mask_enabled {
+                                " [M]"
+                            } else {
+                                " [M off]"
+                            }
+                        } else {
+                            ""
+                        };
+                        let lock_tag = if meta.is_locked { " [L]" } else { "" };
+                        let sel_mark = if selected { "* " } else { "" };
+                        let lbl = format!(
+                            "{sel_mark}{indent}{grp_mark}{clip_mark}{tag}{}{mask_tag}{lock_tag}",
+                            layer.name
+                        );
                         let lw = utf16_null(&lbl);
                         if let Ok(rb) = CreateWindowExW(
                             WINDOW_EX_STYLE(0),
@@ -1120,17 +1158,19 @@ impl WinAppState {
                         ry += 28;
                     }
 
-                    let actions = ["+", "Dup", "Up", "Dn", "Flat", "Del"];
-                    let bw = (w - 16) / 6;
+                    let actions = ["+", "Mask", "Adj", "Grp", "Dup", "Up", "Dn", "Del"];
+                    let bw = (w - 16) / 4;
                     for (i, lbl) in actions.iter().enumerate() {
+                        let row = (i / 4) as i32;
+                        let col = (i % 4) as i32;
                         let t = utf16_null(lbl);
                         if let Ok(b) = CreateWindowExW(
                             WINDOW_EX_STYLE(0),
                             PCWSTR(btn_cls.as_ptr()),
                             PCWSTR(t.as_ptr()),
                             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
-                            8 + i as i32 * bw,
-                            h - 32,
+                            8 + col * bw,
+                            h - 58 + row * 27,
                             bw - 3,
                             24,
                             self.dock_body_hwnd,
@@ -1418,7 +1458,7 @@ impl WinAppState {
                         }
                     }
                 }
-                _ => {
+                5 => {
                     if let Some(tab) = self.session.active_tab_ref() {
                         let cur = tab.history.cursor();
                         for (i, entry) in tab.history.entries().iter().enumerate() {
@@ -1446,6 +1486,286 @@ impl WinAppState {
                                 self.dock_children.push(b);
                             }
                         }
+                    }
+                }
+                6 => {
+                    // Context-sensitive Properties inspector
+                    let snap = self.session.active_layer_properties();
+                    let title_w = utf16_null(&snap.title);
+                    if let Ok(lh) = CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR(static_cls.as_ptr()),
+                        PCWSTR(title_w.as_ptr()),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                        10,
+                        6,
+                        w - 20,
+                        18,
+                        self.dock_body_hwnd,
+                        None,
+                        self.hinst,
+                        None,
+                    ) {
+                        SendMessageW(lh, WM_SETFONT, font_wp, LPARAM(1));
+                        self.dock_children.push(lh);
+                    }
+                    let sub_w = utf16_null(&snap.subtitle);
+                    if let Ok(lh) = CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR(static_cls.as_ptr()),
+                        PCWSTR(sub_w.as_ptr()),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                        10,
+                        25,
+                        w - 20,
+                        16,
+                        self.dock_body_hwnd,
+                        None,
+                        self.hinst,
+                        None,
+                    ) {
+                        SendMessageW(lh, WM_SETFONT, font_wp, LPARAM(1));
+                        self.dock_children.push(lh);
+                    }
+                    let mut y = 46;
+                    for ctrl in snap.controls {
+                        if y > h - 34 {
+                            break;
+                        }
+                        let idx = self.prop_keys.len() as isize;
+                        match ctrl {
+                            PropertyControl::Slider {
+                                key,
+                                label,
+                                min,
+                                max,
+                                value,
+                                unit,
+                            } => {
+                                self.prop_keys.push(key.to_string());
+                                self.prop_slider_ranges.push((min, max));
+                                let txt = utf16_null(&format!("{label}: {value:.1}{unit}"));
+                                if let Ok(lh) = CreateWindowExW(
+                                    WINDOW_EX_STYLE(0),
+                                    PCWSTR(static_cls.as_ptr()),
+                                    PCWSTR(txt.as_ptr()),
+                                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                                    10,
+                                    y,
+                                    w - 20,
+                                    16,
+                                    self.dock_body_hwnd,
+                                    None,
+                                    self.hinst,
+                                    None,
+                                ) {
+                                    SendMessageW(lh, WM_SETFONT, font_wp, LPARAM(1));
+                                    self.dock_children.push(lh);
+                                }
+                                if let Ok(sl) = CreateWindowExW(
+                                    WINDOW_EX_STYLE(0),
+                                    PCWSTR(track_cls.as_ptr()),
+                                    PCWSTR::null(),
+                                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                                    8,
+                                    y + 17,
+                                    w - 18,
+                                    22,
+                                    self.dock_body_hwnd,
+                                    HMENU((ID_PROP_SLIDER_BASE + idx) as *mut _),
+                                    self.hinst,
+                                    None,
+                                ) {
+                                    SendMessageW(sl, TBM_SETRANGEMIN, WPARAM(0), LPARAM(0));
+                                    SendMessageW(sl, TBM_SETRANGEMAX, WPARAM(0), LPARAM(1000));
+                                    let span = (max - min).max(1e-6);
+                                    let pos = ((value.clamp(min, max) - min) / span * 1000.0)
+                                        .round()
+                                        as isize;
+                                    SendMessageW(sl, TBM_SETPOS, WPARAM(1), LPARAM(pos));
+                                    self.dock_children.push(sl);
+                                }
+                                y += 43;
+                            }
+                            PropertyControl::Toggle { key, label, value } => {
+                                self.prop_keys.push(key.to_string());
+                                self.prop_slider_ranges.push((0.0, 1.0));
+                                let txt = utf16_null(label);
+                                if let Ok(cb) = CreateWindowExW(
+                                    WINDOW_EX_STYLE(0),
+                                    PCWSTR(btn_cls.as_ptr()),
+                                    PCWSTR(txt.as_ptr()),
+                                    WINDOW_STYLE(
+                                        WS_CHILD.0 | WS_VISIBLE.0 | BS_AUTOCHECKBOX as u32,
+                                    ),
+                                    10,
+                                    y,
+                                    w - 20,
+                                    20,
+                                    self.dock_body_hwnd,
+                                    HMENU((ID_PROP_TOGGLE_BASE + idx) as *mut _),
+                                    self.hinst,
+                                    None,
+                                ) {
+                                    SendMessageW(cb, WM_SETFONT, font_wp, LPARAM(1));
+                                    SendMessageW(
+                                        cb,
+                                        windows::Win32::UI::WindowsAndMessaging::BM_SETCHECK,
+                                        WPARAM(if value { 1 } else { 0 }),
+                                        LPARAM(0),
+                                    );
+                                    self.dock_children.push(cb);
+                                }
+                                y += 26;
+                            }
+                            PropertyControl::Choice {
+                                key,
+                                label,
+                                options,
+                                selected,
+                            } => {
+                                self.prop_keys.push(key.to_string());
+                                self.prop_slider_ranges.push((0.0, 1.0));
+                                let lbl_w = utf16_null(label);
+                                if let Ok(lh) = CreateWindowExW(
+                                    WINDOW_EX_STYLE(0),
+                                    PCWSTR(static_cls.as_ptr()),
+                                    PCWSTR(lbl_w.as_ptr()),
+                                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                                    10,
+                                    y + 3,
+                                    82,
+                                    18,
+                                    self.dock_body_hwnd,
+                                    None,
+                                    self.hinst,
+                                    None,
+                                ) {
+                                    SendMessageW(lh, WM_SETFONT, font_wp, LPARAM(1));
+                                    self.dock_children.push(lh);
+                                }
+                                if let Ok(cb) = CreateWindowExW(
+                                    WINDOW_EX_STYLE(0),
+                                    PCWSTR(combo_cls.as_ptr()),
+                                    PCWSTR::null(),
+                                    WINDOW_STYLE(
+                                        WS_CHILD.0 | WS_VISIBLE.0 | CBS_DROPDOWNLIST as u32,
+                                    ),
+                                    94,
+                                    y,
+                                    w - 104,
+                                    180,
+                                    self.dock_body_hwnd,
+                                    HMENU((ID_PROP_CHOICE_BASE + idx) as *mut _),
+                                    self.hinst,
+                                    None,
+                                ) {
+                                    SendMessageW(cb, WM_SETFONT, font_wp, LPARAM(1));
+                                    for &opt in options {
+                                        let s = utf16_null(opt);
+                                        SendMessageW(
+                                            cb,
+                                            CB_ADDSTRING,
+                                            WPARAM(0),
+                                            LPARAM(s.as_ptr() as isize),
+                                        );
+                                    }
+                                    let sel = selected.min(options.len().saturating_sub(1));
+                                    SendMessageW(cb, CB_SETCURSEL, WPARAM(sel), LPARAM(0));
+                                    self.dock_children.push(cb);
+                                }
+                                y += 30;
+                            }
+                            PropertyControl::Action { key, label } => {
+                                self.prop_keys.push(key.to_string());
+                                self.prop_slider_ranges.push((0.0, 1.0));
+                                let txt = utf16_null(label);
+                                if let Ok(b) = CreateWindowExW(
+                                    WINDOW_EX_STYLE(0),
+                                    PCWSTR(btn_cls.as_ptr()),
+                                    PCWSTR(txt.as_ptr()),
+                                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                                    10,
+                                    y,
+                                    w - 20,
+                                    24,
+                                    self.dock_body_hwnd,
+                                    HMENU((ID_PROP_ACTION_BASE + idx) as *mut _),
+                                    self.hinst,
+                                    None,
+                                ) {
+                                    SendMessageW(b, WM_SETFONT, font_wp, LPARAM(1));
+                                    self.dock_children.push(b);
+                                }
+                                y += 30;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // Live Info telemetry inspector
+                    let info = self.session.info_readout();
+                    let mut lines = vec![format!("Document: {}", info.doc_name)];
+                    if info.has_doc {
+                        lines.push(format!(
+                            "Size: {} x {} px @ {:.0} ppi",
+                            info.width, info.height, info.dpi
+                        ));
+                        lines.push(format!("Mode: {} / {}", info.color_mode, info.bit_depth));
+                        lines.push(format!("Engine: {}", info.engine_mode));
+                        lines.push(format!(
+                            "Layers: {} ({} paged)  Mem: {:.2} MB",
+                            info.layer_count, info.paged_layers, info.memory_mb
+                        ));
+                    }
+                    if let Some((cx, cy)) = info.cursor_doc {
+                        lines.push(format!("Cursor: X: {cx} px   Y: {cy} px"));
+                    } else {
+                        lines.push("Cursor: X: --   Y: --".to_string());
+                    }
+                    if let Some([r, g, b, a]) = info.rgba {
+                        lines.push(format!(
+                            "RGB: R:{r} G:{g} B:{b} A:{a} ({})",
+                            info.hex.as_deref().unwrap_or("")
+                        ));
+                    } else {
+                        lines.push("RGB: R:-- G:-- B:--".to_string());
+                    }
+                    if let Some([c, m, yk, k]) = info.cmyk {
+                        lines.push(format!("CMYK: C:{c}% M:{m}% Y:{yk}% K:{k}%"));
+                    }
+                    if let Some([hh, ss, bb]) = info.hsb {
+                        lines.push(format!("HSB: H:{hh} deg  S:{ss}%  B:{bb}%"));
+                    }
+                    if let Some((sw, sh)) = info.selection_bounds {
+                        lines.push(format!("Selection: W: {sw} px  H: {sh} px"));
+                    }
+                    lines.push(format!("Active Tool: {}", info.active_tool));
+
+                    let mut y = 8;
+                    for line in &lines {
+                        if y > h - 22 {
+                            break;
+                        }
+                        let lw = utf16_null(line);
+                        if let Ok(lh) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            PCWSTR(static_cls.as_ptr()),
+                            PCWSTR(lw.as_ptr()),
+                            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                            10,
+                            y,
+                            w - 20,
+                            18,
+                            self.dock_body_hwnd,
+                            None,
+                            self.hinst,
+                            None,
+                        ) {
+                            SendMessageW(lh, WM_SETFONT, font_wp, LPARAM(1));
+                            self.dock_children.push(lh);
+                        }
+                        y += 22;
                     }
                 }
             }
@@ -1925,19 +2245,23 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
         )
         .map_err(|e| format!("dock: {e}"))?;
 
-        for (i, title) in ["Layers", "Chans", "Acts", "Color", "Adj", "Hist"]
-            .iter()
-            .enumerate()
+        for (i, title) in [
+            "Layers", "Chans", "Acts", "Color", "Adj", "Hist", "Props", "Info",
+        ]
+        .iter()
+        .enumerate()
         {
+            let row = (i / 4) as i32;
+            let col = (i % 4) as i32;
             let t = utf16_null(title);
             if let Ok(b) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 PCWSTR(btn_cls.as_ptr()),
                 PCWSTR(t.as_ptr()),
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
-                4 + i as i32 * 44,
-                5,
-                42,
+                4 + col * 66,
+                4 + row * 28,
+                63,
                 24,
                 dock_hwnd,
                 HMENU((ID_DOCK_TAB_BASE + i as isize) as *mut _),
@@ -1954,9 +2278,9 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
             PCWSTR::null(),
             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0),
             0,
-            34,
+            62,
             270,
-            h - 94,
+            h - 122,
             dock_hwnd,
             None,
             hinst,
@@ -2034,6 +2358,8 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
                 active_dock_tab: 0,
                 dock_children: Vec::new(),
                 layer_ids_by_row: Vec::new(),
+                prop_keys: Vec::new(),
+                prop_slider_ranges: Vec::new(),
                 space_held: false,
                 start_time: Instant::now(),
             });
@@ -2278,6 +2604,22 @@ unsafe extern "system" fn main_wnd_proc(
                         app.invalidate_all_canvases();
                     }
                 }
+                _ if (ID_PROP_SLIDER_BASE..ID_PROP_TOGGLE_BASE).contains(&id) => {
+                    let idx = (id - ID_PROP_SLIDER_BASE) as usize;
+                    if let (Some(key), Some(&(mn, mx))) = (
+                        app.prop_keys.get(idx).cloned(),
+                        app.prop_slider_ranges.get(idx),
+                    ) {
+                        let val = mn + (pos as f64 / 1000.0) * (mx - mn);
+                        if app
+                            .session
+                            .set_active_layer_property(&key, PropertyValue::Float(val))
+                        {
+                            app.invalidate_all_canvases();
+                            app.refresh_status_bar();
+                        }
+                    }
+                }
                 _ => {}
             });
             LRESULT(0)
@@ -2455,7 +2797,7 @@ unsafe extern "system" fn main_wnd_proc(
                         let (o, h) = app.session.execute_command(cmd);
                         app.handle_command_outcome(o, h);
                     }
-                } else if (ID_DOCK_TAB_BASE..ID_DOCK_TAB_BASE + 6).contains(&iid) {
+                } else if (ID_DOCK_TAB_BASE..ID_DOCK_TAB_BASE + 8).contains(&iid) {
                     app.active_dock_tab = (iid - ID_DOCK_TAB_BASE) as usize;
                     app.rebuild_dock_body();
                 } else if (ID_CHAN_ROW_BASE..ID_CHAN_EYE_BASE).contains(&iid) {
@@ -2501,13 +2843,15 @@ unsafe extern "system" fn main_wnd_proc(
                         app.session.set_layer_blend_mode(lid, mode);
                         app.invalidate_all_canvases();
                     }
-                } else if (ID_LAYER_ACTION_BASE..ID_LAYER_ACTION_BASE + 6).contains(&iid) {
+                } else if (ID_LAYER_ACTION_BASE..ID_LAYER_ACTION_BASE + 8).contains(&iid) {
                     let cmds = [
                         "ps.layer.new.layer",
+                        "ps.layer.layer_mask.reveal_all",
+                        "ps.layer.new_adjustment_layer.brightness_contrast",
+                        "ps.layer.group_layers",
                         "layer.duplicate",
                         "ps.layer.arrange.bring_forward",
                         "ps.layer.arrange.send_backward",
-                        "ps.layer.flatten_image",
                         "layer.delete",
                     ];
                     let cmd = cmds[(iid - ID_LAYER_ACTION_BASE) as usize];
@@ -2571,6 +2915,51 @@ unsafe extern "system" fn main_wnd_proc(
                     app.session.fg_color = [0, 0, 0];
                     app.session.bg_color = [255, 255, 255];
                     app.refresh_chrome();
+                } else if (ID_PROP_TOGGLE_BASE..ID_PROP_CHOICE_BASE).contains(&iid) {
+                    let idx = (iid - ID_PROP_TOGGLE_BASE) as usize;
+                    if let Some(key) = app.prop_keys.get(idx).cloned() {
+                        let checked = SendMessageW(
+                            ctrl,
+                            windows::Win32::UI::WindowsAndMessaging::BM_GETCHECK,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                        .0 != 0;
+                        if app
+                            .session
+                            .set_active_layer_property(&key, PropertyValue::Bool(checked))
+                        {
+                            app.rebuild_dock_body();
+                            app.invalidate_all_canvases();
+                        }
+                    }
+                } else if (ID_PROP_CHOICE_BASE..ID_PROP_ACTION_BASE).contains(&iid)
+                    && code == CBN_SELCHANGE
+                {
+                    let idx = (iid - ID_PROP_CHOICE_BASE) as usize;
+                    if let Some(key) = app.prop_keys.get(idx).cloned() {
+                        let sel = SendMessageW(ctrl, CB_GETCURSEL, WPARAM(0), LPARAM(0))
+                            .0
+                            .max(0) as usize;
+                        if app
+                            .session
+                            .set_active_layer_property(&key, PropertyValue::Choice(sel))
+                        {
+                            app.rebuild_dock_body();
+                            app.invalidate_all_canvases();
+                        }
+                    }
+                } else if (ID_PROP_ACTION_BASE..ID_PROP_ACTION_BASE + 100).contains(&iid) {
+                    let idx = (iid - ID_PROP_ACTION_BASE) as usize;
+                    if let Some(key) = app.prop_keys.get(idx).cloned() {
+                        if app
+                            .session
+                            .set_active_layer_property(&key, PropertyValue::Trigger)
+                        {
+                            app.refresh_chrome();
+                            app.invalidate_all_canvases();
+                        }
+                    }
                 }
             });
             LRESULT(0)

@@ -20,9 +20,9 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Adjustment, Align, Box as GtkBox, Button, ColorDialog, ColorDialogButton, CssProvider,
-    DrawingArea, DropDown, GestureClick, Grid, Label, Orientation, PopoverMenu, PopoverMenuBar,
-    Scale, ScrolledWindow, Separator, StringList, Window,
+    Adjustment, Align, Box as GtkBox, Button, CheckButton, ColorDialog, ColorDialogButton,
+    CssProvider, DrawingArea, DropDown, GestureClick, Grid, Label, Orientation, PopoverMenu,
+    PopoverMenuBar, Scale, ScrolledWindow, Separator, StringList, Window,
 };
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -31,7 +31,8 @@ use russet_core::BlendMode;
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
     build_full_menu_tree, ActiveTool, CommandOutcome, DialogKind, GradientStyleUi, MenuBarPrefs,
-    MenuNode, Point2, RussetSession, SelectionCombineMode, UpdateHints,
+    MenuNode, Point2, PropertyControl, PropertyValue, RussetSession, SelectionCombineMode,
+    UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -214,6 +215,7 @@ pub struct LinuxAppState {
     pub opt_grad_box: GtkBox,
     pub opt_nav_box: GtkBox,
     pub opt_crop_box: GtkBox,
+    pub opt_extra_box: GtkBox,
     pub tool_buttons: Vec<(usize, Button)>,
     pub fg_btn: ColorDialogButton,
     pub bg_btn: ColorDialogButton,
@@ -335,7 +337,7 @@ impl LinuxAppState {
                 self.sync_active_dialog();
             }
             CommandOutcome::SwitchDockTab(idx) => {
-                self.active_dock_tab = idx.min(5);
+                self.active_dock_tab = idx.min(7);
                 self.rebuild_dock_body();
             }
             CommandOutcome::RequestLoadAtn => {
@@ -822,6 +824,218 @@ impl LinuxAppState {
                 self.session.sel_opts.feather_px
             ));
         }
+
+        // Context-sensitive per-tool extra controls (Wave P3 parity)
+        clear_gtk_box(&self.opt_extra_box);
+        if matches!(
+            tool,
+            ActiveTool::Brush | ActiveTool::Pencil | ActiveTool::Eraser | ActiveTool::MixerBrush
+        ) {
+            self.opt_extra_box.append(&Label::new(Some("Sym:")));
+            let dd = DropDown::new(
+                Some(StringList::new(&[
+                    "Off",
+                    "Vertical",
+                    "Horizontal",
+                    "Dual",
+                    "Radial 4",
+                ])),
+                gtk4::Expression::NONE,
+            );
+            dd.set_selected((self.session.brush.symmetry_mode as u32).min(4));
+            dd.connect_selected_notify(|d| {
+                let idx = d.selected() as u8;
+                with_linux_app(|app| {
+                    app.session.brush.symmetry_mode = idx;
+                });
+            });
+            self.opt_extra_box.append(&dd);
+        } else if matches!(
+            tool,
+            ActiveTool::CloneStamp | ActiveTool::HealingBrush | ActiveTool::SpotHealing
+        ) {
+            let aligned = CheckButton::with_label("Aligned");
+            aligned.set_active(self.session.brush.clone_aligned);
+            aligned.connect_toggled(|c| {
+                let v = c.is_active();
+                with_linux_app(|app| {
+                    app.session.brush.clone_aligned = v;
+                });
+            });
+            let sample_all = CheckButton::with_label("Sample All");
+            sample_all.set_active(self.session.brush.sample_all_layers);
+            sample_all.connect_toggled(|c| {
+                let v = c.is_active();
+                with_linux_app(|app| {
+                    app.session.brush.sample_all_layers = v;
+                });
+            });
+            self.opt_extra_box.append(&aligned);
+            self.opt_extra_box.append(&sample_all);
+        } else if matches!(tool, ActiveTool::Dodge | ActiveTool::Burn) {
+            self.opt_extra_box.append(&Label::new(Some("Range:")));
+            let dd = DropDown::new(
+                Some(StringList::new(&["Shadows", "Midtones", "Highlights"])),
+                gtk4::Expression::NONE,
+            );
+            dd.set_selected((self.session.brush.dodge_burn_range as u32).min(2));
+            dd.connect_selected_notify(|d| {
+                let idx = d.selected() as u8;
+                with_linux_app(|app| {
+                    app.session.brush.dodge_burn_range = idx;
+                });
+            });
+            self.opt_extra_box.append(&dd);
+        } else if matches!(tool, ActiveTool::MagicWand | ActiveTool::QuickSelection) {
+            let contig = CheckButton::with_label("Contiguous");
+            contig.set_active(self.session.sel_opts.contiguous);
+            contig.connect_toggled(|c| {
+                let v = c.is_active();
+                with_linux_app(|app| {
+                    app.session.sel_opts.contiguous = v;
+                });
+            });
+            let sample_all = CheckButton::with_label("Sample All");
+            sample_all.set_active(self.session.sel_opts.sample_all_layers);
+            sample_all.connect_toggled(|c| {
+                let v = c.is_active();
+                with_linux_app(|app| {
+                    app.session.sel_opts.sample_all_layers = v;
+                });
+            });
+            self.opt_extra_box.append(&contig);
+            self.opt_extra_box.append(&sample_all);
+        } else if matches!(tool, ActiveTool::Marquee | ActiveTool::EllipticalMarquee) {
+            self.opt_extra_box.append(&Label::new(Some("Style:")));
+            let dd = DropDown::new(
+                Some(StringList::new(&["Normal", "Fixed Ratio", "Fixed Size"])),
+                gtk4::Expression::NONE,
+            );
+            dd.set_selected((self.session.sel_opts.marquee_style as u32).min(2));
+            dd.connect_selected_notify(|d| {
+                let idx = d.selected() as u8;
+                with_linux_app(|app| {
+                    app.session.sel_opts.marquee_style = idx;
+                });
+            });
+            self.opt_extra_box.append(&dd);
+        } else if matches!(tool, ActiveTool::Eyedropper | ActiveTool::ColorSampler) {
+            self.opt_extra_box.append(&Label::new(Some("Sample:")));
+            let dd = DropDown::new(
+                Some(StringList::new(&[
+                    "Point", "3x3 Avg", "5x5 Avg", "11x11", "31x31", "51x51", "101x101",
+                ])),
+                gtk4::Expression::NONE,
+            );
+            dd.set_selected((self.session.brush.eyedropper_sample_size as u32).min(6));
+            dd.connect_selected_notify(|d| {
+                let idx = d.selected() as usize;
+                with_linux_app(|app| {
+                    app.session.brush.eyedropper_sample_size = idx;
+                });
+            });
+            self.opt_extra_box.append(&dd);
+        } else if matches!(
+            tool,
+            ActiveTool::HorizontalType | ActiveTool::VerticalType | ActiveTool::TypeMask
+        ) {
+            let lbl = Label::new(Some(&format!(
+                "Size: {:.0} pt",
+                self.session.type_opts.size_pt
+            )));
+            let adj = Adjustment::new(
+                self.session.type_opts.size_pt as f64,
+                8.0,
+                180.0,
+                1.0,
+                10.0,
+                0.0,
+            );
+            let sl = Scale::new(Orientation::Horizontal, Some(&adj));
+            sl.set_size_request(100, -1);
+            sl.set_draw_value(false);
+            let lbl_c = lbl.clone();
+            sl.connect_value_changed(move |s| {
+                let v = s.value() as f32;
+                lbl_c.set_text(&format!("Size: {:.0} pt", v));
+                with_linux_app(|app| {
+                    app.session.type_opts.size_pt = v.clamp(8.0, 180.0);
+                });
+            });
+            let bold = CheckButton::with_label("Bold");
+            bold.set_active(self.session.type_opts.bold);
+            bold.connect_toggled(|c| {
+                let v = c.is_active();
+                with_linux_app(|app| {
+                    app.session.type_opts.bold = v;
+                });
+            });
+            let italic = CheckButton::with_label("Italic");
+            italic.set_active(self.session.type_opts.italic);
+            italic.connect_toggled(|c| {
+                let v = c.is_active();
+                with_linux_app(|app| {
+                    app.session.type_opts.italic = v;
+                });
+            });
+            self.opt_extra_box.append(&lbl);
+            self.opt_extra_box.append(&sl);
+            self.opt_extra_box.append(&bold);
+            self.opt_extra_box.append(&italic);
+        } else if matches!(
+            tool,
+            ActiveTool::Rectangle
+                | ActiveTool::Ellipse
+                | ActiveTool::Triangle
+                | ActiveTool::Polygon
+                | ActiveTool::Star
+                | ActiveTool::Line
+                | ActiveTool::CustomShape
+        ) {
+            let fill = CheckButton::with_label("Fill");
+            fill.set_active(self.session.shape_opts.fill_enabled);
+            fill.connect_toggled(|c| {
+                let v = c.is_active();
+                with_linux_app(|app| {
+                    app.session.shape_opts.fill_enabled = v;
+                });
+            });
+            let stroke = CheckButton::with_label("Stroke");
+            stroke.set_active(self.session.shape_opts.stroke_enabled);
+            stroke.connect_toggled(|c| {
+                let v = c.is_active();
+                with_linux_app(|app| {
+                    app.session.shape_opts.stroke_enabled = v;
+                });
+            });
+            let lbl = Label::new(Some(&format!(
+                "W: {:.0}px",
+                self.session.shape_opts.stroke_width
+            )));
+            let adj = Adjustment::new(
+                self.session.shape_opts.stroke_width as f64,
+                0.0,
+                32.0,
+                1.0,
+                4.0,
+                0.0,
+            );
+            let sl = Scale::new(Orientation::Horizontal, Some(&adj));
+            sl.set_size_request(80, -1);
+            sl.set_draw_value(false);
+            let lbl_c = lbl.clone();
+            sl.connect_value_changed(move |s| {
+                let v = s.value() as f32;
+                lbl_c.set_text(&format!("W: {:.0}px", v));
+                with_linux_app(|app| {
+                    app.session.shape_opts.stroke_width = v.clamp(0.0, 32.0);
+                });
+            });
+            self.opt_extra_box.append(&fill);
+            self.opt_extra_box.append(&stroke);
+            self.opt_extra_box.append(&lbl);
+            self.opt_extra_box.append(&sl);
+        }
     }
 
     fn rebuild_tab_bar(&self) {
@@ -950,7 +1164,9 @@ impl LinuxAppState {
             2 => self.build_actions_dock(),
             3 => self.build_color_dock(),
             4 => self.build_adjust_dock(),
-            _ => self.build_history_dock(),
+            5 => self.build_history_dock(),
+            6 => self.build_properties_dock(),
+            _ => self.build_info_dock(),
         }
     }
 
@@ -1181,7 +1397,11 @@ impl LinuxAppState {
         list_box.set_margin_end(6);
         list_box.set_margin_top(6);
 
-        for layer in tab.doc.layers.iter().rev() {
+        let visible_rows = self.session.visible_layer_rows();
+        for meta in &visible_rows {
+            let Some(layer) = tab.doc.layers.iter().find(|l| l.id == meta.id) else {
+                continue;
+            };
             let lid = layer.id;
             let row = GtkBox::new(Orientation::Horizontal, 4);
             let selected =
@@ -1204,7 +1424,37 @@ impl LinuxAppState {
                     app.invalidate_all_canvases();
                 });
             });
-            let name_btn = Button::with_label(&layer.name);
+            let indent = "  ".repeat(meta.depth as usize);
+            let grp_mark = if meta.is_group {
+                if meta.group_expanded {
+                    "▾ "
+                } else {
+                    "▸ "
+                }
+            } else {
+                ""
+            };
+            let clip_mark = if meta.clipped { "↳ " } else { "" };
+            let tag = if meta.kind_tag.is_empty() {
+                String::new()
+            } else {
+                format!("[{}] ", meta.kind_tag)
+            };
+            let mask_tag = if meta.has_mask {
+                if meta.mask_enabled {
+                    " [M]"
+                } else {
+                    " [M off]"
+                }
+            } else {
+                ""
+            };
+            let lock_tag = if meta.is_locked { " [L]" } else { "" };
+            let display_name = format!(
+                "{indent}{grp_mark}{clip_mark}{tag}{}{mask_tag}{lock_tag}",
+                layer.name
+            );
+            let name_btn = Button::with_label(&display_name);
             name_btn.add_css_class("flat");
             name_btn.set_hexpand(true);
             name_btn.set_tooltip_text(Some(
@@ -1275,16 +1525,35 @@ impl LinuxAppState {
         scroller.set_child(Some(&list_box));
         self.dock_body.append(&scroller);
 
-        let actions_row = GtkBox::new(Orientation::Horizontal, 3);
-        actions_row.set_margin_start(6);
-        actions_row.set_margin_end(6);
-        actions_row.set_margin_bottom(6);
+        let actions_row1 = GtkBox::new(Orientation::Horizontal, 3);
+        actions_row1.set_margin_start(6);
+        actions_row1.set_margin_end(6);
         for (lbl, cmd) in [
             ("+", "ps.layer.new.layer"),
+            ("Mask", "ps.layer.layer_mask.reveal_all"),
+            ("Adj", "ps.layer.new_adjustment_layer.brightness_contrast"),
+            ("Grp", "ps.layer.group_layers"),
+        ] {
+            let b = Button::with_label(lbl);
+            b.set_hexpand(true);
+            b.connect_clicked(move |_| {
+                with_linux_app(|app| {
+                    let (outcome, hints) = app.session.execute_command(cmd);
+                    app.handle_command_outcome(outcome, hints);
+                });
+            });
+            actions_row1.append(&b);
+        }
+        self.dock_body.append(&actions_row1);
+
+        let actions_row2 = GtkBox::new(Orientation::Horizontal, 3);
+        actions_row2.set_margin_start(6);
+        actions_row2.set_margin_end(6);
+        actions_row2.set_margin_bottom(6);
+        for (lbl, cmd) in [
             ("Dup", "layer.duplicate"),
             ("↑", "ps.layer.arrange.bring_forward"),
             ("↓", "ps.layer.arrange.send_backward"),
-            ("Flat", "ps.layer.flatten_image"),
             ("Del", "layer.delete"),
         ] {
             let b = Button::with_label(lbl);
@@ -1295,9 +1564,9 @@ impl LinuxAppState {
                     app.handle_command_outcome(outcome, hints);
                 });
             });
-            actions_row.append(&b);
+            actions_row2.append(&b);
         }
-        self.dock_body.append(&actions_row);
+        self.dock_body.append(&actions_row2);
     }
 
     fn build_color_dock(&self) {
@@ -1407,6 +1676,183 @@ impl LinuxAppState {
         }
         scroller.set_child(Some(&vbox));
         self.dock_body.append(&scroller);
+    }
+
+    fn build_properties_dock(&self) {
+        let snap = self.session.active_layer_properties();
+        let scroller = ScrolledWindow::new();
+        scroller.set_vexpand(true);
+        let vbox = GtkBox::new(Orientation::Vertical, 6);
+        vbox.set_margin_start(8);
+        vbox.set_margin_end(8);
+        vbox.set_margin_top(6);
+        vbox.set_margin_bottom(8);
+
+        let title = Label::new(Some(&snap.title));
+        title.set_halign(Align::Start);
+        vbox.append(&title);
+        let sub = Label::new(Some(&snap.subtitle));
+        sub.set_halign(Align::Start);
+        sub.add_css_class("dim-label");
+        vbox.append(&sub);
+
+        for ctrl in snap.controls {
+            match ctrl {
+                PropertyControl::Slider {
+                    key,
+                    label,
+                    min,
+                    max,
+                    value,
+                    unit,
+                } => {
+                    let lbl = Label::new(Some(&format!("{label}: {value:.1}{unit}")));
+                    lbl.set_halign(Align::Start);
+                    let step = ((max - min) / 200.0).max(0.01);
+                    let adj =
+                        Adjustment::new(value.clamp(min, max), min, max, step, step * 10.0, 0.0);
+                    let sl = Scale::new(Orientation::Horizontal, Some(&adj));
+                    sl.set_hexpand(true);
+                    sl.set_draw_value(false);
+                    let lbl_c = lbl.clone();
+                    let key_s = key.to_string();
+                    let label_s = label.to_string();
+                    let unit_s = unit.to_string();
+                    sl.connect_value_changed(move |s| {
+                        let v = s.value();
+                        lbl_c.set_text(&format!("{label_s}: {v:.1}{unit_s}"));
+                        with_linux_app(|app| {
+                            if app
+                                .session
+                                .set_active_layer_property(&key_s, PropertyValue::Float(v))
+                            {
+                                app.invalidate_all_canvases();
+                                app.refresh_status_bar();
+                            }
+                        });
+                    });
+                    vbox.append(&lbl);
+                    vbox.append(&sl);
+                }
+                PropertyControl::Toggle { key, label, value } => {
+                    let cb = CheckButton::with_label(label);
+                    cb.set_active(value);
+                    let key_s = key.to_string();
+                    cb.connect_toggled(move |c| {
+                        let v = c.is_active();
+                        with_linux_app(|app| {
+                            if app
+                                .session
+                                .set_active_layer_property(&key_s, PropertyValue::Bool(v))
+                            {
+                                app.rebuild_dock_body();
+                                app.invalidate_all_canvases();
+                            }
+                        });
+                    });
+                    vbox.append(&cb);
+                }
+                PropertyControl::Choice {
+                    key,
+                    label,
+                    options,
+                    selected,
+                } => {
+                    let row = GtkBox::new(Orientation::Horizontal, 6);
+                    let lbl = Label::new(Some(label));
+                    lbl.set_halign(Align::Start);
+                    let dd = DropDown::new(Some(StringList::new(options)), gtk4::Expression::NONE);
+                    dd.set_hexpand(true);
+                    dd.set_selected(selected.min(options.len().saturating_sub(1)) as u32);
+                    let key_s = key.to_string();
+                    dd.connect_selected_notify(move |d| {
+                        let idx = d.selected() as usize;
+                        with_linux_app(|app| {
+                            if app
+                                .session
+                                .set_active_layer_property(&key_s, PropertyValue::Choice(idx))
+                            {
+                                app.rebuild_dock_body();
+                                app.invalidate_all_canvases();
+                            }
+                        });
+                    });
+                    row.append(&lbl);
+                    row.append(&dd);
+                    vbox.append(&row);
+                }
+                PropertyControl::Action { key, label } => {
+                    let b = Button::with_label(label);
+                    let key_s = key.to_string();
+                    b.connect_clicked(move |_| {
+                        with_linux_app(|app| {
+                            if app
+                                .session
+                                .set_active_layer_property(&key_s, PropertyValue::Trigger)
+                            {
+                                app.refresh_chrome();
+                                app.invalidate_all_canvases();
+                            }
+                        });
+                    });
+                    vbox.append(&b);
+                }
+            }
+        }
+        scroller.set_child(Some(&vbox));
+        self.dock_body.append(&scroller);
+    }
+
+    fn build_info_dock(&self) {
+        let info = self.session.info_readout();
+        let vbox = GtkBox::new(Orientation::Vertical, 5);
+        vbox.set_margin_start(8);
+        vbox.set_margin_end(8);
+        vbox.set_margin_top(8);
+
+        let mut lines = vec![format!("Document: {}", info.doc_name)];
+        if info.has_doc {
+            lines.push(format!(
+                "Size: {} x {} px  @ {:.0} ppi",
+                info.width, info.height, info.dpi
+            ));
+            lines.push(format!("Mode: {} / {}", info.color_mode, info.bit_depth));
+            lines.push(format!("Engine: {}", info.engine_mode));
+            lines.push(format!(
+                "Layers: {} ({} paged)   Mem: {:.2} MB",
+                info.layer_count, info.paged_layers, info.memory_mb
+            ));
+        }
+        if let Some((cx, cy)) = info.cursor_doc {
+            lines.push(format!("Cursor: X: {cx} px   Y: {cy} px"));
+        } else {
+            lines.push("Cursor: X: --   Y: --".to_string());
+        }
+        if let Some([r, g, b, a]) = info.rgba {
+            lines.push(format!(
+                "RGB: R:{r}  G:{g}  B:{b}  A:{a}  ({})",
+                info.hex.as_deref().unwrap_or("")
+            ));
+        } else {
+            lines.push("RGB: R:--  G:--  B:--".to_string());
+        }
+        if let Some([c, m, yk, k]) = info.cmyk {
+            lines.push(format!("CMYK: C:{c}%  M:{m}%  Y:{yk}%  K:{k}%"));
+        }
+        if let Some([hh, ss, bb]) = info.hsb {
+            lines.push(format!("HSB: H:{hh} deg  S:{ss}%  B:{bb}%"));
+        }
+        if let Some((sw, sh)) = info.selection_bounds {
+            lines.push(format!("Selection: W: {sw} px   H: {sh} px"));
+        }
+        lines.push(format!("Active Tool: {}", info.active_tool));
+
+        for line in &lines {
+            let lbl = Label::new(Some(line));
+            lbl.set_halign(Align::Start);
+            vbox.append(&lbl);
+        }
+        self.dock_body.append(&vbox);
     }
 
     fn refresh_status_bar(&self) {
@@ -1807,6 +2253,8 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         }
         opt_nav_box.set_visible(false);
         options_bar.append(&opt_nav_box);
+        let opt_extra_box = GtkBox::new(Orientation::Horizontal, 6);
+        options_bar.append(&opt_extra_box);
         root.append(&options_bar);
 
         // Main horizontal body: Left Tool Rail | Center (TabBar + Canvas) | Right Dock
@@ -1971,13 +2419,18 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         dock_panel.add_css_class("russet-panel");
         dock_panel.set_size_request(270, -1);
 
-        let dock_tabs = GtkBox::new(Orientation::Horizontal, 3);
-        dock_tabs.set_margin_top(6);
-        dock_tabs.set_margin_start(6);
-        dock_tabs.set_margin_end(6);
-        for (idx, title) in ["Layers", "Chans", "Acts", "Color", "Adj", "Hist"]
-            .iter()
-            .enumerate()
+        let dock_tabs_row1 = GtkBox::new(Orientation::Horizontal, 3);
+        dock_tabs_row1.set_margin_top(6);
+        dock_tabs_row1.set_margin_start(6);
+        dock_tabs_row1.set_margin_end(6);
+        let dock_tabs_row2 = GtkBox::new(Orientation::Horizontal, 3);
+        dock_tabs_row2.set_margin_start(6);
+        dock_tabs_row2.set_margin_end(6);
+        for (idx, title) in [
+            "Layers", "Chans", "Acts", "Color", "Adj", "Hist", "Props", "Info",
+        ]
+        .iter()
+        .enumerate()
         {
             let b = Button::with_label(title);
             b.set_hexpand(true);
@@ -1987,9 +2440,14 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                     st.rebuild_dock_body();
                 });
             });
-            dock_tabs.append(&b);
+            if idx < 4 {
+                dock_tabs_row1.append(&b);
+            } else {
+                dock_tabs_row2.append(&b);
+            }
         }
-        dock_panel.append(&dock_tabs);
+        dock_panel.append(&dock_tabs_row1);
+        dock_panel.append(&dock_tabs_row2);
 
         let dock_body = GtkBox::new(Orientation::Vertical, 4);
         dock_body.set_vexpand(true);
@@ -2042,6 +2500,7 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                 opt_grad_box,
                 opt_nav_box,
                 opt_crop_box,
+                opt_extra_box,
                 tool_buttons,
                 fg_btn,
                 bg_btn,
