@@ -151,12 +151,12 @@ define_class!(
             NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.08, 0.08, 1.0).setFill();
             NSBezierPath::fillRect(NSRect::new(NSPoint::new(0.0, header_h - 1.0), NSSize::new(w, 1.0)));
 
-            // Left "Ru" Photoshop-style monogram badge (28x28)
+            // Left "Ru" Russet burnished-copper monogram badge (28x28)
             let badge_rc = NSRect::new(NSPoint::new(14.0, 8.0), NSSize::new(28.0, 28.0));
             let badge_p = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(badge_rc, 5.0, 5.0);
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.118, 0.212, 1.0).setFill();
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.169, 0.071, 0.024, 1.0).setFill();
             badge_p.fill();
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.192, 0.659, 1.0, 1.0).setStroke();
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.910, 0.416, 0.173, 1.0).setStroke();
             badge_p.setLineWidth(1.5);
             badge_p.stroke();
             draw_text_centered(
@@ -164,7 +164,7 @@ define_class!(
                 NSRect::new(NSPoint::new(14.0, 13.0), NSSize::new(28.0, 18.0)),
                 13.0,
                 true,
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.192, 0.659, 1.0, 1.0),
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.541, 0.298, 1.0),
             );
 
             // Right magnifying glass search icon

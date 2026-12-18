@@ -3,14 +3,16 @@
 //! plain click inside closes, click outside closes, `Esc` closes).
 
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-    SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_LEFT, HBRUSH, HDC, PAINTSTRUCT,
-    TRANSPARENT,
+    SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, UpdateWindow,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_LEFT, HALFTONE, HBRUSH, HDC,
+    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN};
@@ -36,6 +38,111 @@ use super::{close_about_window_safe, dismiss_splash_now, utf16_null, utf16_slice
 pub const DIALOG_CLASS_NAME: &str = "RussetWinDialog";
 pub const ABOUT_CLASS_NAME: &str = "RussetWinAbout";
 pub const SPLASH_CLASS_NAME: &str = "RussetWinSplash";
+
+const SPLASH_JPG: &[u8] = include_bytes!("../../assets/russet_splash.jpg");
+
+static SPLASH_BGRA: OnceLock<Option<(i32, i32, Vec<u8>)>> = OnceLock::new();
+
+fn splash_artwork_bgra() -> Option<&'static (i32, i32, Vec<u8>)> {
+    SPLASH_BGRA
+        .get_or_init(|| {
+            let dec = russet_io::decode_standard(SPLASH_JPG, russet_io::ImageFormat::Jpeg).ok()?;
+            let w = dec.surface.width as i32;
+            let h = dec.surface.height as i32;
+            let src = dec.surface.bytes();
+            let mut bgra = vec![0u8; src.len()];
+            for (dst_px, src_px) in bgra.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = 255;
+            }
+            Some((w, h, bgra))
+        })
+        .as_ref()
+}
+
+unsafe fn paint_brand_card(hdc: HDC, rc: &RECT, sub_line: &str, footer_line: &str) {
+    // Rich dark espresso-charcoal (#1B1513 -> Win32 BGR 0x0013151B)
+    let bg = CreateSolidBrush(COLORREF(0x0013151B));
+    FillRect(hdc, rc, bg);
+    let _ = DeleteObject(bg);
+
+    // Warm burnished copper top accent bar & border (#E86A2C -> Win32 BGR 0x002C6AE8)
+    let copper = CreateSolidBrush(COLORREF(0x002C6AE8));
+    FrameRect(hdc, rc, copper);
+    let top_bar = RECT {
+        left: 0,
+        top: 0,
+        right: rc.right,
+        bottom: 3,
+    };
+    FillRect(hdc, &top_bar, copper);
+    let _ = DeleteObject(copper);
+
+    // Blit bespoke 16:9 Russet mascot hero artwork
+    if let Some((sw, sh, bgra)) = splash_artwork_bgra() {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: *sw,
+                biHeight: -*sh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        SetStretchBltMode(hdc, HALFTONE);
+        StretchDIBits(
+            hdc,
+            18,
+            16,
+            (rc.right - 36).max(1),
+            340,
+            0,
+            0,
+            *sw,
+            *sh,
+            Some(bgra.as_ptr().cast()),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, COLORREF(0x00EAEFF8));
+    let mut title_rc = RECT {
+        left: 22,
+        top: 370,
+        right: rc.right - 22,
+        bottom: 396,
+    };
+    let mut t1 = utf16_slice("Russet  ·  PHOTATO ON RUST");
+    DrawTextW(hdc, &mut t1, &mut title_rc, DT_LEFT);
+
+    SetTextColor(hdc, COLORREF(0x00BFC5D0));
+    let mut sub_rc = RECT {
+        left: 22,
+        top: 400,
+        right: rc.right - 22,
+        bottom: 424,
+    };
+    let mut t2 = utf16_slice(sub_line);
+    DrawTextW(hdc, &mut t2, &mut sub_rc, DT_LEFT);
+
+    SetTextColor(hdc, COLORREF(0x008A8F99));
+    let mut hint_rc = RECT {
+        left: 22,
+        top: rc.bottom - 34,
+        right: rc.right - 22,
+        bottom: rc.bottom - 12,
+    };
+    let mut t3 = utf16_slice(footer_line);
+    DrawTextW(hdc, &mut t3, &mut hint_rc, DT_LEFT);
+}
 
 const ID_OK: isize = 9001;
 const ID_CANCEL: isize = 9002;
@@ -64,8 +171,8 @@ pub unsafe fn enable_dark_titlebar(hwnd: HWND) {
 }
 
 pub unsafe fn create_win_splash_card(hinst: HINSTANCE, gpu_summary: &str) -> Option<HWND> {
-    let w = 620;
-    let h = 380;
+    let w = 640;
+    let h = 480;
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let sh = GetSystemMetrics(SM_CYSCREEN);
     let x = ((sw - w) / 2).max(0);
@@ -153,28 +260,6 @@ pub unsafe extern "system" fn splash_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let bg = CreateSolidBrush(COLORREF(SpectrumDark::PANEL.to_win32_colorref()));
-            FillRect(hdc, &rc, bg);
-            let _ = DeleteObject(bg);
-            let border = CreateSolidBrush(COLORREF(SpectrumDark::ACCENT.to_win32_colorref()));
-            FrameRect(hdc, &rc, border);
-            let _ = DeleteObject(border);
-
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(
-                hdc,
-                COLORREF(SpectrumDark::TEXT_PRIMARY.to_win32_colorref()),
-            );
-            let mut title_rc = RECT {
-                left: 24,
-                top: 44,
-                right: rc.right - 24,
-                bottom: 94,
-            };
-            let mut t1 = utf16_slice("Russet - Photato on Rust");
-            DrawTextW(hdc, &mut t1, &mut title_rc, DT_LEFT);
-
-            SetTextColor(hdc, COLORREF(SpectrumDark::TEXT_MUTED.to_win32_colorref()));
             let mut title_buf = [0u16; 256];
             let len = GetWindowTextW(hwnd, &mut title_buf) as usize;
             let gpu_text = if len > 0 {
@@ -187,24 +272,12 @@ pub unsafe extern "system" fn splash_wnd_proc(
                 env!("CARGO_PKG_VERSION"),
                 gpu_text
             );
-            let mut sub_rc = RECT {
-                left: 24,
-                top: 108,
-                right: rc.right - 24,
-                bottom: 164,
-            };
-            let mut t2 = utf16_slice(&sub_line);
-            DrawTextW(hdc, &mut t2, &mut sub_rc, DT_LEFT);
-
-            let mut hint_rc = RECT {
-                left: 24,
-                top: rc.bottom - 52,
-                right: rc.right - 24,
-                bottom: rc.bottom - 18,
-            };
-            let mut t3 = utf16_slice("Starting workspace...");
-            DrawTextW(hdc, &mut t3, &mut hint_rc, DT_LEFT);
-
+            paint_brand_card(
+                hdc,
+                &rc,
+                &sub_line,
+                "© 2026 FI Forensic Intelligence, Ltd.  |  Starting pure-Rust GPU workspace...",
+            );
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -217,8 +290,8 @@ pub unsafe fn create_win_about_card(
     parent: HWND,
     gpu_summary: &str,
 ) -> Option<HWND> {
-    let w = 620;
-    let h = 380;
+    let w = 640;
+    let h = 480;
     let mut prc = RECT::default();
     let _ = GetWindowRect(parent, &mut prc);
     let x = prc.left + ((prc.right - prc.left) - w) / 2;
@@ -310,28 +383,6 @@ pub unsafe extern "system" fn about_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let bg = CreateSolidBrush(COLORREF(SpectrumDark::PANEL.to_win32_colorref()));
-            FillRect(hdc, &rc, bg);
-            let _ = DeleteObject(bg);
-            let border = CreateSolidBrush(COLORREF(SpectrumDark::ACCENT.to_win32_colorref()));
-            FrameRect(hdc, &rc, border);
-            let _ = DeleteObject(border);
-
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(
-                hdc,
-                COLORREF(SpectrumDark::TEXT_PRIMARY.to_win32_colorref()),
-            );
-            let mut title_rc = RECT {
-                left: 24,
-                top: 44,
-                right: rc.right - 24,
-                bottom: 94,
-            };
-            let mut t1 = utf16_slice("Russet - Photato on Rust");
-            DrawTextW(hdc, &mut t1, &mut title_rc, DT_LEFT);
-
-            SetTextColor(hdc, COLORREF(SpectrumDark::TEXT_MUTED.to_win32_colorref()));
             let gpu_line = with_win_app(|app| {
                 use russet_gpu::ComputeBackend;
                 format!(
@@ -342,24 +393,12 @@ pub unsafe extern "system" fn about_wnd_proc(
                 )
             })
             .unwrap_or_else(|| "Native Win32 Pure-Rust Shell".to_string());
-            let mut sub_rc = RECT {
-                left: 24,
-                top: 108,
-                right: rc.right - 24,
-                bottom: 164,
-            };
-            let mut t2 = utf16_slice(&gpu_line);
-            DrawTextW(hdc, &mut t2, &mut sub_rc, DT_LEFT);
-
-            let mut hint_rc = RECT {
-                left: 24,
-                top: rc.bottom - 52,
-                right: rc.right - 24,
-                bottom: rc.bottom - 18,
-            };
-            let mut t3 = utf16_slice("Drag anywhere to move  |  Click or press Esc to close");
-            DrawTextW(hdc, &mut t3, &mut hint_rc, DT_LEFT);
-
+            paint_brand_card(
+                hdc,
+                &rc,
+                &gpu_line,
+                "© 2026 FI Forensic Intelligence, Ltd.  |  Drag to move  |  Click or Esc to close",
+            );
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }

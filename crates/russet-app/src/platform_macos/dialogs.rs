@@ -20,6 +20,7 @@ use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl, SpectrumDar
 use super::{close_about_panel_safe, dismiss_splash_now, MacActionTarget};
 
 const SPLASH_JPG: &[u8] = include_bytes!("../../assets/russet_splash.jpg");
+const ICON_PNG: &[u8] = include_bytes!("../../assets/russet_icon_256.png");
 
 pub struct AboutPanelIvars {
     pub is_splash: bool,
@@ -129,8 +130,8 @@ fn create_card_panel(
     gpu_summary: &str,
     is_splash: bool,
 ) -> Retained<RussetAboutPanel> {
-    let w = 640.0;
-    let h = 470.0;
+    let w = 660.0;
+    let h = 496.0;
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h));
     let this = mtm.alloc::<RussetAboutPanel>().set_ivars(AboutPanelIvars {
         is_splash,
@@ -151,7 +152,7 @@ fn create_card_panel(
     panel.setHasShadow(true);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.13, 0.14, 0.16, 0.98,
+        0.106, 0.082, 0.075, 0.99,
     )));
     if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
         panel.setAppearance(Some(&dark));
@@ -160,8 +161,20 @@ fn create_card_panel(
     let content = NSView::initWithFrame(NSView::alloc(mtm), rect);
     content.setWantsLayer(true);
 
-    // Embedded Photato Man artwork
-    let img_rect = NSRect::new(NSPoint::new(20.0, h - 346.0), NSSize::new(600.0, 326.0));
+    // Warm burnished-copper top accent bar (#E86A2C)
+    let accent_bar = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, h - 3.0), NSSize::new(w, 3.0)),
+    );
+    accent_bar.setBoxType(NSBoxType::Custom);
+    accent_bar.setBorderWidth(0.0);
+    accent_bar.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.910, 0.416, 0.173, 1.0,
+    ));
+    content.addSubview(&accent_bar);
+
+    // Bespoke 16:9 Russet mascot hero artwork
+    let img_rect = NSRect::new(NSPoint::new(18.0, h - 369.0), NSSize::new(624.0, 351.0));
     let data = NSData::with_bytes(SPLASH_JPG);
     if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {
         let iv = NSImageView::initWithFrame(NSImageView::alloc(mtm), img_rect);
@@ -170,14 +183,41 @@ fn create_card_panel(
         content.addSubview(&iv);
     }
 
+    // Miniature Russet app icon next to title
+    let icon_data = NSData::with_bytes(ICON_PNG);
+    if let Some(icon_img) = NSImage::initWithData(NSImage::alloc(), &icon_data) {
+        let icon_view = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            NSRect::new(NSPoint::new(20.0, 66.0), NSSize::new(42.0, 42.0)),
+        );
+        icon_view.setImage(Some(&icon_img));
+        icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        content.addSubview(&icon_view);
+    }
+
     let title = make_label(
         mtm,
-        "Russet — Photato on Rust",
-        NSRect::new(NSPoint::new(22.0, 92.0), NSSize::new(596.0, 26.0)),
-        18.0,
+        "Russet",
+        NSRect::new(NSPoint::new(72.0, 86.0), NSSize::new(110.0, 26.0)),
+        20.0,
         true,
     );
+    title.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.98, 0.94, 0.90, 1.0,
+    )));
     content.addSubview(&title);
+
+    let tagline = make_label(
+        mtm,
+        "PHOTATO ON RUST",
+        NSRect::new(NSPoint::new(152.0, 89.0), NSSize::new(200.0, 18.0)),
+        11.0,
+        true,
+    );
+    tagline.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.95, 0.52, 0.27, 1.0,
+    )));
+    content.addSubview(&tagline);
 
     let ver = make_label(
         mtm,
@@ -186,35 +226,41 @@ fn create_card_panel(
             env!("CARGO_PKG_VERSION"),
             gpu_summary
         ),
-        NSRect::new(NSPoint::new(22.0, 68.0), NSSize::new(596.0, 20.0)),
+        NSRect::new(NSPoint::new(72.0, 64.0), NSSize::new(566.0, 18.0)),
         11.5,
         false,
     );
+    ver.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.82, 0.78, 0.75, 1.0,
+    )));
     content.addSubview(&ver);
 
     let sub = make_label(
         mtm,
         "100% Pure Rust  ·  Zero Electron  ·  Zero WebView  ·  MIT OR Apache-2.0",
-        NSRect::new(NSPoint::new(22.0, 46.0), NSSize::new(596.0, 18.0)),
+        NSRect::new(NSPoint::new(22.0, 40.0), NSSize::new(616.0, 18.0)),
         11.0,
         false,
     );
+    sub.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.72, 0.68, 0.65, 1.0,
+    )));
     content.addSubview(&sub);
 
     let foot_text = if is_splash {
-        "© 2026 FI Forensic Intelligence, Ltd.  ·  Starting workspace..."
+        "© 2026 FI Forensic Intelligence, Ltd.  ·  Starting pure-Rust GPU workspace..."
     } else {
-        "© 2026 FI Forensic Intelligence, Ltd.  ·  Click anywhere or press Esc to close · Drag to move"
+        "© 2026 FI Forensic Intelligence, Ltd.  ·  Click anywhere or press Esc to close  ·  Drag to move"
     };
     let foot = make_label(
         mtm,
         foot_text,
-        NSRect::new(NSPoint::new(22.0, 18.0), NSSize::new(596.0, 16.0)),
+        NSRect::new(NSPoint::new(22.0, 16.0), NSSize::new(616.0, 16.0)),
         10.0,
         false,
     );
     foot.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.60, 0.62, 0.66, 1.0,
+        0.58, 0.54, 0.52, 1.0,
     )));
     content.addSubview(&foot);
 

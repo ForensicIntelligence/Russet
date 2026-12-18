@@ -18,6 +18,7 @@ use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl};
 use super::{close_about_window_safe, with_linux_app};
 
 const SPLASH_JPG: &[u8] = include_bytes!("../../assets/russet_splash.jpg");
+const ICON_PNG: &[u8] = include_bytes!("../../assets/russet_icon_256.png");
 
 pub struct GtkDialogHandle {
     pub window: Window,
@@ -45,15 +46,24 @@ pub fn build_gtk_splash_window(gpu_summary: &str) -> (Window, Rc<Cell<bool>>) {
     let bytes = gtk4::glib::Bytes::from_static(SPLASH_JPG);
     if let Ok(tex) = gdk::Texture::from_bytes(&bytes) {
         let pic = Picture::for_paintable(&tex);
-        pic.set_size_request(584, 316);
+        pic.set_size_request(600, 338);
         pic.set_can_shrink(true);
         root.append(&pic);
     }
 
-    let title = Label::new(Some("Russet - Photato on Rust"));
+    let brand_row = GtkBox::new(Orientation::Horizontal, 10);
+    let icon_bytes = gtk4::glib::Bytes::from_static(ICON_PNG);
+    if let Ok(icon_tex) = gdk::Texture::from_bytes(&icon_bytes) {
+        let icon_pic = Picture::for_paintable(&icon_tex);
+        icon_pic.set_size_request(36, 36);
+        icon_pic.set_can_shrink(true);
+        brand_row.append(&icon_pic);
+    }
+    let title = Label::new(Some("Russet  ·  Photato on Rust"));
     title.set_halign(Align::Start);
     title.add_css_class("title-2");
-    root.append(&title);
+    brand_row.append(&title);
+    root.append(&brand_row);
 
     let ver = Label::new(Some(&format!(
         "Version {}  |  Native Linux GTK4/libadwaita + {}  |  718 PS 27.2.0 Commands",
@@ -64,7 +74,7 @@ pub fn build_gtk_splash_window(gpu_summary: &str) -> (Window, Rc<Cell<bool>>) {
     ver.add_css_class("dim-label");
     root.append(&ver);
 
-    let hint = Label::new(Some("Starting workspace..."));
+    let hint = Label::new(Some("Starting pure-Rust GPU workspace..."));
     hint.set_halign(Align::Start);
     hint.add_css_class("caption");
     root.append(&hint);
@@ -143,15 +153,24 @@ pub fn build_gtk_about_window(parent: &impl IsA<Window>, gpu_summary: &str) -> W
     let bytes = gtk4::glib::Bytes::from_static(SPLASH_JPG);
     if let Ok(tex) = gdk::Texture::from_bytes(&bytes) {
         let pic = Picture::for_paintable(&tex);
-        pic.set_size_request(584, 316);
+        pic.set_size_request(600, 338);
         pic.set_can_shrink(true);
         root.append(&pic);
     }
 
-    let title = Label::new(Some("Russet - Photato on Rust"));
+    let brand_row = GtkBox::new(Orientation::Horizontal, 10);
+    let icon_bytes = gtk4::glib::Bytes::from_static(ICON_PNG);
+    if let Ok(icon_tex) = gdk::Texture::from_bytes(&icon_bytes) {
+        let icon_pic = Picture::for_paintable(&icon_tex);
+        icon_pic.set_size_request(36, 36);
+        icon_pic.set_can_shrink(true);
+        brand_row.append(&icon_pic);
+    }
+    let title = Label::new(Some("Russet  ·  Photato on Rust"));
     title.set_halign(Align::Start);
     title.add_css_class("title-2");
-    root.append(&title);
+    brand_row.append(&title);
+    root.append(&brand_row);
 
     let ver = Label::new(Some(&format!(
         "Version {}  |  Native Linux GTK4/libadwaita + {}  |  718 PS 27.2.0 Commands",

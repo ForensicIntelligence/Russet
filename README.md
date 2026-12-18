@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/russet_logo.png" alt="Russet - Photato on Rust" width="620" />
+</p>
+
 # Russet — Photato on Rust
 
 **100% Pure-Rust, Cross-Platform (macOS, Windows & Linux · x64 & ARM64) Port of [Photato](https://github.com/ForensicIntelligence/Photato) — Zero Electron, Zero WebView.**

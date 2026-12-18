@@ -121,8 +121,8 @@ button.russet-doc-tab-active {
     border-radius: 4px;
 }
 .russet-about-card {
-    background-color: #323232;
-    border: 1.5px solid #2680EB;
+    background-color: #1C1614;
+    border: 1.5px solid #E86A2C;
 }
 .russet-home-bg {
     background-color: #1E1E1E;
@@ -135,9 +135,9 @@ button.russet-doc-tab-active {
     background-color: #1C1C1C;
 }
 .russet-home-badge {
-    background-color: #001E36;
-    color: #31A8FF;
-    border: 1.5px solid #31A8FF;
+    background-color: #2B1206;
+    color: #FF8A4C;
+    border: 1.5px solid #E86A2C;
     border-radius: 5px;
     font-weight: 700;
     min-width: 28px;

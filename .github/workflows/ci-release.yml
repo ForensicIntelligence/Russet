@@ -123,6 +123,7 @@ jobs:
             APP="dist/Russet.app"
             mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
             cp "$BIN" "$APP/Contents/MacOS/russet-app"
+            cp "crates/russet-app/assets/Russet.icns" "$APP/Contents/Resources/Russet.icns"
             chmod +x "$APP/Contents/MacOS/russet-app"
             cat > "$APP/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -132,6 +133,7 @@ jobs:
             <key>CFBundleName</key><string>Russet</string>
             <key>CFBundleDisplayName</key><string>Russet — Photato on Rust</string>
             <key>CFBundleIdentifier</key><string>ca.forensicintelligence.russet</string>
+            <key>CFBundleIconFile</key><string>Russet</string>
             <key>CFBundleVersion</key><string>${TAG#v}</string>
             <key>CFBundleShortVersionString</key><string>${TAG#v}</string>
             <key>CFBundleExecutable</key><string>russet-app</string>
@@ -145,11 +147,25 @@ jobs:
             rm -rf "$APP"
             (cd dist && shasum -a 256 "Russet-${TAG}-${{ matrix.label }}.app.zip" "russet-${{ matrix.label }}" > "SHA256SUMS-${{ matrix.label }}.txt")
           elif [[ "${{ matrix.platform }}" == "windows" ]]; then
-            pwsh -NoProfile -Command "Compress-Archive -Force -Path 'dist/russet-${{ matrix.label }}.exe' -DestinationPath 'dist/Russet-${TAG}-${{ matrix.label }}.zip'"
+            cp "crates/russet-app/assets/russet.ico" "dist/russet.ico"
+            pwsh -NoProfile -Command "Compress-Archive -Force -Path 'dist/russet-${{ matrix.label }}.exe','dist/russet.ico' -DestinationPath 'dist/Russet-${TAG}-${{ matrix.label }}.zip'"
+            rm -f "dist/russet.ico"
             (cd dist && sha256sum "Russet-${TAG}-${{ matrix.label }}.zip" "russet-${{ matrix.label }}.exe" > "SHA256SUMS-${{ matrix.label }}.txt")
           else
             chmod +x "dist/russet-${{ matrix.label }}"
-            tar -C dist -czf "dist/Russet-${TAG}-${{ matrix.label }}.tar.gz" "russet-${{ matrix.label }}"
+            cp "crates/russet-app/assets/russet_icon_256.png" "dist/russet.png"
+            cat > "dist/russet.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Russet
+          Comment=Photato on Rust - Fast Pure-Rust Photo Editor
+          Exec=russet-${{ matrix.label }} %F
+          Icon=russet
+          Categories=Graphics;2DGraphics;RasterGraphics;Photography;
+          Terminal=false
+          EOF
+            tar -C dist -czf "dist/Russet-${TAG}-${{ matrix.label }}.tar.gz" "russet-${{ matrix.label }}" "russet.png" "russet.desktop"
+            rm -f "dist/russet.png" "dist/russet.desktop"
             (cd dist && sha256sum "Russet-${TAG}-${{ matrix.label }}.tar.gz" "russet-${{ matrix.label }}" > "SHA256SUMS-${{ matrix.label }}.txt")
           fi
       - uses: actions/upload-artifact@v4

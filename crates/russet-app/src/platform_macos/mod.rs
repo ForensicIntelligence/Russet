@@ -28,7 +28,7 @@ use objc2_app_kit::{
     NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSTimer};
+use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSString, NSTimer};
 
 use russet_core::{BlendMode, LayerId};
 use russet_gpu::{ComputeBackend, ComputeEngine};
@@ -2830,6 +2830,12 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
         app.setAppearance(Some(&dark));
+    }
+    let icon_data = NSData::with_bytes(include_bytes!("../../assets/russet_icon_256.png"));
+    if let Some(icon_img) = NSImage::initWithData(NSImage::alloc(), &icon_data) {
+        unsafe {
+            app.setApplicationIconImage(Some(&icon_img));
+        }
     }
 
     // Show startup splash immediately before building the workspace & menus,

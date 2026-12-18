@@ -208,9 +208,9 @@ pub unsafe extern "system" fn home_wnd_proc(
             FillRect(hdc, &hdr_rc, hdr_br);
             let _ = DeleteObject(hdr_br);
 
-            // Left "Ru" blue badge
-            let badge_br = CreateSolidBrush(COLORREF(0x00361E00));
-            let badge_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FFA831));
+            // Left "Ru" burnished-copper monogram badge (#2B1206 fill, #E86A2C border, #FF8A4C text)
+            let badge_br = CreateSolidBrush(COLORREF(0x0006122B));
+            let badge_pen = CreatePen(PS_SOLID, 2, COLORREF(0x002C6AE8));
             let old_b = SelectObject(hdc, badge_br);
             let old_p = SelectObject(hdc, badge_pen);
             let _ = RoundRect(hdc, 14, 8, 42, 36, 6, 6);
@@ -220,7 +220,7 @@ pub unsafe extern "system" fn home_wnd_proc(
             let _ = DeleteObject(badge_pen);
 
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(0x00FFA831));
+            SetTextColor(hdc, COLORREF(0x004C8AFF));
             let mut ru_rc = RECT {
                 left: 14,
                 top: 8,
