@@ -2611,12 +2611,10 @@ impl Interpreter {
                     }
                 }
             }
-            "close" => {
-                if didx < ctx.documents.len() {
-                    ctx.documents.remove(didx);
-                    if ctx.active_doc_idx >= ctx.documents.len() {
-                        ctx.active_doc_idx = ctx.documents.len().saturating_sub(1);
-                    }
+            "close" if didx < ctx.documents.len() => {
+                ctx.documents.remove(didx);
+                if ctx.active_doc_idx >= ctx.documents.len() {
+                    ctx.active_doc_idx = ctx.documents.len().saturating_sub(1);
                 }
             }
             _ => {}
