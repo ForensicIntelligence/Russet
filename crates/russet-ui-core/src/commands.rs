@@ -216,8 +216,12 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         | "ps.edit.content_aware_scale"
         | "ps.edit.perspective_warp"
         | "ps.edit.puppet_warp" => {
-            session.status_message =
-                "Free Transform active (drag handles, Enter to commit, Esc to cancel)".to_string();
+            session.free_transform_active = !session.free_transform_active;
+            session.status_message = if session.free_transform_active {
+                "Free Transform active (drag handles, Enter to commit, Esc to cancel)".to_string()
+            } else {
+                "Free Transform committed".to_string()
+            };
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.edit.fade" => return open_dlg(session, DialogKind::FadeLastOp),
@@ -1007,7 +1011,12 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.view.quick_compare" => {
-            session.status_message = "Toggled Quick Compare split view".to_string();
+            session.quick_compare = !session.quick_compare;
+            session.status_message = if session.quick_compare {
+                "Quick Compare ON (\\ to exit)".to_string()
+            } else {
+                "Quick Compare OFF".to_string()
+            };
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.view.quiet_mode" => {

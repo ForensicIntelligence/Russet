@@ -88,6 +88,18 @@ pub struct OverlayFrame {
     pub cursor: CursorKind,
     pub cursor_badge: CursorBadge,
     pub cursor_pos: Option<Point2>,
+    /// Live Adobe Photoshop dark floating HUD readout pill near cursor (`W: 240 px  H: 180 px`).
+    pub hud_pill: Option<(Point2, String)>,
+    /// Whether Photoshop pixel rulers (`Cmd/Ctrl+R`) should be drawn along top & left canvas edges.
+    pub show_rulers: bool,
+    pub zoom: f32,
+    pub doc_size: Vec2,
+    /// Ruby-red translucent Quick Mask overlay (`Q`).
+    pub quick_mask_active: bool,
+    /// Optional Quick Compare (`\`) vertical split fraction (`0.0..=1.0`).
+    pub quick_compare_split: Option<f32>,
+    /// Persistent Color Sampler crosshair pins (`#1..#4`) in screen coordinates.
+    pub color_samplers: Vec<(Point2, usize)>,
 }
 
 /// Maps a viewport screen point into document pixel coordinates (zoom + pan + view rotation).

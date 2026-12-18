@@ -242,13 +242,30 @@ Following a brutally honest audit comparing Russet `v0.1.4` against Photato (Swi
 
 ---
 
-## Verification Summary (Current `main` - `v0.3.2`)
+### 2026-12-18 - `v0.3.3`: Full 732-Command Parity, 11-Pack PanosFX `.atn` Audit & Exhaustive Adobe Photoshop 27.2 UX Polish
+
+- **Bidirectional Photato <-> Russet Feature & Command Parity (`crates/russet-ui-core/src/{commands.rs,help_content.rs,session.rs}`):**
+  - Dispatched all **732** menu commands (182 short IDs + 549 `ps.*` IDs + all 47 `filter.fg.*` Filter Gallery kernels) and all **65** tools across all 21 Adobe tool groups with **0 `Unhandled`** commands, locked by unit tests (`all_732_menu_commands_dispatch_with_zero_unhandled`, `all_65_tools_handle_pointer_events_cleanly`).
+  - Added full offline **Help Center**, **Onboarding Welcome Tour**, 4 interactive **Workflow Guide** lessons, and **Keyboard Shortcuts** reference matching Photato Build 1092.
+- **11-Pack PanosFX `moreactions/` `.atn` Audit & Live PS 27.2.0 Corpus (`crates/russet-io/tests/{atn_moreactions_audit.rs,photoshop_live_oracle.rs}`):**
+  - Verified all 11 PanosFX `.atn` packs parse and play cleanly (`132` actions, `7,109` steps, `6,628` executed, `0` unsupported descriptor verbs).
+  - Re-verified live Photoshop 27.2.0 PSD corpus in release mode: **130/130 PASS** (`113/130` literal bit-exact `max_err = 0`) in `0.20s`.
+- **Exhaustive Adobe Photoshop 27.2 UX Polish Across All 3 Native OS Shells (`russet-ui-core`, `platform_macos/`, `platform_windows/`, `platform_linux/`):**
+  - **Flush Adobe Document Tabs:** Exact Photoshop tab labels (`Filename @ 100% (LayerName, RGB/8) *`), flush square dark tabs seamlessly meeting the canvas with 1px hairline dividers and a signature **2pt `#2680EB` Spectrum Blue top accent bar** on the active tab, `Ctrl+Tab` / `Cmd+\`` tab cycling, right-click Tab Context Menu (`Close`, `Close Others`, `Close All`, `Float in Window` / `Dock Tab`, `Consolidate All to Tabs`, `Duplicate...`, `Image Size...`, `Canvas Size...`), and native dirty Save / Don't Save / Cancel prompts (`NSAlert`, `MessageBoxW`, `adw::MessageDialog`) on tab close and quit.
+  - **Adobe Tool Rail Visual Cues:** Top `»`/`«` single-column (`46pt`) / double-column (`78pt`) toolbar toggle, crisp bottom-right sub-tool disclosure triangles (`◢`) on all multi-tool groups, hover highlights, and **Quick Mask (`Q`)** + **Screen Mode (`F`)** toggle buttons below FG/BG swatches.
+  - **Context-Sensitive Tool Options Bar:** Dynamically switches between Brush sliders (`Size`, `Hardness`, `Opacity`), Selection combine modes (`New` | `Add` | `Sub` | `Int`) + `Feather` + `Tolerance`, Gradient styles (`Linear` | `Radial` | `Angle` | `Reflected` | `Diamond`), Crop (`Apply` / `Cancel`), and Navigation (`Fit Screen`, `100%`, `Rulers`).
+  - **Live Canvas Visual Cues & Context Menus:** Right-click canvas menus (quick brush size/hardness presets, selection actions, Free Transform, Duplicate Layer, View toggles), Photoshop Pixel Rulers (`Cmd/Ctrl+R`) with live `#2680EB` cursor hairlines, live dark floating HUD readout pills (`W / H`, `D / A`, `ΔX / ΔY`, `Zoom%`), Free Transform (`Cmd/Ctrl+T`) 8-handle Spectrum Blue bounding box + pivot, Quick Mask (`Q`) ruby-red overlay, Quick Compare (`\`) split divider with `Before`/`After` badges, and Color Sampler (`#1..#4`) numbered crosshair pins.
+  - **Layers Panel Upgrades:** Native OS symbolic eye visibility toggles (SF Symbols `eye`/`eye.slash` on macOS, `view-reveal-symbolic`/`view-conceal-symbolic` on Linux), double-click to rename layer, and right-click Photoshop Layer Context Menu.
+
+---
+
+## Verification Summary (Current `main` - `v0.3.3`)
 
 | Check | Status | Details |
 |---|---|---|
 | `cargo fmt --all -- --check` | PASS | 100% formatted across all 8 crates |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** across all 8 crates & all targets |
-| `cargo test --workspace` | PASS | **100% passing** across all 8 crates (including `russet-ui-core` 9/9, live PS 27.2.0 oracles, `.atn` DarkHaunted oracle, calibrated `reduce_noise` oracle) |
+| `cargo test --workspace` | PASS | **100% passing** across all 8 crates (`russet-ui-core` 12/12 with 732/732 zero-unhandled commands, live PS 27.2.0 oracles 130/130, 11-pack PanosFX `.atn` audit, `.atn` DarkHaunted oracle, calibrated `reduce_noise` oracle) |
 | `cargo test -p russet-gpu --no-default-features` | PASS | **4 tests** passing (deterministic CPU fallback parity) |
 | Native macOS AppKit Launch (`russet-app`) | PASS | Boots cleanly on Apple M3 Ultra Metal with zero `egui`/`eframe`/WebView |
 | Combined Live Pixel-Oracle Parity Audit (Photato 1089 vs. Russet) | PASS | **83 / 83 PASS (`100.00% <= 2 LSB`)**, **78 / 83 at `MAXERR 0`**, + **67 / 67 Extended `/v1` API E2E** |

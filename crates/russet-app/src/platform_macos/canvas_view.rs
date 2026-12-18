@@ -140,19 +140,11 @@ define_class!(
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
             let pos = self.local_point(event);
-            let vp = self.viewport_size();
-            let mods = self.modifiers_from_event(event);
             let uid = self.ivars().tab_uid.get();
             with_mac_app(|app| {
                 if let Some(tab_idx) = app.resolve_tab_index(uid) {
-                    let hints = app.session.on_pointer_down(
-                        tab_idx,
-                        pos,
-                        vp,
-                        PointerButton::Secondary,
-                        mods,
-                    );
-                    app.apply_hints(hints);
+                    app.session.active_tab = tab_idx;
+                    app.show_canvas_context_menu(self, pos);
                 }
             });
         }
@@ -524,6 +516,167 @@ impl RussetCanvasView {
                         bg.stroke();
                         draw_centered_label(glyph, br, 10.5);
                     }
+                }
+            }
+
+            // Free Transform (Cmd+T) 8-handle bounding box + center pivot
+            if let Some(q) = ov.transform_quad_screen {
+                let frame_path = NSBezierPath::bezierPath();
+                frame_path.moveToPoint(NSPoint::new(q[0].x as f64, q[0].y as f64));
+                frame_path.lineToPoint(NSPoint::new(q[1].x as f64, q[1].y as f64));
+                frame_path.lineToPoint(NSPoint::new(q[2].x as f64, q[2].y as f64));
+                frame_path.lineToPoint(NSPoint::new(q[3].x as f64, q[3].y as f64));
+                frame_path.closePath();
+                frame_path.setLineWidth(1.25);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.15, 0.50, 0.92, 1.0).setStroke();
+                frame_path.stroke();
+                let mids = [
+                    Point2::new((q[0].x + q[1].x) * 0.5, (q[0].y + q[1].y) * 0.5),
+                    Point2::new((q[1].x + q[2].x) * 0.5, (q[1].y + q[2].y) * 0.5),
+                    Point2::new((q[2].x + q[3].x) * 0.5, (q[2].y + q[3].y) * 0.5),
+                    Point2::new((q[3].x + q[0].x) * 0.5, (q[3].y + q[0].y) * 0.5),
+                ];
+                for pt in q.iter().chain(mids.iter()) {
+                    let hr = NSRect::new(
+                        NSPoint::new(pt.x as f64 - 3.5, pt.y as f64 - 3.5),
+                        NSSize::new(7.0, 7.0),
+                    );
+                    NSColor::whiteColor().setFill();
+                    NSBezierPath::fillRect(hr);
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.15, 0.50, 0.92, 1.0).setStroke();
+                    let bp = NSBezierPath::bezierPathWithRect(hr);
+                    bp.setLineWidth(1.2);
+                    bp.stroke();
+                }
+                let cx = (q[0].x + q[2].x) as f64 * 0.5;
+                let cy = (q[0].y + q[2].y) as f64 * 0.5;
+                let pivot = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(cx - 5.0, cy - 5.0),
+                    NSSize::new(10.0, 10.0),
+                ));
+                pivot.setLineWidth(1.1);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.15, 0.50, 0.92, 1.0).setStroke();
+                pivot.stroke();
+            }
+
+            // Quick Mask (Q) ruby-red translucent overlay + badge
+            if ov.quick_mask_active {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.85, 0.08, 0.12, 0.24).setFill();
+                NSBezierPath::fillRect(dest);
+                let pill = NSRect::new(
+                    NSPoint::new(bounds.size.width - 118.0, 10.0),
+                    NSSize::new(106.0, 22.0),
+                );
+                let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(pill, 4.0, 4.0);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.75, 0.10, 0.14, 0.92).setFill();
+                bg.fill();
+                draw_centered_label("Quick Mask (Q)", pill, 10.5);
+            }
+
+            // Quick Compare (\) vertical split divider + Before/After labels
+            if let Some(split) = ov.quick_compare_split {
+                let sx = dest.origin.x + dest.size.width * (split as f64).clamp(0.05, 0.95);
+                let line = NSBezierPath::bezierPath();
+                line.moveToPoint(NSPoint::new(sx, dest.origin.y));
+                line.lineToPoint(NSPoint::new(sx, dest.origin.y + dest.size.height));
+                line.setLineWidth(1.5);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.15, 0.50, 0.92, 1.0).setStroke();
+                line.stroke();
+                let before_r = NSRect::new(
+                    NSPoint::new(sx - 66.0, dest.origin.y + 8.0),
+                    NSSize::new(58.0, 20.0),
+                );
+                let after_r = NSRect::new(
+                    NSPoint::new(sx + 8.0, dest.origin.y + 8.0),
+                    NSSize::new(54.0, 20.0),
+                );
+                for (r, txt) in [(before_r, "Before"), (after_r, "After")] {
+                    let bp = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 3.0, 3.0);
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.12, 0.13, 0.15, 0.88).setFill();
+                    bp.fill();
+                    draw_centered_label(txt, r, 10.5);
+                }
+            }
+
+            // Color Sampler (#1..#4) numbered crosshair pins
+            for &(sp, num) in &ov.color_samplers {
+                let x = sp.x as f64;
+                let y = sp.y as f64;
+                let ch = NSBezierPath::bezierPath();
+                ch.moveToPoint(NSPoint::new(x - 6.0, y));
+                ch.lineToPoint(NSPoint::new(x + 6.0, y));
+                ch.moveToPoint(NSPoint::new(x, y - 6.0));
+                ch.lineToPoint(NSPoint::new(x, y + 6.0));
+                ch.setLineWidth(1.2);
+                NSColor::whiteColor().setStroke();
+                ch.stroke();
+                let nr = NSRect::new(NSPoint::new(x + 4.0, y + 2.0), NSSize::new(18.0, 14.0));
+                draw_centered_label(&format!("#{num}"), nr, 9.5);
+            }
+
+            // Live Adobe Photoshop dark floating HUD readout pill near cursor
+            if let Some((hp, ref text)) = ov.hud_pill {
+                let pw = (text.len() as f64 * 6.5 + 18.0).max(86.0);
+                let pr = NSRect::new(
+                    NSPoint::new(
+                        (hp.x as f64 + 18.0).min(bounds.size.width - pw - 8.0),
+                        (hp.y as f64 + 18.0).min(bounds.size.height - 30.0),
+                    ),
+                    NSSize::new(pw, 22.0),
+                );
+                let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(pr, 4.0, 4.0);
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.11, 0.12, 0.14, 0.92).setFill();
+                bg.fill();
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.32, 0.34, 0.38, 1.0).setStroke();
+                bg.setLineWidth(1.0);
+                bg.stroke();
+                draw_centered_label(text, pr, 10.5);
+            }
+
+            // Photoshop Pixel Rulers (Cmd+R) along top & left 18pt strips + live cursor tick
+            if ov.show_rulers {
+                let rw = 18.0;
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.17, 0.17, 0.18, 0.96).setFill();
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(bounds.size.width, rw),
+                ));
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(rw, bounds.size.height),
+                ));
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.47, 0.50, 0.9).setStroke();
+                let step_px = (50.0 / ov.zoom.max(0.1) as f64).clamp(10.0, 200.0);
+                let ticks = NSBezierPath::bezierPath();
+                ticks.setLineWidth(0.75);
+                let mut px = 0.0;
+                while px <= ov.doc_size.x as f64 {
+                    let sx = dest.origin.x + px * ov.zoom as f64;
+                    if sx >= rw && sx <= bounds.size.width {
+                        ticks.moveToPoint(NSPoint::new(sx, rw - 6.0));
+                        ticks.lineToPoint(NSPoint::new(sx, rw));
+                    }
+                    px += step_px;
+                }
+                let mut py = 0.0;
+                while py <= ov.doc_size.y as f64 {
+                    let sy = dest.origin.y + py * ov.zoom as f64;
+                    if sy >= rw && sy <= bounds.size.height {
+                        ticks.moveToPoint(NSPoint::new(rw - 6.0, sy));
+                        ticks.lineToPoint(NSPoint::new(rw, sy));
+                    }
+                    py += step_px;
+                }
+                ticks.stroke();
+                if let Some(cp) = ov.cursor_pos {
+                    let trk = NSBezierPath::bezierPath();
+                    trk.setLineWidth(1.2);
+                    trk.moveToPoint(NSPoint::new(cp.x as f64, 0.0));
+                    trk.lineToPoint(NSPoint::new(cp.x as f64, rw));
+                    trk.moveToPoint(NSPoint::new(0.0, cp.y as f64));
+                    trk.lineToPoint(NSPoint::new(rw, cp.y as f64));
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.15, 0.50, 0.92, 1.0).setStroke();
+                    trk.stroke();
                 }
             }
         });

@@ -45,6 +45,7 @@ objc2-core-graphics = { version = "0.3", features = [
     "CGImage",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSAlert",
     "NSAppearance",
     "NSApplication",
     "NSAttributedString",

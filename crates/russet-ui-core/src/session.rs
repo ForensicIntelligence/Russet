@@ -125,10 +125,34 @@ impl DocTab {
     }
 
     pub fn display_title(&self) -> String {
+        let mode = match self.doc.color_mode {
+            russet_core::ColorMode::Rgb => "RGB",
+            russet_core::ColorMode::Cmyk => "CMYK",
+            russet_core::ColorMode::Lab => "Lab",
+            russet_core::ColorMode::Grayscale => "Gray",
+            russet_core::ColorMode::Duotone => "Duotone",
+            russet_core::ColorMode::Indexed => "Index",
+            russet_core::ColorMode::Multichannel => "Multi",
+            russet_core::ColorMode::Bitmap => "Bitmap",
+        };
+        let bits = match self.doc.depth {
+            PixelDepth::U8 => "8",
+            PixelDepth::U16 => "16",
+            PixelDepth::F32 => "32",
+        };
+        let layer_name = self
+            .doc
+            .active_layer_id
+            .and_then(|id| self.doc.layers.iter().find(|l| l.id == id))
+            .map(|l| l.name.as_str())
+            .unwrap_or("No layer");
         format!(
-            "{} @ {:.0}%{}",
+            "{} @ {:.0}% ({}, {}/{}){}",
             self.doc.name,
             self.zoom * 100.0,
+            layer_name,
+            mode,
+            bits,
             if self.dirty { " *" } else { "" }
         )
     }
@@ -214,6 +238,11 @@ pub struct RussetSession {
     pub quick_mask_mode: bool,
     pub scrubby_zoom: bool,
     pub open_as_tabs: bool,
+    pub double_column_rail: bool,
+    pub quick_compare: bool,
+    pub quick_compare_split: f32,
+    pub free_transform_active: bool,
+    pub color_samplers: Vec<Point2>,
     pub status_message: String,
     pub active_dialog: Option<ActiveDialogState>,
     dialog_backup: Option<(usize, LayerId, Surface)>,
@@ -278,6 +307,11 @@ impl RussetSession {
             quick_mask_mode: false,
             scrubby_zoom: true,
             open_as_tabs: true,
+            double_column_rail: false,
+            quick_compare: false,
+            quick_compare_split: 0.5,
+            free_transform_active: false,
+            color_samplers: Vec::new(),
             status_message,
             active_dialog: None,
             dialog_backup: None,
@@ -314,6 +348,19 @@ impl RussetSession {
         self.marquee_drag.is_some()
             || !self.lasso_points.is_empty()
             || self.tabs.iter().any(|t| t.doc.selection.is_some())
+    }
+
+    pub fn has_dirty_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| t.dirty)
+    }
+
+    pub fn cycle_tab(&mut self, delta: isize) {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let next = ((self.active_tab as isize + delta).rem_euclid(len as isize)) as usize;
+        self.active_tab = next;
     }
 
     pub fn new_document(
@@ -940,6 +987,14 @@ impl RussetSession {
         }
 
         match dlg.spec.kind {
+            DialogKind::RenameLayer => {
+                let new_name = dlg.text("name", "").trim().to_string();
+                if !new_name.is_empty() {
+                    if let Some(id) = self.active_tab_ref().and_then(|t| t.doc.active_layer_id) {
+                        self.rename_layer(id, new_name);
+                    }
+                }
+            }
             DialogKind::NewDocument => {
                 let name = dlg.text("name", "Untitled-1");
                 let w = dlg.int("width", 1920).clamp(1, 30000) as u32;
@@ -1284,9 +1339,18 @@ impl RussetSession {
             }
             ActiveTool::ColorSampler => {
                 self.sample_color_at(tab_idx, pt, false);
+                if self.color_samplers.len() >= 4 {
+                    self.color_samplers.remove(0);
+                }
+                self.color_samplers.push(pt);
                 self.status_message = format!(
-                    "Color Sampler at ({:.0}, {:.0}) RGB({},{},{})",
-                    pt.x, pt.y, self.fg_color[0], self.fg_color[1], self.fg_color[2]
+                    "Color Sampler #{} at ({:.0}, {:.0}) RGB({},{},{})",
+                    self.color_samplers.len(),
+                    pt.x,
+                    pt.y,
+                    self.fg_color[0],
+                    self.fg_color[1],
+                    self.fg_color[2]
                 );
                 hints.sync_panels = true;
             }
@@ -1796,9 +1860,28 @@ impl RussetSession {
             }
         }
 
+        // Ctrl+Tab / Ctrl+Shift+Tab: Photoshop-identical document tab cycling
+        if mods.ctrl && key == KeyCode::Tab {
+            self.cycle_tab(if mods.shift { -1 } else { 1 });
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+
         // Command chords
         if mods.cmd {
             return match key {
+                KeyCode::Char('`') => {
+                    self.cycle_tab(if mods.shift { -1 } else { 1 });
+                    (CommandOutcome::Handled, UpdateHints::all())
+                }
+                KeyCode::Char('t') => {
+                    self.free_transform_active = !self.free_transform_active;
+                    self.status_message = if self.free_transform_active {
+                        "Free Transform (drag handles, Enter to commit, Esc to cancel)".into()
+                    } else {
+                        "Free Transform committed".into()
+                    };
+                    (CommandOutcome::Handled, UpdateHints::all())
+                }
                 KeyCode::Char('n') if mods.shift => self.execute_command("ps.layer.new.layer"),
                 KeyCode::Char('n') => self.execute_command("ps.file.new"),
                 KeyCode::Char('o') => self.execute_command("ps.file.open"),
@@ -1896,6 +1979,7 @@ impl RussetSession {
             KeyCode::Escape => {
                 self.marquee_drag = None;
                 self.lasso_points.clear();
+                self.free_transform_active = false;
                 if let Some(tab) = self.active_tab_mut() {
                     tab.crop_rect = None;
                 }
@@ -1903,11 +1987,17 @@ impl RussetSession {
                     CommandOutcome::Handled,
                     UpdateHints {
                         redraw_canvas: true,
+                        sync_panels: true,
                         ..Default::default()
                     },
                 )
             }
             KeyCode::Enter => {
+                if self.free_transform_active {
+                    self.free_transform_active = false;
+                    self.status_message = "Free Transform committed".into();
+                    return (CommandOutcome::Handled, UpdateHints::all());
+                }
                 if self.lasso_points.len() >= 3 {
                     let pts = std::mem::take(&mut self.lasso_points);
                     if let Some((w, h)) = self.active_tab_ref().map(|t| (t.doc.width, t.doc.height))
@@ -2036,6 +2126,15 @@ impl RussetSession {
                         self.status_message = self.screen_mode.label().into();
                         (CommandOutcome::Handled, UpdateHints::all())
                     }
+                    '\\' => {
+                        self.quick_compare = !self.quick_compare;
+                        self.status_message = if self.quick_compare {
+                            "Quick Compare ON (\\ to exit)".into()
+                        } else {
+                            "Quick Compare OFF".into()
+                        };
+                        (CommandOutcome::Handled, UpdateHints::all())
+                    }
                     _ => {
                         let s = lc.to_string();
                         let prev = self.tool;
@@ -2075,8 +2174,30 @@ impl RussetSession {
         frame.canvas_center = center;
         frame.canvas_size = Vec2::new(doc_w * zoom, doc_h * zoom);
         frame.view_rotation_rad = rot;
-
+        frame.show_rulers = self.show_rulers;
+        frame.zoom = zoom;
+        frame.doc_size = Vec2::new(doc_w, doc_h);
+        frame.quick_mask_active = self.quick_mask_mode;
+        frame.quick_compare_split = if self.quick_compare {
+            Some(self.quick_compare_split)
+        } else {
+            None
+        };
         let c2s = |p: Point2| canvas_to_screen(p.x, p.y, center, doc_w, doc_h, zoom, rot);
+        frame.color_samplers = self
+            .color_samplers
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (c2s(p), i + 1))
+            .collect();
+        if self.free_transform_active && tab_idx == self.active_tab {
+            frame.transform_quad_screen = Some([
+                c2s(Point2::new(0.0, 0.0)),
+                c2s(Point2::new(doc_w, 0.0)),
+                c2s(Point2::new(doc_w, doc_h)),
+                c2s(Point2::new(0.0, doc_h)),
+            ]);
+        }
 
         // Committed selection marching ants (hidden while replacing with new marquee)
         let replacing = tab_idx == self.active_tab
@@ -2119,6 +2240,9 @@ impl RussetSession {
                     ];
                     frame.live_ants_polylines.push((pts, true));
                 }
+                if let Some(hp) = self.last_pointer_screen {
+                    frame.hud_pill = Some((hp, format!("W: {:.0} px   H: {:.0} px", r.w, r.h)));
+                }
             }
             if !self.lasso_points.is_empty() {
                 let mut pts: Vec<Point2> = self.lasso_points.iter().map(|&p| c2s(p)).collect();
@@ -2137,6 +2261,32 @@ impl RussetSession {
                         b
                     };
                     frame.vector_line = Some((c2s(a), c2s(b)));
+                    if let Some(hp) = self.last_pointer_screen {
+                        let dist = a.distance(b);
+                        let deg = (b.y - a.y).atan2(b.x - a.x).to_degrees();
+                        frame.hud_pill = Some((hp, format!("D: {:.1} px   A: {:.1}°", dist, deg)));
+                    }
+                }
+            }
+            if let Some((origin, _, _, _, _)) = self.move_origin {
+                if let (Some(hp), Some(cur)) = (
+                    self.last_pointer_screen,
+                    self.last_pointer_screen
+                        .map(|sp| screen_to_canvas(sp, center, doc_w, doc_h, zoom, rot)),
+                ) {
+                    frame.hud_pill = Some((
+                        hp,
+                        format!(
+                            "ΔX: {:+.0} px   ΔY: {:+.0} px",
+                            cur.x - origin.x,
+                            cur.y - origin.y
+                        ),
+                    ));
+                }
+            }
+            if self.zoom_drag.is_some() {
+                if let Some(hp) = self.last_pointer_screen {
+                    frame.hud_pill = Some((hp, format!("{:.0}%", zoom * 100.0)));
                 }
             }
         }

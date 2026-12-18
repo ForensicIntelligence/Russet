@@ -18,9 +18,9 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Adjustment, Align, Box as GtkBox, Button, CheckButton, ColorDialog, ColorDialogButton,
-    CssProvider, DrawingArea, DropDown, GestureClick, Label, Orientation, PopoverMenu,
-    PopoverMenuBar, Scale, ScrolledWindow, Separator, StringList, Window,
+    Adjustment, Align, Box as GtkBox, Button, ColorDialog, ColorDialogButton, CssProvider,
+    DrawingArea, DropDown, GestureClick, Grid, Label, Orientation, PopoverMenu, PopoverMenuBar,
+    Scale, ScrolledWindow, Separator, StringList, Window,
 };
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -28,8 +28,8 @@ use libadwaita::prelude::*;
 use russet_core::BlendMode;
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
-    build_full_menu_tree, ActiveTool, CommandOutcome, MenuBarPrefs, MenuNode, RussetSession,
-    UpdateHints,
+    build_full_menu_tree, ActiveTool, CommandOutcome, GradientStyleUi, MenuBarPrefs, MenuNode,
+    Point2, RussetSession, SelectionCombineMode, UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -55,8 +55,8 @@ window, .russet-root {
     border-left: 1px solid #1E1E1E;
 }
 .russet-tabbar {
-    background-color: #2B2B2B;
-    border-bottom: 1px solid #1E1E1E;
+    background-color: #262626;
+    border-bottom: 1px solid #1C1C1C;
 }
 .russet-statusbar {
     background-color: #2B2B2B;
@@ -65,12 +65,13 @@ window, .russet-root {
 }
 button.russet-tool-btn {
     min-width: 34px;
-    min-height: 26px;
-    padding: 2px;
+    min-height: 25px;
+    padding: 1px 2px;
     background: transparent;
     border: 1px solid transparent;
     border-radius: 4px;
     color: #B8BCC2;
+    font-size: 11px;
 }
 button.russet-tool-btn:hover {
     background-color: #4A4C52;
@@ -79,19 +80,34 @@ button.russet-tool-btn:hover {
 button.russet-tool-active {
     background-color: #1E1F23;
     border: 1.5px solid #2680EB;
-    border-left: 3px solid #2680EB;
     color: #FFFFFF;
 }
-button.russet-doc-tab {
-    background-color: #2B2B2B;
-    border: 1px solid #1E1E1E;
+button.russet-quick-mask-active {
+    background-color: #D92638;
+    color: #FFFFFF;
     border-radius: 4px;
-    padding: 2px 8px;
+}
+.russet-doc-tab-cell {
+    background-color: #2A2A2A;
+    border-right: 1px solid #1C1C1C;
+    border-top: 2px solid transparent;
+    border-radius: 0px;
+}
+.russet-doc-tab-cell-active {
+    background-color: #383838;
+    border-right: 1px solid #1C1C1C;
+    border-top: 2px solid #2680EB;
+    border-radius: 0px;
+}
+button.russet-doc-tab {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 2px 6px;
     font-size: 11px;
+    color: #A8ACB2;
 }
 button.russet-doc-tab-active {
-    background-color: #383838;
-    border: 1px solid #2680EB;
     color: #FFFFFF;
 }
 .russet-layer-selected {
@@ -128,6 +144,8 @@ pub struct LinuxAppState {
     pub in_app_menubar: PopoverMenuBar,
     pub options_bar: GtkBox,
     pub tool_rail: GtkBox,
+    pub rail_col_toggle: Button,
+    pub tool_grid: Grid,
     pub tab_bar: GtkBox,
     pub main_canvas: DrawingArea,
     pub dock_panel: GtkBox,
@@ -140,9 +158,17 @@ pub struct LinuxAppState {
     pub opt_hard_label: Label,
     pub opt_op_scale: Scale,
     pub opt_op_label: Label,
+    pub opt_sel_box: GtkBox,
+    pub opt_feather_label: Label,
+    pub opt_feather_scale: Scale,
+    pub opt_grad_box: GtkBox,
+    pub opt_nav_box: GtkBox,
+    pub opt_crop_box: GtkBox,
     pub tool_buttons: Vec<(usize, Button)>,
     pub fg_btn: ColorDialogButton,
     pub bg_btn: ColorDialogButton,
+    pub quick_mask_btn: Button,
+    pub screen_mode_btn: Button,
     pub floating_windows: HashMap<u64, FloatingGtkWindow>,
     pub about_window: Option<Window>,
     pub active_dialog: Option<GtkDialogHandle>,
@@ -253,20 +279,185 @@ impl LinuxAppState {
                 self.sync_active_dialog();
             }
             CommandOutcome::CloseTab(idx) => {
-                self.session.close_tab_force(idx);
-                self.sync_floating_windows();
-                self.refresh_chrome();
-                self.invalidate_all_canvases();
+                self.request_close_tab(idx);
             }
             CommandOutcome::MenuBarChanged => {
                 self.apply_menu_bar_prefs();
             }
             CommandOutcome::RequestQuit => {
-                self.app.quit();
+                self.request_quit_app();
             }
         }
         self.apply_hints(hints);
         self.sync_floating_windows();
+    }
+
+    pub fn request_close_tab(&mut self, idx: usize) {
+        let Some((uid, name, dirty)) = self
+            .session
+            .tabs
+            .get(idx)
+            .map(|t| (t.uid, t.doc.name.clone(), t.dirty))
+        else {
+            return;
+        };
+        if !dirty {
+            self.session.close_tab_force(idx);
+            self.sync_floating_windows();
+            self.refresh_chrome();
+            self.invalidate_all_canvases();
+            return;
+        }
+        let heading = format!("Save changes to \"{}\" before closing?", name);
+        let dlg = adw::MessageDialog::new(
+            Some(&self.window),
+            Some(&heading),
+            Some("If you don't save, your changes will be lost."),
+        );
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("discard", "Don't Save");
+        dlg.add_response("save", "Save");
+        dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        dlg.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("save"));
+        dlg.set_close_response("cancel");
+        dlg.connect_response(None, move |_, resp| {
+            with_linux_app(|app| {
+                let Some(pos) = app.session.tabs.iter().position(|t| t.uid == uid) else {
+                    return;
+                };
+                match resp {
+                    "save" => {
+                        app.session.active_tab = pos;
+                        let existing = app.session.tabs[pos].file_path.clone();
+                        let saved = if let Some(p) = existing {
+                            app.session.save_active_to(&p).is_ok()
+                        } else {
+                            let suggested = format!("{}.png", app.session.tabs[pos].doc.name);
+                            if let Some(p) =
+                                rfd::FileDialog::new().set_file_name(&suggested).save_file()
+                            {
+                                app.session.save_active_to(&p).is_ok()
+                            } else {
+                                false
+                            }
+                        };
+                        if saved {
+                            app.session.close_tab_force(pos);
+                            app.sync_floating_windows();
+                            app.refresh_chrome();
+                            app.invalidate_all_canvases();
+                        }
+                    }
+                    "discard" => {
+                        app.session.close_tab_force(pos);
+                        app.sync_floating_windows();
+                        app.refresh_chrome();
+                        app.invalidate_all_canvases();
+                    }
+                    _ => {}
+                }
+            });
+        });
+        dlg.present();
+    }
+
+    pub fn request_quit_app(&self) {
+        if !self.session.has_dirty_tabs() {
+            self.app.quit();
+            return;
+        }
+        let dirty_count = self.session.tabs.iter().filter(|t| t.dirty).count();
+        let heading = format!(
+            "You have {} unsaved document{}. Quit Russet?",
+            dirty_count,
+            if dirty_count == 1 { "" } else { "s" }
+        );
+        let dlg = adw::MessageDialog::new(
+            Some(&self.window),
+            Some(&heading),
+            Some("Unsaved changes will be lost if you quit without saving."),
+        );
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("quit", "Discard & Quit");
+        dlg.set_response_appearance("quit", adw::ResponseAppearance::Destructive);
+        dlg.set_default_response(Some("cancel"));
+        dlg.set_close_response("cancel");
+        dlg.connect_response(None, move |_, resp| {
+            if resp == "quit" {
+                with_linux_app(|app| app.app.quit());
+            }
+        });
+        dlg.present();
+    }
+
+    pub fn show_canvas_context_menu(&self, anchor: &DrawingArea, pos: Point2) {
+        let menu = gio::Menu::new();
+        let add_item = |sec: &gio::Menu, label: &str, cmd: &str| {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(Some("app.cmd"), Some(&cmd.to_variant()));
+            sec.append_item(&item);
+        };
+
+        if self.session.tool.is_brush_tool() {
+            let sz_sec = gio::Menu::new();
+            for &sz in &[6, 16, 32, 64, 128, 256] {
+                add_item(
+                    &sz_sec,
+                    &format!("Brush Size: {sz} px"),
+                    &format!("__brush_size__{sz}"),
+                );
+            }
+            menu.append_section(None, &sz_sec);
+            let hd_sec = gio::Menu::new();
+            for &(lbl, pct) in &[
+                ("Hardness: 0% (Soft)", 0),
+                ("Hardness: 50% (Medium)", 50),
+                ("Hardness: 85% (Crisp)", 85),
+                ("Hardness: 100% (Hard)", 100),
+            ] {
+                add_item(&hd_sec, lbl, &format!("__brush_hard__{pct}"));
+            }
+            menu.append_section(None, &hd_sec);
+        } else if self.session.tool.is_selection_tool()
+            || self
+                .session
+                .active_tab_ref()
+                .and_then(|t| t.doc.selection.as_ref())
+                .is_some()
+        {
+            let sel_sec = gio::Menu::new();
+            add_item(&sel_sec, "Deselect (Ctrl+D)", "select.deselect");
+            add_item(&sel_sec, "Select Inverse (Shift+Ctrl+I)", "select.inverse");
+            add_item(&sel_sec, "Feather...", "select.feather");
+            add_item(&sel_sec, "Fill...", "edit.fill");
+            add_item(&sel_sec, "Stroke...", "ps.edit.stroke");
+            menu.append_section(None, &sel_sec);
+        }
+
+        let gen_sec = gio::Menu::new();
+        add_item(&gen_sec, "Free Transform (Ctrl+T)", "edit.free_transform");
+        add_item(&gen_sec, "Duplicate Layer (Ctrl+J)", "layer.duplicate");
+        add_item(&gen_sec, "New Layer", "ps.layer.new.layer");
+        menu.append_section(None, &gen_sec);
+
+        let view_sec = gio::Menu::new();
+        add_item(&view_sec, "Fit on Screen (Ctrl+0)", "view.fit");
+        add_item(&view_sec, "100% (Ctrl+1)", "view.actual");
+        add_item(&view_sec, "Toggle Rulers (Ctrl+R)", "view.rulers");
+        add_item(&view_sec, "Toggle Quick Compare (\\)", "__quick_compare__");
+        menu.append_section(None, &view_sec);
+
+        let pop = PopoverMenu::from_model(Some(&menu));
+        pop.set_parent(anchor);
+        pop.set_has_arrow(false);
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(
+            pos.x.round() as i32,
+            pos.y.round() as i32,
+            1,
+            1,
+        )));
+        pop.popup();
     }
 
     pub fn show_about_window(&mut self) {
@@ -382,8 +573,26 @@ impl LinuxAppState {
     }
 
     fn refresh_tool_rail(&self) {
+        let dbl = self.session.double_column_rail;
+        self.tool_rail
+            .set_size_request(if dbl { 78 } else { 46 }, -1);
+        self.rail_col_toggle.set_label(if dbl { "«" } else { "»" });
+
+        // Reflow 21 tool buttons in 1 or 2 columns inside `tool_grid`
+        for (_, btn) in &self.tool_buttons {
+            if btn.parent().is_some() {
+                self.tool_grid.remove(btn);
+            }
+        }
         let active = self.session.tool;
-        for (gidx, btn) in &self.tool_buttons {
+        for (i, (gidx, btn)) in self.tool_buttons.iter().enumerate() {
+            let (col, row) = if dbl {
+                ((i % 2) as i32, (i / 2) as i32)
+            } else {
+                (0, i as i32)
+            };
+            self.tool_grid.attach(btn, col, row, 1, 1);
+
             let group = ActiveTool::GROUPS[*gidx];
             let is_active = group.contains(&active);
             let shown = if is_active {
@@ -396,12 +605,17 @@ impl LinuxAppState {
                     .unwrap_or(group[0])
             };
             let sc = shown.shortcut();
-            let lbl = if !sc.is_empty() {
+            let base = if !sc.is_empty() {
                 sc
             } else {
                 &shown.title()[..1]
             };
-            btn.set_label(lbl);
+            let lbl = if group.len() > 1 {
+                format!("{base}◢")
+            } else {
+                base.to_string()
+            };
+            btn.set_label(&lbl);
             let tip = if !sc.is_empty() {
                 format!("{} ({}) - Right-click for sub-tools", shown.title(), sc)
             } else {
@@ -428,6 +642,15 @@ impl LinuxAppState {
             bg[2] as f32 / 255.0,
             1.0,
         ));
+        if self.session.quick_mask_mode {
+            self.quick_mask_btn
+                .add_css_class("russet-quick-mask-active");
+        } else {
+            self.quick_mask_btn
+                .remove_css_class("russet-quick-mask-active");
+        }
+        self.screen_mode_btn
+            .set_tooltip_text(Some(&format!("{} (F)", self.session.screen_mode.label())));
     }
 
     fn refresh_options_labels(&self) {
@@ -439,22 +662,50 @@ impl LinuxAppState {
             tool.title().to_string()
         };
         self.opt_tool_label.set_text(&txt);
-        self.opt_size_scale
-            .set_value(self.session.brush.size as f64);
-        self.opt_size_label
-            .set_text(&format!("Size: {:.0} px", self.session.brush.size));
-        self.opt_hard_scale
-            .set_value((self.session.brush.hardness * 100.0) as f64);
-        self.opt_hard_label.set_text(&format!(
-            "Hardness: {:.0}%",
-            self.session.brush.hardness * 100.0
-        ));
-        self.opt_op_scale
-            .set_value((self.session.brush.opacity * 100.0) as f64);
-        self.opt_op_label.set_text(&format!(
-            "Opacity: {:.0}%",
-            self.session.brush.opacity * 100.0
-        ));
+
+        let is_brush = tool.is_brush_tool();
+        let is_sel = tool.is_selection_tool();
+        let is_grad = tool == ActiveTool::Gradient;
+        let is_crop = matches!(tool, ActiveTool::Crop | ActiveTool::PerspectiveCrop);
+        let is_nav = !is_brush && !is_sel && !is_grad && !is_crop;
+
+        self.opt_size_label.set_visible(is_brush);
+        self.opt_size_scale.set_visible(is_brush);
+        self.opt_hard_label.set_visible(is_brush);
+        self.opt_hard_scale.set_visible(is_brush);
+        self.opt_op_label.set_visible(is_brush || is_grad);
+        self.opt_op_scale.set_visible(is_brush || is_grad);
+        self.opt_sel_box.set_visible(is_sel);
+        self.opt_grad_box.set_visible(is_grad);
+        self.opt_crop_box.set_visible(is_crop);
+        self.opt_nav_box.set_visible(is_nav);
+
+        if is_brush || is_grad {
+            self.opt_size_scale
+                .set_value(self.session.brush.size as f64);
+            self.opt_size_label
+                .set_text(&format!("Size: {:.0} px", self.session.brush.size));
+            self.opt_hard_scale
+                .set_value((self.session.brush.hardness * 100.0) as f64);
+            self.opt_hard_label.set_text(&format!(
+                "Hardness: {:.0}%",
+                self.session.brush.hardness * 100.0
+            ));
+            self.opt_op_scale
+                .set_value((self.session.brush.opacity * 100.0) as f64);
+            self.opt_op_label.set_text(&format!(
+                "Opacity: {:.0}%",
+                self.session.brush.opacity * 100.0
+            ));
+        }
+        if is_sel {
+            self.opt_feather_scale
+                .set_value(self.session.sel_opts.feather_px as f64);
+            self.opt_feather_label.set_text(&format!(
+                "Feather: {:.0} px",
+                self.session.sel_opts.feather_px
+            ));
+        }
     }
 
     fn rebuild_tab_bar(&self) {
@@ -462,17 +713,25 @@ impl LinuxAppState {
         let active_idx = self.session.active_tab;
         for (i, tab) in self.session.tabs.iter().enumerate() {
             let uid = tab.uid;
-            let pill = GtkBox::new(Orientation::Horizontal, 2);
+            let is_active = i == active_idx;
+            let is_floating = tab.floating;
+            let cell = GtkBox::new(Orientation::Horizontal, 0);
+            cell.add_css_class(if is_active {
+                "russet-doc-tab-cell-active"
+            } else {
+                "russet-doc-tab-cell"
+            });
             let title = format!(
                 "{}{}",
                 tab.display_title(),
-                if tab.floating { " [Float]" } else { "" }
+                if is_floating { " [Float]" } else { "" }
             );
             let btn = Button::with_label(&title);
             btn.add_css_class("russet-doc-tab");
-            if i == active_idx {
+            if is_active {
                 btn.add_css_class("russet-doc-tab-active");
             }
+            btn.set_tooltip_text(Some("Click to switch · Right-click for Tab Options"));
             btn.connect_clicked(move |_| {
                 with_linux_app(|app| {
                     if let Some(pos) = app.session.tabs.iter().position(|t| t.uid == uid) {
@@ -482,21 +741,64 @@ impl LinuxAppState {
                     }
                 });
             });
+
+            // Right-click Adobe Tab Context Menu
+            let rclick = GestureClick::new();
+            rclick.set_button(3);
+            let btn_anchor = btn.clone();
+            rclick.connect_pressed(move |_, _, _, _| {
+                let menu = gio::Menu::new();
+                let add = |sec: &gio::Menu, label: &str, cmd: String| {
+                    let item = gio::MenuItem::new(Some(label), None);
+                    item.set_action_and_target_value(Some("app.cmd"), Some(&cmd.to_variant()));
+                    sec.append_item(&item);
+                };
+                let s1 = gio::Menu::new();
+                add(&s1, "Close (Ctrl+W)", format!("__tab_close__{uid}"));
+                add(&s1, "Close Others", format!("__tab_close_others__{uid}"));
+                add(&s1, "Close All", "__tab_close_all__".to_string());
+                menu.append_section(None, &s1);
+                let s2 = gio::Menu::new();
+                add(
+                    &s2,
+                    if is_floating {
+                        "Move to Main Window (Dock Tab)"
+                    } else {
+                        "Float in Window"
+                    },
+                    format!("__tab_float__{uid}"),
+                );
+                add(
+                    &s2,
+                    "Consolidate All to Tabs",
+                    "__tab_consolidate__".to_string(),
+                );
+                menu.append_section(None, &s2);
+                let s3 = gio::Menu::new();
+                add(&s3, "Duplicate...", "ps.image.duplicate".to_string());
+                add(&s3, "Image Size...", "image.size".to_string());
+                add(&s3, "Canvas Size...", "image.canvas_size".to_string());
+                menu.append_section(None, &s3);
+
+                let pop = PopoverMenu::from_model(Some(&menu));
+                pop.set_parent(&btn_anchor);
+                pop.popup();
+            });
+            btn.add_controller(rclick);
+
             let close_btn = Button::with_label("×");
             close_btn.add_css_class("flat");
+            close_btn.set_tooltip_text(Some("Close Tab (Ctrl+W)"));
             close_btn.connect_clicked(move |_| {
                 with_linux_app(|app| {
                     if let Some(pos) = app.session.tabs.iter().position(|t| t.uid == uid) {
-                        app.session.close_tab_force(pos);
-                        app.sync_floating_windows();
-                        app.refresh_chrome();
-                        app.invalidate_all_canvases();
+                        app.request_close_tab(pos);
                     }
                 });
             });
-            pill.append(&btn);
-            pill.append(&close_btn);
-            self.tab_bar.append(&pill);
+            cell.append(&btn);
+            cell.append(&close_btn);
+            self.tab_bar.append(&cell);
         }
 
         let spacer = GtkBox::new(Orientation::Horizontal, 0);
@@ -621,18 +923,27 @@ impl LinuxAppState {
             if selected {
                 row.add_css_class("russet-layer-selected");
             }
-            let eye = CheckButton::new();
-            eye.set_active(layer.visible);
-            eye.connect_toggled(move |b| {
-                let vis = b.is_active();
+            let eye = Button::from_icon_name(if layer.visible {
+                "view-reveal-symbolic"
+            } else {
+                "view-conceal-symbolic"
+            });
+            eye.add_css_class("flat");
+            eye.set_tooltip_text(Some("Toggle Layer Visibility"));
+            let cur_vis = layer.visible;
+            eye.connect_clicked(move |_| {
                 with_linux_app(|app| {
-                    app.session.set_layer_visibility(lid, vis);
+                    app.session.set_layer_visibility(lid, !cur_vis);
+                    app.rebuild_dock_body();
                     app.invalidate_all_canvases();
                 });
             });
             let name_btn = Button::with_label(&layer.name);
             name_btn.add_css_class("flat");
             name_btn.set_hexpand(true);
+            name_btn.set_tooltip_text(Some(
+                "Click to select · Double-click to rename · Right-click for Layer Options",
+            ));
             name_btn.connect_clicked(move |_| {
                 with_linux_app(|app| {
                     app.session.select_layer(lid, false, false);
@@ -640,6 +951,57 @@ impl LinuxAppState {
                     app.invalidate_all_canvases();
                 });
             });
+            let dbl_click = GestureClick::new();
+            dbl_click.set_button(1);
+            dbl_click.connect_pressed(move |_, n_press, _, _| {
+                if n_press >= 2 {
+                    with_linux_app(|app| {
+                        app.session.select_layer(lid, false, false);
+                        let (outcome, hints) = app.session.execute_command("ps.layer.rename_layer");
+                        app.handle_command_outcome(outcome, hints);
+                    });
+                }
+            });
+            name_btn.add_controller(dbl_click);
+
+            let rclick = GestureClick::new();
+            rclick.set_button(3);
+            let nb_anchor = name_btn.clone();
+            rclick.connect_pressed(move |_, _, _, _| {
+                with_linux_app(|app| {
+                    app.session.select_layer(lid, false, false);
+                    app.rebuild_dock_body();
+                });
+                let menu = gio::Menu::new();
+                let add = |sec: &gio::Menu, label: &str, cmd: &str| {
+                    let item = gio::MenuItem::new(Some(label), None);
+                    item.set_action_and_target_value(Some("app.cmd"), Some(&cmd.to_variant()));
+                    sec.append_item(&item);
+                };
+                let s1 = gio::Menu::new();
+                add(&s1, "Rename Layer...", "ps.layer.rename_layer");
+                add(&s1, "Duplicate Layer (Ctrl+J)", "layer.duplicate");
+                add(&s1, "Delete Layer", "layer.delete");
+                menu.append_section(None, &s1);
+                let s2 = gio::Menu::new();
+                add(&s2, "New Layer", "ps.layer.new.layer");
+                add(&s2, "Group Layers (Ctrl+G)", "ps.layer.group_layers");
+                add(&s2, "Merge Down (Ctrl+E)", "ps.layer.merge_down");
+                add(&s2, "Flatten Image", "ps.layer.flatten_image");
+                menu.append_section(None, &s2);
+                let s3 = gio::Menu::new();
+                add(
+                    &s3,
+                    "Blending Options / Layer Style...",
+                    "ps.layer.layer_style.blending_options",
+                );
+                menu.append_section(None, &s3);
+                let pop = PopoverMenu::from_model(Some(&menu));
+                pop.set_parent(&nb_anchor);
+                pop.popup();
+            });
+            name_btn.add_controller(rclick);
+
             row.append(&eye);
             row.append(&name_btn);
             list_box.append(&row);
@@ -897,6 +1259,75 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                             st.refresh_status_bar();
                         }
                     }
+                    other if other.starts_with("__brush_size__") => {
+                        if let Ok(sz) = other["__brush_size__".len()..].parse::<f32>() {
+                            st.session.brush.size = sz.clamp(1.0, 500.0);
+                            st.refresh_options_labels();
+                            st.invalidate_all_canvases();
+                        }
+                    }
+                    other if other.starts_with("__brush_hard__") => {
+                        if let Ok(pct) = other["__brush_hard__".len()..].parse::<f32>() {
+                            st.session.brush.hardness = (pct / 100.0).clamp(0.0, 1.0);
+                            st.refresh_options_labels();
+                        }
+                    }
+                    "__quick_compare__" => {
+                        st.session.quick_compare = !st.session.quick_compare;
+                        st.refresh_chrome();
+                        st.invalidate_all_canvases();
+                    }
+                    other if other.starts_with("__tab_close__") => {
+                        if let Ok(uid) = other["__tab_close__".len()..].parse::<u64>() {
+                            if let Some(pos) = st.session.tabs.iter().position(|t| t.uid == uid) {
+                                st.request_close_tab(pos);
+                            }
+                        }
+                    }
+                    other if other.starts_with("__tab_close_others__") => {
+                        if let Ok(uid) = other["__tab_close_others__".len()..].parse::<u64>() {
+                            let others: Vec<u64> = st
+                                .session
+                                .tabs
+                                .iter()
+                                .filter(|t| t.uid != uid)
+                                .map(|t| t.uid)
+                                .collect();
+                            for ouid in others {
+                                if let Some(pos) =
+                                    st.session.tabs.iter().position(|t| t.uid == ouid)
+                                {
+                                    st.request_close_tab(pos);
+                                }
+                            }
+                        }
+                    }
+                    "__tab_close_all__" => {
+                        let uids: Vec<u64> = st.session.tabs.iter().map(|t| t.uid).collect();
+                        for uid in uids {
+                            if let Some(pos) = st.session.tabs.iter().position(|t| t.uid == uid) {
+                                st.request_close_tab(pos);
+                            }
+                        }
+                    }
+                    other if other.starts_with("__tab_float__") => {
+                        if let Ok(uid) = other["__tab_float__".len()..].parse::<u64>() {
+                            if let Some(pos) = st.session.tabs.iter().position(|t| t.uid == uid) {
+                                st.session.tabs[pos].floating = !st.session.tabs[pos].floating;
+                                st.sync_floating_windows();
+                                st.refresh_chrome();
+                                st.invalidate_all_canvases();
+                            }
+                        }
+                    }
+                    "__tab_consolidate__" => {
+                        for t in &mut st.session.tabs {
+                            t.floating = false;
+                        }
+                        st.sync_floating_windows();
+                        st.refresh_chrome();
+                        st.invalidate_all_canvases();
+                    }
                     other if other.starts_with("__tool_select__") => {
                         let name = &other["__tool_select__".len()..];
                         for group in ActiveTool::GROUPS {
@@ -1002,6 +1433,106 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         });
         options_bar.append(&opt_op_label);
         options_bar.append(&opt_op_scale);
+
+        // Context-sensitive Selection options
+        let opt_sel_box = GtkBox::new(Orientation::Horizontal, 4);
+        for (lbl, mode) in [
+            ("New", SelectionCombineMode::New),
+            ("Add", SelectionCombineMode::Add),
+            ("Sub", SelectionCombineMode::Subtract),
+            ("Int", SelectionCombineMode::Intersect),
+        ] {
+            let b = Button::with_label(lbl);
+            b.connect_clicked(move |_| {
+                with_linux_app(|st| {
+                    st.session.sel_opts.combine = mode;
+                    st.refresh_options_labels();
+                });
+            });
+            opt_sel_box.append(&b);
+        }
+        let opt_feather_label = Label::new(Some("Feather: 0 px"));
+        let opt_feather_scale = Scale::new(
+            Orientation::Horizontal,
+            Some(&Adjustment::new(0.0, 0.0, 100.0, 1.0, 5.0, 0.0)),
+        );
+        opt_feather_scale.set_size_request(90, -1);
+        opt_feather_scale.set_draw_value(false);
+        opt_feather_scale.connect_value_changed(|s| {
+            let v = s.value() as f32;
+            with_linux_app(|st| {
+                st.session.sel_opts.feather_px = v.clamp(0.0, 200.0);
+                st.refresh_options_labels();
+            });
+        });
+        opt_sel_box.append(&opt_feather_label);
+        opt_sel_box.append(&opt_feather_scale);
+        opt_sel_box.set_visible(false);
+        options_bar.append(&opt_sel_box);
+
+        // Context-sensitive Gradient options
+        let opt_grad_box = GtkBox::new(Orientation::Horizontal, 4);
+        for (lbl, style) in [
+            ("Linear", GradientStyleUi::Linear),
+            ("Radial", GradientStyleUi::Radial),
+            ("Angle", GradientStyleUi::Angle),
+            ("Reflected", GradientStyleUi::Reflected),
+            ("Diamond", GradientStyleUi::Diamond),
+        ] {
+            let b = Button::with_label(lbl);
+            b.connect_clicked(move |_| {
+                with_linux_app(|st| {
+                    st.session.grad_opts.style = style;
+                    st.refresh_options_labels();
+                });
+            });
+            opt_grad_box.append(&b);
+        }
+        opt_grad_box.set_visible(false);
+        options_bar.append(&opt_grad_box);
+
+        // Context-sensitive Crop Apply / Cancel
+        let opt_crop_box = GtkBox::new(Orientation::Horizontal, 6);
+        let crop_ok = Button::with_label("✓ Apply Crop");
+        crop_ok.connect_clicked(|_| {
+            with_linux_app(|st| {
+                let (o, h) = st.session.execute_command("ps.image.crop");
+                st.handle_command_outcome(o, h);
+            });
+        });
+        let crop_cancel = Button::with_label("✕ Cancel");
+        crop_cancel.connect_clicked(|_| {
+            with_linux_app(|st| {
+                if let Some(tab) = st.session.active_tab_mut() {
+                    tab.crop_rect = None;
+                }
+                st.refresh_chrome();
+                st.invalidate_all_canvases();
+            });
+        });
+        opt_crop_box.append(&crop_ok);
+        opt_crop_box.append(&crop_cancel);
+        opt_crop_box.set_visible(false);
+        options_bar.append(&opt_crop_box);
+
+        // Context-sensitive Navigation / General quick commands
+        let opt_nav_box = GtkBox::new(Orientation::Horizontal, 6);
+        for (lbl, cmd) in [
+            ("Fit Screen (Ctrl+0)", "view.fit"),
+            ("100% (Ctrl+1)", "view.actual"),
+            ("Rulers (Ctrl+R)", "view.rulers"),
+        ] {
+            let b = Button::with_label(lbl);
+            b.connect_clicked(move |_| {
+                with_linux_app(|st| {
+                    let (o, h) = st.session.execute_command(cmd);
+                    st.handle_command_outcome(o, h);
+                });
+            });
+            opt_nav_box.append(&b);
+        }
+        opt_nav_box.set_visible(false);
+        options_bar.append(&opt_nav_box);
         root.append(&options_bar);
 
         // Main horizontal body: Left Tool Rail | Center (TabBar + Canvas) | Right Dock
@@ -1011,17 +1542,40 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         let tool_rail = GtkBox::new(Orientation::Vertical, 2);
         tool_rail.add_css_class("russet-rail");
         tool_rail.set_size_request(46, -1);
-        tool_rail.set_margin_top(4);
+        tool_rail.set_margin_top(2);
+
+        let rail_col_toggle = Button::with_label("»");
+        rail_col_toggle.add_css_class("flat");
+        rail_col_toggle.set_tooltip_text(Some("Toggle Single / Double Column Toolbar"));
+        rail_col_toggle.connect_clicked(|_| {
+            with_linux_app(|st| {
+                st.session.double_column_rail = !st.session.double_column_rail;
+                st.refresh_chrome();
+                st.invalidate_all_canvases();
+            });
+        });
+        tool_rail.append(&rail_col_toggle);
+
+        let tool_grid = Grid::new();
+        tool_grid.set_row_spacing(2);
+        tool_grid.set_column_spacing(2);
+        tool_grid.set_margin_start(3);
+        tool_grid.set_margin_end(3);
 
         let mut tool_buttons = Vec::new();
         for (gidx, group) in ActiveTool::GROUPS.iter().enumerate() {
             let sc = group[0].shortcut();
-            let lbl = if !sc.is_empty() {
+            let base = if !sc.is_empty() {
                 sc
             } else {
                 &group[0].title()[..1]
             };
-            let btn = Button::with_label(lbl);
+            let lbl = if group.len() > 1 {
+                format!("{base}◢")
+            } else {
+                base.to_string()
+            };
+            let btn = Button::with_label(&lbl);
             btn.add_css_class("russet-tool-btn");
             btn.connect_clicked(move |_| {
                 with_linux_app(|st| {
@@ -1066,9 +1620,10 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
             });
             btn.add_controller(rclick);
 
-            tool_rail.append(&btn);
+            tool_grid.attach(&btn, 0, gidx as i32, 1, 1);
             tool_buttons.push((gidx, btn));
         }
+        tool_rail.append(&tool_grid);
 
         tool_rail.append(&Separator::new(Orientation::Horizontal));
 
@@ -1098,18 +1653,39 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         });
         tool_rail.append(&fg_btn);
         tool_rail.append(&bg_btn);
+
+        let quick_mask_btn = Button::with_label("Q");
+        quick_mask_btn.add_css_class("russet-tool-btn");
+        quick_mask_btn.set_tooltip_text(Some("Edit in Quick Mask Mode (Q)"));
+        quick_mask_btn.connect_clicked(|_| {
+            with_linux_app(|st| {
+                st.session.quick_mask_mode = !st.session.quick_mask_mode;
+                st.refresh_chrome();
+                st.invalidate_all_canvases();
+            });
+        });
+        let screen_mode_btn = Button::with_label("F");
+        screen_mode_btn.add_css_class("russet-tool-btn");
+        screen_mode_btn.set_tooltip_text(Some("Change Screen Mode (F)"));
+        screen_mode_btn.connect_clicked(|_| {
+            with_linux_app(|st| {
+                st.session.screen_mode = st.session.screen_mode.next();
+                st.refresh_chrome();
+                st.invalidate_all_canvases();
+            });
+        });
+        tool_rail.append(&quick_mask_btn);
+        tool_rail.append(&screen_mode_btn);
         body.append(&tool_rail);
 
-        // Center column (Tab bar + Main canvas)
+        // Center column (Flush Adobe Tab bar + Main canvas)
         let center_col = GtkBox::new(Orientation::Vertical, 0);
         center_col.set_hexpand(true);
         center_col.set_vexpand(true);
 
-        let tab_bar = GtkBox::new(Orientation::Horizontal, 4);
+        let tab_bar = GtkBox::new(Orientation::Horizontal, 0);
         tab_bar.add_css_class("russet-tabbar");
         tab_bar.set_size_request(-1, 28);
-        tab_bar.set_margin_start(4);
-        tab_bar.set_margin_end(4);
         center_col.append(&tab_bar);
 
         let main_canvas = build_canvas_widget(0);
@@ -1168,6 +1744,8 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                 in_app_menubar,
                 options_bar,
                 tool_rail,
+                rail_col_toggle,
+                tool_grid,
                 tab_bar,
                 main_canvas,
                 dock_panel,
@@ -1180,9 +1758,17 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                 opt_hard_label,
                 opt_op_scale,
                 opt_op_label,
+                opt_sel_box,
+                opt_feather_label,
+                opt_feather_scale,
+                opt_grad_box,
+                opt_nav_box,
+                opt_crop_box,
                 tool_buttons,
                 fg_btn,
                 bg_btn,
+                quick_mask_btn,
+                screen_mode_btn,
                 floating_windows: HashMap::new(),
                 about_window: None,
                 active_dialog: None,
@@ -1205,6 +1791,23 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                 }
             });
             glib::ControlFlow::Continue
+        });
+
+        window.connect_close_request(|_| {
+            let dirty = with_linux_app(|st| {
+                if st.session.has_dirty_tabs() {
+                    st.request_quit_app();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if dirty {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
         });
 
         window.present();

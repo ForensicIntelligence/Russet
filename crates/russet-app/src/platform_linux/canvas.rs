@@ -124,7 +124,17 @@ pub fn build_canvas_widget(tab_uid: u64) -> DrawingArea {
     click.connect_pressed(move |g, _n_press, x, y| {
         area_p.grab_focus();
         let vp = Vec2::new(area_p.width().max(1) as f32, area_p.height().max(1) as f32);
-        let btn = match g.current_button() {
+        let button_num = g.current_button();
+        if button_num == 3 {
+            with_linux_app(|app| {
+                if let Some(tab_idx) = app.resolve_tab_index(tab_uid) {
+                    app.session.active_tab = tab_idx;
+                    app.show_canvas_context_menu(&area_p, Point2::new(x as f32, y as f32));
+                }
+            });
+            return;
+        }
+        let btn = match button_num {
             1 => PointerButton::Primary,
             2 => PointerButton::Middle,
             _ => PointerButton::Secondary,
@@ -176,6 +186,7 @@ pub fn build_canvas_widget(tab_uid: u64) -> DrawingArea {
                     Point2::new(vp.x * 0.5, vp.y * 0.5),
                     vp,
                     mods,
+                    true,
                 );
                 app.apply_hints(hints);
             }
@@ -451,26 +462,202 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
             let _ = cr.stroke();
         }
 
-        // 6. Modifier badge (+ / - / x)
+        // 6. Free Transform (Ctrl+T) 8-handle Adobe Spectrum Blue bounding box + center pivot
+        if let Some(quad) = ov.transform_quad_screen {
+            cr.set_source_rgba(0.15, 0.50, 0.92, 0.96);
+            cr.set_line_width(1.3);
+            cr.move_to(quad[0].x as f64, quad[0].y as f64);
+            for pt in &quad[1..] {
+                cr.line_to(pt.x as f64, pt.y as f64);
+            }
+            cr.close_path();
+            let _ = cr.stroke();
+            let mids = [
+                Point2::new((quad[0].x + quad[1].x) * 0.5, (quad[0].y + quad[1].y) * 0.5),
+                Point2::new((quad[1].x + quad[2].x) * 0.5, (quad[1].y + quad[2].y) * 0.5),
+                Point2::new((quad[2].x + quad[3].x) * 0.5, (quad[2].y + quad[3].y) * 0.5),
+                Point2::new((quad[3].x + quad[0].x) * 0.5, (quad[3].y + quad[0].y) * 0.5),
+            ];
+            for hp in quad.iter().chain(mids.iter()) {
+                cr.rectangle(hp.x as f64 - 3.5, hp.y as f64 - 3.5, 7.0, 7.0);
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgb(0.15, 0.50, 0.92);
+                cr.set_line_width(1.1);
+                let _ = cr.stroke();
+            }
+            let cx = ((quad[0].x + quad[2].x) * 0.5) as f64;
+            let cy = ((quad[0].y + quad[2].y) * 0.5) as f64;
+            cr.set_source_rgb(0.15, 0.50, 0.92);
+            cr.arc(cx, cy, 5.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+            cr.move_to(cx - 8.0, cy);
+            cr.line_to(cx + 8.0, cy);
+            cr.move_to(cx, cy - 8.0);
+            cr.line_to(cx, cy + 8.0);
+            let _ = cr.stroke();
+        }
+
+        // 7. Quick Mask (Q) ruby-red overlay tint + badge
+        if ov.quick_mask_active {
+            cr.set_source_rgba(0.88, 0.14, 0.22, 0.22);
+            cr.rectangle(rx, ry, rw, rh);
+            let _ = cr.fill();
+            cr.set_source_rgba(0.88, 0.14, 0.22, 0.92);
+            cr.rectangle(rx + 8.0, ry + 8.0, 118.0, 20.0);
+            let _ = cr.fill();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.set_font_size(11.0);
+            cr.move_to(rx + 15.0, ry + 22.0);
+            let _ = cr.show_text("QUICK MASK (Q)");
+        }
+
+        // 8. Quick Compare (\) split divider + Before / After pills
+        if let Some(split) = ov.quick_compare_split {
+            let sx = rx + rw * split.clamp(0.05, 0.95) as f64;
+            cr.set_source_rgb(0.15, 0.50, 0.92);
+            cr.set_line_width(2.0);
+            cr.move_to(sx, ry);
+            cr.line_to(sx, ry + rh);
+            let _ = cr.stroke();
+            for (lbl, bx) in [("Before", sx - 64.0), ("After", sx + 8.0)] {
+                cr.set_source_rgba(0.10, 0.11, 0.13, 0.88);
+                cr.rectangle(bx, ry + 8.0, 56.0, 18.0);
+                let _ = cr.fill();
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.set_font_size(11.0);
+                cr.move_to(bx + 10.0, ry + 21.0);
+                let _ = cr.show_text(lbl);
+            }
+        }
+
+        // 9. Color Sampler (#1..#4) numbered crosshair pins
+        for &(pt, idx) in &ov.color_samplers {
+            let px = pt.x as f64;
+            let py = pt.y as f64;
+            cr.set_source_rgb(0.0, 0.0, 0.0);
+            cr.set_line_width(2.5);
+            cr.move_to(px - 6.0, py);
+            cr.line_to(px + 6.0, py);
+            cr.move_to(px, py - 6.0);
+            cr.line_to(px, py + 6.0);
+            let _ = cr.stroke();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.set_line_width(1.1);
+            cr.move_to(px - 5.0, py);
+            cr.line_to(px + 5.0, py);
+            cr.move_to(px, py - 5.0);
+            cr.line_to(px, py + 5.0);
+            let _ = cr.stroke();
+            cr.set_font_size(10.5);
+            cr.move_to(px + 6.0, py + 12.0);
+            let _ = cr.show_text(&format!("#{idx}"));
+        }
+
+        // 10. Modifier badge (+ / - / x / Copy / Sample / Clone)
         if ov.cursor_badge != CursorBadge::None {
             if let Some(hp) = ov.cursor_pos {
                 let sym = match ov.cursor_badge {
                     CursorBadge::Add => "+",
                     CursorBadge::Subtract => "-",
                     CursorBadge::Intersect => "x",
+                    CursorBadge::Duplicate => "++",
+                    CursorBadge::SampleColor => "o",
+                    CursorBadge::CloneSource => "@",
                     CursorBadge::None => "",
                 };
                 if !sym.is_empty() {
                     let bx = hp.x as f64 + 12.0;
                     let by = hp.y as f64 + 12.0;
                     cr.set_source_rgba(0.12, 0.13, 0.15, 0.92);
-                    cr.rectangle(bx, by, 16.0, 16.0);
+                    cr.rectangle(bx, by, 18.0, 16.0);
                     let _ = cr.fill();
                     cr.set_source_rgb(1.0, 1.0, 1.0);
                     cr.set_font_size(11.0);
                     cr.move_to(bx + 4.0, by + 12.0);
                     let _ = cr.show_text(sym);
                 }
+            }
+        }
+
+        // 11. Live Adobe dark floating HUD readout pill (W/H, D/A, dX/dY, Zoom%)
+        if let Some((pt, ref text)) = ov.hud_pill {
+            let pw = (text.len() as f64 * 6.8 + 16.0).max(60.0);
+            let bx = pt.x as f64 + 16.0;
+            let by = pt.y as f64 + 18.0;
+            cr.set_source_rgba(0.11, 0.12, 0.14, 0.92);
+            cr.rectangle(bx, by, pw, 20.0);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(0.32, 0.34, 0.38, 0.9);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+            cr.set_source_rgb(0.95, 0.96, 0.98);
+            cr.set_font_size(11.0);
+            cr.move_to(bx + 7.0, by + 14.0);
+            let _ = cr.show_text(text);
+        }
+
+        // 12. Photoshop Pixel Rulers (Ctrl+R) along top & left 18px edges + blue tracker hairlines
+        if ov.show_rulers {
+            let rsz = 18.0;
+            cr.set_source_rgb(0.22, 0.22, 0.22);
+            cr.rectangle(0.0, 0.0, width, rsz);
+            cr.rectangle(0.0, 0.0, rsz, height);
+            let _ = cr.fill();
+            cr.set_source_rgb(0.11, 0.11, 0.11);
+            cr.set_line_width(1.0);
+            cr.move_to(0.0, rsz);
+            cr.line_to(width, rsz);
+            cr.move_to(rsz, 0.0);
+            cr.line_to(rsz, height);
+            let _ = cr.stroke();
+
+            let zoom = (ov.zoom as f64).max(0.05);
+            let step = if zoom >= 2.0 {
+                25.0
+            } else if zoom >= 0.8 {
+                50.0
+            } else if zoom >= 0.35 {
+                100.0
+            } else {
+                250.0
+            };
+            cr.set_source_rgba(0.68, 0.70, 0.74, 0.9);
+            cr.set_line_width(1.0);
+            let min_x = ((rsz - rx) / zoom / step).floor() as i32;
+            let max_x = ((width - rx) / zoom / step).ceil() as i32;
+            for k in min_x..=max_x {
+                let sx = rx + (k as f64) * step * zoom;
+                if sx >= rsz && sx <= width {
+                    cr.move_to(sx, rsz - 7.0);
+                    cr.line_to(sx, rsz);
+                }
+            }
+            let min_y = ((rsz - ry) / zoom / step).floor() as i32;
+            let max_y = ((height - ry) / zoom / step).ceil() as i32;
+            for k in min_y..=max_y {
+                let sy = ry + (k as f64) * step * zoom;
+                if sy >= rsz && sy <= height {
+                    cr.move_to(rsz - 7.0, sy);
+                    cr.line_to(rsz, sy);
+                }
+            }
+            let _ = cr.stroke();
+
+            if let Some(cp) = ov.cursor_pos {
+                cr.set_source_rgb(0.15, 0.50, 0.92);
+                cr.set_line_width(1.2);
+                let cx = cp.x as f64;
+                let cy = cp.y as f64;
+                if cx >= rsz && cx <= width {
+                    cr.move_to(cx, 0.0);
+                    cr.line_to(cx, rsz);
+                }
+                if cy >= rsz && cy <= height {
+                    cr.move_to(0.0, cy);
+                    cr.line_to(rsz, cy);
+                }
+                let _ = cr.stroke();
             }
         }
     });

@@ -172,13 +172,13 @@ pub unsafe extern "system" fn canvas_wnd_proc(
             apply_win_cursor(CursorKind::Default);
             LRESULT(0)
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             let _ = SetFocus(hwnd);
             SetCapture(hwnd);
-            let btn = match msg {
-                WM_LBUTTONDOWN => PointerButton::Primary,
-                WM_RBUTTONDOWN => PointerButton::Secondary,
-                _ => PointerButton::Middle,
+            let btn = if msg == WM_LBUTTONDOWN {
+                PointerButton::Primary
+            } else {
+                PointerButton::Middle
             };
             let pos = lparam_point(lparam);
             let vp = viewport_size(hwnd);
@@ -188,6 +188,17 @@ pub unsafe extern "system" fn canvas_wnd_proc(
                     app.session.active_tab = tab_idx;
                     let hints = app.session.on_pointer_down(tab_idx, pos, vp, btn, mods);
                     app.apply_hints(hints);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let _ = SetFocus(hwnd);
+            let pos = lparam_point(lparam);
+            with_win_app(|app| {
+                if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    app.session.active_tab = tab_idx;
+                    app.show_canvas_context_menu(hwnd, pos);
                 }
             });
             LRESULT(0)
@@ -218,6 +229,7 @@ pub unsafe extern "system" fn canvas_wnd_proc(
                         Point2::new(pos.x, pos.y),
                         vp,
                         mods,
+                        false,
                     );
                     app.apply_hints(hints);
                 }
@@ -237,6 +249,7 @@ pub unsafe extern "system" fn canvas_wnd_proc(
                         pos,
                         vp,
                         mods,
+                        false,
                     );
                     app.apply_hints(hints);
                 }
@@ -481,7 +494,178 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
             SelectObject(mem_dc, old_br);
         }
 
-        // 4. Live Gradient / Ruler vector line
+        // 4. Live Crop Rule-of-Thirds overlay
+        if let Some(cr) = ov.crop_rect_screen {
+            let c_rc = RECT {
+                left: cr.x.round() as i32,
+                top: cr.y.round() as i32,
+                right: (cr.x + cr.w).round() as i32,
+                bottom: (cr.y + cr.h).round() as i32,
+            };
+            let w_br = CreateSolidBrush(COLORREF(0x00FFFFFF));
+            FrameRect(mem_dc, &c_rc, w_br);
+            let _ = DeleteObject(w_br);
+            let old_p = SelectObject(mem_dc, white_pen);
+            for k in 1..=2 {
+                let fx = c_rc.left + ((c_rc.right - c_rc.left) * k) / 3;
+                let fy = c_rc.top + ((c_rc.bottom - c_rc.top) * k) / 3;
+                let _ = MoveToEx(mem_dc, fx, c_rc.top, None);
+                let _ = LineTo(mem_dc, fx, c_rc.bottom);
+                let _ = MoveToEx(mem_dc, c_rc.left, fy, None);
+                let _ = LineTo(mem_dc, c_rc.right, fy);
+            }
+            SelectObject(mem_dc, old_p);
+        }
+
+        // 5. Free Transform (Ctrl+T) 8-handle Adobe Spectrum Blue bounding box + center pivot
+        if let Some(quad) = ov.transform_quad_screen {
+            let accent_pen = CreatePen(
+                PS_SOLID,
+                1,
+                COLORREF(SpectrumDark::ACCENT.to_win32_colorref()),
+            );
+            let accent_br = CreateSolidBrush(COLORREF(SpectrumDark::ACCENT.to_win32_colorref()));
+            let white_br = CreateSolidBrush(COLORREF(0x00FFFFFF));
+            let old_p = SelectObject(mem_dc, accent_pen);
+            let _ = MoveToEx(
+                mem_dc,
+                quad[0].x.round() as i32,
+                quad[0].y.round() as i32,
+                None,
+            );
+            for pt in &quad[1..] {
+                let _ = LineTo(mem_dc, pt.x.round() as i32, pt.y.round() as i32);
+            }
+            let _ = LineTo(mem_dc, quad[0].x.round() as i32, quad[0].y.round() as i32);
+            let mids = [
+                Point2::new((quad[0].x + quad[1].x) * 0.5, (quad[0].y + quad[1].y) * 0.5),
+                Point2::new((quad[1].x + quad[2].x) * 0.5, (quad[1].y + quad[2].y) * 0.5),
+                Point2::new((quad[2].x + quad[3].x) * 0.5, (quad[2].y + quad[3].y) * 0.5),
+                Point2::new((quad[3].x + quad[0].x) * 0.5, (quad[3].y + quad[0].y) * 0.5),
+            ];
+            for hp in quad.iter().chain(mids.iter()) {
+                let hr = RECT {
+                    left: hp.x.round() as i32 - 3,
+                    top: hp.y.round() as i32 - 3,
+                    right: hp.x.round() as i32 + 4,
+                    bottom: hp.y.round() as i32 + 4,
+                };
+                FillRect(mem_dc, &hr, white_br);
+                FrameRect(mem_dc, &hr, accent_br);
+            }
+            let cx = (quad[0].x + quad[2].x) * 0.5;
+            let cy = (quad[0].y + quad[2].y) * 0.5;
+            let old_br = SelectObject(mem_dc, GetStockObject(HOLLOW_BRUSH));
+            let _ = Ellipse(
+                mem_dc,
+                cx.round() as i32 - 5,
+                cy.round() as i32 - 5,
+                cx.round() as i32 + 5,
+                cy.round() as i32 + 5,
+            );
+            let _ = MoveToEx(mem_dc, cx.round() as i32 - 8, cy.round() as i32, None);
+            let _ = LineTo(mem_dc, cx.round() as i32 + 9, cy.round() as i32);
+            let _ = MoveToEx(mem_dc, cx.round() as i32, cy.round() as i32 - 8, None);
+            let _ = LineTo(mem_dc, cx.round() as i32, cy.round() as i32 + 9);
+            SelectObject(mem_dc, old_br);
+            SelectObject(mem_dc, old_p);
+            let _ = DeleteObject(accent_pen);
+            let _ = DeleteObject(accent_br);
+            let _ = DeleteObject(white_br);
+        }
+
+        // 6. Quick Mask (Q) ruby-red border & badge
+        if ov.quick_mask_active {
+            let ruby_br = CreateSolidBrush(COLORREF(0x003428E0));
+            FrameRect(mem_dc, &dst, ruby_br);
+            let mut qm_rc = RECT {
+                left: dst.left + 8,
+                top: dst.top + 8,
+                right: dst.left + 126,
+                bottom: dst.top + 28,
+            };
+            FillRect(mem_dc, &qm_rc, ruby_br);
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, COLORREF(0x00FFFFFF));
+            let mut qtxt = utf16_slice("QUICK MASK (Q)");
+            DrawTextW(
+                mem_dc,
+                &mut qtxt,
+                &mut qm_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = DeleteObject(ruby_br);
+        }
+
+        // 7. Quick Compare (\) split divider + Before / After pills
+        if let Some(split) = ov.quick_compare_split {
+            let sx =
+                dst.left + ((dst.right - dst.left) as f32 * split.clamp(0.05, 0.95)).round() as i32;
+            let accent_pen = CreatePen(
+                PS_SOLID,
+                2,
+                COLORREF(SpectrumDark::ACCENT.to_win32_colorref()),
+            );
+            let old_p = SelectObject(mem_dc, accent_pen);
+            let _ = MoveToEx(mem_dc, sx, dst.top, None);
+            let _ = LineTo(mem_dc, sx, dst.bottom);
+            SelectObject(mem_dc, old_p);
+            let _ = DeleteObject(accent_pen);
+            let pill_br = CreateSolidBrush(COLORREF(0x00242220));
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, COLORREF(0x00FFFFFF));
+            for (lbl, px) in [("Before", sx - 64), ("After", sx + 8)] {
+                let mut pr = RECT {
+                    left: px,
+                    top: dst.top + 8,
+                    right: px + 56,
+                    bottom: dst.top + 26,
+                };
+                FillRect(mem_dc, &pr, pill_br);
+                let mut u = utf16_slice(lbl);
+                DrawTextW(
+                    mem_dc,
+                    &mut u,
+                    &mut pr,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            let _ = DeleteObject(pill_br);
+        }
+
+        // 8. Color Sampler (#1..#4) crosshair pins
+        for &(pt, idx) in &ov.color_samplers {
+            let px = pt.x.round() as i32;
+            let py = pt.y.round() as i32;
+            let old_p = SelectObject(mem_dc, black_pen);
+            let _ = MoveToEx(mem_dc, px - 6, py, None);
+            let _ = LineTo(mem_dc, px + 7, py);
+            let _ = MoveToEx(mem_dc, px, py - 6, None);
+            let _ = LineTo(mem_dc, px, py + 7);
+            SelectObject(mem_dc, white_pen);
+            let _ = MoveToEx(mem_dc, px - 5, py, None);
+            let _ = LineTo(mem_dc, px + 6, py);
+            let _ = MoveToEx(mem_dc, px, py - 5, None);
+            let _ = LineTo(mem_dc, px, py + 6);
+            SelectObject(mem_dc, old_p);
+            let mut nr = RECT {
+                left: px + 5,
+                top: py + 4,
+                right: px + 24,
+                bottom: py + 18,
+            };
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, COLORREF(0x00FFFFFF));
+            let mut u = utf16_slice(&format!("#{idx}"));
+            DrawTextW(
+                mem_dc,
+                &mut u,
+                &mut nr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        // 9. Live Gradient / Ruler vector line
         if let Some((p0, p1)) = ov.vector_line {
             let old_p = SelectObject(mem_dc, white_pen);
             let _ = MoveToEx(mem_dc, p0.x.round() as i32, p0.y.round() as i32, None);
@@ -489,20 +673,23 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
             SelectObject(mem_dc, old_p);
         }
 
-        // 5. Modifier badge (+ / - / x) near cursor
+        // 10. Modifier badge (+ / - / x / Copy / Sample / Clone) near cursor
         if ov.cursor_badge != CursorBadge::None {
             if let Some(hp) = ov.cursor_pos {
                 let txt = match ov.cursor_badge {
                     CursorBadge::Add => "+",
                     CursorBadge::Subtract => "-",
                     CursorBadge::Intersect => "x",
+                    CursorBadge::Duplicate => "++",
+                    CursorBadge::SampleColor => "o",
+                    CursorBadge::CloneSource => "@",
                     CursorBadge::None => "",
                 };
                 if !txt.is_empty() {
                     let mut br = RECT {
                         left: (hp.x + 12.0) as i32,
                         top: (hp.y + 12.0) as i32,
-                        right: (hp.x + 28.0) as i32,
+                        right: (hp.x + 30.0) as i32,
                         bottom: (hp.y + 28.0) as i32,
                     };
                     let b_bg = CreateSolidBrush(COLORREF(0x00222222));
@@ -519,6 +706,115 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
                     );
                 }
             }
+        }
+
+        // 11. Live Adobe floating HUD readout pill (W/H, D/A, dX/dY, Zoom%)
+        if let Some((pt, ref text)) = ov.hud_pill {
+            let pw = ((text.len() as i32) * 7 + 16).max(60);
+            let mut pr = RECT {
+                left: (pt.x + 16.0).round() as i32,
+                top: (pt.y + 18.0).round() as i32,
+                right: (pt.x + 16.0).round() as i32 + pw,
+                bottom: (pt.y + 38.0).round() as i32,
+            };
+            let hud_bg = CreateSolidBrush(COLORREF(0x0022201E));
+            let hud_border = CreateSolidBrush(COLORREF(0x00525252));
+            FillRect(mem_dc, &pr, hud_bg);
+            FrameRect(mem_dc, &pr, hud_border);
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, COLORREF(0x00F4F4F4));
+            let mut u = utf16_slice(text);
+            DrawTextW(
+                mem_dc,
+                &mut u,
+                &mut pr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = DeleteObject(hud_bg);
+            let _ = DeleteObject(hud_border);
+        }
+
+        // 12. Photoshop Pixel Rulers (Ctrl+R) along top & left 18px edges + blue tracker hairlines
+        if ov.show_rulers {
+            let rsz = 18;
+            let r_bg = CreateSolidBrush(COLORREF(SpectrumDark::CHROME.to_win32_colorref()));
+            let r_line = CreateSolidBrush(COLORREF(SpectrumDark::LINE.to_win32_colorref()));
+            let top_rc = RECT {
+                left: rsz,
+                top: 0,
+                right: w,
+                bottom: rsz,
+            };
+            let left_rc = RECT {
+                left: 0,
+                top: rsz,
+                right: rsz,
+                bottom: h,
+            };
+            let corner_rc = RECT {
+                left: 0,
+                top: 0,
+                right: rsz,
+                bottom: rsz,
+            };
+            FillRect(mem_dc, &top_rc, r_bg);
+            FillRect(mem_dc, &left_rc, r_bg);
+            FillRect(mem_dc, &corner_rc, r_bg);
+            FrameRect(mem_dc, &corner_rc, r_line);
+            let tick_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00999999));
+            let old_p = SelectObject(mem_dc, tick_pen);
+            let zoom = ov.zoom.max(0.05);
+            let step = if zoom >= 2.0 {
+                25.0
+            } else if zoom >= 0.8 {
+                50.0
+            } else if zoom >= 0.35 {
+                100.0
+            } else {
+                250.0
+            };
+            let min_doc_x = (((rsz as f32) - rx) / zoom / step).floor() as i32;
+            let max_doc_x = (((w as f32) - rx) / zoom / step).ceil() as i32;
+            for k in min_doc_x..=max_doc_x {
+                let sx = (rx + (k as f32) * step * zoom).round() as i32;
+                if sx >= rsz && sx <= w {
+                    let _ = MoveToEx(mem_dc, sx, rsz - 7, None);
+                    let _ = LineTo(mem_dc, sx, rsz);
+                }
+            }
+            let min_doc_y = (((rsz as f32) - ry) / zoom / step).floor() as i32;
+            let max_doc_y = (((h as f32) - ry) / zoom / step).ceil() as i32;
+            for k in min_doc_y..=max_doc_y {
+                let sy = (ry + (k as f32) * step * zoom).round() as i32;
+                if sy >= rsz && sy <= h {
+                    let _ = MoveToEx(mem_dc, rsz - 7, sy, None);
+                    let _ = LineTo(mem_dc, rsz, sy);
+                }
+            }
+            if let Some(cp) = ov.cursor_pos {
+                let acc_pen = CreatePen(
+                    PS_SOLID,
+                    1,
+                    COLORREF(SpectrumDark::ACCENT.to_win32_colorref()),
+                );
+                SelectObject(mem_dc, acc_pen);
+                let cx = cp.x.round() as i32;
+                let cy = cp.y.round() as i32;
+                if cx >= rsz && cx <= w {
+                    let _ = MoveToEx(mem_dc, cx, 0, None);
+                    let _ = LineTo(mem_dc, cx, rsz);
+                }
+                if cy >= rsz && cy <= h {
+                    let _ = MoveToEx(mem_dc, 0, cy, None);
+                    let _ = LineTo(mem_dc, rsz, cy);
+                }
+                SelectObject(mem_dc, tick_pen);
+                let _ = DeleteObject(acc_pen);
+            }
+            SelectObject(mem_dc, old_p);
+            let _ = DeleteObject(tick_pen);
+            let _ = DeleteObject(r_bg);
+            let _ = DeleteObject(r_line);
         }
 
         let _ = DeleteObject(white_pen);

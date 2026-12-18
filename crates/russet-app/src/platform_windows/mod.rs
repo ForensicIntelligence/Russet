@@ -16,9 +16,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, FrameRect, InvalidateRect, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, FF_SWISS, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    FillRect, FrameRect, InvalidateRect, Polygon, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, HBRUSH, HDC, HFONT,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -27,17 +28,18 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, DrawMenuBar, GetClientRect, GetDlgCtrlID, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetMenu, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu,
-    TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
-    HMENU, IDC_ARROW, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
-    TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_LBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, DrawMenuBar, GetClientRect, GetDlgCtrlID, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, LoadCursorW, MessageBoxW, MoveWindow, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindow, TrackPopupMenu, TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, GWLP_USERDATA, HMENU, IDC_ARROW, IDNO, IDYES, MB_ICONWARNING, MB_YESNO,
+    MB_YESNOCANCEL, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOW,
+    TPM_LEFTALIGN, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_LBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONDOWN, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 
 const TBM_GETPOS: u32 = WM_USER;
@@ -45,8 +47,8 @@ const TBM_GETPOS: u32 = WM_USER;
 use russet_core::{BlendMode, LayerId};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
-    build_full_menu_tree, ActiveTool, CommandOutcome, ControlValue, MenuBarPrefs, MenuNode,
-    RussetSession, SpectrumDark, UpdateHints,
+    build_full_menu_tree, ActiveTool, CommandOutcome, ControlValue, GradientStyleUi, MenuBarPrefs,
+    MenuNode, Point2, RussetSession, SelectionCombineMode, SpectrumDark, UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -67,10 +69,16 @@ const INAPP_MENU_CLASS_NAME: &str = "RussetWinInAppMenu";
 const TIMER_ANTS: usize = 1;
 const MENU_CMD_BASE: usize = 20000;
 const TOOL_SUB_CMD_BASE: usize = 40000;
+const CTX_CMD_BASE: usize = 45000;
+const TAB_CTX_CMD_BASE: usize = 46000;
 
 const ID_OPT_SIZE: isize = 5001;
 const ID_OPT_HARD: isize = 5002;
 const ID_OPT_OPACITY: isize = 5003;
+const ID_OPT_SEL_BASE: isize = 5010;
+const ID_OPT_FEATHER: isize = 5015;
+const ID_OPT_GRAD_BASE: isize = 5020;
+const ID_OPT_QUICK_BASE: isize = 5030;
 const ID_DOCK_TAB_BASE: isize = 5100;
 const ID_LAYER_BLEND: isize = 5200;
 const ID_LAYER_OPACITY: isize = 5201;
@@ -120,6 +128,12 @@ pub struct WinAppState {
     pub opt_hard_sl: HWND,
     pub opt_op_lbl: HWND,
     pub opt_op_sl: HWND,
+    pub opt_sel_btns: [HWND; 4],
+    pub opt_feather_lbl: HWND,
+    pub opt_feather_sl: HWND,
+    pub opt_grad_btns: [HWND; 5],
+    pub opt_quick_btns: [HWND; 5], // Fit, 100%, Rulers, Apply Crop, Cancel Crop
+    pub ctx_tab_uid: u64,
     pub rail_hwnd: HWND,
     pub tabbar_hwnd: HWND,
     pub main_canvas_hwnd: HWND,
@@ -248,20 +262,231 @@ impl WinAppState {
                 self.sync_active_dialog();
             }
             CommandOutcome::CloseTab(idx) => {
-                self.session.close_tab_force(idx);
-                self.sync_floating_windows();
-                self.refresh_chrome();
-                self.invalidate_all_canvases();
+                self.request_close_tab(idx);
             }
             CommandOutcome::MenuBarChanged => {
                 self.apply_menu_bar_prefs();
             }
-            CommandOutcome::RequestQuit => unsafe {
-                PostQuitMessage(0);
-            },
+            CommandOutcome::RequestQuit => {
+                if self.confirm_dirty_quit() {
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                }
+            }
         }
         self.apply_hints(hints);
         self.sync_floating_windows();
+    }
+
+    pub fn request_close_tab(&mut self, idx: usize) -> bool {
+        let Some((name, dirty, existing_path)) = self
+            .session
+            .tabs
+            .get(idx)
+            .map(|t| (t.doc.name.clone(), t.dirty, t.file_path.clone()))
+        else {
+            return false;
+        };
+        if dirty {
+            let msg = utf16_null(&format!(
+                "Save changes to the Russet document \"{}\" before closing?",
+                name
+            ));
+            let cap = utf16_null("Russet");
+            let resp = unsafe {
+                MessageBoxW(
+                    self.main_hwnd,
+                    PCWSTR(msg.as_ptr()),
+                    PCWSTR(cap.as_ptr()),
+                    MB_YESNOCANCEL | MB_ICONWARNING,
+                )
+            };
+            if resp == IDYES {
+                self.session.active_tab = idx;
+                if let Some(p) = existing_path {
+                    if let Err(e) = self.session.save_active_to(&p) {
+                        self.session.status_message = format!("Save failed: {e}");
+                        self.refresh_status_bar();
+                        return false;
+                    }
+                } else {
+                    let suggested = format!("{name}.png");
+                    if let Some(p) = rfd::FileDialog::new().set_file_name(&suggested).save_file() {
+                        if let Err(e) = self.session.save_active_to(&p) {
+                            self.session.status_message = format!("Save failed: {e}");
+                            self.refresh_status_bar();
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            } else if resp != IDNO {
+                return false;
+            }
+        }
+        self.session.close_tab_force(idx);
+        self.sync_floating_windows();
+        self.refresh_chrome();
+        self.invalidate_all_canvases();
+        true
+    }
+
+    pub fn confirm_dirty_quit(&self) -> bool {
+        if !self.session.has_dirty_tabs() {
+            return true;
+        }
+        let dirty_count = self.session.tabs.iter().filter(|t| t.dirty).count();
+        let msg = utf16_null(&format!(
+            "You have {} unsaved document{}. Quit Russet without saving?",
+            dirty_count,
+            if dirty_count == 1 { "" } else { "s" }
+        ));
+        let cap = utf16_null("Russet");
+        let resp = unsafe {
+            MessageBoxW(
+                self.main_hwnd,
+                PCWSTR(msg.as_ptr()),
+                PCWSTR(cap.as_ptr()),
+                MB_YESNO | MB_ICONWARNING,
+            )
+        };
+        resp == IDYES
+    }
+
+    pub fn show_canvas_context_menu(&self, hwnd: HWND, pos: Point2) {
+        unsafe {
+            let popup = CreatePopupMenu().unwrap_or_default();
+            let add_item = |id: usize, title: &str, disabled: bool| {
+                let w = utf16_null(title);
+                let flags = if disabled {
+                    MF_STRING | MF_GRAYED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(popup, flags, id, PCWSTR(w.as_ptr()));
+            };
+            if self.session.tool.is_brush_tool() {
+                add_item(
+                    0,
+                    &format!(
+                        "Brush Size ({:.0} px) / Hardness ({:.0}%)",
+                        self.session.brush.size,
+                        self.session.brush.hardness * 100.0
+                    ),
+                    true,
+                );
+                for (i, &sz) in [6, 16, 32, 64, 128, 256].iter().enumerate() {
+                    add_item(CTX_CMD_BASE + 100 + i, &format!("Size: {sz} px"), false);
+                }
+                let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+                for (i, lbl) in [
+                    "Hardness: 0% (Soft)",
+                    "Hardness: 50% (Medium)",
+                    "Hardness: 85% (Crisp)",
+                    "Hardness: 100% (Hard)",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    add_item(CTX_CMD_BASE + 120 + i, lbl, false);
+                }
+                let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+            } else if self.session.tool.is_selection_tool()
+                || self
+                    .session
+                    .active_tab_ref()
+                    .and_then(|t| t.doc.selection.as_ref())
+                    .is_some()
+            {
+                add_item(CTX_CMD_BASE + 1, "Deselect (Ctrl+D)", false);
+                add_item(CTX_CMD_BASE + 2, "Select Inverse (Shift+Ctrl+I)", false);
+                add_item(CTX_CMD_BASE + 3, "Feather...", false);
+                let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+                add_item(CTX_CMD_BASE + 4, "Fill...", false);
+                add_item(CTX_CMD_BASE + 5, "Stroke...", false);
+                add_item(CTX_CMD_BASE + 6, "Layer via Copy (Ctrl+J)", false);
+                let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            add_item(CTX_CMD_BASE + 7, "Free Transform (Ctrl+T)", false);
+            add_item(CTX_CMD_BASE + 6, "Duplicate Layer (Ctrl+J)", false);
+            add_item(CTX_CMD_BASE + 10, "New Layer", false);
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+            add_item(CTX_CMD_BASE + 15, "Fit on Screen (Ctrl+0)", false);
+            add_item(CTX_CMD_BASE + 16, "100% (Ctrl+1)", false);
+            add_item(CTX_CMD_BASE + 17, "Toggle Rulers (Ctrl+R)", false);
+            add_item(CTX_CMD_BASE + 18, "Toggle Quick Compare (\\)", false);
+
+            let mut pt = POINT {
+                x: pos.x.round() as i32,
+                y: pos.y.round() as i32,
+            };
+            let _ = ClientToScreen(hwnd, &mut pt);
+            let _ = TrackPopupMenu(
+                popup,
+                TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                0,
+                self.main_hwnd,
+                None,
+            );
+            let _ = DestroyMenu(popup);
+        }
+    }
+
+    pub fn show_tab_context_menu(&mut self, hwnd: HWND, uid: u64, x: i32, y: i32) {
+        self.ctx_tab_uid = uid;
+        let is_floating = self
+            .session
+            .tabs
+            .iter()
+            .find(|t| t.uid == uid)
+            .map(|t| t.floating)
+            .unwrap_or(false);
+        unsafe {
+            let popup = CreatePopupMenu().unwrap_or_default();
+            let add_item = |offset: usize, title: &str| {
+                let w = utf16_null(title);
+                let _ = AppendMenuW(
+                    popup,
+                    MF_STRING,
+                    TAB_CTX_CMD_BASE + offset,
+                    PCWSTR(w.as_ptr()),
+                );
+            };
+            add_item(1, "Close (Ctrl+W)");
+            add_item(2, "Close Others");
+            add_item(3, "Close All");
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+            add_item(
+                4,
+                if is_floating {
+                    "Move to Main Window (Dock Tab)"
+                } else {
+                    "Float in Window"
+                },
+            );
+            add_item(5, "Consolidate All to Tabs");
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+            add_item(6, "Duplicate...");
+            add_item(7, "Image Size...");
+            add_item(8, "Canvas Size...");
+
+            let mut pt = POINT { x, y };
+            let _ = ClientToScreen(hwnd, &mut pt);
+            let _ = TrackPopupMenu(
+                popup,
+                TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                0,
+                self.main_hwnd,
+                None,
+            );
+            let _ = DestroyMenu(popup);
+        }
     }
 
     pub fn show_about_window(&mut self) {
@@ -437,7 +662,15 @@ impl WinAppState {
             let opt_h = if self.session.show_options_bar { 36 } else { 0 };
             let tab_h = 28;
             let status_h = 24;
-            let rail_w = if self.session.show_tools_rail { 46 } else { 0 };
+            let rail_w = if self.session.show_tools_rail {
+                if self.session.double_column_rail {
+                    78
+                } else {
+                    46
+                }
+            } else {
+                0
+            };
             let dock_w = if self.session.show_right_dock { 270 } else { 0 };
 
             let _ = MoveWindow(self.in_app_menu_hwnd, 0, 0, w, menu_h, true);
@@ -522,36 +755,84 @@ impl WinAppState {
         } else {
             tool.title().to_string()
         };
+        let is_brush = tool.is_brush_tool();
+        let is_sel = tool.is_selection_tool();
+        let is_grad = tool == ActiveTool::Gradient;
+        let is_crop = matches!(tool, ActiveTool::Crop | ActiveTool::PerspectiveCrop);
+        let is_nav = !is_brush && !is_sel && !is_grad && !is_crop;
+
+        let show = |h: HWND, vis: bool| unsafe {
+            let _ = ShowWindow(h, if vis { SW_SHOW } else { SW_HIDE });
+        };
+
         unsafe {
             let s1 = utf16_null(&lbl);
             let _ = SetWindowTextW(self.opt_tool_lbl, PCWSTR(s1.as_ptr()));
-            let s2 = utf16_null(&format!("Size: {:.0} px", self.session.brush.size));
-            let _ = SetWindowTextW(self.opt_size_lbl, PCWSTR(s2.as_ptr()));
-            SendMessageW(
-                self.opt_size_sl,
-                TBM_SETPOS,
-                WPARAM(1),
-                LPARAM(self.session.brush.size.round() as isize),
-            );
-            let s3 = utf16_null(&format!(
-                "Hard: {:.0}%",
-                self.session.brush.hardness * 100.0
-            ));
-            let _ = SetWindowTextW(self.opt_hard_lbl, PCWSTR(s3.as_ptr()));
-            SendMessageW(
-                self.opt_hard_sl,
-                TBM_SETPOS,
-                WPARAM(1),
-                LPARAM((self.session.brush.hardness * 100.0).round() as isize),
-            );
-            let s4 = utf16_null(&format!("Op: {:.0}%", self.session.brush.opacity * 100.0));
-            let _ = SetWindowTextW(self.opt_op_lbl, PCWSTR(s4.as_ptr()));
-            SendMessageW(
-                self.opt_op_sl,
-                TBM_SETPOS,
-                WPARAM(1),
-                LPARAM((self.session.brush.opacity * 100.0).round() as isize),
-            );
+
+            show(self.opt_size_lbl, is_brush);
+            show(self.opt_size_sl, is_brush);
+            show(self.opt_hard_lbl, is_brush);
+            show(self.opt_hard_sl, is_brush);
+            show(self.opt_op_lbl, is_brush || is_grad);
+            show(self.opt_op_sl, is_brush || is_grad);
+
+            if is_brush || is_grad {
+                let s2 = utf16_null(&format!("Size: {:.0} px", self.session.brush.size));
+                let _ = SetWindowTextW(self.opt_size_lbl, PCWSTR(s2.as_ptr()));
+                SendMessageW(
+                    self.opt_size_sl,
+                    TBM_SETPOS,
+                    WPARAM(1),
+                    LPARAM(self.session.brush.size.round() as isize),
+                );
+                let s3 = utf16_null(&format!(
+                    "Hard: {:.0}%",
+                    self.session.brush.hardness * 100.0
+                ));
+                let _ = SetWindowTextW(self.opt_hard_lbl, PCWSTR(s3.as_ptr()));
+                SendMessageW(
+                    self.opt_hard_sl,
+                    TBM_SETPOS,
+                    WPARAM(1),
+                    LPARAM((self.session.brush.hardness * 100.0).round() as isize),
+                );
+                let s4 = utf16_null(&format!("Op: {:.0}%", self.session.brush.opacity * 100.0));
+                let _ = SetWindowTextW(self.opt_op_lbl, PCWSTR(s4.as_ptr()));
+                SendMessageW(
+                    self.opt_op_sl,
+                    TBM_SETPOS,
+                    WPARAM(1),
+                    LPARAM((self.session.brush.opacity * 100.0).round() as isize),
+                );
+            }
+
+            for b in self.opt_sel_btns {
+                show(b, is_sel);
+            }
+            show(self.opt_feather_lbl, is_sel);
+            show(self.opt_feather_sl, is_sel);
+            if is_sel {
+                let sf = utf16_null(&format!(
+                    "Feather: {:.0}px",
+                    self.session.sel_opts.feather_px
+                ));
+                let _ = SetWindowTextW(self.opt_feather_lbl, PCWSTR(sf.as_ptr()));
+                SendMessageW(
+                    self.opt_feather_sl,
+                    TBM_SETPOS,
+                    WPARAM(1),
+                    LPARAM(self.session.sel_opts.feather_px.round() as isize),
+                );
+            }
+
+            for b in self.opt_grad_btns {
+                show(b, is_grad);
+            }
+            show(self.opt_quick_btns[0], is_nav);
+            show(self.opt_quick_btns[1], is_nav);
+            show(self.opt_quick_btns[2], is_nav);
+            show(self.opt_quick_btns[3], is_crop);
+            show(self.opt_quick_btns[4], is_crop);
         }
     }
 
@@ -1173,6 +1454,69 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
         SendMessageW(opt_op_sl, TBM_SETRANGEMIN, WPARAM(0), LPARAM(1));
         SendMessageW(opt_op_sl, TBM_SETRANGEMAX, WPARAM(0), LPARAM(100));
 
+        // Context-sensitive Selection, Gradient, Crop & Navigation options bar controls
+        let make_opt_btn = |title: &str, bx: i32, bw: i32, id: isize| -> HWND {
+            let t = utf16_null(title);
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(btn_cls.as_ptr()),
+                PCWSTR(t.as_ptr()),
+                WINDOW_STYLE(WS_CHILD.0 | BS_PUSHBUTTON as u32),
+                bx,
+                6,
+                bw,
+                24,
+                options_hwnd,
+                HMENU(id as *mut _),
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(h, WM_SETFONT, font_wp, LPARAM(1));
+            h
+        };
+        let opt_sel_btns = [
+            make_opt_btn("New", 188, 46, ID_OPT_SEL_BASE),
+            make_opt_btn("Add", 236, 46, ID_OPT_SEL_BASE + 1),
+            make_opt_btn("Sub", 284, 46, ID_OPT_SEL_BASE + 2),
+            make_opt_btn("Int", 332, 46, ID_OPT_SEL_BASE + 3),
+        ];
+        let opt_feather_lbl =
+            create_child_label(hinst, options_hwnd, "Feather: 0px", 390, 9, 82, 18, font_wp);
+        let _ = ShowWindow(opt_feather_lbl, SW_HIDE);
+        let opt_feather_sl = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(track_cls.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_CHILD.0),
+            474,
+            6,
+            96,
+            24,
+            options_hwnd,
+            HMENU(ID_OPT_FEATHER as *mut _),
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(opt_feather_sl, TBM_SETRANGEMIN, WPARAM(0), LPARAM(0));
+        SendMessageW(opt_feather_sl, TBM_SETRANGEMAX, WPARAM(0), LPARAM(100));
+
+        let opt_grad_btns = [
+            make_opt_btn("Linear", 188, 58, ID_OPT_GRAD_BASE),
+            make_opt_btn("Radial", 248, 58, ID_OPT_GRAD_BASE + 1),
+            make_opt_btn("Angle", 308, 56, ID_OPT_GRAD_BASE + 2),
+            make_opt_btn("Reflect", 366, 62, ID_OPT_GRAD_BASE + 3),
+            make_opt_btn("Diamond", 430, 68, ID_OPT_GRAD_BASE + 4),
+        ];
+        let opt_quick_btns = [
+            make_opt_btn("Fit Screen (Ctrl+0)", 188, 118, ID_OPT_QUICK_BASE),
+            make_opt_btn("100% (Ctrl+1)", 310, 96, ID_OPT_QUICK_BASE + 1),
+            make_opt_btn("Rulers (Ctrl+R)", 410, 102, ID_OPT_QUICK_BASE + 2),
+            make_opt_btn("Apply Crop", 188, 96, ID_OPT_QUICK_BASE + 3),
+            make_opt_btn("Cancel Crop", 288, 96, ID_OPT_QUICK_BASE + 4),
+        ];
+
         let rcls = utf16_null(RAIL_CLASS_NAME);
         let rail_hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1316,6 +1660,12 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
                 opt_hard_sl,
                 opt_op_lbl,
                 opt_op_sl,
+                opt_sel_btns,
+                opt_feather_lbl,
+                opt_feather_sl,
+                opt_grad_btns,
+                opt_quick_btns,
+                ctx_tab_uid: 0,
                 rail_hwnd,
                 tabbar_hwnd,
                 main_canvas_hwnd,
@@ -1532,6 +1882,10 @@ unsafe extern "system" fn main_wnd_proc(
                     app.session.brush.opacity = (pos / 100.0).clamp(0.01, 1.0);
                     app.refresh_options_labels();
                 }
+                ID_OPT_FEATHER => {
+                    app.session.sel_opts.feather_px = pos.clamp(0.0, 200.0);
+                    app.refresh_options_labels();
+                }
                 ID_LAYER_OPACITY => {
                     if let Some(lid) = app
                         .session
@@ -1551,6 +1905,117 @@ unsafe extern "system" fn main_wnd_proc(
             let id = (wparam.0 & 0xFFFF) as usize;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let ctrl = HWND(lparam.0 as *mut _);
+            if id >= TAB_CTX_CMD_BASE {
+                let action = id - TAB_CTX_CMD_BASE;
+                with_win_app(|app| {
+                    let uid = app.ctx_tab_uid;
+                    let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) else {
+                        return;
+                    };
+                    match action {
+                        1 => {
+                            let _ = app.request_close_tab(idx);
+                        }
+                        2 => {
+                            let others: Vec<u64> = app
+                                .session
+                                .tabs
+                                .iter()
+                                .filter(|t| t.uid != uid)
+                                .map(|t| t.uid)
+                                .collect();
+                            for ouid in others {
+                                if let Some(oi) =
+                                    app.session.tabs.iter().position(|t| t.uid == ouid)
+                                {
+                                    if !app.request_close_tab(oi) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        3 => {
+                            while !app.session.tabs.is_empty() {
+                                if !app.request_close_tab(0) {
+                                    break;
+                                }
+                            }
+                        }
+                        4 => {
+                            app.session.tabs[idx].floating = !app.session.tabs[idx].floating;
+                            app.sync_floating_windows();
+                            app.refresh_chrome();
+                            app.invalidate_all_canvases();
+                        }
+                        5 => {
+                            for t in &mut app.session.tabs {
+                                t.floating = false;
+                            }
+                            app.sync_floating_windows();
+                            app.refresh_chrome();
+                            app.invalidate_all_canvases();
+                        }
+                        6 => {
+                            app.session.active_tab = idx;
+                            let (o, h) = app.session.execute_command("ps.image.duplicate");
+                            app.handle_command_outcome(o, h);
+                        }
+                        7 => {
+                            app.session.active_tab = idx;
+                            let (o, h) = app.session.execute_command("image.size");
+                            app.handle_command_outcome(o, h);
+                        }
+                        8 => {
+                            app.session.active_tab = idx;
+                            let (o, h) = app.session.execute_command("image.canvas_size");
+                            app.handle_command_outcome(o, h);
+                        }
+                        _ => {}
+                    }
+                });
+                return LRESULT(0);
+            }
+            if id >= CTX_CMD_BASE {
+                let offset = id - CTX_CMD_BASE;
+                with_win_app(|app| {
+                    if (100..106).contains(&offset) {
+                        let sizes = [6.0, 16.0, 32.0, 64.0, 128.0, 256.0];
+                        app.session.brush.size = sizes[offset - 100];
+                        app.refresh_options_labels();
+                        app.invalidate_all_canvases();
+                        return;
+                    }
+                    if (120..124).contains(&offset) {
+                        let hards = [0.0, 0.5, 0.85, 1.0];
+                        app.session.brush.hardness = hards[offset - 120];
+                        app.refresh_options_labels();
+                        return;
+                    }
+                    if offset == 18 {
+                        app.session.quick_compare = !app.session.quick_compare;
+                        app.refresh_chrome();
+                        app.invalidate_all_canvases();
+                        return;
+                    }
+                    let cmd = match offset {
+                        1 => "select.deselect",
+                        2 => "select.inverse",
+                        3 => "select.feather",
+                        4 => "edit.fill",
+                        5 => "ps.edit.stroke",
+                        6 => "layer.duplicate",
+                        7 => "edit.free_transform",
+                        10 => "ps.layer.new.layer",
+                        15 => "view.fit",
+                        16 => "view.actual",
+                        17 => "view.rulers",
+                        _ => return,
+                    };
+                    let (o, h) = app.session.execute_command(cmd);
+                    app.handle_command_outcome(o, h);
+                });
+                return LRESULT(0);
+            }
             if id >= TOOL_SUB_CMD_BASE {
                 let packed = id - TOOL_SUB_CMD_BASE;
                 let gidx = packed >> 4;
@@ -1573,7 +2038,43 @@ unsafe extern "system" fn main_wnd_proc(
             }
             let iid = id as isize;
             with_win_app(|app| {
-                if (ID_DOCK_TAB_BASE..ID_DOCK_TAB_BASE + 4).contains(&iid) {
+                if (ID_OPT_SEL_BASE..ID_OPT_SEL_BASE + 4).contains(&iid) {
+                    app.session.sel_opts.combine = match iid - ID_OPT_SEL_BASE {
+                        1 => SelectionCombineMode::Add,
+                        2 => SelectionCombineMode::Subtract,
+                        3 => SelectionCombineMode::Intersect,
+                        _ => SelectionCombineMode::New,
+                    };
+                    app.refresh_options_labels();
+                } else if (ID_OPT_GRAD_BASE..ID_OPT_GRAD_BASE + 5).contains(&iid) {
+                    app.session.grad_opts.style = match iid - ID_OPT_GRAD_BASE {
+                        1 => GradientStyleUi::Radial,
+                        2 => GradientStyleUi::Angle,
+                        3 => GradientStyleUi::Reflected,
+                        4 => GradientStyleUi::Diamond,
+                        _ => GradientStyleUi::Linear,
+                    };
+                    app.refresh_options_labels();
+                } else if (ID_OPT_QUICK_BASE..ID_OPT_QUICK_BASE + 5).contains(&iid) {
+                    let off = iid - ID_OPT_QUICK_BASE;
+                    if off == 4 {
+                        if let Some(tab) = app.session.active_tab_mut() {
+                            tab.crop_rect = None;
+                        }
+                        app.refresh_chrome();
+                        app.invalidate_all_canvases();
+                    } else {
+                        let cmd = match off {
+                            0 => "view.fit",
+                            1 => "view.actual",
+                            2 => "view.rulers",
+                            3 => "ps.image.crop",
+                            _ => return,
+                        };
+                        let (o, h) = app.session.execute_command(cmd);
+                        app.handle_command_outcome(o, h);
+                    }
+                } else if (ID_DOCK_TAB_BASE..ID_DOCK_TAB_BASE + 4).contains(&iid) {
                     app.active_dock_tab = (iid - ID_DOCK_TAB_BASE) as usize;
                     app.rebuild_dock_body();
                 } else if iid == ID_LAYER_BLEND && code == CBN_SELCHANGE {
@@ -1657,6 +2158,13 @@ unsafe extern "system" fn main_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_CLOSE => {
+            let allow = with_win_app(|app| app.confirm_dirty_quit()).unwrap_or(true);
+            if allow {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -1699,6 +2207,25 @@ unsafe extern "system" fn floating_wnd_proc(
     }
 }
 
+fn win_rail_hit_group(x: i32, y: i32, dbl: bool) -> Option<usize> {
+    if y < 18 {
+        return None;
+    }
+    let step = if dbl { 28 } else { 27 };
+    let row = ((y - 18) / step) as usize;
+    let gidx = if dbl {
+        let col = if x >= 39 { 1 } else { 0 };
+        row * 2 + col
+    } else {
+        row
+    };
+    if gidx < ActiveTool::GROUPS.len() {
+        Some(gidx)
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn rail_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1707,21 +2234,54 @@ unsafe extern "system" fn rail_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let gidx = ((y - 6) / 30).max(0) as usize;
             with_win_app(|app| {
-                if let Some(group) = ActiveTool::GROUPS.get(gidx) {
-                    let cur = app.session.tool;
-                    let next = if let Some(pos) = group.iter().position(|&t| t == cur) {
-                        group[(pos + 1) % group.len()]
+                // Top >> / << single/double-column toolbar toggle
+                if y < 18 {
+                    app.session.double_column_rail = !app.session.double_column_rail;
+                    app.refresh_chrome();
+                    app.invalidate_all_canvases();
+                    return;
+                }
+                let dbl = app.session.double_column_rail;
+                if let Some(gidx) = win_rail_hit_group(x, y, dbl) {
+                    if let Some(group) = ActiveTool::GROUPS.get(gidx) {
+                        let cur = app.session.tool;
+                        let next = if let Some(pos) = group.iter().position(|&t| t == cur) {
+                            group[(pos + 1) % group.len()]
+                        } else {
+                            app.session
+                                .remembered_tools
+                                .get(&gidx)
+                                .copied()
+                                .unwrap_or(group[0])
+                        };
+                        app.session.select_tool(next);
+                        app.refresh_chrome();
+                        app.invalidate_all_canvases();
+                    }
+                    return;
+                }
+                let step = if dbl { 28 } else { 27 };
+                let rows = if dbl {
+                    ActiveTool::GROUPS.len().div_ceil(2) as i32
+                } else {
+                    ActiveTool::GROUPS.len() as i32
+                };
+                let util_y = 18 + rows * step + 56;
+                if y >= util_y && y < util_y + 22 {
+                    if !dbl || x < 39 {
+                        app.session.quick_mask_mode = !app.session.quick_mask_mode;
+                        app.refresh_chrome();
+                        app.invalidate_all_canvases();
                     } else {
-                        app.session
-                            .remembered_tools
-                            .get(&gidx)
-                            .copied()
-                            .unwrap_or(group[0])
-                    };
-                    app.session.select_tool(next);
+                        app.session.screen_mode = app.session.screen_mode.next();
+                        app.refresh_chrome();
+                        app.invalidate_all_canvases();
+                    }
+                } else if !dbl && y >= util_y + 24 && y < util_y + 46 {
+                    app.session.screen_mode = app.session.screen_mode.next();
                     app.refresh_chrome();
                     app.invalidate_all_canvases();
                 }
@@ -1729,38 +2289,45 @@ unsafe extern "system" fn rail_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let gidx = ((y - 6) / 30).max(0) as usize;
-            if let Some(group) = ActiveTool::GROUPS.get(gidx) {
-                let popup = CreatePopupMenu().unwrap_or_default();
-                for (sidx, &tool) in group.iter().enumerate() {
-                    let sc = tool.shortcut();
-                    let t = if sc.is_empty() {
-                        tool.title().to_string()
-                    } else {
-                        format!("{} ({})", tool.title(), sc)
+            let dbl = with_win_app(|app| app.session.double_column_rail).unwrap_or(false);
+            if let Some(gidx) = win_rail_hit_group(x, y, dbl) {
+                if let Some(group) = ActiveTool::GROUPS.get(gidx) {
+                    let popup = CreatePopupMenu().unwrap_or_default();
+                    for (sidx, &tool) in group.iter().enumerate() {
+                        let sc = tool.shortcut();
+                        let t = if sc.is_empty() {
+                            tool.title().to_string()
+                        } else {
+                            format!("{} ({})", tool.title(), sc)
+                        };
+                        let w = utf16_null(&t);
+                        let _ = AppendMenuW(
+                            popup,
+                            MF_STRING,
+                            TOOL_SUB_CMD_BASE + ((gidx << 4) | sidx),
+                            PCWSTR(w.as_ptr()),
+                        );
+                    }
+                    let mut pt = POINT {
+                        x: if dbl { 78 } else { 46 },
+                        y,
                     };
-                    let w = utf16_null(&t);
-                    let _ = AppendMenuW(
-                        popup,
-                        MF_STRING,
-                        TOOL_SUB_CMD_BASE + ((gidx << 4) | sidx),
-                        PCWSTR(w.as_ptr()),
-                    );
+                    let _ = ClientToScreen(hwnd, &mut pt);
+                    with_win_app(|app| {
+                        let _ = TrackPopupMenu(
+                            popup,
+                            TPM_LEFTALIGN | TPM_TOPALIGN,
+                            pt.x,
+                            pt.y,
+                            0,
+                            app.main_hwnd,
+                            None,
+                        );
+                    });
+                    let _ = DestroyMenu(popup);
                 }
-                let mut pt = POINT { x: 46, y };
-                let _ = ClientToScreen(hwnd, &mut pt);
-                with_win_app(|app| {
-                    let _ = TrackPopupMenu(
-                        popup,
-                        TPM_LEFTALIGN | TPM_TOPALIGN,
-                        pt.x,
-                        pt.y,
-                        0,
-                        app.main_hwnd,
-                        None,
-                    );
-                });
             }
             LRESULT(0)
         }
@@ -1775,11 +2342,39 @@ unsafe extern "system" fn rail_wnd_proc(
 
             let well = CreateSolidBrush(COLORREF(SpectrumDark::SELECTED_WELL.to_win32_colorref()));
             let accent = CreateSolidBrush(COLORREF(SpectrumDark::ACCENT.to_win32_colorref()));
+            let tri_br = CreateSolidBrush(COLORREF(0x00C4C0BC));
+            let ruby_br = CreateSolidBrush(COLORREF(0x003428E0));
             SetBkMode(hdc, TRANSPARENT);
 
             with_win_app(|app| {
+                let dbl = app.session.double_column_rail;
+                let rail_w = if dbl { 78 } else { 46 };
+                let step = if dbl { 28 } else { 27 };
+
+                // Top >> / << column toggle
+                let mut hdr_rc = RECT {
+                    left: 2,
+                    top: 1,
+                    right: rail_w - 2,
+                    bottom: 16,
+                };
+                SetTextColor(hdc, COLORREF(SpectrumDark::TEXT_MUTED.to_win32_colorref()));
+                let mut chev = utf16_slice(if dbl { "<<" } else { ">>" });
+                DrawTextW(
+                    hdc,
+                    &mut chev,
+                    &mut hdr_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+
                 for (gidx, group) in ActiveTool::GROUPS.iter().enumerate() {
-                    let ty = 6 + gidx as i32 * 30;
+                    let (lx, ty, bw, bh) = if dbl {
+                        let col = (gidx % 2) as i32;
+                        let row = (gidx / 2) as i32;
+                        (3 + col * 36, 18 + row * step, 34, 24)
+                    } else {
+                        (4, 18 + gidx as i32 * step, 38, 24)
+                    };
                     let is_active = group.contains(&app.session.tool);
                     let shown = if is_active {
                         app.session.tool
@@ -1791,21 +2386,14 @@ unsafe extern "system" fn rail_wnd_proc(
                             .unwrap_or(group[0])
                     };
                     let mut tr = RECT {
-                        left: 4,
+                        left: lx,
                         top: ty,
-                        right: 42,
-                        bottom: ty + 26,
+                        right: lx + bw,
+                        bottom: ty + bh,
                     };
                     if is_active {
                         FillRect(hdc, &tr, well);
                         FrameRect(hdc, &tr, accent);
-                        let bar = RECT {
-                            left: 2,
-                            top: ty + 2,
-                            right: 5,
-                            bottom: ty + 24,
-                        };
-                        FillRect(hdc, &bar, accent);
                         SetTextColor(hdc, COLORREF(0x00FFFFFF));
                     } else {
                         SetTextColor(hdc, COLORREF(SpectrumDark::TEXT_MUTED.to_win32_colorref()));
@@ -1818,9 +2406,36 @@ unsafe extern "system" fn rail_wnd_proc(
                     };
                     let mut u = utf16_slice(glyph);
                     DrawTextW(hdc, &mut u, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                    // Crisp bottom-right Adobe sub-tool disclosure triangle
+                    if group.len() > 1 {
+                        let old_b = SelectObject(hdc, tri_br);
+                        let pts = [
+                            POINT {
+                                x: tr.right - 2,
+                                y: tr.bottom - 2,
+                            },
+                            POINT {
+                                x: tr.right - 7,
+                                y: tr.bottom - 2,
+                            },
+                            POINT {
+                                x: tr.right - 2,
+                                y: tr.bottom - 7,
+                            },
+                        ];
+                        let _ = Polygon(hdc, &pts);
+                        SelectObject(hdc, old_b);
+                    }
                 }
-                // FG / BG color swatches at bottom of rail
-                let sy = 6 + ActiveTool::GROUPS.len() as i32 * 30 + 10;
+                // FG / BG color swatches + Quick Mask (Q) + Screen Mode (F)
+                let rows = if dbl {
+                    ActiveTool::GROUPS.len().div_ceil(2) as i32
+                } else {
+                    ActiveTool::GROUPS.len() as i32
+                };
+                let sy = 18 + rows * step + 8;
+                let sx = if dbl { 18 } else { 6 };
                 let bg_c = app.session.bg_color;
                 let fg_c = app.session.fg_color;
                 let b_br = CreateSolidBrush(COLORREF(
@@ -1830,29 +2445,97 @@ unsafe extern "system" fn rail_wnd_proc(
                     (fg_c[0] as u32) | ((fg_c[1] as u32) << 8) | ((fg_c[2] as u32) << 16),
                 ));
                 let bg_rc = RECT {
-                    left: 16,
+                    left: sx + 10,
                     top: sy + 12,
-                    right: 40,
+                    right: sx + 34,
                     bottom: sy + 34,
                 };
                 let fg_rc = RECT {
-                    left: 6,
+                    left: sx,
                     top: sy,
-                    right: 30,
+                    right: sx + 24,
                     bottom: sy + 22,
                 };
                 FillRect(hdc, &bg_rc, b_br);
                 FillRect(hdc, &fg_rc, f_br);
                 let _ = DeleteObject(b_br);
                 let _ = DeleteObject(f_br);
+
+                let util_y = sy + 48;
+                let mut qm_rc = if dbl {
+                    RECT {
+                        left: 4,
+                        top: util_y,
+                        right: 37,
+                        bottom: util_y + 20,
+                    }
+                } else {
+                    RECT {
+                        left: 4,
+                        top: util_y,
+                        right: 42,
+                        bottom: util_y + 20,
+                    }
+                };
+                if app.session.quick_mask_mode {
+                    FillRect(hdc, &qm_rc, ruby_br);
+                    SetTextColor(hdc, COLORREF(0x00FFFFFF));
+                } else {
+                    SetTextColor(hdc, COLORREF(SpectrumDark::TEXT_MUTED.to_win32_colorref()));
+                }
+                let mut qu = utf16_slice("Q");
+                DrawTextW(
+                    hdc,
+                    &mut qu,
+                    &mut qm_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+
+                let mut sm_rc = if dbl {
+                    RECT {
+                        left: 40,
+                        top: util_y,
+                        right: 74,
+                        bottom: util_y + 20,
+                    }
+                } else {
+                    RECT {
+                        left: 4,
+                        top: util_y + 24,
+                        right: 42,
+                        bottom: util_y + 44,
+                    }
+                };
+                SetTextColor(hdc, COLORREF(SpectrumDark::TEXT_MUTED.to_win32_colorref()));
+                let mut su = utf16_slice("F");
+                DrawTextW(
+                    hdc,
+                    &mut su,
+                    &mut sm_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
             });
             let _ = DeleteObject(well);
             let _ = DeleteObject(accent);
+            let _ = DeleteObject(tri_br);
+            let _ = DeleteObject(ruby_br);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn win_tab_label(tab: &russet_ui_core::DocTab) -> String {
+    if tab.floating {
+        format!("{} [Float]", tab.display_title())
+    } else {
+        tab.display_title()
+    }
+}
+
+fn win_tab_width(title: &str) -> i32 {
+    ((title.len() as i32) * 7 + 36).clamp(140, 330)
 }
 
 unsafe extern "system" fn tabbar_wnd_proc(
@@ -1867,7 +2550,6 @@ unsafe extern "system" fn tabbar_wnd_proc(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             with_win_app(|app| {
-                // Float/Dock button on right edge
                 if x >= rc.right - 84 && !app.session.tabs.is_empty() {
                     if let Some(tab) = app.session.active_tab_mut() {
                         tab.floating = !tab.floating;
@@ -1877,21 +2559,39 @@ unsafe extern "system" fn tabbar_wnd_proc(
                     app.invalidate_all_canvases();
                     return;
                 }
-                let mut tx = 6;
+                let mut tx = 0;
                 for i in 0..app.session.tabs.len() {
-                    let tw = 160;
+                    let title = win_tab_label(&app.session.tabs[i]);
+                    let tw = win_tab_width(&title);
                     if x >= tx && x < tx + tw {
                         if x >= tx + tw - 22 {
-                            app.session.close_tab_force(i);
-                            app.sync_floating_windows();
+                            let _ = app.request_close_tab(i);
                         } else {
                             app.session.active_tab = i;
+                            app.refresh_chrome();
+                            app.invalidate_all_canvases();
                         }
-                        app.refresh_chrome();
-                        app.invalidate_all_canvases();
                         return;
                     }
-                    tx += tw + 4;
+                    tx += tw;
+                }
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            with_win_app(|app| {
+                let mut tx = 0;
+                for i in 0..app.session.tabs.len() {
+                    let title = win_tab_label(&app.session.tabs[i]);
+                    let tw = win_tab_width(&title);
+                    if x >= tx && x < tx + tw {
+                        let uid = app.session.tabs[i].uid;
+                        app.show_tab_context_menu(hwnd, uid, x, y);
+                        return;
+                    }
+                    tx += tw;
                 }
             });
             LRESULT(0)
@@ -1905,29 +2605,80 @@ unsafe extern "system" fn tabbar_wnd_proc(
             let active_br =
                 CreateSolidBrush(COLORREF(SpectrumDark::TAB_ACTIVE.to_win32_colorref()));
             let accent = CreateSolidBrush(COLORREF(SpectrumDark::ACCENT.to_win32_colorref()));
+            let line = CreateSolidBrush(COLORREF(SpectrumDark::LINE.to_win32_colorref()));
             FillRect(hdc, &rc, bg);
+            // Bottom 1px hairline under tab strip
+            let bot = RECT {
+                left: 0,
+                top: rc.bottom - 1,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            FillRect(hdc, &bot, line);
             SetBkMode(hdc, TRANSPARENT);
             with_win_app(|app| {
-                let mut tx = 6;
+                let mut tx = 0;
                 for (i, tab) in app.session.tabs.iter().enumerate() {
                     let is_act = i == app.session.active_tab;
-                    let tw = 160;
-                    let mut tr = RECT {
+                    let title = win_tab_label(tab);
+                    let tw = win_tab_width(&title);
+                    let tr = RECT {
                         left: tx,
-                        top: 3,
+                        top: 0,
                         right: tx + tw,
-                        bottom: 25,
+                        bottom: if is_act { rc.bottom } else { rc.bottom - 1 },
                     };
                     if is_act {
                         FillRect(hdc, &tr, active_br);
-                        FrameRect(hdc, &tr, accent);
+                        // Signature 2px Adobe Spectrum Blue top bar on active tab
+                        let top_bar = RECT {
+                            left: tx,
+                            top: 0,
+                            right: tx + tw,
+                            bottom: 2,
+                        };
+                        FillRect(hdc, &top_bar, accent);
                         SetTextColor(hdc, COLORREF(0x00FFFFFF));
                     } else {
                         SetTextColor(hdc, COLORREF(SpectrumDark::TEXT_MUTED.to_win32_colorref()));
                     }
-                    let mut txt = utf16_slice(&format!("  {}   x", tab.display_title()));
-                    DrawTextW(hdc, &mut txt, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                    tx += tw + 4;
+                    // 1px vertical separator on right edge of tab
+                    let sep = RECT {
+                        left: tx + tw - 1,
+                        top: 0,
+                        right: tx + tw,
+                        bottom: rc.bottom,
+                    };
+                    FillRect(hdc, &sep, line);
+
+                    let mut text_rc = RECT {
+                        left: tx + 8,
+                        top: 2,
+                        right: tx + tw - 22,
+                        bottom: rc.bottom - 1,
+                    };
+                    let mut txt = utf16_slice(&title);
+                    DrawTextW(
+                        hdc,
+                        &mut txt,
+                        &mut text_rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+
+                    let mut close_rc = RECT {
+                        left: tx + tw - 22,
+                        top: 2,
+                        right: tx + tw - 2,
+                        bottom: rc.bottom - 1,
+                    };
+                    let mut xtxt = utf16_slice("x");
+                    DrawTextW(
+                        hdc,
+                        &mut xtxt,
+                        &mut close_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    tx += tw;
                 }
                 if !app.session.tabs.is_empty() {
                     let mut fr = RECT {
@@ -1960,6 +2711,7 @@ unsafe extern "system" fn tabbar_wnd_proc(
             let _ = DeleteObject(bg);
             let _ = DeleteObject(active_br);
             let _ = DeleteObject(accent);
+            let _ = DeleteObject(line);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
