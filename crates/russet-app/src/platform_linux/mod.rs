@@ -1208,7 +1208,7 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
         if let Some(display) = gdk::Display::default() {
             let provider = CssProvider::new();
-            provider.load_from_data(SPECTRUM_CSS);
+            provider.load_from_string(SPECTRUM_CSS);
             gtk4::style_context_add_provider_for_display(
                 &display,
                 &provider,
