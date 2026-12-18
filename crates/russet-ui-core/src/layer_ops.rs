@@ -1521,8 +1521,13 @@ impl RussetSession {
         // Compute mean RGB of currently selected pixels
         let mut sum = [0u64; 3];
         let mut cnt = 0u64;
-        for i in 0..(w as usize * h as usize) {
-            if sel.coverage[i] > 127 {
+        for (i, &cov) in sel
+            .coverage
+            .iter()
+            .enumerate()
+            .take(w as usize * h as usize)
+        {
+            if cov > 127 {
                 let p = i * 4;
                 sum[0] += b[p] as u64;
                 sum[1] += b[p + 1] as u64;
