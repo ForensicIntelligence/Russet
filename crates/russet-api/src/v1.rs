@@ -975,3 +975,120 @@ pub async fn get_automation_events(
     )
         .into_response()
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunScriptRequest {
+    pub script: String,
+    pub document_id: Option<String>,
+}
+
+pub async fn post_run_script(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(req): Json<RunScriptRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let mut docs_guard = state.documents.write().await;
+    let target_id = req
+        .document_id
+        .clone()
+        .or_else(|| docs_guard.keys().next().cloned());
+    if let Some(id) = target_id {
+        if let Some(managed) = docs_guard.get_mut(&id) {
+            let report =
+                russet_scripting::run_extendscript_on_document(&mut managed.doc, &req.script);
+            let status = if report.ok {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, Json(json!({ "documentId": id, "report": report }))).into_response();
+        }
+    }
+    let mut temp_docs = Vec::new();
+    let mut ctx = russet_scripting::ScriptContext::new(&mut temp_docs, 0);
+    let report = russet_scripting::run_extendscript(&req.script, &mut ctx);
+    let status = if report.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(json!({ "report": report }))).into_response()
+}
+
+pub async fn list_plugins(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let mgr = russet_scripting::PluginManager::new();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "plugins": mgr.plugins,
+            "searchPaths": russet_scripting::PluginManager::default_plugin_dirs(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunPluginRequest {
+    pub path: Option<String>,
+    pub id: Option<String>,
+    pub document_id: Option<String>,
+}
+
+pub async fn post_run_plugin(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(req): Json<RunPluginRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let mut mgr = russet_scripting::PluginManager::new();
+    let mut docs_guard = state.documents.write().await;
+    let target_id = req
+        .document_id
+        .clone()
+        .or_else(|| docs_guard.keys().next().cloned());
+    let Some(doc_id) = target_id else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "No open document to run plugin on" })),
+        )
+            .into_response();
+    };
+    let Some(managed) = docs_guard.get_mut(&doc_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Document not found" })),
+        )
+            .into_response();
+    };
+    let run_res = if let Some(p) = &req.path {
+        match mgr.register_path(std::path::Path::new(p)) {
+            Ok(meta) => mgr.run_plugin(&meta, &mut managed.doc),
+            Err(e) => Err(e),
+        }
+    } else if let Some(pid) = &req.id {
+        mgr.run_plugin_by_id(pid, &mut managed.doc)
+    } else {
+        Err("Provide either 'path' or 'id'".into())
+    };
+    match run_res {
+        Ok(rep) => {
+            let status = if rep.ok {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "documentId": doc_id, "report": rep }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}

@@ -167,6 +167,12 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         _ if id.starts_with("ps.file.automate.") => {
             return open_dlg(session, DialogKind::BatchProcessor);
         }
+        "ps.file.scripts.browse" => {
+            return (CommandOutcome::RequestRunScript, UpdateHints::default());
+        }
+        "ps.file.scripts.script_events_manager" | "ps.file.scripts.console" => {
+            return open_dlg(session, DialogKind::ScriptConsole);
+        }
         _ if id.starts_with("ps.file.scripts.")
             || id.starts_with("ps.file.import")
             || matches!(
@@ -1088,10 +1094,13 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "ps.window.gradients" => {
             return open_dlg(session, DialogKind::GradientEditor);
         }
-        _ if id.starts_with("window.")
-            || id.starts_with("ps.window.")
-            || id.starts_with("ps.plugins.") =>
-        {
+        "ps.plugins.plugins_panel" | "ps.plugins.manage_plugins" => {
+            return open_dlg(session, DialogKind::PluginManager);
+        }
+        _ if id.starts_with("ps.plugins.") => {
+            return (CommandOutcome::RequestLoadPlugin, UpdateHints::default());
+        }
+        _ if id.starts_with("window.") || id.starts_with("ps.window.") => {
             session.show_right_dock = true;
             session.status_message = format!("Opened panel/workspace ({id})");
             return (CommandOutcome::Handled, UpdateHints::all());

@@ -118,6 +118,8 @@ pub enum DialogKind {
     HelpCenter,
     WorkflowGuide,
     WelcomeTour,
+    ScriptConsole,
+    PluginManager,
     KeyboardShortcuts,
     About,
 }
@@ -211,6 +213,8 @@ impl DialogKind {
         Self::HelpCenter,
         Self::WorkflowGuide,
         Self::WelcomeTour,
+        Self::ScriptConsole,
+        Self::PluginManager,
         Self::KeyboardShortcuts,
         Self::About,
     ];
@@ -1331,6 +1335,62 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 },
                 DialogControl::InfoText {
                     text: "Press Cmd/Ctrl+N for New Document or Cmd/Ctrl+O to open PSD, PSB, Camera RAW, PNG, JPEG, TIFF, JXL, EXR, or .photato.",
+                },
+            ],
+        },
+        DialogKind::ScriptConsole => DialogSpec {
+            kind,
+            title: "Photoshop ExtendScript (.jsx) / UXP Console",
+            ok_label: "Run Script",
+            width: 540.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::InfoText {
+                    text: "Run Photoshop ExtendScript (.jsx) or UXP batchPlay directly against the active document.",
+                },
+                DialogControl::Dropdown {
+                    key: "preset",
+                    label: "Sample Script",
+                    options: &[
+                        "Custom (use script field below)",
+                        "Duplicate + Screen Glow (Gaussian Blur 4px)",
+                        "ScriptListener ActionDescriptor Gaussian Blur",
+                        "UXP batchPlay Invert + Desaturate",
+                        "Print Document & Layer Info ($.writeln)",
+                    ],
+                    default: 0,
+                },
+                DialogControl::TextField {
+                    key: "source",
+                    label: "Script",
+                    default: "var l = app.activeDocument.activeLayer; l.applyGaussianBlur(3.0); $.writeln('Blurred ' + l.name);",
+                },
+                DialogControl::InfoText {
+                    text: "Tip: Use File > Scripts > Browse... to run multi-line .jsx files from disk.",
+                },
+            ],
+        },
+        DialogKind::PluginManager => DialogSpec {
+            kind,
+            title: "Photoshop Plugins (.8bf & UXP Manager)",
+            ok_label: "Run / Browse",
+            width: 520.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::InfoText {
+                    text: "Supports native-architecture Adobe .8bf / .plugin Filter SDK filters and UXP manifest.json plugins.",
+                },
+                DialogControl::Dropdown {
+                    key: "action",
+                    label: "Action",
+                    options: &[
+                        "Browse & Run Plugin (.8bf / .plugin / UXP manifest.json / .jsx)",
+                        "Rescan Standard Plugin Folders",
+                    ],
+                    default: 0,
+                },
+                DialogControl::InfoText {
+                    text: "Standard folders: ~/Library/Application Support/Russet/Plugins, ~/.russet/plugins, %APPDATA%/Russet/Plugins.",
                 },
             ],
         },

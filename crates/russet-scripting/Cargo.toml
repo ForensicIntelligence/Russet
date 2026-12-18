@@ -1,0 +1,15 @@
+[package]
+name = "russet-scripting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Photoshop ExtendScript (.jsx), UXP batchPlay, and Adobe .8bf FilterRecord C-ABI plugin host for Russet"
+
+[dependencies]
+russet-core = { path = "../russet-core" }
+russet-imaging = { path = "../russet-imaging" }
+russet-io = { path = "../russet-io" }
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

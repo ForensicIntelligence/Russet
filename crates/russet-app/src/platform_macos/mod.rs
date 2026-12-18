@@ -1253,6 +1253,12 @@ impl MacAppState {
             CommandOutcome::RequestLoadAtn => {
                 self.run_load_atn_panel();
             }
+            CommandOutcome::RequestRunScript => {
+                self.run_script_file_panel();
+            }
+            CommandOutcome::RequestLoadPlugin => {
+                self.run_plugin_file_panel();
+            }
             CommandOutcome::CloseTab(idx) => {
                 self.request_close_tab(idx);
             }
@@ -1999,6 +2005,48 @@ impl MacAppState {
             self.active_dock_tab = 2;
             self.dock_segment.setSelectedSegment(2);
             self.rebuild_dock_body();
+        }
+    }
+
+    fn run_script_file_panel(&mut self) {
+        let panel = NSOpenPanel::openPanel(self.mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setMessage(Some(&NSString::from_str(
+            "Select a Photoshop ExtendScript (.jsx / .js) file to run",
+        )));
+        if panel.runModal() == NSModalResponseOK {
+            let urls = panel.URLs();
+            if urls.count() > 0 {
+                if let Some(p) = urls.objectAtIndex(0).path() {
+                    let hints = self
+                        .session
+                        .run_extendscript_file(&PathBuf::from(p.to_string()));
+                    self.apply_hints(hints);
+                }
+            }
+        }
+    }
+
+    fn run_plugin_file_panel(&mut self) {
+        let panel = NSOpenPanel::openPanel(self.mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(true);
+        panel.setAllowsMultipleSelection(false);
+        panel.setMessage(Some(&NSString::from_str(
+            "Select an Adobe .8bf / .plugin filter, UXP plugin folder, or .jsx script",
+        )));
+        if panel.runModal() == NSModalResponseOK {
+            let urls = panel.URLs();
+            if urls.count() > 0 {
+                if let Some(p) = urls.objectAtIndex(0).path() {
+                    let hints = self
+                        .session
+                        .load_and_run_plugin_file(&PathBuf::from(p.to_string()));
+                    self.apply_hints(hints);
+                }
+            }
         }
     }
 

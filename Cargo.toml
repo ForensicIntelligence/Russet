@@ -6,6 +6,7 @@ members = [
     "crates/russet-gpu",
     "crates/russet-io",
     "crates/russet-ai",
+    "crates/russet-scripting",
     "crates/russet-api",
     "crates/russet-ui-core",
     "crates/russet-app",

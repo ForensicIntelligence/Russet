@@ -62,6 +62,10 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         )
         .route("/v1/pdf/inspect", post(v1::inspect_pdf))
         .route("/v1/automation/events", get(v1::get_automation_events))
+        // ExtendScript (.jsx), UXP & Adobe .8bf Plugin Host
+        .route("/v1/scripts/run", post(v1::post_run_script))
+        .route("/v1/plugins", get(v1::list_plugins))
+        .route("/v1/plugins/run", post(v1::post_run_plugin))
         // BYOK Cloud & On-Device AI Routes
         .route("/v1/ai/providers", get(ai_routes::get_ai_providers))
         .route(

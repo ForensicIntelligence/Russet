@@ -3125,6 +3125,7 @@ dependencies = [
  "russet-gpu",
  "russet-imaging",
  "russet-io",
+ "russet-scripting",
  "serde",
  "serde_json",
  "tokio",
@@ -3206,6 +3207,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "russet-scripting"
+version = "0.3.6"
+dependencies = [
+ "libloading",
+ "russet-core",
+ "russet-imaging",
+ "russet-io",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "russet-ui-core"
 version = "0.3.6"
 dependencies = [
@@ -3214,6 +3227,7 @@ dependencies = [
  "russet-gpu",
  "russet-imaging",
  "russet-io",
+ "russet-scripting",
  "serde",
  "serde_json",
 ]

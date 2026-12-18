@@ -349,6 +349,27 @@ impl LinuxAppState {
                     self.rebuild_dock_body();
                 }
             }
+            CommandOutcome::RequestRunScript => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Photoshop ExtendScript (.jsx, .js)", &["jsx", "js"])
+                    .pick_file()
+                {
+                    let h = self.session.run_extendscript_file(&p);
+                    self.apply_hints(h);
+                }
+            }
+            CommandOutcome::RequestLoadPlugin => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter(
+                        "Photoshop Plugins (.8bf, .so, UXP manifest.json, .jsx)",
+                        &["8bf", "so", "json", "jsx", "js"],
+                    )
+                    .pick_file()
+                {
+                    let h = self.session.load_and_run_plugin_file(&p);
+                    self.apply_hints(h);
+                }
+            }
             CommandOutcome::CloseTab(idx) => {
                 self.request_close_tab(idx);
             }

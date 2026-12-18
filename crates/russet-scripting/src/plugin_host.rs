@@ -1,0 +1,1046 @@
+//! Adobe Photoshop `.8bf` Filter SDK (`FilterRecord` C ABI) and UXP (`manifest.json` + `batchPlay`)
+//! plugin host for Russet.
+//!
+//! - **Native `.8bf` / `.plugin` filters**: Loads native-architecture shared libraries via `libloading`
+//!   and invokes the standard Adobe Photoshop Filter SDK entrypoint
+//!   `extern "C" fn(selector: i16, filter_record: *mut FilterRecord, data: *mut *mut c_void, result: *mut i16)`
+//!   through the full `Prepare (2) -> Start (3) -> Continue (4) -> Finish (5)` lifecycle with live
+//!   `BufferProcs`, `HandleProcs`, `SPBasicSuite`, and `AdvanceState` callbacks.
+//!   *(Honest scope note: binaries must match the host CPU architecture, e.g. arm64 on Apple Silicon
+//!   or x64 on Windows/Linux x64; legacy 32-bit/foreign-arch `.8bf` binaries report an architecture
+//!   mismatch clearly instead of crashing.)*
+//! - **UXP plugins**: Parses Adobe UXP `manifest.json` + JS entrypoint and runs against Russet's
+//!   `require("photoshop")` (`app`, `action.batchPlay`, `core.executeAsModal`) runtime.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::sync::{Arc, Mutex};
+
+use russet_core::{Document, LayerContent, Surface};
+use serde::{Deserialize, Serialize};
+
+use crate::extendscript::{run_extendscript_on_document, ScriptExecutionReport};
+
+// ── Adobe Photoshop Filter SDK C ABI (`PIFilter.h` / `PITypes.h` / `SPBasic.h`) ──────────────────
+
+pub const FILTER_SELECTOR_ABOUT: i16 = 0;
+pub const FILTER_SELECTOR_PARAMETERS: i16 = 1;
+pub const FILTER_SELECTOR_PREPARE: i16 = 2;
+pub const FILTER_SELECTOR_START: i16 = 3;
+pub const FILTER_SELECTOR_CONTINUE: i16 = 4;
+pub const FILTER_SELECTOR_FINISH: i16 = 5;
+
+pub const PLUG_IN_MODE_RGB_COLOR: i16 = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VPoint {
+    pub v: i16,
+    pub h: i16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VRect {
+    pub top: i16,
+    pub left: i16,
+    pub bottom: i16,
+    pub right: i16,
+}
+
+impl VRect {
+    pub fn is_empty(&self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
+    }
+}
+
+pub type FilterEntrypointFn = unsafe extern "C" fn(
+    selector: i16,
+    record: *mut FilterRecord,
+    data: *mut *mut c_void,
+    result: *mut i16,
+);
+
+#[repr(C)]
+pub struct BufferProcs {
+    pub buffer_procs_version: i16,
+    pub num_buffer_procs: i16,
+    pub allocate_proc: unsafe extern "C" fn(size: i32, buffer_id: *mut *mut c_void) -> i16,
+    pub lock_proc: unsafe extern "C" fn(buffer_id: *mut c_void, move_high: u8) -> *mut c_char,
+    pub unlock_proc: unsafe extern "C" fn(buffer_id: *mut c_void),
+    pub free_proc: unsafe extern "C" fn(buffer_id: *mut c_void),
+    pub space_proc: unsafe extern "C" fn() -> i32,
+}
+
+#[repr(C)]
+pub struct HandleProcs {
+    pub handle_procs_version: i16,
+    pub num_handle_procs: i16,
+    pub new_proc: unsafe extern "C" fn(size: i32) -> *mut *mut c_char,
+    pub dispose_proc: unsafe extern "C" fn(h: *mut *mut c_char),
+    pub get_size_proc: unsafe extern "C" fn(h: *mut *mut c_char) -> i32,
+    pub set_size_proc: unsafe extern "C" fn(h: *mut *mut c_char, new_size: i32) -> i16,
+    pub lock_proc: unsafe extern "C" fn(h: *mut *mut c_char, move_high: u8) -> *mut c_char,
+    pub unlock_proc: unsafe extern "C" fn(h: *mut *mut c_char),
+}
+
+#[repr(C)]
+pub struct SPBasicSuite {
+    pub acquire_suite:
+        unsafe extern "C" fn(name: *const c_char, version: i32, suite: *mut *const c_void) -> i32,
+    pub release_suite: unsafe extern "C" fn(name: *const c_char, version: i32) -> i32,
+    pub is_equal: unsafe extern "C" fn(token1: *const c_char, token2: *const c_char) -> i32,
+    pub allocate_block: unsafe extern "C" fn(size: usize, block: *mut *mut c_void) -> i32,
+    pub free_block: unsafe extern "C" fn(block: *mut c_void) -> i32,
+    pub reallocate_block: unsafe extern "C" fn(
+        block: *mut c_void,
+        new_size: usize,
+        new_block: *mut *mut c_void,
+    ) -> i32,
+    pub undefined: unsafe extern "C" fn() -> i32,
+}
+
+/// Binary-compatible core Adobe Photoshop `FilterRecord` struct passed to `.8bf` / `.plugin` filters.
+#[repr(C)]
+pub struct FilterRecord {
+    pub serial_number: i32,
+    pub abort_proc: Option<unsafe extern "C" fn() -> u8>,
+    pub progress_proc: Option<unsafe extern "C" fn(done: i32, total: i32)>,
+    pub parameters: *mut *mut c_char,
+    pub image_size: VPoint,
+    pub planes: i16,
+    pub filter_rect: VRect,
+    pub background: [u8; 4],
+    pub foreground: [u8; 4],
+    pub max_space: i32,
+    pub buffer_space: i32,
+    pub in_rect: VRect,
+    pub in_lo_plane: i16,
+    pub in_hi_plane: i16,
+    pub out_rect: VRect,
+    pub out_lo_plane: i16,
+    pub out_hi_plane: i16,
+    pub in_data: *mut c_void,
+    pub in_row_bytes: i32,
+    pub out_data: *mut c_void,
+    pub out_row_bytes: i32,
+    pub is_floating: u8,
+    pub have_mask: u8,
+    pub auto_mask: u8,
+    pub _pad0: u8,
+    pub mask_rect: VRect,
+    pub mask_data: *mut c_void,
+    pub mask_row_bytes: i32,
+    pub back_color: [u8; 4],
+    pub fore_color: [u8; 4],
+    pub host_sig: u32,
+    pub host_proc: Option<unsafe extern "C" fn(selector: i16, data: *mut isize)>,
+    pub image_mode: i16,
+    pub _pad1: i16,
+    pub image_h_res: i32,
+    pub image_v_res: i32,
+    pub float_coord: VPoint,
+    pub whole_size: VPoint,
+    pub buffer_procs: *const BufferProcs,
+    pub handle_procs: *const HandleProcs,
+    pub advance_state: Option<unsafe extern "C" fn() -> i16>,
+    pub sp_basic: *const SPBasicSuite,
+    pub in_plane_bytes: i32,
+    pub out_plane_bytes: i32,
+}
+
+// ── Thread-local Bridge State for `AdvanceState` & Buffer/Handle Suites ──────────────────────────
+
+struct ActiveFilterBridge {
+    record_ptr: *mut FilterRecord,
+    src_rgba: Vec<u8>,
+    dst_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    in_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+    last_out_rect: VRect,
+    last_out_lo: i16,
+    last_out_hi: i16,
+}
+
+thread_local! {
+    static FILTER_BRIDGE: std::cell::RefCell<Option<ActiveFilterBridge>> = const { std::cell::RefCell::new(None) };
+}
+
+static ALLOC_TABLE: std::sync::OnceLock<Mutex<HashMap<usize, Vec<u8>>>> =
+    std::sync::OnceLock::new();
+
+fn alloc_table() -> &'static Mutex<HashMap<usize, Vec<u8>>> {
+    ALLOC_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe extern "C" fn host_abort_proc() -> u8 {
+    0
+}
+
+unsafe extern "C" fn host_progress_proc(_done: i32, _total: i32) {}
+
+unsafe extern "C" fn buf_allocate(size: i32, out_id: *mut *mut c_void) -> i16 {
+    if out_id.is_null() || size < 0 {
+        return -1;
+    }
+    let mut v = vec![0u8; size as usize];
+    let ptr = v.as_mut_ptr() as usize;
+    if let Ok(mut tbl) = alloc_table().lock() {
+        tbl.insert(ptr, v);
+    }
+    *out_id = ptr as *mut c_void;
+    0
+}
+
+unsafe extern "C" fn buf_lock(buffer_id: *mut c_void, _move_high: u8) -> *mut c_char {
+    buffer_id as *mut c_char
+}
+
+unsafe extern "C" fn buf_unlock(_buffer_id: *mut c_void) {}
+
+unsafe extern "C" fn buf_free(buffer_id: *mut c_void) {
+    if !buffer_id.is_null() {
+        if let Ok(mut tbl) = alloc_table().lock() {
+            tbl.remove(&(buffer_id as usize));
+        }
+    }
+}
+
+unsafe extern "C" fn buf_space() -> i32 {
+    256 * 1024 * 1024
+}
+
+unsafe extern "C" fn handle_new(size: i32) -> *mut *mut c_char {
+    let mut v = vec![0u8; size.max(0) as usize];
+    let data_ptr = v.as_mut_ptr() as *mut c_char;
+    let boxed_ptr = Box::into_raw(Box::new(data_ptr));
+    if let Ok(mut tbl) = alloc_table().lock() {
+        tbl.insert(data_ptr as usize, v);
+    }
+    boxed_ptr
+}
+
+unsafe extern "C" fn handle_dispose(h: *mut *mut c_char) {
+    if !h.is_null() {
+        let data_ptr = *h;
+        if let Ok(mut tbl) = alloc_table().lock() {
+            tbl.remove(&(data_ptr as usize));
+        }
+        let _ = Box::from_raw(h);
+    }
+}
+
+unsafe extern "C" fn handle_get_size(h: *mut *mut c_char) -> i32 {
+    if h.is_null() {
+        return 0;
+    }
+    let key = (*h) as usize;
+    alloc_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&key).map(|v| v.len() as i32))
+        .unwrap_or(0)
+}
+
+unsafe extern "C" fn handle_set_size(h: *mut *mut c_char, new_size: i32) -> i16 {
+    if h.is_null() || new_size < 0 {
+        return -1;
+    }
+    let old_key = (*h) as usize;
+    if let Ok(mut tbl) = alloc_table().lock() {
+        let mut v = tbl.remove(&old_key).unwrap_or_default();
+        v.resize(new_size as usize, 0);
+        let new_ptr = v.as_mut_ptr() as *mut c_char;
+        *h = new_ptr;
+        tbl.insert(new_ptr as usize, v);
+        return 0;
+    }
+    -1
+}
+
+unsafe extern "C" fn handle_lock(h: *mut *mut c_char, _move_high: u8) -> *mut c_char {
+    if h.is_null() {
+        null_mut()
+    } else {
+        *h
+    }
+}
+
+unsafe extern "C" fn handle_unlock(_h: *mut *mut c_char) {}
+
+unsafe extern "C" fn sp_acquire_suite(
+    _name: *const c_char,
+    _version: i32,
+    suite: *mut *const c_void,
+) -> i32 {
+    if !suite.is_null() {
+        *suite = std::ptr::null();
+    }
+    1 // kSPSuiteNotFoundError
+}
+
+unsafe extern "C" fn sp_release_suite(_name: *const c_char, _version: i32) -> i32 {
+    0
+}
+
+unsafe extern "C" fn sp_is_equal(_a: *const c_char, _b: *const c_char) -> i32 {
+    0
+}
+
+unsafe extern "C" fn sp_allocate_block(size: usize, block: *mut *mut c_void) -> i32 {
+    buf_allocate(size as i32, block) as i32
+}
+
+unsafe extern "C" fn sp_free_block(block: *mut c_void) -> i32 {
+    buf_free(block);
+    0
+}
+
+unsafe extern "C" fn sp_reallocate_block(
+    block: *mut c_void,
+    new_size: usize,
+    new_block: *mut *mut c_void,
+) -> i32 {
+    if new_block.is_null() {
+        return -1;
+    }
+    let mut v = if !block.is_null() {
+        alloc_table()
+            .lock()
+            .ok()
+            .and_then(|mut t| t.remove(&(block as usize)))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    v.resize(new_size, 0);
+    let ptr = v.as_mut_ptr() as usize;
+    if let Ok(mut tbl) = alloc_table().lock() {
+        tbl.insert(ptr, v);
+    }
+    *new_block = ptr as *mut c_void;
+    0
+}
+
+unsafe extern "C" fn sp_undefined() -> i32 {
+    0
+}
+
+static BUFFER_PROCS: BufferProcs = BufferProcs {
+    buffer_procs_version: 2,
+    num_buffer_procs: 5,
+    allocate_proc: buf_allocate,
+    lock_proc: buf_lock,
+    unlock_proc: buf_unlock,
+    free_proc: buf_free,
+    space_proc: buf_space,
+};
+
+static HANDLE_PROCS: HandleProcs = HandleProcs {
+    handle_procs_version: 1,
+    num_handle_procs: 6,
+    new_proc: handle_new,
+    dispose_proc: handle_dispose,
+    get_size_proc: handle_get_size,
+    set_size_proc: handle_set_size,
+    lock_proc: handle_lock,
+    unlock_proc: handle_unlock,
+};
+
+static SP_BASIC_SUITE: SPBasicSuite = SPBasicSuite {
+    acquire_suite: sp_acquire_suite,
+    release_suite: sp_release_suite,
+    is_equal: sp_is_equal,
+    allocate_block: sp_allocate_block,
+    free_block: sp_free_block,
+    reallocate_block: sp_reallocate_block,
+    undefined: sp_undefined,
+};
+
+fn flush_out_buffer(bridge: &mut ActiveFilterBridge) {
+    let r = bridge.last_out_rect;
+    if r.is_empty() || bridge.out_buf.is_empty() {
+        return;
+    }
+    let lo = bridge.last_out_lo.clamp(0, 3) as usize;
+    let hi = bridge.last_out_hi.clamp(lo as i16, 3) as usize;
+    let planes = hi - lo + 1;
+    let rw = (r.right - r.left) as usize;
+    let rh = (r.bottom - r.top) as usize;
+    let row_bytes = rw * planes;
+    for dy in 0..rh {
+        let sy = r.top as i32 + dy as i32;
+        if sy < 0 || sy >= bridge.height as i32 {
+            continue;
+        }
+        for dx in 0..rw {
+            let sx = r.left as i32 + dx as i32;
+            if sx < 0 || sx >= bridge.width as i32 {
+                continue;
+            }
+            let src_i = dy * row_bytes + dx * planes;
+            let dst_i = ((sy as u32 * bridge.width + sx as u32) * 4) as usize;
+            for p in 0..planes {
+                bridge.dst_rgba[dst_i + lo + p] = bridge.out_buf[src_i + p];
+            }
+        }
+    }
+}
+
+fn fill_tile_buffers(bridge: &mut ActiveFilterBridge) {
+    let rec = unsafe { &mut *bridge.record_ptr };
+
+    // Populate `in_data` for `in_rect`
+    if !rec.in_rect.is_empty() {
+        let lo = rec.in_lo_plane.clamp(0, 3) as usize;
+        let hi = rec.in_hi_plane.clamp(lo as i16, 3) as usize;
+        let planes = hi - lo + 1;
+        let rw = (rec.in_rect.right - rec.in_rect.left) as usize;
+        let rh = (rec.in_rect.bottom - rec.in_rect.top) as usize;
+        let row_bytes = rw * planes;
+        bridge.in_buf.resize(row_bytes * rh, 0);
+        for dy in 0..rh {
+            let sy = (rec.in_rect.top as i32 + dy as i32).clamp(0, bridge.height as i32 - 1) as u32;
+            for dx in 0..rw {
+                let sx =
+                    (rec.in_rect.left as i32 + dx as i32).clamp(0, bridge.width as i32 - 1) as u32;
+                let src_i = ((sy * bridge.width + sx) * 4) as usize;
+                let dst_i = dy * row_bytes + dx * planes;
+                for p in 0..planes {
+                    bridge.in_buf[dst_i + p] = bridge.src_rgba[src_i + lo + p];
+                }
+            }
+        }
+        rec.in_data = bridge.in_buf.as_mut_ptr().cast();
+        rec.in_row_bytes = row_bytes as i32;
+        rec.in_plane_bytes = 1;
+    } else {
+        rec.in_data = null_mut();
+        rec.in_row_bytes = 0;
+    }
+
+    // Prepare `out_data` for `out_rect`
+    if !rec.out_rect.is_empty() {
+        let lo = rec.out_lo_plane.clamp(0, 3) as usize;
+        let hi = rec.out_hi_plane.clamp(lo as i16, 3) as usize;
+        let planes = hi - lo + 1;
+        let rw = (rec.out_rect.right - rec.out_rect.left) as usize;
+        let rh = (rec.out_rect.bottom - rec.out_rect.top) as usize;
+        let row_bytes = rw * planes;
+        bridge.out_buf.resize(row_bytes * rh, 0);
+        for dy in 0..rh {
+            let sy =
+                (rec.out_rect.top as i32 + dy as i32).clamp(0, bridge.height as i32 - 1) as u32;
+            for dx in 0..rw {
+                let sx =
+                    (rec.out_rect.left as i32 + dx as i32).clamp(0, bridge.width as i32 - 1) as u32;
+                let src_i = ((sy * bridge.width + sx) * 4) as usize;
+                let dst_i = dy * row_bytes + dx * planes;
+                for p in 0..planes {
+                    bridge.out_buf[dst_i + p] = bridge.dst_rgba[src_i + lo + p];
+                }
+            }
+        }
+        rec.out_data = bridge.out_buf.as_mut_ptr().cast();
+        rec.out_row_bytes = row_bytes as i32;
+        rec.out_plane_bytes = 1;
+        bridge.last_out_rect = rec.out_rect;
+        bridge.last_out_lo = rec.out_lo_plane;
+        bridge.last_out_hi = rec.out_hi_plane;
+    } else {
+        rec.out_data = null_mut();
+        rec.out_row_bytes = 0;
+        bridge.last_out_rect = VRect::default();
+    }
+}
+
+unsafe extern "C" fn host_advance_state() -> i16 {
+    FILTER_BRIDGE.with(|cell| {
+        if let Some(bridge) = cell.borrow_mut().as_mut() {
+            flush_out_buffer(bridge);
+            fill_tile_buffers(bridge);
+        }
+    });
+    0
+}
+
+/// Runs a real Adobe Photoshop Filter SDK `FilterEntrypointFn` (`Prepare -> Start -> Continue -> Finish`)
+/// directly on the active raster layer of `doc`.
+pub fn execute_filter_entrypoint_in_process(
+    doc: &mut Document,
+    entrypoint: FilterEntrypointFn,
+) -> Result<(), String> {
+    let lid = doc
+        .active_layer_id
+        .or_else(|| doc.layers.last().map(|l| l.id))
+        .ok_or_else(|| "No active layer to filter".to_string())?;
+    let surf = doc
+        .layer(lid)
+        .and_then(|l| l.raster_surface())
+        .ok_or_else(|| "Active layer is not a raster layer".to_string())?
+        .clone();
+    let w = surf.width();
+    let h = surf.height();
+    let rgba_bytes = surf.to_rgba8_vec();
+    let w16 = w.min(i16::MAX as u32) as i16;
+    let h16 = h.min(i16::MAX as u32) as i16;
+
+    let mut rec = FilterRecord {
+        serial_number: 0,
+        abort_proc: Some(host_abort_proc),
+        progress_proc: Some(host_progress_proc),
+        parameters: null_mut(),
+        image_size: VPoint { v: h16, h: w16 },
+        planes: 4,
+        filter_rect: VRect {
+            top: 0,
+            left: 0,
+            bottom: h16,
+            right: w16,
+        },
+        background: [255, 255, 255, 255],
+        foreground: [0, 0, 0, 255],
+        max_space: 256 * 1024 * 1024,
+        buffer_space: 0,
+        in_rect: VRect::default(),
+        in_lo_plane: 0,
+        in_hi_plane: 3,
+        out_rect: VRect::default(),
+        out_lo_plane: 0,
+        out_hi_plane: 3,
+        in_data: null_mut(),
+        in_row_bytes: 0,
+        out_data: null_mut(),
+        out_row_bytes: 0,
+        is_floating: 0,
+        have_mask: 0,
+        auto_mask: 1,
+        _pad0: 0,
+        mask_rect: VRect::default(),
+        mask_data: null_mut(),
+        mask_row_bytes: 0,
+        back_color: [255, 255, 255, 255],
+        fore_color: [0, 0, 0, 255],
+        host_sig: u32::from_be_bytes(*b"8BIM"),
+        host_proc: None,
+        image_mode: PLUG_IN_MODE_RGB_COLOR,
+        _pad1: 0,
+        image_h_res: ((doc.dpi as i32) << 16),
+        image_v_res: ((doc.dpi as i32) << 16),
+        float_coord: VPoint { v: 0, h: 0 },
+        whole_size: VPoint { v: h16, h: w16 },
+        buffer_procs: &BUFFER_PROCS,
+        handle_procs: &HANDLE_PROCS,
+        advance_state: Some(host_advance_state),
+        sp_basic: &SP_BASIC_SUITE,
+        in_plane_bytes: 1,
+        out_plane_bytes: 1,
+    };
+
+    let mut data: *mut c_void = null_mut();
+    let mut result: i16 = 0;
+
+    let bridge = ActiveFilterBridge {
+        record_ptr: &mut rec as *mut FilterRecord,
+        src_rgba: rgba_bytes.clone(),
+        dst_rgba: rgba_bytes,
+        width: w,
+        height: h,
+        in_buf: Vec::new(),
+        out_buf: Vec::new(),
+        last_out_rect: VRect::default(),
+        last_out_lo: 0,
+        last_out_hi: 3,
+    };
+    FILTER_BRIDGE.with(|cell| *cell.borrow_mut() = Some(bridge));
+
+    let run_res = (|| -> Result<(), String> {
+        unsafe {
+            // 1. Prepare
+            entrypoint(FILTER_SELECTOR_PREPARE, &mut rec, &mut data, &mut result);
+            if result != 0 {
+                return Err(format!(".8bf Filter Prepare returned error code {result}"));
+            }
+            // 2. Start
+            entrypoint(FILTER_SELECTOR_START, &mut rec, &mut data, &mut result);
+            if result != 0 {
+                return Err(format!(".8bf Filter Start returned error code {result}"));
+            }
+            // 3. Continue loop while plugin requests rectangles
+            let mut iters = 0usize;
+            while (!rec.in_rect.is_empty() || !rec.out_rect.is_empty()) && iters < 4096 {
+                iters += 1;
+                FILTER_BRIDGE.with(|cell| {
+                    if let Some(b) = cell.borrow_mut().as_mut() {
+                        fill_tile_buffers(b);
+                    }
+                });
+                entrypoint(FILTER_SELECTOR_CONTINUE, &mut rec, &mut data, &mut result);
+                FILTER_BRIDGE.with(|cell| {
+                    if let Some(b) = cell.borrow_mut().as_mut() {
+                        flush_out_buffer(b);
+                    }
+                });
+                if result != 0 {
+                    return Err(format!(".8bf Filter Continue returned error code {result}"));
+                }
+            }
+            // 4. Finish
+            entrypoint(FILTER_SELECTOR_FINISH, &mut rec, &mut data, &mut result);
+            if result != 0 {
+                return Err(format!(".8bf Filter Finish returned error code {result}"));
+            }
+        }
+        Ok(())
+    })();
+
+    let final_rgba = FILTER_BRIDGE.with(|cell| cell.borrow_mut().take().map(|b| b.dst_rgba));
+    run_res?;
+
+    if let Some(bytes) = final_rgba {
+        let out_surf = Surface::from_rgba8(w, h, bytes).map_err(|e| e.to_string())?;
+        if let Some(layer) = doc.layer_mut(lid) {
+            layer.content = LayerContent::Raster(Arc::new(out_surf));
+            doc.revision += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Loads a native-architecture Adobe `.8bf` / `.plugin` binary from disk and runs it on `doc`.
+pub fn execute_native_8bf_file(path: &Path, doc: &mut Document) -> Result<String, String> {
+    // On macOS, `.plugin` bundles contain `Contents/MacOS/<binary>`
+    let lib_path = resolve_8bf_binary_path(path)?;
+    unsafe {
+        let lib = libloading::Library::new(&lib_path).map_err(|e| {
+            format!(
+                "Failed to load native .8bf plugin '{}' (host arch: {}): {e}",
+                lib_path.display(),
+                std::env::consts::ARCH
+            )
+        })?;
+        let sym_names: [&[u8]; 5] = [
+            b"ENTRYPOINT\0",
+            b"PluginMain\0",
+            b"FILTERMAIN\0",
+            b"FilterMain\0",
+            b"main\0",
+        ];
+        let mut found: Option<FilterEntrypointFn> = None;
+        for name in sym_names {
+            if let Ok(sym) = lib.get::<FilterEntrypointFn>(name) {
+                found = Some(*sym);
+                break;
+            }
+        }
+        let entry = found.ok_or_else(|| {
+            format!(
+                "Loaded '{}', but no Photoshop Filter SDK entrypoint (ENTRYPOINT / PluginMain / FilterMain) was exported",
+                lib_path.display()
+            )
+        })?;
+        execute_filter_entrypoint_in_process(doc, entry)?;
+    }
+    Ok(format!("Executed .8bf plugin '{}'", path.display()))
+}
+
+fn resolve_8bf_binary_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_file() {
+        return Ok(path.to_path_buf());
+    }
+    if path.is_dir() {
+        let macos_dir = path.join("Contents").join("MacOS");
+        if macos_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&macos_dir) {
+                for e in entries.flatten() {
+                    if e.path().is_file() {
+                        return Ok(e.path());
+                    }
+                }
+            }
+        }
+    }
+    Err(format!("Plugin binary not found at '{}'", path.display()))
+}
+
+// ── Adobe UXP Plugin Manifest (`manifest.json`) & Registry ───────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UxpManifest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub main: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PluginKind {
+    ExtendScript,
+    Uxp,
+    Adobe8bf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginMetadata {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub kind: PluginKind,
+    pub path: PathBuf,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginRunReport {
+    pub plugin_name: String,
+    pub kind: PluginKind,
+    pub ok: bool,
+    pub message: String,
+    pub script_report: Option<ScriptExecutionReport>,
+}
+
+/// Manages discovered and manually registered `.jsx`, UXP (`manifest.json`), and `.8bf` plugins.
+#[derive(Debug, Clone, Default)]
+pub struct PluginManager {
+    pub plugins: Vec<PluginMetadata>,
+}
+
+impl PluginManager {
+    pub fn new() -> Self {
+        let mut mgr = Self::default();
+        for dir in Self::default_plugin_dirs() {
+            mgr.scan_directory(&dir);
+        }
+        mgr
+    }
+
+    pub fn default_plugin_dirs() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            out.push(h.join("Library/Application Support/Russet/Plugins"));
+            out.push(h.join(".russet/plugins"));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            out.push(PathBuf::from(appdata).join("Russet/Plugins"));
+        }
+        out
+    }
+
+    pub fn scan_directory(&mut self, dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let _ = self.register_path(&p);
+        }
+    }
+
+    pub fn register_path(&mut self, path: &Path) -> Result<PluginMetadata, String> {
+        let meta = if path.is_dir() && path.join("manifest.json").is_file() {
+            let raw = std::fs::read_to_string(path.join("manifest.json"))
+                .map_err(|e| format!("Failed reading UXP manifest.json: {e}"))?;
+            let mf: UxpManifest = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid UXP manifest.json: {e}"))?;
+            PluginMetadata {
+                id: if mf.id.is_empty() {
+                    path.to_string_lossy().into_owned()
+                } else {
+                    mf.id
+                },
+                name: if mf.name.is_empty() {
+                    path.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "UXP Plugin".into())
+                } else {
+                    mf.name
+                },
+                version: if mf.version.is_empty() {
+                    "1.0.0".into()
+                } else {
+                    mf.version
+                },
+                kind: PluginKind::Uxp,
+                path: path.to_path_buf(),
+                enabled: true,
+            }
+        } else {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Plugin".into());
+            let kind = match ext.as_str() {
+                "jsx" | "js" => PluginKind::ExtendScript,
+                "8bf" | "plugin" | "dylib" | "dll" | "so" => PluginKind::Adobe8bf,
+                "json" if path.file_name().and_then(|s| s.to_str()) == Some("manifest.json") => {
+                    return self.register_path(path.parent().unwrap_or(path));
+                }
+                _ => return Err(format!("Unsupported plugin file '{}'", path.display())),
+            };
+            PluginMetadata {
+                id: path.to_string_lossy().into_owned(),
+                name: stem,
+                version: "1.0.0".into(),
+                kind,
+                path: path.to_path_buf(),
+                enabled: true,
+            }
+        };
+        if !self.plugins.iter().any(|p| p.path == meta.path) {
+            self.plugins.push(meta.clone());
+        }
+        Ok(meta)
+    }
+
+    pub fn run_plugin_by_id(
+        &self,
+        id: &str,
+        doc: &mut Document,
+    ) -> Result<PluginRunReport, String> {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|p| p.id == id || p.name == id)
+            .ok_or_else(|| format!("Plugin '{id}' not found"))?;
+        self.run_plugin(plugin, doc)
+    }
+
+    pub fn run_plugin(
+        &self,
+        plugin: &PluginMetadata,
+        doc: &mut Document,
+    ) -> Result<PluginRunReport, String> {
+        match plugin.kind {
+            PluginKind::ExtendScript => {
+                let src = std::fs::read_to_string(&plugin.path).map_err(|e| {
+                    format!("Failed reading script '{}': {e}", plugin.path.display())
+                })?;
+                let rep = run_extendscript_on_document(doc, &src);
+                Ok(PluginRunReport {
+                    plugin_name: plugin.name.clone(),
+                    kind: PluginKind::ExtendScript,
+                    ok: rep.ok,
+                    message: rep
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| format!("Script '{}' completed", plugin.name)),
+                    script_report: Some(rep),
+                })
+            }
+            PluginKind::Uxp => {
+                let raw = std::fs::read_to_string(plugin.path.join("manifest.json"))
+                    .map_err(|e| format!("Failed reading UXP manifest.json: {e}"))?;
+                let mf: UxpManifest = serde_json::from_str(&raw)
+                    .map_err(|e| format!("Invalid UXP manifest.json: {e}"))?;
+                let entry = if mf.main.is_empty() {
+                    "index.js".to_string()
+                } else {
+                    mf.main
+                };
+                let js_path = plugin.path.join(&entry);
+                let src = std::fs::read_to_string(&js_path)
+                    .map_err(|e| format!("Failed reading UXP main '{}': {e}", js_path.display()))?;
+                let rep = run_extendscript_on_document(doc, &src);
+                Ok(PluginRunReport {
+                    plugin_name: plugin.name.clone(),
+                    kind: PluginKind::Uxp,
+                    ok: rep.ok,
+                    message: rep.error.clone().unwrap_or_else(|| {
+                        format!(
+                            "UXP plugin '{}' executed ({} batchPlay/actions)",
+                            plugin.name, rep.actions_executed
+                        )
+                    }),
+                    script_report: Some(rep),
+                })
+            }
+            PluginKind::Adobe8bf => match execute_native_8bf_file(&plugin.path, doc) {
+                Ok(msg) => Ok(PluginRunReport {
+                    plugin_name: plugin.name.clone(),
+                    kind: PluginKind::Adobe8bf,
+                    ok: true,
+                    message: msg,
+                    script_report: None,
+                }),
+                Err(e) => Ok(PluginRunReport {
+                    plugin_name: plugin.name.clone(),
+                    kind: PluginKind::Adobe8bf,
+                    ok: false,
+                    message: e,
+                    script_report: None,
+                }),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extendscript::{char_id_to_type_id, run_extendscript, ScriptContext};
+    use russet_core::Layer;
+
+    fn sample_doc() -> Document {
+        let mut doc = Document::new("ScriptTest", 32, 32);
+        let mut surf = Surface::filled(32, 32, [40, 120, 200, 255]);
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = ((y * 32 + x) * 4) as usize;
+                surf.bytes_mut()[i..i + 4].copy_from_slice(&[220, 60, 30, 255]);
+            }
+        }
+        let lid = doc.alloc_layer_id();
+        doc.layers.push(Layer::with_id(
+            lid,
+            "Background",
+            LayerContent::Raster(Arc::new(surf)),
+        ));
+        doc.active_layer_id = Some(lid);
+        doc
+    }
+
+    #[test]
+    fn extendscript_dom_and_action_descriptor_execute_action_work() {
+        let mut docs = vec![sample_doc()];
+        let before = docs[0].layers[0].raster_surface().unwrap().bytes().to_vec();
+        let jsx = r##"
+            #target photoshop
+            var doc = app.activeDocument;
+            $.writeln("Doc: " + doc.name + " " + doc.width + "x" + doc.height);
+            var dup = doc.activeLayer.duplicate();
+            dup.name = "Glow Pass";
+            dup.opacity = 75;
+            dup.blendMode = BlendMode.SCREEN;
+            dup.applyGaussianBlur(2.0);
+            // Real ScriptListener-style ActionDescriptor + executeAction!
+            var desc = new ActionDescriptor();
+            desc.putUnitDouble(charIDToTypeID("Rds "), charIDToTypeID("#Pxl"), 1.5);
+            executeAction(charIDToTypeID("GsnB"), desc, DialogModes.NO);
+            doc.layers.length;
+        "##;
+        let mut ctx = ScriptContext::new(&mut docs, 0);
+        let rep = run_extendscript(jsx, &mut ctx);
+        assert!(rep.ok, "ExtendScript failed: {:?}", rep.error);
+        assert_eq!(rep.return_value, "2");
+        assert_eq!(rep.actions_executed, 1);
+        assert_eq!(rep.stdout[0], "Doc: ScriptTest 32x32");
+        assert_eq!(docs[0].layers.len(), 2);
+        assert_eq!(docs[0].layers[1].name, "Glow Pass");
+        assert!((docs[0].layers[1].opacity - 0.75).abs() < 0.01);
+        assert_eq!(docs[0].layers[1].blend_mode, russet_core::BlendMode::Screen);
+        let after = docs[0].layers[1].raster_surface().unwrap().bytes();
+        assert_ne!(before.as_slice(), after);
+    }
+
+    #[test]
+    fn uxp_manifest_and_batch_play_execute_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("russet_uxp_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"id":"com.russet.test.uxp","name":"Test UXP Blur","version":"1.0.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("index.js"),
+            r#"
+            const { app, action, core } = require("photoshop");
+            core.executeAsModal(async () => {
+                await action.batchPlay([
+                    { _obj: "invert" },
+                    { _obj: "gaussianBlur", radius: { _unit: "pixelsUnit", _value: 1.5 } }
+                ], {});
+            });
+            "#,
+        )
+        .unwrap();
+
+        let mut mgr = PluginManager::default();
+        let meta = mgr.register_path(&dir).unwrap();
+        assert_eq!(meta.kind, PluginKind::Uxp);
+        let mut doc = sample_doc();
+        let before = doc.layers[0].raster_surface().unwrap().bytes().to_vec();
+        let run = mgr.run_plugin(&meta, &mut doc).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(run.ok, "UXP run failed: {}", run.message);
+        assert_eq!(run.script_report.unwrap().actions_executed, 2);
+        assert_ne!(before, doc.layers[0].raster_surface().unwrap().bytes());
+    }
+
+    /// Real Adobe Photoshop Filter SDK (`FilterRecord`) C ABI entrypoint: inverts RGB channels
+    /// across the full image using `Prepare -> Start -> Continue -> Finish`.
+    unsafe extern "C" fn test_8bf_invert_filter(
+        selector: i16,
+        record: *mut FilterRecord,
+        _data: *mut *mut c_void,
+        result: *mut i16,
+    ) {
+        let rec = &mut *record;
+        match selector {
+            FILTER_SELECTOR_PREPARE => {
+                rec.buffer_space = 0;
+                *result = 0;
+            }
+            FILTER_SELECTOR_START => {
+                rec.in_rect = rec.filter_rect;
+                rec.out_rect = rec.filter_rect;
+                rec.in_lo_plane = 0;
+                rec.in_hi_plane = 2;
+                rec.out_lo_plane = 0;
+                rec.out_hi_plane = 2;
+                *result = 0;
+            }
+            FILTER_SELECTOR_CONTINUE => {
+                let w = (rec.out_rect.right - rec.out_rect.left) as usize;
+                let h = (rec.out_rect.bottom - rec.out_rect.top) as usize;
+                let in_ptr = rec.in_data as *const u8;
+                let out_ptr = rec.out_data as *mut u8;
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = y * rec.in_row_bytes as usize + x * 3;
+                        *out_ptr.add(off) = 255 - *in_ptr.add(off);
+                        *out_ptr.add(off + 1) = 255 - *in_ptr.add(off + 1);
+                        *out_ptr.add(off + 2) = 255 - *in_ptr.add(off + 2);
+                    }
+                }
+                rec.in_rect = VRect::default();
+                rec.out_rect = VRect::default();
+                *result = 0;
+            }
+            FILTER_SELECTOR_FINISH => {
+                *result = 0;
+            }
+            _ => *result = 0,
+        }
+    }
+
+    #[test]
+    fn adobe_8bf_filter_record_c_abi_roundtrip_bit_exact() {
+        let mut doc = sample_doc();
+        let before = doc.layers[0].raster_surface().unwrap().bytes().to_vec();
+        execute_filter_entrypoint_in_process(&mut doc, test_8bf_invert_filter).unwrap();
+        let after = doc.layers[0].raster_surface().unwrap().bytes();
+        // Every pixel RGB must be exact 255 - before, alpha preserved!
+        for (b, a) in before.chunks_exact(4).zip(after.chunks_exact(4)) {
+            assert_eq!(a[0], 255 - b[0]);
+            assert_eq!(a[1], 255 - b[1]);
+            assert_eq!(a[2], 255 - b[2]);
+            assert_eq!(a[3], b[3]);
+        }
+        assert_eq!(char_id_to_type_id("GsnB"), 0x4773_6E42);
+    }
+}

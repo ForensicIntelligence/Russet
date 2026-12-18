@@ -46,6 +46,8 @@ pub enum CommandOutcome {
     OpenAbout,
     SwitchDockTab(usize),
     RequestLoadAtn,
+    RequestRunScript,
+    RequestLoadPlugin,
     CloseTab(usize),
     MenuBarChanged,
     RequestQuit,
@@ -263,6 +265,7 @@ pub struct RussetSession {
     pub channels_panel: ChannelsPanelState,
     pub actions_panel: ActionsPanelState,
     pub custom_gradient: Option<GradientDefinition>,
+    pub plugin_manager: russet_scripting::PluginManager,
 
     // Interactive gesture state
     modifiers: Modifiers,
@@ -346,6 +349,7 @@ impl RussetSession {
             channels_panel: ChannelsPanelState::default(),
             actions_panel: ActionsPanelState::default(),
             custom_gradient: None,
+            plugin_manager: russet_scripting::PluginManager::new(),
             modifiers: Modifiers::default(),
             pointer_down: false,
             last_pointer_screen: None,
@@ -1529,6 +1533,92 @@ impl RussetSession {
         UpdateHints::all()
     }
 
+    pub fn run_extendscript_source(&mut self, source: &str) -> UpdateHints {
+        let mut docs: Vec<Document> = self.tabs.iter().map(|t| t.doc.clone()).collect();
+        let active_idx = self.active_tab.min(docs.len().saturating_sub(1));
+        let mut ctx = russet_scripting::ScriptContext::new(&mut docs, active_idx);
+        ctx.fg_rgb = self.fg_color;
+        ctx.bg_rgb = self.bg_color;
+        let rep = russet_scripting::run_extendscript(source, &mut ctx);
+        self.fg_color = ctx.fg_rgb;
+        self.bg_color = ctx.bg_rgb;
+        for (i, d) in docs.into_iter().enumerate() {
+            if let Some(tab) = self.tabs.get_mut(i) {
+                if tab.doc.revision != d.revision || tab.doc.layers.len() != d.layers.len() {
+                    tab.doc = d;
+                    tab.commit_state("Run ExtendScript");
+                }
+            } else {
+                let name = d.name.clone();
+                let w = d.width;
+                let h = d.height;
+                let depth = d.depth;
+                let new_idx = self.new_document(name, w, h, depth, [255, 255, 255, 255]);
+                if let Some(tab) = self.tabs.get_mut(new_idx) {
+                    tab.doc = d;
+                    tab.commit_state("ExtendScript New Document");
+                }
+            }
+        }
+        if rep.ok {
+            let out_tail = rep
+                .stdout
+                .last()
+                .map(|s| format!(" | {s}"))
+                .unwrap_or_default();
+            self.status_message = format!(
+                "ExtendScript OK ({} actions){out_tail}",
+                rep.actions_executed
+            );
+        } else {
+            self.status_message = format!(
+                "ExtendScript Error: {}",
+                rep.error.unwrap_or_else(|| "unknown error".into())
+            );
+        }
+        UpdateHints::all()
+    }
+
+    pub fn run_extendscript_file(&mut self, path: &Path) -> UpdateHints {
+        match std::fs::read_to_string(path) {
+            Ok(src) => self.run_extendscript_source(&src),
+            Err(e) => {
+                self.status_message = format!("Failed to read script '{}': {e}", path.display());
+                UpdateHints::all()
+            }
+        }
+    }
+
+    pub fn load_and_run_plugin_file(&mut self, path: &Path) -> UpdateHints {
+        match self.plugin_manager.register_path(path) {
+            Ok(meta) => {
+                let tab_idx = self.active_tab;
+                if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                    match self.plugin_manager.run_plugin(&meta, &mut tab.doc) {
+                        Ok(rep) => {
+                            if rep.ok {
+                                tab.commit_state(format!("Plugin: {}", meta.name));
+                            }
+                            self.status_message = rep.message;
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Plugin error: {e}");
+                        }
+                    }
+                } else {
+                    self.status_message = format!(
+                        "Registered plugin '{}' ({:?}); open a document to run it",
+                        meta.name, meta.kind
+                    );
+                }
+            }
+            Err(e) => {
+                self.status_message = e;
+            }
+        }
+        UpdateHints::all()
+    }
+
     pub fn set_dialog_preview(&mut self, enabled: bool) -> UpdateHints {
         if let Some(dlg) = &mut self.active_dialog {
             dlg.preview_enabled = enabled;
@@ -1616,6 +1706,32 @@ impl RussetSession {
                 self.grad_opts.method = def.method;
                 self.custom_gradient = Some(def);
                 self.status_message = "Updated active multi-stop gradient".into();
+            }
+            DialogKind::ScriptConsole => {
+                let preset = dlg.choice("preset", 0);
+                let src = match preset {
+                    1 => "var l = app.activeDocument.activeLayer.duplicate(); l.name = 'Screen Glow'; l.blendMode = BlendMode.SCREEN; l.opacity = 65; l.applyGaussianBlur(4.0);".to_string(),
+                    2 => r##"var d = new ActionDescriptor(); d.putUnitDouble(charIDToTypeID("Rds "), charIDToTypeID("#Pxl"), 3.0); executeAction(charIDToTypeID("GsnB"), d, DialogModes.NO);"##.to_string(),
+                    3 => r#"const { action, core } = require("photoshop"); core.executeAsModal(() => { action.batchPlay([{ _obj: "invert" }, { _obj: "desaturate" }], {}); });"#.to_string(),
+                    4 => "var d = app.activeDocument; $.writeln(d.name + ' ' + d.width + 'x' + d.height + ' (' + d.layers.length + ' layers)');".to_string(),
+                    _ => dlg.text("source", ""),
+                };
+                return self.run_extendscript_source(&src);
+            }
+            DialogKind::PluginManager => {
+                let act = dlg.choice("action", 0);
+                if act == 1 {
+                    for dir in russet_scripting::PluginManager::default_plugin_dirs() {
+                        self.plugin_manager.scan_directory(&dir);
+                    }
+                    self.status_message = format!(
+                        "Plugin folders scanned: {} plugins registered",
+                        self.plugin_manager.plugins.len()
+                    );
+                } else {
+                    self.status_message =
+                        "Select a .8bf, .plugin, UXP manifest.json, or .jsx file via Plugins > Browse".into();
+                }
             }
             DialogKind::RenameLayer => {
                 let new_name = dlg.text("name", "").trim().to_string();
