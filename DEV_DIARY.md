@@ -232,14 +232,24 @@ Following a brutally honest audit comparing Russet `v0.1.4` against Photato (Swi
 
 ---
 
-## Verification Summary (Current `main` — `v0.2.1`)
+### 2026-12-17 - `v0.3.2`: True OS-Native Pure-Rust UI Shells (Waves N1-N5, Zero `egui`/`eframe`)
+
+- **Wave N1 (`crates/russet-ui-core`):** Extracted the entire UI-agnostic application controller (`RussetSession`, 65 tools in 21 Adobe groups, 718-command unified `menu_catalog`, declarative `DialogSpec` for all 80 dialogs with live preview and bit-exact cancel rollback, 60fps overlay/marching-ants geometry, Adobe Photoshop 27.2 modifier matrix, and `MenuBarPrefs` enforcing the Global/In-App invariant) with zero GUI toolkit dependencies.
+- **Wave N2 (`crates/russet-app/src/platform_macos/`):** Built the native macOS AppKit shell (`objc2-app-kit`, CoreGraphics Retina canvas, SF Symbols tool rail, `DarkAqua` appearance, `acceptsFirstMouse -> true`, `.activeInActiveApp` instant hover cursors, child-window floating docs via `addChildWindow_ordered(..., Above)`, native Global `NSMenu` + optional In-App menu bar, movable modeless `NSPanel` dialog renderer, movable click-in/out/Esc `About Russet` card, and `NSOpenPanel`/`NSSavePanel`).
+- **Wave N3 (`crates/russet-app/src/platform_windows/`):** Built the native Windows Win32 + Fluent Dark DWM shell (`windows 0.58`, `DWMWA_USE_IMMERSIVE_DARK_MODE`, double-buffered GDI/DIB canvas with `WM_MOUSEACTIVATE -> MA_ACTIVATE`, owned floating document `HWND`s, native `HMENU` + optional in-app menu strip, modeless Win32 dialog renderer, and movable About card).
+- **Wave N4 (`crates/russet-app/src/platform_linux/`):** Built the native Linux GTK4 + libadwaita shell (`gtk4 0.9`, `libadwaita 0.7`, Adwaita Dark + Spectrum CSS, Cairo canvas with Wayland/X11 `GestureZoom` + smooth scroll, exported `Gio::Menu` + `PopoverMenuBar`, transient-for floating document windows, modeless GTK4 dialog renderer, movable About card, and updated CI workflows with `libgtk-4-dev libadwaita-1-dev`).
+- **Wave N5 (Strip Legacy `egui`/`eframe`):** Removed `eframe`, `egui`, `muda`, and all 13 legacy `egui` UI files; migrated all remaining interaction tests into `russet-ui-core`; verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (100% passing), `cargo test -p russet-gpu --no-default-features`, and live native macOS launch.
+
+---
+
+## Verification Summary (Current `main` - `v0.3.2`)
 
 | Check | Status | Details |
 |---|---|---|
-| `cargo fmt --all -- --check` | PASS | 100% formatted across all 7 crates |
-| `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** across all 7 crates & all targets |
-| `cargo test --workspace` | PASS | **86 tests** passing (including `+8` calibrated gradient parity tests & Shift/Cmd multi-layer selection test) |
+| `cargo fmt --all -- --check` | PASS | 100% formatted across all 8 crates |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** across all 8 crates & all targets |
+| `cargo test --workspace` | PASS | **100% passing** across all 8 crates (including `russet-ui-core` 9/9, live PS 27.2.0 oracles, `.atn` DarkHaunted oracle, calibrated `reduce_noise` oracle) |
 | `cargo test -p russet-gpu --no-default-features` | PASS | **4 tests** passing (deterministic CPU fallback parity) |
-| `cargo build --release --bin russet-app` | PASS | Clean optimized native release build |
+| Native macOS AppKit Launch (`russet-app`) | PASS | Boots cleanly on Apple M3 Ultra Metal with zero `egui`/`eframe`/WebView |
 | Combined Live Pixel-Oracle Parity Audit (Photato 1089 vs. Russet) | PASS | **83 / 83 PASS (`100.00% <= 2 LSB`)**, **78 / 83 at `MAXERR 0`**, + **67 / 67 Extended `/v1` API E2E** |
 | 3-Way Showdown (Photoshop 2026 vs. Photato 1089 vs. Russet) | PASS | **Russet `16.01×` faster than PS** (`14-1-0`) · **Photato `2.67×`** · **`99.80%-100.00% <= 2 LSB`** |

@@ -330,12 +330,13 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
 
         let ov = app.session.overlay_frame(tab_idx, vp);
         let phase = app.ants_phase() as f32;
-        let cr = ov.canvas_rect;
+        let rx = ov.canvas_center.x - ov.canvas_size.x * 0.5;
+        let ry = ov.canvas_center.y - ov.canvas_size.y * 0.5;
         let dst = RECT {
-            left: cr.x.round() as i32,
-            top: cr.y.round() as i32,
-            right: (cr.x + cr.w).round() as i32,
-            bottom: (cr.y + cr.h).round() as i32,
+            left: rx.round() as i32,
+            top: ry.round() as i32,
+            right: (rx + ov.canvas_size.x).round() as i32,
+            bottom: (ry + ov.canvas_size.y).round() as i32,
         };
 
         // Checkerboard under transparent areas
@@ -371,45 +372,43 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
         if let Some(surf) = app.session.tabs[tab_idx].ensure_composite_rgba8() {
             let sw = surf.width() as i32;
             let sh = surf.height() as i32;
-            if let Some(rgba) = surf.as_u8_slice() {
-                let mut bgra = vec![0u8; rgba.len()];
-                for (dst_px, src_px) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-                    let a = src_px[3] as u32;
-                    let inv = 255 - a;
-                    // Premultiply over neutral checkerboard tint for crisp GDI blit
-                    dst_px[0] = ((src_px[2] as u32 * a + 204 * inv) / 255) as u8;
-                    dst_px[1] = ((src_px[1] as u32 * a + 204 * inv) / 255) as u8;
-                    dst_px[2] = ((src_px[0] as u32 * a + 204 * inv) / 255) as u8;
-                    dst_px[3] = 255;
-                }
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: sw,
-                        biHeight: -sh, // top-down DIB
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                StretchDIBits(
-                    mem_dc,
-                    dst.left,
-                    dst.top,
-                    (dst.right - dst.left).max(1),
-                    (dst.bottom - dst.top).max(1),
-                    0,
-                    0,
-                    sw,
-                    sh,
-                    Some(bgra.as_ptr().cast()),
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
+            let rgba = surf.bytes();
+            let mut bgra = vec![0u8; rgba.len()];
+            for (dst_px, src_px) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+                let a = src_px[3] as u32;
+                let inv = 255 - a;
+                dst_px[0] = ((src_px[2] as u32 * a + 204 * inv) / 255) as u8;
+                dst_px[1] = ((src_px[1] as u32 * a + 204 * inv) / 255) as u8;
+                dst_px[2] = ((src_px[0] as u32 * a + 204 * inv) / 255) as u8;
+                dst_px[3] = 255;
             }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: sw,
+                    biHeight: -sh, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            StretchDIBits(
+                mem_dc,
+                dst.left,
+                dst.top,
+                (dst.right - dst.left).max(1),
+                (dst.bottom - dst.top).max(1),
+                0,
+                0,
+                sw,
+                sh,
+                Some(bgra.as_ptr().cast()),
+                &bmi,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
         }
 
         // Crisp 1px border around document canvas
@@ -420,14 +419,14 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
         // 1. Committed selection marching ants (4px white base + animated 4px black dashes)
         let white_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FFFFFF));
         let black_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00000000));
-        if !ov.ants_segments.is_empty() {
+        if !ov.selection_contour_screen.is_empty() {
             let old_p = SelectObject(mem_dc, white_pen);
-            for &(a, b) in &ov.ants_segments {
+            for &(a, b) in &ov.selection_contour_screen {
                 let _ = MoveToEx(mem_dc, a.x.round() as i32, a.y.round() as i32, None);
                 let _ = LineTo(mem_dc, b.x.round() as i32, b.y.round() as i32);
             }
             SelectObject(mem_dc, black_pen);
-            for &(a, b) in &ov.ants_segments {
+            for &(a, b) in &ov.selection_contour_screen {
                 let diag = (a.x + a.y + phase).rem_euclid(8.0);
                 if diag < 4.0 {
                     let _ = MoveToEx(mem_dc, a.x.round() as i32, a.y.round() as i32, None);
@@ -438,15 +437,23 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
         }
 
         // 2. Live marquee / lasso preview marching ants
-        if ov.live_marquee_poly.len() >= 2 {
+        for (poly, closed) in &ov.live_ants_polylines {
+            if poly.len() < 2 {
+                continue;
+            }
             let old_p = SelectObject(mem_dc, white_pen);
-            for pair in ov.live_marquee_poly.windows(2) {
+            for pair in poly.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
                 let _ = MoveToEx(mem_dc, a.x.round() as i32, a.y.round() as i32, None);
                 let _ = LineTo(mem_dc, b.x.round() as i32, b.y.round() as i32);
             }
+            if *closed {
+                let (a, b) = (poly[poly.len() - 1], poly[0]);
+                let _ = MoveToEx(mem_dc, a.x.round() as i32, a.y.round() as i32, None);
+                let _ = LineTo(mem_dc, b.x.round() as i32, b.y.round() as i32);
+            }
             SelectObject(mem_dc, black_pen);
-            for (i, pair) in ov.live_marquee_poly.windows(2).enumerate() {
+            for (i, pair) in poly.windows(2).enumerate() {
                 if ((i as f32 + phase) as i32 / 2) % 2 == 0 {
                     let (a, b) = (pair[0], pair[1]);
                     let _ = MoveToEx(mem_dc, a.x.round() as i32, a.y.round() as i32, None);
@@ -466,7 +473,6 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
             let _ = Ellipse(mem_dc, cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1);
             SelectObject(mem_dc, white_pen);
             let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
-            // Center crosshair
             let _ = MoveToEx(mem_dc, cx - 4, cy, None);
             let _ = LineTo(mem_dc, cx + 5, cy);
             let _ = MoveToEx(mem_dc, cx, cy - 4, None);
@@ -475,8 +481,8 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
             SelectObject(mem_dc, old_br);
         }
 
-        // 4. Live Gradient line
-        if let Some((p0, p1)) = ov.gradient_line {
+        // 4. Live Gradient / Ruler vector line
+        if let Some((p0, p1)) = ov.vector_line {
             let old_p = SelectObject(mem_dc, white_pen);
             let _ = MoveToEx(mem_dc, p0.x.round() as i32, p0.y.round() as i32, None);
             let _ = LineTo(mem_dc, p1.x.round() as i32, p1.y.round() as i32);
@@ -485,7 +491,7 @@ unsafe fn paint_canvas(hwnd: HWND, screen_hdc: HDC, uid: u64) {
 
         // 5. Modifier badge (+ / - / x) near cursor
         if ov.cursor_badge != CursorBadge::None {
-            if let Some(hp) = ov.hover_screen {
+            if let Some(hp) = ov.cursor_pos {
                 let txt = match ov.cursor_badge {
                     CursorBadge::Add => "+",
                     CursorBadge::Subtract => "-",

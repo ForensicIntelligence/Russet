@@ -492,7 +492,7 @@ pub unsafe fn create_win_dialog_window(
                 ) {
                     SendMessageW(lh, WM_SETFONT, font_wparam, LPARAM(1));
                 }
-                let vtxt = utf16_null(val);
+                let vtxt = utf16_null(&val);
                 if let Ok(eh) = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     PCWSTR(edit_cls.as_ptr()),
@@ -516,7 +516,7 @@ pub unsafe fn create_win_dialog_window(
                     SendMessageW(eh, WM_SETFONT, font_wparam, LPARAM(1));
                 }
             }
-            DialogControl::ColorPicker { key, label, .. } => {
+            DialogControl::ColorRgb { key, label, .. } => {
                 control_keys.push((*key).to_string());
                 let ltxt = utf16_null(&format!("{label}..."));
                 if let Ok(bh) = CreateWindowExW(
@@ -536,7 +536,7 @@ pub unsafe fn create_win_dialog_window(
                     SendMessageW(bh, WM_SETFONT, font_wparam, LPARAM(1));
                 }
             }
-            DialogControl::Label { text } => {
+            DialogControl::InfoText { text } => {
                 let ltxt = utf16_null(text);
                 if let Ok(lh) = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
@@ -734,7 +734,7 @@ pub unsafe extern "system" fn dialog_wnd_proc(
                                 | DialogControl::Dropdown { key: k, .. }
                                 | DialogControl::TextField { key: k, .. }
                                 | DialogControl::IntField { key: k, .. }
-                                | DialogControl::ColorPicker { key: k, .. } => *k == key,
+                                | DialogControl::ColorRgb { key: k, .. } => *k == key,
                                 _ => false,
                             })
                             .cloned()
@@ -765,7 +765,7 @@ pub unsafe extern "system" fn dialog_wnd_proc(
                             let s = String::from_utf16_lossy(&buf[..n]);
                             app.on_dialog_control_changed(idx, ControlValue::Text(s));
                         }
-                        Some(DialogControl::ColorPicker { .. }) => {
+                        Some(DialogControl::ColorRgb { .. }) => {
                             let mut custom = [COLORREF(0); 16];
                             let mut cc = CHOOSECOLORW {
                                 lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,

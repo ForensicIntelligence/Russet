@@ -49,7 +49,7 @@ use russet_ui_core::{
     RussetSession, SpectrumDark, UpdateHints,
 };
 
-use crate::state::LaunchConfig;
+use crate::launch::LaunchConfig;
 
 use self::canvas::{canvas_wnd_proc, CANVAS_CLASS_NAME};
 use self::dialogs::{

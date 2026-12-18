@@ -279,7 +279,7 @@ pub fn build_gtk_dialog_window(
                 lbl.set_halign(Align::Start);
 
                 let entry = Entry::new();
-                entry.set_text(dlg.text(key, default));
+                entry.set_text(&dlg.text(key, default));
                 entry.set_hexpand(true);
                 let key_s = (*key).to_string();
                 entry.connect_changed(move |e| {
@@ -295,7 +295,7 @@ pub fn build_gtk_dialog_window(
                 row.append(&entry);
                 root.append(&row);
             }
-            DialogControl::ColorPicker {
+            DialogControl::ColorRgb {
                 key,
                 label,
                 default,
@@ -331,7 +331,7 @@ pub fn build_gtk_dialog_window(
                 row.append(&btn);
                 root.append(&row);
             }
-            DialogControl::Label { text } => {
+            DialogControl::InfoText { text } => {
                 let lbl = Label::new(Some(text));
                 lbl.set_halign(Align::Start);
                 lbl.add_css_class("dim-label");

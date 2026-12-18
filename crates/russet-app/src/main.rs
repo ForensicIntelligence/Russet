@@ -1,23 +1,11 @@
 mod bench;
-mod dialogs;
-mod dialogs_ext;
-mod global_menu;
-mod gui;
-mod icons;
-mod menu_actions;
-mod menu_catalog;
-mod menus;
-mod panels;
+mod launch;
 #[cfg(target_os = "linux")]
 mod platform_linux;
 #[cfg(target_os = "macos")]
 mod platform_macos;
 #[cfg(target_os = "windows")]
 mod platform_windows;
-mod state;
-mod trackpad;
-mod typography;
-mod workspaces;
 
 use russet_api::{
     bind_loopback, ApiState, ADOBE_V2_ROUTES, PHOTATO_REFERENCE_BUILD, PHOTATO_V1_TARGET_COMMANDS,
@@ -38,8 +26,20 @@ fn print_diagnostics(engine: &ComputeEngine) {
     engine.black_white(&mut probe, BlackWhiteWeights::default());
     engine.blend(&mut probe, &overlay, BlendMode::Overlay, 0.5);
 
-    println!("Russet — Photato on Rust (v{})", env!("CARGO_PKG_VERSION"));
+    println!("Russet - Photato on Rust (v{})", env!("CARGO_PKG_VERSION"));
     println!("Host CPU platform: {}", cpu.summary());
+    println!(
+        "Native OS GUI shell: {}",
+        if cfg!(target_os = "macos") {
+            "macOS AppKit + CoreGraphics + SF Symbols (zero egui/WebView)"
+        } else if cfg!(target_os = "windows") {
+            "Windows Win32 + Fluent Dark DWM (zero egui/WebView)"
+        } else if cfg!(target_os = "linux") {
+            "Linux GTK4 + libadwaita + Cairo (zero egui/WebView)"
+        } else {
+            "Headless"
+        }
+    );
     println!(
         "Target parity baseline: Photato Build {} (410/415 = 98.8% PS 27.2.0 oracle parity)",
         PHOTATO_REFERENCE_BUILD
@@ -51,7 +51,7 @@ fn print_diagnostics(engine: &ComputeEngine) {
         ADOBE_V2_ROUTES.len()
     );
     println!(
-        "Active compute backend: {} — {} (hardware GPU: {})",
+        "Active compute backend: {} - {} (hardware GPU: {})",
         engine.kind().label(),
         engine.device_name(),
         engine.kind().is_gpu()
@@ -80,7 +80,7 @@ fn print_diagnostics(engine: &ComputeEngine) {
 }
 
 fn print_usage() {
-    println!("Russet — Photato on Rust (v{})", env!("CARGO_PKG_VERSION"));
+    println!("Russet - Photato on Rust (v{})", env!("CARGO_PKG_VERSION"));
     println!("Usage: russet-app [OPTIONS]");
     println!();
     println!("Options:");
@@ -100,7 +100,6 @@ fn print_usage() {
     println!("      --no-global-menu      Disable native OS global menu bar");
     println!("      --in-app-menu         Enable in-app menu bar");
     println!("      --no-in-app-menu      Disable in-app menu bar");
-    println!("      --legacy-egui         Use legacy egui shell (temporary fallback)");
 }
 
 fn main() {
@@ -154,9 +153,7 @@ fn main() {
         return;
     }
 
-    // Parse optional desktop CLI flags (`--open <path>`, `--api-port <port>`, `--api-token <tok>`,
-    // `--window-pos X,Y`, `--window-size W,H`, `--no-splash`).
-    let mut cfg = state::LaunchConfig::default();
+    let mut cfg = launch::LaunchConfig::default();
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -222,37 +219,32 @@ fn main() {
         }
     }
 
-    // Default: Launch the true OS-native pure-Rust desktop GUI (zero Electron, zero WebView!)
-    let use_legacy = args.iter().any(|a| a == "--legacy-egui");
+    // Launch the true OS-native pure-Rust desktop GUI (zero Electron, zero WebView, zero egui!)
     #[cfg(target_os = "macos")]
-    if !use_legacy {
+    {
         if let Err(e) = platform_macos::run_native_macos(engine, cfg) {
             eprintln!("Failed to launch Russet native macOS GUI: {e}");
             std::process::exit(1);
         }
-        return;
     }
     #[cfg(target_os = "windows")]
-    if !use_legacy {
+    {
         if let Err(e) = platform_windows::run_native_windows(engine, cfg) {
             eprintln!("Failed to launch Russet native Windows GUI: {e}");
             std::process::exit(1);
         }
-        return;
     }
     #[cfg(target_os = "linux")]
-    if !use_legacy {
+    {
         if let Err(e) = platform_linux::run_native_linux(engine, cfg) {
             eprintln!("Failed to launch Russet native Linux GUI: {e}");
             std::process::exit(1);
         }
-        return;
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    let _ = use_legacy;
-
-    if let Err(e) = gui::launch_desktop(engine, cfg) {
-        eprintln!("Failed to launch Russet desktop GUI: {e}");
+    {
+        let _ = cfg;
+        eprintln!("No native GUI shell available for this target; run with --serve or --info.");
         std::process::exit(1);
     }
 }

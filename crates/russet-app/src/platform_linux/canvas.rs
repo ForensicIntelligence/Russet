@@ -282,11 +282,10 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
 
         let ov = app.session.overlay_frame(tab_idx, vp);
         let phase = app.ants_phase();
-        let rect = ov.canvas_rect;
-        let rx = rect.x as f64;
-        let ry = rect.y as f64;
-        let rw = rect.w.max(1.0) as f64;
-        let rh = rect.h.max(1.0) as f64;
+        let rx = (ov.canvas_center.x - ov.canvas_size.x * 0.5) as f64;
+        let ry = (ov.canvas_center.y - ov.canvas_size.y * 0.5) as f64;
+        let rw = ov.canvas_size.x.max(1.0) as f64;
+        let rh = ov.canvas_size.y.max(1.0) as f64;
 
         // Checkerboard background
         let _ = cr.save();
@@ -317,29 +316,24 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
         if let Some(surf) = app.session.tabs[tab_idx].ensure_composite_rgba8() {
             let sw = surf.width() as i32;
             let sh = surf.height() as i32;
-            if let Some(rgba) = surf.as_u8_slice() {
-                let mut bgra = vec![0u8; rgba.len()];
-                for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-                    let a = src[3] as u32;
-                    dst[0] = ((src[2] as u32 * a) / 255) as u8;
-                    dst[1] = ((src[1] as u32 * a) / 255) as u8;
-                    dst[2] = ((src[0] as u32 * a) / 255) as u8;
-                    dst[3] = src[3];
-                }
-                if let Ok(img) = cairo::ImageSurface::create_for_data(
-                    bgra,
-                    cairo::Format::ARgb32,
-                    sw,
-                    sh,
-                    sw * 4,
-                ) {
-                    let _ = cr.save();
-                    cr.translate(rx, ry);
-                    cr.scale(rw / (sw.max(1) as f64), rh / (sh.max(1) as f64));
-                    let _ = cr.set_source_surface(&img, 0.0, 0.0);
-                    let _ = cr.paint();
-                    let _ = cr.restore();
-                }
+            let rgba = surf.bytes();
+            let mut bgra = vec![0u8; rgba.len()];
+            for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+                let a = src[3] as u32;
+                dst[0] = ((src[2] as u32 * a) / 255) as u8;
+                dst[1] = ((src[1] as u32 * a) / 255) as u8;
+                dst[2] = ((src[0] as u32 * a) / 255) as u8;
+                dst[3] = src[3];
+            }
+            if let Ok(img) =
+                cairo::ImageSurface::create_for_data(bgra, cairo::Format::ARgb32, sw, sh, sw * 4)
+            {
+                let _ = cr.save();
+                cr.translate(rx, ry);
+                cr.scale(rw / (sw.max(1) as f64), rh / (sh.max(1) as f64));
+                let _ = cr.set_source_surface(&img, 0.0, 0.0);
+                let _ = cr.paint();
+                let _ = cr.restore();
             }
         }
         let _ = cr.restore();
@@ -351,17 +345,17 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
         let _ = cr.stroke();
 
         // 1. Committed selection marching ants (4px white base + 4px animated black dashes)
-        if !ov.ants_segments.is_empty() {
+        if !ov.selection_contour_screen.is_empty() {
             cr.set_line_width(1.0);
             cr.set_source_rgb(1.0, 1.0, 1.0);
-            for &(a, b) in &ov.ants_segments {
+            for &(a, b) in &ov.selection_contour_screen {
                 cr.move_to(a.x as f64, a.y as f64);
                 cr.line_to(b.x as f64, b.y as f64);
             }
             let _ = cr.stroke();
 
             cr.set_source_rgb(0.0, 0.0, 0.0);
-            for &(a, b) in &ov.ants_segments {
+            for &(a, b) in &ov.selection_contour_screen {
                 let diag = (a.x as f64 + a.y as f64 + phase).rem_euclid(8.0);
                 if diag < 4.0 {
                     cr.move_to(a.x as f64, a.y as f64);
@@ -372,34 +366,37 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
         }
 
         // 2. Live marquee / lasso preview marching ants
-        if ov.live_marquee_poly.len() >= 2 {
+        for (poly, closed) in &ov.live_ants_polylines {
+            if poly.len() < 2 {
+                continue;
+            }
             cr.set_line_width(1.0);
             cr.set_dash(&[], 0.0);
             cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.move_to(
-                ov.live_marquee_poly[0].x as f64,
-                ov.live_marquee_poly[0].y as f64,
-            );
-            for p in &ov.live_marquee_poly[1..] {
+            cr.move_to(poly[0].x as f64, poly[0].y as f64);
+            for p in &poly[1..] {
                 cr.line_to(p.x as f64, p.y as f64);
+            }
+            if *closed {
+                cr.close_path();
             }
             let _ = cr.stroke();
 
             cr.set_dash(&[4.0, 4.0], phase);
             cr.set_source_rgb(0.0, 0.0, 0.0);
-            cr.move_to(
-                ov.live_marquee_poly[0].x as f64,
-                ov.live_marquee_poly[0].y as f64,
-            );
-            for p in &ov.live_marquee_poly[1..] {
+            cr.move_to(poly[0].x as f64, poly[0].y as f64);
+            for p in &poly[1..] {
                 cr.line_to(p.x as f64, p.y as f64);
+            }
+            if *closed {
+                cr.close_path();
             }
             let _ = cr.stroke();
             cr.set_dash(&[], 0.0);
         }
 
         // 3. Live Crop Rule-of-Thirds overlay
-        if let Some(cr_rect) = ov.crop_screen_rect {
+        if let Some(cr_rect) = ov.crop_rect_screen {
             let cx = cr_rect.x as f64;
             let cy = cr_rect.y as f64;
             let cw = cr_rect.w as f64;
@@ -420,8 +417,8 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
             let _ = cr.stroke();
         }
 
-        // 4. Live Gradient line
-        if let Some((p0, p1)) = ov.gradient_line {
+        // 4. Live Gradient / Ruler vector line
+        if let Some((p0, p1)) = ov.vector_line {
             cr.set_source_rgb(0.0, 0.0, 0.0);
             cr.set_line_width(3.0);
             cr.move_to(p0.x as f64, p0.y as f64);
@@ -456,7 +453,7 @@ fn draw_canvas(cr: &cairo::Context, width: f64, height: f64, tab_uid: u64) {
 
         // 6. Modifier badge (+ / - / x)
         if ov.cursor_badge != CursorBadge::None {
-            if let Some(hp) = ov.hover_screen {
+            if let Some(hp) = ov.cursor_pos {
                 let sym = match ov.cursor_badge {
                     CursorBadge::Add => "+",
                     CursorBadge::Subtract => "-",

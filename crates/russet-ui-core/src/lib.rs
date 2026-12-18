@@ -153,4 +153,56 @@ mod tests {
             .get_pixel(10, 10);
         assert_eq!(px2, [5, 220, 15, 255]);
     }
+
+    #[test]
+    fn anchored_zoom_and_rotated_canvas_round_trip() {
+        let vp = Vec2::new(1000.0, 700.0);
+        let doc_w = 800.0_f32;
+        let doc_h = 600.0_f32;
+        let rot = 0.42_f32;
+        let mut zoom = 1.25_f32;
+        let mut pan = Vec2::new(30.0, -20.0);
+        let cursor = Point2::new(640.0, 310.0);
+        let vp_center = Point2::new(vp.x * 0.5, vp.y * 0.5);
+        let center_before = Point2::new(vp_center.x + pan.x, vp_center.y + pan.y);
+        let doc_pt_before = screen_to_canvas(cursor, center_before, doc_w, doc_h, zoom, rot);
+        let screen_rt = canvas_to_screen(
+            doc_pt_before.x,
+            doc_pt_before.y,
+            center_before,
+            doc_w,
+            doc_h,
+            zoom,
+            rot,
+        );
+        assert!((screen_rt.x - cursor.x).abs() < 1e-3);
+        assert!((screen_rt.y - cursor.y).abs() < 1e-3);
+
+        apply_anchored_zoom(&mut zoom, &mut pan, vp_center, cursor, 2.0);
+        let center_after = Point2::new(vp_center.x + pan.x, vp_center.y + pan.y);
+        let doc_pt_after = screen_to_canvas(cursor, center_after, doc_w, doc_h, zoom, rot);
+        assert!((doc_pt_after.x - doc_pt_before.x).abs() < 1e-2);
+        assert!((doc_pt_after.y - doc_pt_before.y).abs() < 1e-2);
+    }
+
+    #[test]
+    fn eyedropper_average_45_degree_snap_and_layer_ops() {
+        let mut surf = russet_core::Surface::filled(16, 16, [100, 100, 100, 255]);
+        surf.set_pixel(8, 8, [200, 100, 0, 255]);
+        let avg = sample_averaged_pixel(&surf, 8.0, 8.0, 1).unwrap();
+        assert!(avg[0] > 100 && avg[0] < 200);
+
+        let snapped = snap_point_45(Point2::new(0.0, 0.0), Point2::new(100.0, 92.0));
+        assert!((snapped.x - snapped.y).abs() < 1.0);
+
+        let mut s = test_session();
+        let l2 = s.add_raster_layer().unwrap();
+        let l3 = s.duplicate_active_layer().unwrap();
+        assert_eq!(s.tabs[0].doc.layers.len(), 3);
+        s.select_layer(l2, false, false);
+        s.select_layer(l3, true, false);
+        assert!(s.tabs[0].selected_layers.len() >= 2);
+        s.arrange_active_layer(-1);
+        assert!(s.delete_active_layer());
+    }
 }

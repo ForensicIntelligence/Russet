@@ -34,7 +34,7 @@ use russet_ui_core::{
     MenuNode, RussetSession, SpectrumDark, UpdateHints,
 };
 
-use crate::state::LaunchConfig;
+use crate::launch::LaunchConfig;
 
 use self::canvas_view::RussetCanvasView;
 use self::dialogs::{

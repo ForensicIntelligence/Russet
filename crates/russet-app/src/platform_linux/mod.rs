@@ -32,7 +32,7 @@ use russet_ui_core::{
     UpdateHints,
 };
 
-use crate::state::LaunchConfig;
+use crate::launch::LaunchConfig;
 
 use self::canvas::build_canvas_widget;
 use self::dialogs::{build_gtk_about_window, build_gtk_dialog_window, GtkDialogHandle};
