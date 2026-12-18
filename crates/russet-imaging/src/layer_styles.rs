@@ -651,15 +651,13 @@ fn ls_apply_bevel_emboss(
     let w_eff = if is_emboss { size.div_ceil(2) } else { size };
     let count = w * h;
     let mut h_field = vec![0.0f64; count];
-    let base_slope_scale: f64;
-
-    if be.technique == BevelTechnique::Smooth {
+    let base_slope_scale: f64 = if be.technique == BevelTechnique::Smooth {
         let (raw, denom) = ls_box2_raw(mask, w, h, w_eff);
         let inv_den = 1.0 / (denom as f64 * 255.0);
         for i in 0..count {
             h_field[i] = raw[i] as f64 * inv_den;
         }
-        base_slope_scale = w_eff as f64;
+        w_eff as f64
     } else {
         let is_soft = be.technique == BevelTechnique::ChiselSoft;
         let out_seeds: Vec<bool> = mask.iter().map(|&m| m < 128).collect();
@@ -686,8 +684,8 @@ fn ls_apply_bevel_emboss(
                 }
             }
         }
-        base_slope_scale = size as f64 / 12.0;
-    }
+        size as f64 / 12.0
+    };
 
     let angle_deg = if be.use_global_light {
         spec.global_light_angle
