@@ -8,6 +8,8 @@ mod menu_actions;
 mod menu_catalog;
 mod menus;
 mod panels;
+#[cfg(target_os = "linux")]
+mod platform_linux;
 #[cfg(target_os = "macos")]
 mod platform_macos;
 #[cfg(target_os = "windows")]
@@ -238,7 +240,15 @@ fn main() {
         }
         return;
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    if !use_legacy {
+        if let Err(e) = platform_linux::run_native_linux(engine, cfg) {
+            eprintln!("Failed to launch Russet native Linux GUI: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let _ = use_legacy;
 
     if let Err(e) = gui::launch_desktop(engine, cfg) {
