@@ -196,6 +196,8 @@ pub struct Layer {
     pub color_label: u8,
     /// UI folder expansion state for `LayerContent::Group` (persisted to PSD `lsct`).
     pub group_expanded: bool,
+    /// Optional untouched Photoshop AGM raster preview cached from PSD decode (invalidated on edit).
+    pub psd_raster_cache: Option<Arc<Surface>>,
     pub blending: LayerBlendingOptions,
 }
 
@@ -227,6 +229,7 @@ impl Layer {
             styles: None,
             color_label: 0,
             group_expanded: true,
+            psd_raster_cache: None,
             blending: LayerBlendingOptions::default(),
         }
     }

@@ -12,6 +12,7 @@ pub struct DropShadowStyle {
     pub color: [u8; 3],
     pub opacity: f32,
     pub angle_degrees: f64,
+    pub use_global_light: bool,
     pub distance: f64,
     pub spread_percent: f64,
     pub size: f64,
@@ -26,6 +27,7 @@ impl Default for DropShadowStyle {
             color: [0, 0, 0],
             opacity: 0.75,
             angle_degrees: 120.0,
+            use_global_light: false,
             distance: 5.0,
             spread_percent: 0.0,
             size: 5.0,
@@ -42,6 +44,7 @@ pub struct InnerShadowStyle {
     pub color: [u8; 3],
     pub opacity: f32,
     pub angle_degrees: f64,
+    pub use_global_light: bool,
     pub distance: f64,
     pub choke_percent: f64,
     pub size: f64,
@@ -55,6 +58,7 @@ impl Default for InnerShadowStyle {
             color: [0, 0, 0],
             opacity: 0.75,
             angle_degrees: 120.0,
+            use_global_light: false,
             distance: 5.0,
             choke_percent: 0.0,
             size: 5.0,
@@ -71,6 +75,8 @@ pub struct OuterGlowStyle {
     pub opacity: f32,
     pub spread_percent: f64,
     pub size: f64,
+    pub precise_technique: bool,
+    pub range: f64,
 }
 
 impl Default for OuterGlowStyle {
@@ -82,6 +88,8 @@ impl Default for OuterGlowStyle {
             opacity: 0.75,
             spread_percent: 0.0,
             size: 5.0,
+            precise_technique: false,
+            range: 0.5,
         }
     }
 }
@@ -115,7 +123,7 @@ pub enum StrokePosition {
 }
 
 /// Stroke `lfx2` effect specification.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StrokeStyle {
     pub enabled: bool,
     pub size: u32,
@@ -123,6 +131,7 @@ pub struct StrokeStyle {
     pub blend_mode: BlendMode,
     pub opacity: f32,
     pub color: [u8; 3],
+    pub gradient: Option<GradientOverlayStyle>,
 }
 
 impl Default for StrokeStyle {
@@ -134,6 +143,7 @@ impl Default for StrokeStyle {
             blend_mode: BlendMode::Normal,
             opacity: 1.0,
             color: [0, 0, 0],
+            gradient: None,
         }
     }
 }
@@ -209,6 +219,7 @@ pub struct InnerGlowStyle {
     pub choke_percent: f64,
     pub size: f64,
     pub source_center: bool,
+    pub range: f64,
 }
 
 impl Default for InnerGlowStyle {
@@ -221,6 +232,7 @@ impl Default for InnerGlowStyle {
             choke_percent: 0.0,
             size: 5.0,
             source_center: false,
+            range: 0.5,
         }
     }
 }
@@ -329,6 +341,7 @@ pub struct LayerStyleSpec {
     pub layer_blend_mode: BlendMode,
     pub global_light_angle: f64,
     pub global_light_altitude: f64,
+    pub blend_interior_as_group: bool,
     pub drop_shadow: Option<DropShadowStyle>,
     pub inner_shadow: Option<InnerShadowStyle>,
     pub outer_glow: Option<OuterGlowStyle>,
@@ -350,6 +363,7 @@ impl Default for LayerStyleSpec {
             layer_blend_mode: BlendMode::Normal,
             global_light_angle: 120.0,
             global_light_altitude: 30.0,
+            blend_interior_as_group: false,
             drop_shadow: None,
             inner_shadow: None,
             outer_glow: None,
@@ -379,6 +393,6 @@ impl LayerStyleSpec {
             || self.color_overlay.is_some_and(|s| s.enabled)
             || self.gradient_overlay.as_ref().is_some_and(|s| s.enabled)
             || self.pattern_overlay.as_ref().is_some_and(|s| s.enabled)
-            || self.stroke.is_some_and(|s| s.enabled)
+            || self.stroke.as_ref().is_some_and(|s| s.enabled)
     }
 }

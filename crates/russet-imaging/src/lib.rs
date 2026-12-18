@@ -733,6 +733,7 @@ mod tests {
                     blend_mode: BlendMode::Normal,
                     opacity: 1.0,
                     color: [0, 0, 0],
+                    gradient: None,
                 }),
                 ..Default::default()
             },

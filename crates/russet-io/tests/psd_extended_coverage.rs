@@ -68,7 +68,7 @@ fn psd_all_10_lfx2_layer_styles_round_trip() {
     assert!(fx.color_overlay.unwrap().enabled);
     assert!(fx.gradient_overlay.as_ref().unwrap().enabled);
     assert!(fx.pattern_overlay.as_ref().unwrap().enabled);
-    assert_eq!(fx.stroke.unwrap().size, 4);
+    assert_eq!(fx.stroke.as_ref().unwrap().size, 4);
 }
 
 #[test]

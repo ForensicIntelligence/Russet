@@ -1617,6 +1617,7 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
             styles,
             color_label: l.color_label,
             group_expanded: l.group_expanded,
+            psd_raster_cache: None,
             blending: LayerBlendingOptions {
                 fill_opacity: l.fill_opacity,
                 knockout: match l.knockout.as_deref() {

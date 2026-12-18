@@ -445,6 +445,7 @@ pub fn parse_layer_styles(
             } else {
                 d.get_f64("lagl").unwrap_or(120.0)
             },
+            use_global_light: use_gl,
             distance: px_scaled(d, "Dstn", 5.0),
             spread_percent: d.get_f64("Ckmt").unwrap_or(0.0),
             size: px_scaled(d, "blur", 5.0),
@@ -471,6 +472,7 @@ pub fn parse_layer_styles(
             } else {
                 d.get_f64("lagl").unwrap_or(120.0)
             },
+            use_global_light: use_gl,
             distance: px_scaled(d, "Dstn", 5.0),
             choke_percent: d.get_f64("Ckmt").unwrap_or(0.0),
             size: px_scaled(d, "blur", 5.0),
@@ -491,6 +493,8 @@ pub fn parse_layer_styles(
             opacity: (d.get_f64("Opct").unwrap_or(75.0) / 100.0).clamp(0.0, 1.0) as f32,
             spread_percent: d.get_f64("Ckmt").unwrap_or(0.0),
             size: px_scaled(d, "blur", 5.0),
+            precise_technique: matches!(d.get_enum("GlwT").map(|(_, v)| v), Some("PrBL")),
+            range: (d.get_f64("Inpr").unwrap_or(50.0) / 100.0).clamp(0.01, 1.0),
         });
     }
 
@@ -509,6 +513,7 @@ pub fn parse_layer_styles(
             choke_percent: d.get_f64("Ckmt").unwrap_or(0.0),
             size: px_scaled(d, "blur", 5.0),
             source_center: matches!(d.get_enum("glwS").map(|(_, v)| v), Some("SrcC")),
+            range: (d.get_f64("Inpr").unwrap_or(50.0) / 100.0).clamp(0.01, 1.0),
         });
     }
 
@@ -722,6 +727,7 @@ pub fn parse_layer_styles(
                 .get_desc("Clr ")
                 .and_then(parse_ps_color)
                 .unwrap_or([0, 0, 0]),
+            gradient: None,
         });
     }
 

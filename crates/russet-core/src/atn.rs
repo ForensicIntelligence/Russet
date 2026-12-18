@@ -211,6 +211,12 @@ impl PsDescriptor {
         let b = self.get_f64("Bl  ")?.round().clamp(0.0, 255.0) as u8;
         Some([r, g, b])
     }
+
+    /// Parses a standalone Photoshop binary Descriptor (immediately after the 4-byte version `16`).
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Self, AtnParseError> {
+        let mut r = Cursor::new(bytes);
+        r.read_descriptor()
+    }
 }
 
 /// A single recorded command step inside a Photoshop Action.

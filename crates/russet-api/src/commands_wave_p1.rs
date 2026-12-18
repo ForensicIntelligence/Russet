@@ -481,6 +481,7 @@ pub fn try_execute_wave_p1(
                 distance: 5.0,
                 choke_percent: 0.0,
                 size: 5.0,
+                ..Default::default()
             });
         })?,
         "style_outer_glow" => set_active_style(doc, layer_id, |st| {
@@ -491,6 +492,7 @@ pub fn try_execute_wave_p1(
                 opacity: 0.75,
                 spread_percent: 0.0,
                 size: 10.0,
+                ..Default::default()
             });
         })?,
         "style_inner_glow" => set_active_style(doc, layer_id, |st| {
@@ -502,6 +504,7 @@ pub fn try_execute_wave_p1(
                 choke_percent: 0.0,
                 size: 8.0,
                 source_center: false,
+                ..Default::default()
             });
         })?,
         "style_bevel_emboss" => set_active_style(doc, layer_id, |st| {
@@ -558,6 +561,7 @@ pub fn try_execute_wave_p1(
                 blend_mode: BlendMode::Normal,
                 opacity: 1.0,
                 color: [0, 0, 0],
+                gradient: None,
             });
         })?,
         "style_clear" => {

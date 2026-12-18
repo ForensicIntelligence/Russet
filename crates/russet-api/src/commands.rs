@@ -1192,6 +1192,7 @@ pub fn execute_single_mutation(
                         distance: 5.0,
                         choke_percent: 0.0,
                         size: 5.0,
+                        ..Default::default()
                     }),
                 outer_glow: p
                     .get("outerGlow")
@@ -1204,6 +1205,7 @@ pub fn execute_single_mutation(
                         opacity: 0.75,
                         spread_percent: 0.0,
                         size: 5.0,
+                        ..Default::default()
                     }),
                 color_overlay: p.get("colorOverlay").and_then(|v| v.as_array()).map(|a| {
                     ColorOverlayStyle {
@@ -1268,6 +1270,7 @@ pub fn execute_single_mutation(
                         blend_mode: BlendMode::Normal,
                         opacity: 1.0,
                         color: [0, 0, 0],
+                        gradient: None,
                     }),
                 ..Default::default()
             };

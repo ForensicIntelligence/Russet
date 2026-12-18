@@ -2306,7 +2306,121 @@ pub fn selective_color(surface: &Surface, adjustments: [[i32; 4]; 9], relative: 
             .unwrap_or_else(|_| surface.clone());
     }
 
-    // 16-bit & F32 fallback via exact 15-bit working grid
+    if surface.depth() == PixelDepth::U16 {
+        let mut out = surface.clone();
+        let w = surface.width();
+        let h = surface.height();
+        let src_u16 = surface.u16_slice().unwrap();
+        let dst_u16 = out.u16_slice_mut().unwrap();
+        let floor_div = |a: i64, b: i64| -> i64 { a.div_euclid(b) };
+        for i in 0..(w as usize * h as usize) {
+            let o = i * 4;
+            let r = (src_u16[o] as i64 * 32_768 + 32_767) / 65_535;
+            let g = (src_u16[o + 1] as i64 * 32_768 + 32_767) / 65_535;
+            let b = (src_u16[o + 2] as i64 * 32_768 + 32_767) / 65_535;
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            let md = r + g + b - mx - mn;
+            let mut acc_r = 0i64;
+            let mut acc_g = 0i64;
+            let mut acc_b = 0i64;
+            for (r_idx, row) in adjustments.iter().enumerate() {
+                if row == &[0, 0, 0, 0] {
+                    continue;
+                }
+                let wt = match r_idx {
+                    0 => {
+                        if mx == r {
+                            mx - md
+                        } else {
+                            0
+                        }
+                    }
+                    1 => {
+                        if mn == b {
+                            md - mn
+                        } else {
+                            0
+                        }
+                    }
+                    2 => {
+                        if mx == g {
+                            mx - md
+                        } else {
+                            0
+                        }
+                    }
+                    3 => {
+                        if mn == r {
+                            md - mn
+                        } else {
+                            0
+                        }
+                    }
+                    4 => {
+                        if mx == b {
+                            mx - md
+                        } else {
+                            0
+                        }
+                    }
+                    5 => {
+                        if mn == g {
+                            md - mn
+                        } else {
+                            0
+                        }
+                    }
+                    6 => ((mn - 16_384) * 2).max(0),
+                    7 => (32_768 - (mx - 16_384).abs() - (mn - 16_384).abs()).max(0),
+                    _ => ((16_384 - mx) * 2).max(0),
+                };
+                if wt <= 0 {
+                    continue;
+                }
+                let kk = row[3] as i64;
+                let step15 = |v: i64, cv: i64| -> i64 {
+                    let ci = cv + kk + floor_div(cv * kk + 50, 100);
+                    if ci == 0 {
+                        return 0;
+                    }
+                    let nv = if !relative {
+                        let sign = if ci >= 0 { 1i64 } else { -1 };
+                        let c8 = sign * ((ci.abs() as f64 * 255.0 / 100.0 + 0.5).floor() as i64);
+                        let c15 = (c8 * 32_768 + if c8 >= 0 { 127 } else { -127 }) / 255;
+                        (v - c15).clamp(0, 32_768)
+                    } else if ci > 0 {
+                        let in_b8 = round_ties_even(255.0 * ci as f64 / (100 + ci) as f64) as i64;
+                        let in_b15 = ((in_b8 * 4096) / 255) << 3;
+                        let span = (32_768 - in_b15).max(1);
+                        if v <= in_b15 {
+                            0
+                        } else {
+                            (((v - in_b15) * 32_768 + (span >> 1)) / span).min(32_768)
+                        }
+                    } else {
+                        let out_b8 = round_ties_even(255.0 * (-ci) as f64 / 100.0) as i64;
+                        let out_b15 = (out_b8 * 32_768 + 127) / 255;
+                        (out_b15 + ((v * (32_768 - out_b15) + 16_384) >> 15)).min(32_768)
+                    };
+                    (nv - v) * wt
+                };
+                acc_r += step15(r, row[0] as i64);
+                acc_g += step15(g, row[1] as i64);
+                acc_b += step15(b, row[2] as i64);
+            }
+            let or = ((r * 32_768 + acc_r + 16_384) >> 15).clamp(0, 32_768);
+            let og = ((g * 32_768 + acc_g + 16_384) >> 15).clamp(0, 32_768);
+            let ob = ((b * 32_768 + acc_b + 16_384) >> 15).clamp(0, 32_768);
+            dst_u16[o] = ((or * 65_535 + 16_384) / 32_768).clamp(0, 65_535) as u16;
+            dst_u16[o + 1] = ((og * 65_535 + 16_384) / 32_768).clamp(0, 65_535) as u16;
+            dst_u16[o + 2] = ((ob * 65_535 + 16_384) / 32_768).clamp(0, 65_535) as u16;
+            dst_u16[o + 3] = src_u16[o + 3];
+        }
+        return out;
+    }
+
+    // F32 fallback
     let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
     selective_color(&u8_in, adjustments, relative)
         .converted(surface.depth(), surface.color_encoding())

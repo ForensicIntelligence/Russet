@@ -27,9 +27,9 @@ use russet_core::{
 
 use crate::error::{IoError, IoResult};
 use crate::psd_tags::{
-    build_vector_mask, decode_lfx2, decode_psd_path_records, decode_sold, decode_tysh, decode_vmsk,
-    decode_vstk, encode_lfx2, encode_psd_path_records, encode_sold, encode_tysh, encode_vmsk,
-    encode_vstk, rasterize_non_raster_for_psd,
+    build_vector_mask, decode_lfx2, decode_psd_path_records, decode_soco_color, decode_sold,
+    decode_tysh, decode_vmsk, decode_vstk, encode_lfx2, encode_psd_path_records, encode_sold,
+    encode_tysh, encode_vmsk, encode_vstk, rasterize_non_raster_for_psd,
 };
 
 /// PSD file version selector.
@@ -1829,8 +1829,14 @@ struct RawLayerRecord {
     knockout: Option<LayerKnockout>,
     blend_if: Option<BlendIfSettings>,
     mask_rect: Option<(i32, i32, i32, i32)>,
+    mask_default: u8,
     mask_enabled: bool,
     mask_inverted: bool,
+    mask_density: f32,
+    mask_feather: f32,
+    mask_is_rendered: bool,
+    vector_mask_density: f32,
+    vector_mask_feather: f32,
     section_divider: Option<(u32, Option<[u8; 4]>)>,
     solid_fill: Option<Pixel>,
     adjustment: Option<AdjustmentSpec>,
@@ -2029,24 +2035,125 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 let extra_len = r.read_u32()? as usize;
                 let extra_end = r.pos + extra_len;
 
-                // Mask data
+                // Mask data (full Photoshop mask record including parameters, density, feather, real rect)
                 let mask_len = r.read_u32()? as usize;
+                let mask_bytes = r.read_bytes(mask_len)?;
                 let mut mask_rect = None;
+                let mut mask_default = 255u8;
                 let mut mask_enabled = true;
                 let mut mask_inverted = false;
+                let mut mask_density = 1.0f32;
+                let mut mask_feather = 0.0f32;
+                let mut mask_is_rendered = false;
+                let mut vector_mask_density = 1.0f32;
+                let mut vector_mask_feather = 0.0f32;
                 if mask_len >= 20 {
-                    let mt = r.read_i32()?;
-                    let ml = r.read_i32()?;
-                    let mb = r.read_i32()?;
-                    let mr = r.read_i32()?;
-                    let _def = r.read_u8()?;
-                    let mflags = r.read_u8()?;
+                    let mt = i32::from_be_bytes([
+                        mask_bytes[0],
+                        mask_bytes[1],
+                        mask_bytes[2],
+                        mask_bytes[3],
+                    ]);
+                    let ml = i32::from_be_bytes([
+                        mask_bytes[4],
+                        mask_bytes[5],
+                        mask_bytes[6],
+                        mask_bytes[7],
+                    ]);
+                    let mb = i32::from_be_bytes([
+                        mask_bytes[8],
+                        mask_bytes[9],
+                        mask_bytes[10],
+                        mask_bytes[11],
+                    ]);
+                    let mr = i32::from_be_bytes([
+                        mask_bytes[12],
+                        mask_bytes[13],
+                        mask_bytes[14],
+                        mask_bytes[15],
+                    ]);
+                    mask_default = mask_bytes[16];
+                    let mflags = mask_bytes[17];
                     mask_enabled = (mflags & 0x02) == 0;
                     mask_inverted = (mflags & 0x04) != 0;
+                    mask_is_rendered = (mflags & 0x08) != 0;
                     mask_rect = Some((mt, ml, mb, mr));
-                    r.skip(mask_len - 18)?;
-                } else {
-                    r.skip(mask_len)?;
+                    let has_params = (mflags & 0x10) != 0;
+                    let fits_params = |off: usize| -> bool {
+                        if !has_params || off >= mask_len {
+                            return false;
+                        }
+                        let pf = mask_bytes[off];
+                        if (pf & 0xF0) != 0 {
+                            return false;
+                        }
+                        let sz = 1
+                            + usize::from((pf & 1) != 0)
+                            + if (pf & 2) != 0 { 8 } else { 0 }
+                            + usize::from((pf & 4) != 0)
+                            + if (pf & 8) != 0 { 8 } else { 0 };
+                        off + sz <= mask_len && mask_len <= off + sz + 3
+                    };
+                    let real_first = has_params && !fits_params(18) && fits_params(36);
+                    let mut mpos = 18usize;
+                    if real_first && mpos + 18 <= mask_len {
+                        let rf = mask_bytes[mpos];
+                        let rbg = mask_bytes[mpos + 1];
+                        let rt = i32::from_be_bytes([
+                            mask_bytes[mpos + 2],
+                            mask_bytes[mpos + 3],
+                            mask_bytes[mpos + 4],
+                            mask_bytes[mpos + 5],
+                        ]);
+                        let rl = i32::from_be_bytes([
+                            mask_bytes[mpos + 6],
+                            mask_bytes[mpos + 7],
+                            mask_bytes[mpos + 8],
+                            mask_bytes[mpos + 9],
+                        ]);
+                        let rb = i32::from_be_bytes([
+                            mask_bytes[mpos + 10],
+                            mask_bytes[mpos + 11],
+                            mask_bytes[mpos + 12],
+                            mask_bytes[mpos + 13],
+                        ]);
+                        let rr = i32::from_be_bytes([
+                            mask_bytes[mpos + 14],
+                            mask_bytes[mpos + 15],
+                            mask_bytes[mpos + 16],
+                            mask_bytes[mpos + 17],
+                        ]);
+                        mask_enabled = (rf & 0x02) == 0;
+                        mask_inverted = (rf & 0x04) != 0;
+                        mask_default = rbg;
+                        if rb > rt && rr > rl {
+                            mask_rect = Some((rt, rl, rb, rr));
+                        }
+                        mpos += 18;
+                    }
+                    if has_params && mpos < mask_len {
+                        let pf = mask_bytes[mpos];
+                        mpos += 1;
+                        if (pf & 1) != 0 && mpos < mask_len {
+                            mask_density = mask_bytes[mpos] as f32 / 255.0;
+                            mpos += 1;
+                        }
+                        if (pf & 2) != 0 && mpos + 8 <= mask_len {
+                            mask_feather =
+                                f64::from_be_bytes(mask_bytes[mpos..mpos + 8].try_into().unwrap())
+                                    as f32;
+                            mpos += 8;
+                        }
+                        if (pf & 4) != 0 && mpos < mask_len {
+                            vector_mask_density = mask_bytes[mpos] as f32 / 255.0;
+                            mpos += 1;
+                        }
+                        if (pf & 8) != 0 && mpos + 8 <= mask_len {
+                            vector_mask_feather =
+                                f64::from_be_bytes(mask_bytes[mpos..mpos + 8].try_into().unwrap())
+                                    as f32;
+                        }
+                    }
                 }
 
                 // Blending ranges (Blend If)
@@ -2135,13 +2242,15 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                             };
                             section_divider = Some((kind, gkey));
                         }
-                        b"SoCo" if bdata.len() >= 16 => {
-                            let fr = f32::from_be_bytes([bdata[0], bdata[1], bdata[2], bdata[3]]);
-                            let fg = f32::from_be_bytes([bdata[4], bdata[5], bdata[6], bdata[7]]);
-                            let fb = f32::from_be_bytes([bdata[8], bdata[9], bdata[10], bdata[11]]);
-                            let fa =
-                                f32::from_be_bytes([bdata[12], bdata[13], bdata[14], bdata[15]]);
-                            solid_fill = Some(Pixel::new(fr, fg, fb, fa));
+                        b"SoCo" => {
+                            if let Some(px) = decode_soco_color(bdata) {
+                                solid_fill = Some(px);
+                            }
+                        }
+                        b"vscg" if bdata.len() >= 16 && &bdata[0..4] == b"SoCo" => {
+                            if let Some(px) = decode_soco_color(&bdata[4..]) {
+                                solid_fill = Some(px);
+                            }
                         }
                         b"lclr" if bdata.len() >= 2 => {
                             color_label = bdata[1].min(7);
@@ -2203,8 +2312,14 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                     knockout,
                     blend_if,
                     mask_rect,
+                    mask_default,
                     mask_enabled,
                     mask_inverted,
+                    mask_density,
+                    mask_feather,
+                    mask_is_rendered,
+                    vector_mask_density,
+                    vector_mask_feather,
                     section_divider,
                     solid_fill,
                     adjustment,
@@ -2294,7 +2409,10 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                         attached_vmask = Some(build_vector_mask(vpath, inv, dis));
                     }
                     LayerContent::Text(Box::new(text))
-                } else if let Some((fill, stroke, anti_alias)) = rec.vstk_data {
+                } else if let Some((mut fill, stroke, anti_alias)) = rec.vstk_data {
+                    if let (VectorFill::Solid(_), Some(px)) = (&fill, rec.solid_fill) {
+                        fill = VectorFill::Solid(px);
+                    }
                     let path = rec
                         .vmsk_data
                         .map(|(p, _, _)| p)
@@ -2362,12 +2480,52 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 layer.visible = rec.visible;
                 layer.opacity = rec.opacity;
                 layer.clipped = rec.clipped;
-                layer.offset_x = rec.left;
-                layer.offset_y = rec.top;
+                let is_vector_shape = matches!(layer.content, LayerContent::VectorShape(_));
+                if !is_vector_shape {
+                    layer.offset_x = rec.left;
+                    layer.offset_y = rec.top;
+                } else {
+                    let lw = (rec.right - rec.left).max(0) as u32;
+                    let lh = (rec.bottom - rec.top).max(0) as u32;
+                    if lw > 0 && lh > 0 && ch_map.contains_key(&0) {
+                        if let Ok(raw_surf) =
+                            assemble_surface_from_planes(lw, lh, color_mode, depth, &ch_map)
+                        {
+                            let mut placed = Surface::new_with_depth(
+                                width.max(1),
+                                height.max(1),
+                                depth,
+                                color_encoding,
+                            );
+                            for y in 0..height {
+                                let sy = y as i32 - rec.top;
+                                if sy < 0 || sy >= lh as i32 {
+                                    continue;
+                                }
+                                for x in 0..width {
+                                    let sx = x as i32 - rec.left;
+                                    if sx < 0 || sx >= lw as i32 {
+                                        continue;
+                                    }
+                                    placed.set_pixel_f32(
+                                        x,
+                                        y,
+                                        raw_surf.get_pixel_f32(sx as u32, sy as u32),
+                                    );
+                                }
+                            }
+                            layer.psd_raster_cache = Some(Arc::new(placed));
+                        }
+                    }
+                }
                 layer.locks = rec.locks;
                 layer.color_label = rec.color_label;
                 layer.styles = rec.styles;
-                layer.vector_mask_data = attached_vmask.map(Arc::new);
+                layer.vector_mask_data = attached_vmask.map(|mut vm| {
+                    vm.density = rec.vector_mask_density;
+                    vm.feather = rec.vector_mask_feather;
+                    Arc::new(vm)
+                });
                 layer.blending.fill_opacity = rec.fill_opacity;
                 layer.blending.knockout = rec.knockout;
                 layer.blending.blend_if = rec.blend_if;
@@ -2376,35 +2534,93 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 if let Some(bm) = BlendMode::from_psd_key(rec.blend_key) {
                     layer.blend_mode = bm;
                 }
-                if let (Some((mt, ml, mb, mr)), Some(mbytes)) = (rec.mask_rect, ch_map.get(&-2)) {
-                    let mw = (mr - ml).max(0) as u32;
-                    let mh = (mb - mt).max(0) as u32;
-                    if mw > 0 && mh > 0 {
-                        let mut msurf =
-                            Surface::new_with_depth(mw, mh, PixelDepth::U8, ColorEncoding::SRgb);
-                        let n = (mw as usize) * (mh as usize);
-                        for idx in 0..n {
-                            let val = match depth {
-                                PixelDepth::U8 => mbytes.get(idx).copied().unwrap_or(255),
-                                PixelDepth::U16 => mbytes
-                                    .get(idx * 2..idx * 2 + 2)
-                                    .map_or(255, |s| (u16::from_be_bytes([s[0], s[1]]) >> 8) as u8),
-                                PixelDepth::F32 => {
-                                    mbytes.get(idx * 4..idx * 4 + 4).map_or(255, |s| {
-                                        (f32::from_be_bytes([s[0], s[1], s[2], s[3]])
-                                            .clamp(0.0, 1.0)
-                                            * 255.0
-                                            + 0.5) as u8
-                                    })
+                if let Some((mt, ml, mb, mr)) = rec.mask_rect {
+                    let has_user_channel = ch_map.contains_key(&-2);
+                    let has_only_vmsk = rec.mask_is_rendered && layer.vector_mask_data.is_some();
+                    if has_only_vmsk && has_user_channel {
+                        let def_f = rec.mask_default as f32 / 255.0;
+                        let mut cov = vec![def_f; (width as usize) * (height as usize)];
+                        if let Some(mbytes) = ch_map.get(&-2) {
+                            let mw = (mr - ml).max(0) as usize;
+                            let mh = (mb - mt).max(0) as usize;
+                            for my in 0..mh {
+                                let cy = mt + my as i32;
+                                if cy < 0 || cy >= height as i32 {
+                                    continue;
                                 }
-                            };
-                            let x = (idx % mw as usize) as u32;
-                            let y = (idx / mw as usize) as u32;
-                            msurf.set_pixel(x, y, [val, val, val, 255]);
+                                for mx in 0..mw {
+                                    let cx = ml + mx as i32;
+                                    if cx < 0 || cx >= width as i32 {
+                                        continue;
+                                    }
+                                    let idx = my * mw + mx;
+                                    let val = match depth {
+                                        PixelDepth::U8 => {
+                                            mbytes.get(idx).copied().unwrap_or(255) as f32 / 255.0
+                                        }
+                                        PixelDepth::U16 => {
+                                            mbytes.get(idx * 2..idx * 2 + 2).map_or(1.0, |s| {
+                                                u16::from_be_bytes([s[0], s[1]]) as f32 / 65_535.0
+                                            })
+                                        }
+                                        PixelDepth::F32 => {
+                                            mbytes.get(idx * 4..idx * 4 + 4).map_or(1.0, |s| {
+                                                f32::from_be_bytes([s[0], s[1], s[2], s[3]])
+                                                    .clamp(0.0, 1.0)
+                                            })
+                                        }
+                                    };
+                                    cov[(cy as usize) * (width as usize) + (cx as usize)] = val;
+                                }
+                            }
+                        }
+                        layer.vector_mask = Some(Arc::new(cov));
+                    } else if (has_user_channel || rec.mask_default == 0) && !has_only_vmsk {
+                        let mut msurf = Surface::filled(
+                            width.max(1),
+                            height.max(1),
+                            [rec.mask_default, rec.mask_default, rec.mask_default, 255],
+                        );
+                        if let Some(mbytes) = ch_map.get(&-2) {
+                            let mw = (mr - ml).max(0) as usize;
+                            let mh = (mb - mt).max(0) as usize;
+                            for my in 0..mh {
+                                let cy = mt + my as i32;
+                                if cy < 0 || cy >= height as i32 {
+                                    continue;
+                                }
+                                for mx in 0..mw {
+                                    let cx = ml + mx as i32;
+                                    if cx < 0 || cx >= width as i32 {
+                                        continue;
+                                    }
+                                    let idx = my * mw + mx;
+                                    let val = match depth {
+                                        PixelDepth::U8 => mbytes.get(idx).copied().unwrap_or(255),
+                                        PixelDepth::U16 => {
+                                            mbytes.get(idx * 2..idx * 2 + 2).map_or(255, |s| {
+                                                (u16::from_be_bytes([s[0], s[1]]) >> 8) as u8
+                                            })
+                                        }
+                                        PixelDepth::F32 => {
+                                            mbytes.get(idx * 4..idx * 4 + 4).map_or(255, |s| {
+                                                (f32::from_be_bytes([s[0], s[1], s[2], s[3]])
+                                                    .clamp(0.0, 1.0)
+                                                    * 255.0
+                                                    + 0.5)
+                                                    as u8
+                                            })
+                                        }
+                                    };
+                                    msurf.set_pixel(cx as u32, cy as u32, [val, val, val, 255]);
+                                }
+                            }
                         }
                         layer.mask = Some(Arc::new(msurf));
                         layer.mask_properties.enabled = rec.mask_enabled;
                         layer.mask_properties.inverted = rec.mask_inverted;
+                        layer.mask_properties.density = rec.mask_density;
+                        layer.mask_properties.feather = rec.mask_feather;
                     }
                 }
                 built_reversed.push(layer);
@@ -2481,4 +2697,121 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
 
     doc.sync_next_layer_id();
     Ok(doc)
+}
+
+/// Decodes Section 5 (Photoshop's saved merged composite preview) directly into a `Surface`.
+pub fn decode_psd_merged_composite(bytes: &[u8]) -> IoResult<Surface> {
+    let mut r = Reader::new(bytes);
+    if r.read_bytes(4)? != b"8BPS" {
+        return Err(IoError::InvalidFormat(
+            "not a PSD/PSB file (missing 8BPS signature)".into(),
+        ));
+    }
+    let version = r.read_u16()?;
+    let is_psb = match version {
+        1 => false,
+        2 => true,
+        other => {
+            return Err(IoError::Unsupported(format!(
+                "unsupported PSD version {other}"
+            )))
+        }
+    };
+    r.skip(6)?;
+    let channels = r.read_u16()? as usize;
+    let height = r.read_u32()?;
+    let width = r.read_u32()?;
+    let depth_bits = r.read_u16()?;
+    let depth = match depth_bits {
+        8 => PixelDepth::U8,
+        16 => PixelDepth::U16,
+        32 => PixelDepth::F32,
+        other => {
+            return Err(IoError::Unsupported(format!(
+                "unsupported PSD bit depth {other}"
+            )))
+        }
+    };
+    let color_mode = psd_to_color_mode(r.read_u16()?)?;
+
+    // Skip Color Mode Data, Image Resources, and Layer & Mask Info sections
+    let color_mode_len = r.read_u32()? as usize;
+    r.skip(color_mode_len)?;
+    let res_len = r.read_u32()? as usize;
+    r.skip(res_len)?;
+    let lm_len = if is_psb {
+        r.read_u64()? as usize
+    } else {
+        r.read_u32()? as usize
+    };
+    let lm_start = r.pos;
+    let mut merged_has_alpha = false;
+    if lm_len >= 8 {
+        let li_len = if is_psb {
+            r.read_u64()? as usize
+        } else {
+            r.read_u32()? as usize
+        };
+        if li_len >= 2 && r.pos + 2 <= lm_start + lm_len {
+            let lc = r.read_i16()?;
+            merged_has_alpha = lc < 0;
+        }
+    }
+    r.pos = lm_start + lm_len;
+
+    let comp = r.read_u16()?;
+    let bps = match depth {
+        PixelDepth::U8 => 1usize,
+        PixelDepth::U16 => 2usize,
+        PixelDepth::F32 => 4usize,
+    };
+    let row_bytes = (width as usize) * bps;
+    let base_ch = color_mode.color_channels();
+    let ch_count = channels.max(base_ch);
+    let mut ch_map = std::collections::HashMap::new();
+    match comp {
+        0 => {
+            let plane_bytes = row_bytes * (height as usize);
+            for c in 0..ch_count {
+                let data = r.read_bytes(plane_bytes)?.to_vec();
+                if c < base_ch {
+                    ch_map.insert(c as i16, data);
+                } else if c == base_ch && merged_has_alpha {
+                    ch_map.insert(-1, data);
+                }
+            }
+        }
+        1 => {
+            let total_rows = ch_count * (height as usize);
+            let mut row_lens = Vec::with_capacity(total_rows);
+            for _ in 0..total_rows {
+                let len = if is_psb {
+                    r.read_u32()? as usize
+                } else {
+                    r.read_u16()? as usize
+                };
+                row_lens.push(len);
+            }
+            let mut row_idx = 0;
+            for c in 0..ch_count {
+                let mut plane = Vec::with_capacity(row_bytes * height as usize);
+                for _ in 0..height as usize {
+                    let raw_row = r.read_bytes(row_lens[row_idx])?;
+                    row_idx += 1;
+                    plane.extend_from_slice(&packbits_decode_row(raw_row, row_bytes)?);
+                }
+                if c < base_ch {
+                    ch_map.insert(c as i16, plane);
+                } else if c == base_ch && merged_has_alpha {
+                    ch_map.insert(-1, plane);
+                }
+            }
+        }
+        other => {
+            return Err(IoError::Unsupported(format!(
+                "unsupported merged PSD compression {other}"
+            )))
+        }
+    }
+    assemble_surface_from_planes(width, height, color_mode, depth, &ch_map)
 }

@@ -413,11 +413,15 @@ fn render_leaf_surface(doc: &Document, layer: &Layer) -> Result<Surface, &'stati
     let h = doc.height;
     let depth = doc.depth;
     let enc = doc.color_encoding;
-    let live_vmask = layer
-        .vector_mask_data
-        .as_ref()
-        .filter(|vm| vm.enabled)
-        .map(|vm| crate::vector_engine::rasterize_vector_mask(vm, w, h));
+    let live_vmask = if layer.vector_mask.is_some() {
+        None
+    } else {
+        layer
+            .vector_mask_data
+            .as_ref()
+            .filter(|vm| vm.enabled)
+            .map(|vm| crate::vector_engine::rasterize_vector_mask(vm, w, h))
+    };
     let has_mask = (layer.mask.is_some() && layer.mask_properties.enabled)
         || layer.vector_mask.is_some()
         || live_vmask.is_some();
@@ -472,8 +476,20 @@ fn render_leaf_surface(doc: &Document, layer: &Layer) -> Result<Surface, &'stati
             crate::gradients::render_gradient_fill(spec, w, h, depth, enc)
         }
         LayerContent::VectorShape(shape) => {
-            let rendered = crate::vector_engine::render_vector_shape(shape, w, h, depth, enc);
-            apply_layer_offset(rendered, layer.offset_x, layer.offset_y)
+            if let Some(cached) = &layer.psd_raster_cache {
+                if cached.width() == w
+                    && cached.height() == h
+                    && cached.depth() == depth
+                    && cached.color_encoding() == enc
+                {
+                    (**cached).clone()
+                } else {
+                    cached.converted(depth, enc)
+                }
+            } else {
+                let rendered = crate::vector_engine::render_vector_shape(shape, w, h, depth, enc);
+                apply_layer_offset(rendered, layer.offset_x, layer.offset_y)
+            }
         }
         LayerContent::Text(text) => {
             let rendered = crate::text_engine::render_text_layer(text, w, h, depth, enc);
@@ -489,10 +505,27 @@ fn render_leaf_surface(doc: &Document, layer: &Layer) -> Result<Surface, &'stati
     };
 
     if has_mask {
+        let feathered_mask: Option<Surface> =
+            if layer.mask_properties.enabled && layer.mask_properties.feather > 0.0 {
+                layer
+                    .mask
+                    .as_ref()
+                    .map(|m| crate::filters::feather_mask(m, layer.mask_properties.feather as f64))
+            } else {
+                None
+            };
+        let mut layer_with_mask;
+        let sample_layer = if let Some(fm) = feathered_mask {
+            layer_with_mask = layer.clone();
+            layer_with_mask.mask = Some(std::sync::Arc::new(fm));
+            &layer_with_mask
+        } else {
+            layer
+        };
         for y in 0..h {
             let row = (y as usize) * (w as usize);
             for x in 0..w {
-                let mut mask_cov = sample_layer_mask(layer, x, y, w, depth);
+                let mut mask_cov = sample_layer_mask(sample_layer, x, y, w, depth);
                 if let Some(ref vm) = live_vmask {
                     if let Some(&v) = vm.get(row + x as usize) {
                         mask_cov *= unit(v);
@@ -773,11 +806,15 @@ fn blend_adjusted_onto(
     let w = target.width();
     let h = target.height();
     let depth = target.depth();
-    let live_vmask = layer
-        .vector_mask_data
-        .as_ref()
-        .filter(|vm| vm.enabled)
-        .map(|vm| crate::vector_engine::rasterize_vector_mask(vm, w, h));
+    let live_vmask = if layer.vector_mask.is_some() {
+        None
+    } else {
+        layer
+            .vector_mask_data
+            .as_ref()
+            .filter(|vm| vm.enabled)
+            .map(|vm| crate::vector_engine::rasterize_vector_mask(vm, w, h))
+    };
     let has_mask = (layer.mask.is_some() && layer.mask_properties.enabled)
         || layer.vector_mask.is_some()
         || live_vmask.is_some();
@@ -959,6 +996,7 @@ fn composite_layer_list(
                 eff.layer_opacity = base.opacity;
                 eff.fill_opacity = base.blending.fill_opacity;
                 eff.layer_blend_mode = base.blend_mode;
+                eff.blend_interior_as_group = base.blending.blend_interior_as_group;
                 *target = crate::layer_styles::render_layer_style(&layer_surf, target, &eff);
                 target_is_clear = false;
                 continue;

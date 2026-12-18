@@ -43,6 +43,7 @@ fn psd_round_trip_tysh_vmsk_vstk_sold_lfx2_lsct_and_paths() {
             blend_mode: BlendMode::Normal,
             opacity: 1.0,
             color: [255, 0, 0],
+            gradient: None,
         }),
         ..Default::default()
     });
@@ -119,7 +120,7 @@ fn psd_round_trip_tysh_vmsk_vstk_sold_lfx2_lsct_and_paths() {
     }
     let fx = tlayer.styles.as_ref().expect("lfx2 styles");
     assert!(fx.drop_shadow.unwrap().enabled);
-    assert_eq!(fx.stroke.unwrap().size, 2);
+    assert_eq!(fx.stroke.as_ref().unwrap().size, 2);
 
     // Verify Vector Shape (`vmsk` + `vstk`)
     let vlayer = decoded

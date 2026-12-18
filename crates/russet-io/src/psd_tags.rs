@@ -276,65 +276,147 @@ pub fn encode_vstk(shape: &VectorShapeData) -> Vec<u8> {
     out
 }
 
-pub fn decode_vstk(data: &[u8]) -> Option<(VectorFill, Option<VectorStroke>, bool)> {
-    let pos = find_subslice(data, RUSSET_JSON_MAGIC)?;
-    let start = pos + 4;
-    if start + 4 > data.len() {
-        return None;
+pub fn decode_soco_color(data: &[u8]) -> Option<Pixel> {
+    if data.len() >= 12 && data[0..4] == 16u32.to_be_bytes() {
+        if let Ok(desc) = russet_core::PsDescriptor::parse_bytes(&data[4..]) {
+            if let Some(clr) = desc.get_desc("Clr ") {
+                if let Some([r, g, b]) = clr.as_rgb8() {
+                    return Some(Pixel::new(
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        1.0,
+                    ));
+                }
+            }
+        }
     }
-    let len = u32::from_be_bytes([
-        data[start],
-        data[start + 1],
-        data[start + 2],
-        data[start + 3],
-    ]) as usize;
-    let js = data.get(start + 4..start + 4 + len)?;
-    let dto: VstkPayload = serde_json::from_slice(js).ok()?;
-    let fill = match dto.fill {
-        VectorFillDto::None => VectorFill::None,
-        VectorFillDto::Solid(c) => VectorFill::Solid(Pixel::new(c[0], c[1], c[2], c[3])),
-        VectorFillDto::LinearGradient { start, end, stops } => VectorFill::LinearGradient {
-            start,
-            end,
-            stops: stops
-                .into_iter()
-                .map(|(t, c)| (t, Pixel::new(c[0], c[1], c[2], c[3])))
-                .collect(),
-        },
-        VectorFillDto::RadialGradient {
-            center,
-            radius,
-            stops,
-        } => VectorFill::RadialGradient {
-            center,
-            radius,
-            stops: stops
-                .into_iter()
-                .map(|(t, c)| (t, Pixel::new(c[0], c[1], c[2], c[3])))
-                .collect(),
-        },
-    };
-    let stroke = dto.stroke.map(|s| VectorStroke {
-        color: Pixel::new(s.color[0], s.color[1], s.color[2], s.color[3]),
-        width: s.width,
-        align: match s.align.as_str() {
-            "inside" => StrokeAlign::Inside,
-            "outside" => StrokeAlign::Outside,
-            _ => StrokeAlign::Center,
-        },
-        cap: match s.cap.as_str() {
-            "round" => StrokeCap::Round,
-            "square" => StrokeCap::Square,
-            _ => StrokeCap::Butt,
-        },
-        join: match s.join.as_str() {
-            "round" => StrokeJoin::Round,
-            "bevel" => StrokeJoin::Bevel,
-            _ => StrokeJoin::Miter,
-        },
-        dash_pattern: s.dash_pattern,
-    });
-    Some((fill, stroke, dto.anti_alias))
+    if data.len() == 16 {
+        let fr = f32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        let fg = f32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+        let fb = f32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+        let fa = f32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+        if fr.is_finite() && fg.is_finite() && fb.is_finite() && fa.is_finite() {
+            return Some(Pixel::new(fr, fg, fb, fa));
+        }
+    }
+    None
+}
+
+pub fn decode_vstk(data: &[u8]) -> Option<(VectorFill, Option<VectorStroke>, bool)> {
+    if let Some(pos) = find_subslice(data, RUSSET_JSON_MAGIC) {
+        let start = pos + 4;
+        if start + 4 > data.len() {
+            return None;
+        }
+        let len = u32::from_be_bytes([
+            data[start],
+            data[start + 1],
+            data[start + 2],
+            data[start + 3],
+        ]) as usize;
+        let js = data.get(start + 4..start + 4 + len)?;
+        let dto: VstkPayload = serde_json::from_slice(js).ok()?;
+        let fill = match dto.fill {
+            VectorFillDto::None => VectorFill::None,
+            VectorFillDto::Solid(c) => VectorFill::Solid(Pixel::new(c[0], c[1], c[2], c[3])),
+            VectorFillDto::LinearGradient { start, end, stops } => VectorFill::LinearGradient {
+                start,
+                end,
+                stops: stops
+                    .into_iter()
+                    .map(|(t, c)| (t, Pixel::new(c[0], c[1], c[2], c[3])))
+                    .collect(),
+            },
+            VectorFillDto::RadialGradient {
+                center,
+                radius,
+                stops,
+            } => VectorFill::RadialGradient {
+                center,
+                radius,
+                stops: stops
+                    .into_iter()
+                    .map(|(t, c)| (t, Pixel::new(c[0], c[1], c[2], c[3])))
+                    .collect(),
+            },
+        };
+        let stroke = dto.stroke.map(|s| VectorStroke {
+            color: Pixel::new(s.color[0], s.color[1], s.color[2], s.color[3]),
+            width: s.width,
+            align: match s.align.as_str() {
+                "inside" => StrokeAlign::Inside,
+                "outside" => StrokeAlign::Outside,
+                _ => StrokeAlign::Center,
+            },
+            cap: match s.cap.as_str() {
+                "round" => StrokeCap::Round,
+                "square" => StrokeCap::Square,
+                _ => StrokeCap::Butt,
+            },
+            join: match s.join.as_str() {
+                "round" => StrokeJoin::Round,
+                "bevel" => StrokeJoin::Bevel,
+                _ => StrokeJoin::Miter,
+            },
+            dash_pattern: s.dash_pattern,
+        });
+        return Some((fill, stroke, dto.anti_alias));
+    }
+    // Native Photoshop binary `vstk` descriptor (version 16 + PsDescriptor)
+    if data.len() >= 12 && data[0..4] == 16u32.to_be_bytes() {
+        if let Ok(desc) = russet_core::PsDescriptor::parse_bytes(&data[4..]) {
+            let fill_enabled = desc.get_bool("fillEnabled").unwrap_or(true);
+            let stroke_enabled = desc.get_bool("strokeEnabled").unwrap_or(false);
+            let fill = if fill_enabled {
+                VectorFill::Solid(Pixel::WHITE)
+            } else {
+                VectorFill::None
+            };
+            let stroke = if stroke_enabled {
+                let width = desc.get_f64("strokeStyleLineWidth").unwrap_or(1.0) as f32;
+                let opacity = (desc.get_f64("strokeStyleOpacity").unwrap_or(100.0) / 100.0)
+                    .clamp(0.0, 1.0) as f32;
+                let align = match desc.get_enum("strokeStyleLineAlignment").map(|(_, v)| v) {
+                    Some("strokeStyleAlignInside") => StrokeAlign::Inside,
+                    Some("strokeStyleAlignOutside") => StrokeAlign::Outside,
+                    _ => StrokeAlign::Center,
+                };
+                let cap = match desc.get_enum("strokeStyleLineCapType").map(|(_, v)| v) {
+                    Some("strokeStyleRoundCap") => StrokeCap::Round,
+                    Some("strokeStyleSquareCap") => StrokeCap::Square,
+                    _ => StrokeCap::Butt,
+                };
+                let join = match desc.get_enum("strokeStyleLineJoinType").map(|(_, v)| v) {
+                    Some("strokeStyleRoundJoin") => StrokeJoin::Round,
+                    Some("strokeStyleBevelJoin") => StrokeJoin::Bevel,
+                    _ => StrokeJoin::Miter,
+                };
+                let rgb = desc
+                    .get_desc("strokeStyleContent")
+                    .and_then(|c| c.get_desc("Clr "))
+                    .and_then(|c| c.as_rgb8())
+                    .unwrap_or([0, 0, 0]);
+                Some(VectorStroke {
+                    color: Pixel::new(
+                        rgb[0] as f32 / 255.0,
+                        rgb[1] as f32 / 255.0,
+                        rgb[2] as f32 / 255.0,
+                        opacity,
+                    ),
+                    width,
+                    align,
+                    cap,
+                    join,
+                    dash_pattern: Vec::new(),
+                })
+            } else {
+                None
+            };
+            return Some((fill, stroke, true));
+        }
+    }
+    None
 }
 
 /// Helper to build a `VectorMaskData` from decoded `vmsk`.
@@ -804,7 +886,7 @@ pub fn encode_lfx2(spec: &LayerStyleSpec) -> Vec<u8> {
         color_overlay: spec
             .color_overlay
             .map(|s| (s.enabled, bm_key(s.blend_mode), s.color, s.opacity)),
-        stroke: spec.stroke.map(|s| {
+        stroke: spec.stroke.as_ref().map(|s| {
             (
                 s.enabled,
                 s.size,
@@ -886,145 +968,167 @@ pub fn encode_lfx2(spec: &LayerStyleSpec) -> Vec<u8> {
 }
 
 pub fn decode_lfx2(data: &[u8]) -> Option<LayerStyleSpec> {
-    let pos = find_subslice(data, RUSSET_JSON_MAGIC)?;
-    let start = pos + 4;
-    if start + 4 > data.len() {
-        return None;
+    if let Some(pos) = find_subslice(data, RUSSET_JSON_MAGIC) {
+        let start = pos + 4;
+        if start + 4 > data.len() {
+            return None;
+        }
+        let len = u32::from_be_bytes([
+            data[start],
+            data[start + 1],
+            data[start + 2],
+            data[start + 3],
+        ]) as usize;
+        let js = data.get(start + 4..start + 4 + len)?;
+        let dto: Lfx2Dto = serde_json::from_slice(js).ok()?;
+        return Some(LayerStyleSpec {
+            enabled: dto.enabled,
+            fill_opacity: 1.0,
+            layer_opacity: 1.0,
+            layer_blend_mode: BlendMode::Normal,
+            global_light_angle: dto.global_light_angle,
+            global_light_altitude: dto.global_light_altitude,
+            blend_interior_as_group: false,
+            drop_shadow: dto.drop_shadow.map(|s| DropShadowStyle {
+                enabled: s.0,
+                blend_mode: parse_bm(&s.1),
+                color: s.2,
+                opacity: s.3,
+                angle_degrees: s.4,
+                use_global_light: false,
+                distance: s.5,
+                spread_percent: s.6,
+                size: s.7,
+                layer_knocks_out_shadow: s.8,
+            }),
+            inner_shadow: dto.inner_shadow.map(|s| InnerShadowStyle {
+                enabled: s.0,
+                blend_mode: parse_bm(&s.1),
+                color: s.2,
+                opacity: s.3,
+                angle_degrees: s.4,
+                use_global_light: false,
+                distance: s.5,
+                choke_percent: s.6,
+                size: s.7,
+            }),
+            outer_glow: dto.outer_glow.map(|s| OuterGlowStyle {
+                enabled: s.0,
+                blend_mode: parse_bm(&s.1),
+                color: s.2,
+                opacity: s.3,
+                spread_percent: s.4,
+                size: s.5,
+                precise_technique: false,
+                range: 0.5,
+            }),
+            inner_glow: dto.inner_glow.map(|s| InnerGlowStyle {
+                enabled: s.0,
+                blend_mode: parse_bm(&s.1),
+                color: s.2,
+                opacity: s.3,
+                choke_percent: s.4,
+                size: s.5,
+                source_center: s.6,
+                range: 0.5,
+            }),
+            color_overlay: dto.color_overlay.map(|s| ColorOverlayStyle {
+                enabled: s.0,
+                blend_mode: parse_bm(&s.1),
+                color: s.2,
+                opacity: s.3,
+            }),
+            stroke: dto.stroke.map(|s| StrokeStyle {
+                enabled: s.0,
+                size: s.1,
+                position: match s.2.as_str() {
+                    "in" => StrokePosition::Inside,
+                    "ctr" => StrokePosition::Center,
+                    _ => StrokePosition::Outside,
+                },
+                blend_mode: parse_bm(&s.3),
+                opacity: s.4,
+                color: s.5,
+                gradient: None,
+            }),
+            satin: dto.satin.map(|s| SatinStyle {
+                enabled: s.0,
+                blend_mode: parse_bm(&s.1),
+                color: s.2,
+                opacity: s.3,
+                angle_degrees: s.4,
+                distance: s.5,
+                size: s.6,
+                invert: s.7,
+            }),
+            bevel_emboss: dto.bevel.map(|s| BevelEmbossStyle {
+                enabled: s.0,
+                style: match s.1.as_str() {
+                    "OuterBevel" => BevelStyle::OuterBevel,
+                    "Emboss" => BevelStyle::Emboss,
+                    "PillowEmboss" => BevelStyle::PillowEmboss,
+                    _ => BevelStyle::InnerBevel,
+                },
+                technique: match s.2.as_str() {
+                    "ChiselHard" => BevelTechnique::ChiselHard,
+                    "ChiselSoft" => BevelTechnique::ChiselSoft,
+                    _ => BevelTechnique::Smooth,
+                },
+                depth_percent: s.3,
+                direction_up: s.4,
+                size: s.5,
+                soften: s.6,
+                angle_degrees: s.7,
+                altitude_degrees: s.8,
+                use_global_light: s.9,
+                highlight_mode: parse_bm(&s.10),
+                highlight_color: s.11,
+                highlight_opacity: s.12,
+                shadow_mode: parse_bm(&s.13),
+                shadow_color: s.14,
+                shadow_opacity: s.15,
+            }),
+            gradient_overlay: dto.gradient_overlay.map(|s| GradientOverlayStyle {
+                enabled: s.0,
+                blend_mode: parse_bm(&s.1),
+                opacity: s.2,
+                style: match s.3.as_str() {
+                    "Radial" => GradientOverlayKind::Radial,
+                    "Angle" => GradientOverlayKind::Angle,
+                    "Reflected" => GradientOverlayKind::Reflected,
+                    "Diamond" => GradientOverlayKind::Diamond,
+                    _ => GradientOverlayKind::Linear,
+                },
+                angle_degrees: s.4,
+                scale_percent: s.5,
+                reverse: s.6,
+                stops: s.7,
+            }),
+            pattern_overlay: dto.pattern_overlay.map(|s| PatternOverlayStyle {
+                enabled: s.0,
+                blend_mode: parse_bm(&s.1),
+                opacity: s.2,
+                scale_percent: s.3,
+                offset_x: s.4,
+                offset_y: s.5,
+                tile: None,
+            }),
+        });
     }
-    let len = u32::from_be_bytes([
-        data[start],
-        data[start + 1],
-        data[start + 2],
-        data[start + 3],
-    ]) as usize;
-    let js = data.get(start + 4..start + 4 + len)?;
-    let dto: Lfx2Dto = serde_json::from_slice(js).ok()?;
-    Some(LayerStyleSpec {
-        enabled: dto.enabled,
-        fill_opacity: 1.0,
-        layer_opacity: 1.0,
-        layer_blend_mode: BlendMode::Normal,
-        global_light_angle: dto.global_light_angle,
-        global_light_altitude: dto.global_light_altitude,
-        drop_shadow: dto.drop_shadow.map(|s| DropShadowStyle {
-            enabled: s.0,
-            blend_mode: parse_bm(&s.1),
-            color: s.2,
-            opacity: s.3,
-            angle_degrees: s.4,
-            distance: s.5,
-            spread_percent: s.6,
-            size: s.7,
-            layer_knocks_out_shadow: s.8,
-        }),
-        inner_shadow: dto.inner_shadow.map(|s| InnerShadowStyle {
-            enabled: s.0,
-            blend_mode: parse_bm(&s.1),
-            color: s.2,
-            opacity: s.3,
-            angle_degrees: s.4,
-            distance: s.5,
-            choke_percent: s.6,
-            size: s.7,
-        }),
-        outer_glow: dto.outer_glow.map(|s| OuterGlowStyle {
-            enabled: s.0,
-            blend_mode: parse_bm(&s.1),
-            color: s.2,
-            opacity: s.3,
-            spread_percent: s.4,
-            size: s.5,
-        }),
-        inner_glow: dto.inner_glow.map(|s| InnerGlowStyle {
-            enabled: s.0,
-            blend_mode: parse_bm(&s.1),
-            color: s.2,
-            opacity: s.3,
-            choke_percent: s.4,
-            size: s.5,
-            source_center: s.6,
-        }),
-        color_overlay: dto.color_overlay.map(|s| ColorOverlayStyle {
-            enabled: s.0,
-            blend_mode: parse_bm(&s.1),
-            color: s.2,
-            opacity: s.3,
-        }),
-        stroke: dto.stroke.map(|s| StrokeStyle {
-            enabled: s.0,
-            size: s.1,
-            position: match s.2.as_str() {
-                "in" => StrokePosition::Inside,
-                "ctr" => StrokePosition::Center,
-                _ => StrokePosition::Outside,
-            },
-            blend_mode: parse_bm(&s.3),
-            opacity: s.4,
-            color: s.5,
-        }),
-        satin: dto.satin.map(|s| SatinStyle {
-            enabled: s.0,
-            blend_mode: parse_bm(&s.1),
-            color: s.2,
-            opacity: s.3,
-            angle_degrees: s.4,
-            distance: s.5,
-            size: s.6,
-            invert: s.7,
-        }),
-        bevel_emboss: dto.bevel.map(|s| BevelEmbossStyle {
-            enabled: s.0,
-            style: match s.1.as_str() {
-                "OuterBevel" => BevelStyle::OuterBevel,
-                "Emboss" => BevelStyle::Emboss,
-                "PillowEmboss" => BevelStyle::PillowEmboss,
-                _ => BevelStyle::InnerBevel,
-            },
-            technique: match s.2.as_str() {
-                "ChiselHard" => BevelTechnique::ChiselHard,
-                "ChiselSoft" => BevelTechnique::ChiselSoft,
-                _ => BevelTechnique::Smooth,
-            },
-            depth_percent: s.3,
-            direction_up: s.4,
-            size: s.5,
-            soften: s.6,
-            angle_degrees: s.7,
-            altitude_degrees: s.8,
-            use_global_light: s.9,
-            highlight_mode: parse_bm(&s.10),
-            highlight_color: s.11,
-            highlight_opacity: s.12,
-            shadow_mode: parse_bm(&s.13),
-            shadow_color: s.14,
-            shadow_opacity: s.15,
-        }),
-        gradient_overlay: dto.gradient_overlay.map(|s| GradientOverlayStyle {
-            enabled: s.0,
-            blend_mode: parse_bm(&s.1),
-            opacity: s.2,
-            style: match s.3.as_str() {
-                "Radial" => GradientOverlayKind::Radial,
-                "Angle" => GradientOverlayKind::Angle,
-                "Reflected" => GradientOverlayKind::Reflected,
-                "Diamond" => GradientOverlayKind::Diamond,
-                _ => GradientOverlayKind::Linear,
-            },
-            angle_degrees: s.4,
-            scale_percent: s.5,
-            reverse: s.6,
-            stops: s.7,
-        }),
-        pattern_overlay: dto.pattern_overlay.map(|s| PatternOverlayStyle {
-            enabled: s.0,
-            blend_mode: parse_bm(&s.1),
-            opacity: s.2,
-            scale_percent: s.3,
-            offset_x: s.4,
-            offset_y: s.5,
-            tile: None,
-        }),
-    })
+    // Native Photoshop binary `lfx2` descriptor: 4-byte obj effects version (0) + 4-byte desc version (16)
+    if data.len() >= 16 && data[4..8] == 16u32.to_be_bytes() {
+        if let Ok(desc) = russet_core::PsDescriptor::parse_bytes(&data[8..]) {
+            let empty_pats = std::collections::HashMap::new();
+            return Some(russet_imaging::atn_descriptors::parse_layer_styles(
+                &desc,
+                72.0,
+                [0, 0, 0],
+                [255, 255, 255],
+                &empty_pats,
+            ));
+        }
+    }
+    None
 }
 
 /// Helper to create a rasterized fallback surface for Smart Objects / Text / Vectors in PSD channel planes.

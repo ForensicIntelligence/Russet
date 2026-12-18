@@ -262,7 +262,7 @@ pub fn rasterize_path_coverage(
         .subpaths
         .iter()
         .filter(|sp| sp.closed && sp.knots.len() >= 2)
-        .map(|sp| (flatten_subpath(sp, 0.35), sp.op))
+        .map(|sp| (flatten_subpath(sp, 0.05), sp.op))
         .filter(|(pts, _)| pts.len() >= 3)
         .collect();
     if polys.is_empty() {
@@ -296,7 +296,9 @@ pub fn rasterize_path_coverage(
     let x0 = (min_x.floor() as i32 - 1).clamp(0, width as i32) as usize;
     let x1 = (max_x.ceil() as i32 + 1).clamp(0, width as i32) as usize;
 
-    const SUB_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    const SUB_N: usize = 16;
+    const INV_SUB: f32 = 1.0 / (SUB_N as f32);
+    const INV_SUB2: f32 = 1.0 / ((SUB_N * SUB_N) as f32);
 
     cov[y0 * w..y1 * w]
         .par_chunks_exact_mut(w)
@@ -313,16 +315,34 @@ pub fn rasterize_path_coverage(
                     };
                     continue;
                 }
+                // Fast check on pixel's 4 corners + center; only 16x16 supersample edge pixels
+                let c0 = eval_path_boolean(&polys, fx + 0.01, y + 0.01);
+                let c1 = eval_path_boolean(&polys, fx + 0.99, y + 0.01);
+                let c2 = eval_path_boolean(&polys, fx + 0.01, y + 0.99);
+                let c3 = eval_path_boolean(&polys, fx + 0.99, y + 0.99);
+                let c4 = eval_path_boolean(&polys, fx + 0.5, y + 0.5);
+                if c0 == c1 && c1 == c2 && c2 == c3 && c3 == c4 {
+                    // Verify midpoint of edges too for thin/curved shapes
+                    let m0 = eval_path_boolean(&polys, fx + 0.5, y + 0.01);
+                    let m1 = eval_path_boolean(&polys, fx + 0.5, y + 0.99);
+                    let m2 = eval_path_boolean(&polys, fx + 0.01, y + 0.5);
+                    let m3 = eval_path_boolean(&polys, fx + 0.99, y + 0.5);
+                    if m0 == c0 && m1 == c0 && m2 == c0 && m3 == c0 {
+                        *cell = if c0 { 1.0 } else { 0.0 };
+                        continue;
+                    }
+                }
                 let mut hits = 0u32;
-                for &oy in &SUB_OFFSETS {
-                    let sy = y + oy;
-                    for &ox in &SUB_OFFSETS {
-                        if eval_path_boolean(&polys, fx + ox, sy) {
+                for sy_i in 0..SUB_N {
+                    let sy = y + (sy_i as f32 + 0.5) * INV_SUB;
+                    for sx_i in 0..SUB_N {
+                        let sx = fx + (sx_i as f32 + 0.5) * INV_SUB;
+                        if eval_path_boolean(&polys, sx, sy) {
                             hits += 1;
                         }
                     }
                 }
-                *cell = hits as f32 * (1.0 / 16.0);
+                *cell = hits as f32 * INV_SUB2;
             }
         });
 
