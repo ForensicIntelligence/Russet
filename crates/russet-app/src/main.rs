@@ -10,6 +10,8 @@ mod menus;
 mod panels;
 #[cfg(target_os = "macos")]
 mod platform_macos;
+#[cfg(target_os = "windows")]
+mod platform_windows;
 mod state;
 mod trackpad;
 mod typography;
@@ -228,7 +230,15 @@ fn main() {
         }
         return;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    if !use_legacy {
+        if let Err(e) = platform_windows::run_native_windows(engine, cfg) {
+            eprintln!("Failed to launch Russet native Windows GUI: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = use_legacy;
 
     if let Err(e) = gui::launch_desktop(engine, cfg) {
