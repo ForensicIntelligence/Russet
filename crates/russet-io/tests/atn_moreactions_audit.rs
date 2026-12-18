@@ -118,7 +118,7 @@ fn moreactions_all_11_packs_parse_and_execute() {
         "\n=== SUMMARY: packs={parsed_packs}/11 | actions={total_actions} | steps={total_steps} | executed={total_executed} | warnings={total_warnings} ==="
     );
     let mut sorted: Vec<_> = missing_events.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (msg, cnt) in sorted.iter().take(25) {
         println!("  [{cnt:4}x] {msg}");
     }
