@@ -3099,7 +3099,7 @@ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 
 [[package]]
 name = "russet-ai"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3116,7 +3116,7 @@ dependencies = [
 
 [[package]]
 name = "russet-api"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3133,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "russet-app"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "block2",
  "gtk4",
@@ -3157,14 +3157,14 @@ dependencies = [
 
 [[package]]
 name = "russet-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "russet-gpu"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "russet-imaging"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "rayon",
  "russet-core",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "russet-io"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "exr",
  "flate2",
@@ -3207,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "russet-ui-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "russet-ai",
  "russet-core",

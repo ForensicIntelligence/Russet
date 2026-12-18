@@ -6,6 +6,7 @@
 
 mod canvas;
 mod dialogs;
+mod home_and_new;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -48,8 +49,9 @@ const TBM_GETPOS: u32 = WM_USER;
 use russet_core::{BlendMode, LayerId};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
-    build_full_menu_tree, ActiveTool, CommandOutcome, ControlValue, GradientStyleUi, MenuBarPrefs,
-    MenuNode, Point2, RussetSession, SelectionCombineMode, SpectrumDark, UpdateHints,
+    build_full_menu_tree, ActiveTool, CommandOutcome, ControlValue, DialogKind, GradientStyleUi,
+    MenuBarPrefs, MenuNode, NewDocCategory, Point2, RussetSession, SelectionCombineMode,
+    SpectrumDark, UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -59,6 +61,10 @@ use self::dialogs::{
     about_wnd_proc, create_win_about_card, create_win_dialog_window, create_win_splash_card,
     dialog_wnd_proc, enable_dark_titlebar, splash_wnd_proc, update_win_dialog_label,
     WinAboutDragState, WinDialogState, ABOUT_CLASS_NAME, DIALOG_CLASS_NAME, SPLASH_CLASS_NAME,
+};
+use self::home_and_new::{
+    create_win_home_view, create_win_new_doc_window, home_wnd_proc, new_doc_wnd_proc,
+    WinNewDocState, HOME_CLASS_NAME, NEWDOC_CLASS_NAME,
 };
 
 const MAIN_CLASS_NAME: &str = "RussetWinMain";
@@ -173,6 +179,8 @@ pub struct WinAppState {
     pub top_level_popups: Vec<(String, HMENU)>,
     pub menu_id_by_cmd: Vec<String>,
     pub floating_windows: HashMap<u64, FloatingWinEntry>,
+    pub home_hwnd: Option<HWND>,
+    pub new_doc_window: Option<WinNewDocState>,
     pub splash_hwnd: Option<HWND>,
     pub splash_ready_at: Option<Instant>,
     pub splash_fade_started: Option<Instant>,
@@ -545,8 +553,34 @@ impl WinAppState {
         }
     }
 
+    pub fn run_open_dialog(&mut self) {
+        self.handle_command_outcome(CommandOutcome::RequestOpenFile, UpdateHints::all());
+    }
+
+    pub fn open_new_document_window(&mut self) {
+        if let Some(old) = self.new_doc_window.take() {
+            unsafe {
+                let _ = DestroyWindow(old.hwnd);
+            }
+        }
+        let default_name = self.session.next_untitled_name();
+        let presets = self
+            .session
+            .new_doc_catalog
+            .presets_for(NewDocCategory::Recent, None, "");
+        let font_wp = WPARAM(self.ui_font.0 as usize);
+        self.new_doc_window = unsafe {
+            create_win_new_doc_window(self.hinst, self.main_hwnd, font_wp, default_name, presets)
+        };
+    }
+
     pub fn sync_active_dialog(&mut self) {
         if let Some(dlg) = self.session.active_dialog.as_ref() {
+            if dlg.spec.kind == DialogKind::NewDocument {
+                self.session.active_dialog = None;
+                self.open_new_document_window();
+                return;
+            }
             if self.active_dialog.is_none() {
                 let font_wp = WPARAM(self.ui_font.0 as usize);
                 self.active_dialog =
@@ -768,6 +802,14 @@ impl WinAppState {
                 true,
             );
             let _ = MoveWindow(self.status_hwnd, 0, h - status_h, w, status_h, true);
+            if let Some(hh) = self.home_hwnd {
+                let show_home = self.session.is_home_visible();
+                let _ = MoveWindow(hh, 0, menu_h, w, (h - menu_h).max(100), true);
+                let _ = ShowWindow(hh, if show_home { SW_SHOW } else { SW_HIDE });
+                if show_home {
+                    let _ = InvalidateRect(hh, None, true);
+                }
+            }
         }
     }
 
@@ -1343,6 +1385,20 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
             panel_brush,
             arrow,
         );
+        register_class(
+            hinst,
+            HOME_CLASS_NAME,
+            Some(home_wnd_proc),
+            panel_brush,
+            arrow,
+        );
+        register_class(
+            hinst,
+            NEWDOC_CLASS_NAME,
+            Some(new_doc_wnd_proc),
+            panel_brush,
+            arrow,
+        );
 
         // Show startup splash immediately before constructing workspace/menus;
         // once the main workspace is ready, fade it out smoothly.
@@ -1732,6 +1788,8 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
                 top_level_popups,
                 menu_id_by_cmd,
                 floating_windows: HashMap::new(),
+                home_hwnd: create_win_home_view(hinst, main_hwnd),
+                new_doc_window: None,
                 splash_hwnd: startup_splash_hwnd,
                 splash_ready_at: startup_splash_hwnd.map(|_| Instant::now()),
                 splash_fade_started: None,

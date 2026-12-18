@@ -9,14 +9,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use russet_core::{
-    BlendMode, ColorEncoding, Document, GradientDefinition, GradientStyleKind, HistoryStack,
-    LayerContent, LayerId, Pixel, PixelDepth, SelectionMask, Surface,
+    Artboard, BlendMode, ColorEncoding, Document, GradientDefinition, GradientStyleKind,
+    HistoryStack, LayerContent, LayerId, Pixel, PixelDepth, SelectionMask, Surface,
 };
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{composite_document, paint_gradient_tool, GradientToolStroke};
 use russet_io::{open_document, save_document};
 
 use crate::dialog_spec::{apply_dialog_surface_op, ActiveDialogState, ControlValue, DialogKind};
+use crate::new_doc::{NewDocCatalog, NewDocDraft, RecentFilesStore};
 use crate::overlays::{
     apply_anchored_zoom, build_selection_contour, canvas_to_screen, compute_constrained_rect,
     ellipse_polyline, flood_fill_mask, rasterize_polygon_mask, rgb_to_hsv, sample_averaged_pixel,
@@ -249,6 +250,10 @@ pub struct RussetSession {
     pub active_dialog: Option<ActiveDialogState>,
     dialog_backup: Option<(usize, LayerId, Surface)>,
     pub about_open: bool,
+    pub show_home_screen: bool,
+    pub new_doc_catalog: NewDocCatalog,
+    pub recent_files: RecentFilesStore,
+    pub next_untitled_counter: u32,
 
     // Interactive gesture state
     modifiers: Modifiers,
@@ -325,6 +330,10 @@ impl RussetSession {
             active_dialog: None,
             dialog_backup: None,
             about_open: false,
+            show_home_screen: true,
+            new_doc_catalog: NewDocCatalog::load(),
+            recent_files: RecentFilesStore::load(),
+            next_untitled_counter: 1,
             modifiers: Modifiers::default(),
             pointer_down: false,
             last_pointer_screen: None,
@@ -378,6 +387,75 @@ impl RussetSession {
         self.active_tab = next;
     }
 
+    pub fn is_home_visible(&self) -> bool {
+        self.show_home_screen || self.tabs.is_empty()
+    }
+
+    pub fn set_home_visible(&mut self, show: bool) {
+        self.show_home_screen = show || self.tabs.is_empty();
+    }
+
+    pub fn next_untitled_name(&self) -> String {
+        format!("Untitled-{}", self.next_untitled_counter)
+    }
+
+    pub fn create_document_from_draft(&mut self, draft: &NewDocDraft) -> usize {
+        let (w, h) = draft.pixel_dimensions();
+        let depth = draft.depth.to_pixel_depth();
+        let bg_rgba = draft.background_rgba(self.bg_color);
+        let name = if draft.name.trim().is_empty() {
+            self.next_untitled_name()
+        } else {
+            draft.name.trim().to_string()
+        };
+        if name.starts_with("Untitled-") {
+            self.next_untitled_counter = self.next_untitled_counter.saturating_add(1);
+        }
+        let mut doc = Document::new(name, w.max(1), h.max(1));
+        doc.dpi = draft.ppi() as f32;
+        doc.color_mode = draft.color_mode.to_color_mode();
+        doc.depth = depth;
+        let layer_name = if bg_rgba[3] == 0 {
+            "Layer 1"
+        } else {
+            "Background"
+        };
+        let surf = Surface::filled(w.max(1), h.max(1), bg_rgba);
+        let lid = doc.add_raster_layer(layer_name, surf, None);
+        doc.active_layer_id = Some(lid);
+        if draft.artboards {
+            doc.artboards.push(Artboard {
+                id: lid,
+                name: "Artboard 1".to_string(),
+                x: 0,
+                y: 0,
+                width: w.max(1),
+                height: h.max(1),
+                background: Pixel::new(
+                    bg_rgba[0] as f32 / 255.0,
+                    bg_rgba[1] as f32 / 255.0,
+                    bg_rgba[2] as f32 / 255.0,
+                    bg_rgba[3] as f32 / 255.0,
+                ),
+            });
+        }
+        let mut tab = DocTab::from_document(doc, None);
+        tab.floating = !self.open_as_tabs;
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.show_home_screen = false;
+        let rec = draft.to_custom_preset(&draft.name, false);
+        self.new_doc_catalog.record_recent(rec);
+        self.status_message = format!(
+            "Created {}x{} px ({} ppi, {})",
+            w,
+            h,
+            draft.ppi().round() as i32,
+            draft.color_mode.label()
+        );
+        self.active_tab
+    }
+
     pub fn new_document(
         &mut self,
         name: impl Into<String>,
@@ -388,23 +466,32 @@ impl RussetSession {
     ) -> usize {
         let mut doc = Document::new(name, width.max(1), height.max(1));
         doc.depth = depth;
+        let layer_name = if bg_rgba[3] == 0 {
+            "Layer 1"
+        } else {
+            "Background"
+        };
         let surf = Surface::filled(width.max(1), height.max(1), bg_rgba);
-        let lid = doc.add_raster_layer("Background", surf, None);
+        let lid = doc.add_raster_layer(layer_name, surf, None);
         doc.active_layer_id = Some(lid);
         let mut tab = DocTab::from_document(doc, None);
         tab.floating = !self.open_as_tabs;
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
+        self.show_home_screen = false;
         self.status_message = format!("Created {}x{} document", width, height);
         self.active_tab
     }
 
     pub fn open_file(&mut self, path: &Path) -> Result<usize, String> {
         let doc = open_document(path).map_err(|e| format!("{e}"))?;
+        let (w, h) = (doc.width, doc.height);
         let mut tab = DocTab::from_document(doc, Some(path.to_path_buf()));
         tab.floating = !self.open_as_tabs;
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
+        self.show_home_screen = false;
+        self.recent_files.record(path, w, h);
         self.status_message = format!(
             "Opened {}",
             path.file_name()
@@ -415,12 +502,16 @@ impl RussetSession {
     }
 
     pub fn save_active_to(&mut self, path: &Path) -> Result<(), String> {
-        let tab = self
-            .active_tab_mut()
-            .ok_or_else(|| "No active document".to_string())?;
-        save_document(&tab.doc, path).map_err(|e| format!("{e}"))?;
-        tab.file_path = Some(path.to_path_buf());
-        tab.dirty = false;
+        let (w, h) = {
+            let tab = self
+                .active_tab_mut()
+                .ok_or_else(|| "No active document".to_string())?;
+            save_document(&tab.doc, path).map_err(|e| format!("{e}"))?;
+            tab.file_path = Some(path.to_path_buf());
+            tab.dirty = false;
+            (tab.doc.width, tab.doc.height)
+        };
+        self.recent_files.record(path, w, h);
         self.status_message = format!("Saved {}", path.display());
         Ok(())
     }
@@ -430,6 +521,9 @@ impl RussetSession {
             self.tabs.remove(idx);
             if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
                 self.active_tab = self.tabs.len() - 1;
+            }
+            if self.tabs.is_empty() {
+                self.show_home_screen = true;
             }
         }
     }

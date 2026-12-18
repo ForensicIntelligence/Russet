@@ -5,6 +5,7 @@ pub mod commands;
 pub mod dialog_spec;
 pub mod help_content;
 pub mod menu_catalog;
+pub mod new_doc;
 pub mod overlays;
 pub mod session;
 pub mod theme;
@@ -19,6 +20,11 @@ pub use help_content::{
     WORKFLOW_LESSONS,
 };
 pub use menu_catalog::{build_full_menu_tree, collect_all_item_ids, MenuNode};
+pub use new_doc::{
+    format_dim, BackgroundChoice, BitDepthChoice, ClipboardImageProbe, ColorModeChoice,
+    ColorProfileChoice, DimensionUnit, NewDocCatalog, NewDocCategory, NewDocDraft, NewDocPreset,
+    PixelAspectRatioChoice, RecentFileEntry, RecentFilesStore, ResolutionUnit,
+};
 pub use overlays::{
     apply_anchored_zoom, build_selection_contour, canvas_to_screen, compute_constrained_rect,
     ellipse_polyline, flood_fill_mask, hsv_to_rgb, rasterize_polygon_mask, rgb_to_hsv,
@@ -283,5 +289,45 @@ mod tests {
         assert!(!search_help_topics("marching ants").is_empty());
         assert!(!search_help_topics("reduce noise").is_empty());
         assert!(!search_help_topics("atn").is_empty());
+    }
+
+    #[test]
+    fn new_doc_catalog_units_orientation_and_home_lifecycle() {
+        let engine = Arc::new(ComputeEngine::with_preference(BackendPreference::CpuOnly));
+        let mut s = RussetSession::new(engine);
+        assert!(s.is_home_visible());
+
+        let cat = NewDocCatalog::default();
+        for &c in NewDocCategory::ALL {
+            if c != NewDocCategory::Saved {
+                assert!(!cat.presets_for(c, None, "").is_empty(), "empty {:?}", c);
+            }
+        }
+        let cb = ClipboardImageProbe {
+            width: 1710,
+            height: 1211,
+            ppi: 72.0,
+        };
+        let rec = cat.presets_for(NewDocCategory::Recent, Some(cb), "");
+        assert!(rec[0].is_clipboard);
+        assert_eq!(rec[0].subtitle(), "1710 x 1211 px @ 72 ppi");
+
+        let mut draft = NewDocDraft::default();
+        draft.apply_preset(&rec[0]);
+        assert_eq!(draft.pixel_dimensions(), (1710, 1211));
+        draft.set_orientation(false);
+        assert_eq!(draft.pixel_dimensions(), (1211, 1710));
+        draft.set_unit(DimensionUnit::Inches);
+        assert_eq!(draft.pixel_dimensions(), (1211, 1710));
+        draft.artboards = true;
+        draft.background = BackgroundChoice::Transparent;
+
+        let idx = s.create_document_from_draft(&draft);
+        assert!(!s.is_home_visible());
+        assert_eq!(s.tabs[idx].doc.width, 1211);
+        assert_eq!(s.tabs[idx].doc.height, 1710);
+        assert_eq!(s.tabs[idx].doc.artboards.len(), 1);
+        s.close_tab_force(idx);
+        assert!(s.is_home_visible());
     }
 }

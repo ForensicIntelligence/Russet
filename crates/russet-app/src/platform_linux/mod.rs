@@ -7,6 +7,7 @@
 
 mod canvas;
 mod dialogs;
+mod home_and_new;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -29,8 +30,8 @@ use libadwaita::prelude::*;
 use russet_core::BlendMode;
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
-    build_full_menu_tree, ActiveTool, CommandOutcome, GradientStyleUi, MenuBarPrefs, MenuNode,
-    Point2, RussetSession, SelectionCombineMode, UpdateHints,
+    build_full_menu_tree, ActiveTool, CommandOutcome, DialogKind, GradientStyleUi, MenuBarPrefs,
+    MenuNode, Point2, RussetSession, SelectionCombineMode, UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -39,6 +40,7 @@ use self::canvas::build_canvas_widget;
 use self::dialogs::{
     build_gtk_about_window, build_gtk_dialog_window, build_gtk_splash_window, GtkDialogHandle,
 };
+use self::home_and_new::{build_gtk_home_screen, build_gtk_new_doc_window};
 
 const SPECTRUM_CSS: &str = r#"
 window, .russet-root {
@@ -122,6 +124,39 @@ button.russet-doc-tab-active {
     background-color: #323232;
     border: 1.5px solid #2680EB;
 }
+.russet-home-bg {
+    background-color: #1E1E1E;
+}
+.russet-home-header {
+    background-color: #262626;
+    border-bottom: 1px solid #161616;
+}
+.russet-home-sidebar {
+    background-color: #1C1C1C;
+}
+.russet-home-badge {
+    background-color: #001E36;
+    color: #31A8FF;
+    border: 1.5px solid #31A8FF;
+    border-radius: 5px;
+    font-weight: 700;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0 6px;
+}
+.russet-home-indicator {
+    background-color: #FFFFFF;
+}
+.russet-home-dropzone {
+    background-color: #242424;
+    border: 1.5px dashed #727272;
+    border-radius: 4px;
+}
+button.russet-newdoc-tab-active {
+    color: #FFFFFF;
+    border-bottom: 2.5px solid #FFFFFF;
+    border-radius: 0px;
+}
 "#;
 
 thread_local! {
@@ -185,6 +220,10 @@ pub struct LinuxAppState {
     pub quick_mask_btn: Button,
     pub screen_mode_btn: Button,
     pub floating_windows: HashMap<u64, FloatingGtkWindow>,
+    pub home_screen: GtkBox,
+    pub workspace_body: GtkBox,
+    pub status_bar_box: GtkBox,
+    pub new_doc_window: Option<Window>,
     pub about_window: Option<Window>,
     pub active_dialog: Option<GtkDialogHandle>,
     pub active_dock_tab: usize,
@@ -491,8 +530,25 @@ impl LinuxAppState {
         }
     }
 
+    pub fn run_open_dialog(&mut self) {
+        self.handle_command_outcome(CommandOutcome::RequestOpenFile, UpdateHints::all());
+    }
+
+    pub fn open_new_document_window(&mut self) {
+        if let Some(w) = self.new_doc_window.take() {
+            w.close();
+        }
+        let default_name = self.session.next_untitled_name();
+        self.new_doc_window = Some(build_gtk_new_doc_window(&self.window, default_name));
+    }
+
     pub fn sync_active_dialog(&mut self) {
         if let Some(dlg) = self.session.active_dialog.as_ref() {
+            if dlg.spec.kind == DialogKind::NewDocument {
+                self.session.active_dialog = None;
+                self.open_new_document_window();
+                return;
+            }
             if self.active_dialog.is_none() {
                 self.active_dialog = Some(build_gtk_dialog_window(&self.window, dlg));
             }
@@ -577,7 +633,12 @@ impl LinuxAppState {
     }
 
     pub fn refresh_chrome(&mut self) {
-        self.options_bar.set_visible(self.session.show_options_bar);
+        let show_home = self.session.is_home_visible();
+        self.home_screen.set_visible(show_home);
+        self.workspace_body.set_visible(!show_home);
+        self.status_bar_box.set_visible(!show_home);
+        self.options_bar
+            .set_visible(!show_home && self.session.show_options_bar);
         self.tool_rail.set_visible(self.session.show_tools_rail);
         self.dock_panel.set_visible(self.session.show_right_dock);
         self.refresh_tool_rail();
@@ -1754,6 +1815,9 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         status_bar.append(&status_label);
         root.append(&status_bar);
 
+        let home_screen = build_gtk_home_screen();
+        root.append(&home_screen);
+
         window.set_content(Some(&root));
 
         LINUX_APP.with(|cell| {
@@ -1791,6 +1855,10 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                 quick_mask_btn,
                 screen_mode_btn,
                 floating_windows: HashMap::new(),
+                home_screen,
+                workspace_body: body,
+                status_bar_box: status_bar,
+                new_doc_window: None,
                 about_window: None,
                 active_dialog: None,
                 active_dock_tab: 0,

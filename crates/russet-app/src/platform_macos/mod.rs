@@ -7,6 +7,7 @@
 mod canvas_view;
 mod cursors;
 mod dialogs;
+mod home_and_new;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -32,8 +33,9 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSTi
 use russet_core::{BlendMode, LayerId};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
-    build_full_menu_tree, ActiveTool, CommandOutcome, ControlValue, DialogKind, GradientStyleUi,
-    MenuBarPrefs, MenuNode, Point2, RussetSession, SelectionCombineMode, SpectrumDark, UpdateHints,
+    build_full_menu_tree, ActiveTool, BackgroundChoice, CommandOutcome, ControlValue, DialogKind,
+    DimensionUnit, GradientStyleUi, MenuBarPrefs, MenuNode, NewDocCategory, NewDocPreset, Point2,
+    ResolutionUnit, RussetSession, SelectionCombineMode, SpectrumDark, UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -42,6 +44,10 @@ use self::canvas_view::RussetCanvasView;
 use self::dialogs::{
     build_native_dialog_panel, create_about_panel, create_splash_panel, make_label,
     update_dialog_value_label, NativeDialogPanel, RussetAboutPanel,
+};
+use self::home_and_new::{
+    build_native_new_doc_panel, create_home_view, probe_macos_clipboard, NativeNewDocPanel,
+    RussetHomeView,
 };
 
 thread_local! {
@@ -76,6 +82,14 @@ pub fn dismiss_splash_now() {
             app.splash_fade_started = Some(Instant::now());
         }
     });
+}
+
+/// Safely closes the `New Document` window outside `MAC_APP`'s `RefCell` borrow.
+pub fn close_new_doc_panel_safe() {
+    let nd = with_mac_app(|app| app.new_doc_panel.take()).flatten();
+    if let Some(nd) = nd {
+        nd.panel.orderOut(None);
+    }
 }
 
 /// Flipped container `NSView` that calls back into `MacAppState::layout_all()` on resize.
@@ -930,6 +944,14 @@ define_class!(
             });
         }
 
+        #[unsafe(method(homeClicked:))]
+        fn home_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.session.set_home_visible(true);
+                app.refresh_chrome();
+            });
+        }
+
         #[unsafe(method(antsTick:))]
         fn ants_tick(&self, _timer: &NSTimer) {
             let finished_splash = with_mac_app(|app| {
@@ -999,6 +1021,8 @@ pub struct MacAppState {
     pub global_main_menu: Retained<NSMenu>,
     pub minimal_main_menu: Retained<NSMenu>,
     pub floating_windows: HashMap<u64, FloatingWindowEntry>,
+    pub home_view: Retained<RussetHomeView>,
+    pub new_doc_panel: Option<NativeNewDocPanel>,
     pub splash_panel: Option<Retained<RussetAboutPanel>>,
     pub splash_ready_at: Option<Instant>,
     pub splash_fade_started: Option<Instant>,
@@ -1541,8 +1565,154 @@ impl MacAppState {
         }
     }
 
+    pub fn open_file_dialog(&mut self) {
+        self.run_open_panel(true);
+    }
+
+    pub fn dispatch_command(&mut self, id: &str) {
+        let (out, hints) = self.session.execute_command(id);
+        self.handle_command_outcome(out, hints);
+    }
+
+    pub fn open_new_document_window(&mut self) {
+        if let Some(old) = self.new_doc_panel.take() {
+            old.panel.orderOut(None);
+        }
+        let cb = probe_macos_clipboard();
+        let default_name = self.session.next_untitled_name();
+        let nd = build_native_new_doc_panel(self.mtm, &self.main_window, default_name, cb);
+        let presets = self
+            .session
+            .new_doc_catalog
+            .presets_for(nd.category, nd.clipboard_probe, "");
+        nd.update_grid(presets);
+        self.new_doc_panel = Some(nd);
+    }
+
+    pub fn new_doc_select_category(&mut self, cat: NewDocCategory) {
+        if let Some(nd) = self.new_doc_panel.as_mut() {
+            nd.category = cat;
+            let q = nd.filter_field.stringValue().to_string();
+            let presets =
+                self.session
+                    .new_doc_catalog
+                    .presets_for(nd.category, nd.clipboard_probe, &q);
+            nd.update_grid(presets);
+        }
+    }
+
+    pub fn new_doc_refresh_grid(&mut self) {
+        if let Some(nd) = self.new_doc_panel.as_ref() {
+            let q = nd.filter_field.stringValue().to_string();
+            let presets =
+                self.session
+                    .new_doc_catalog
+                    .presets_for(nd.category, nd.clipboard_probe, &q);
+            nd.update_grid(presets);
+        }
+    }
+
+    pub fn new_doc_select_preset(&mut self, preset: &NewDocPreset) {
+        if let Some(nd) = self.new_doc_panel.as_mut() {
+            nd.draft.apply_preset(preset);
+            nd.push_draft_to_controls();
+            let q = nd.filter_field.stringValue().to_string();
+            let presets =
+                self.session
+                    .new_doc_catalog
+                    .presets_for(nd.category, nd.clipboard_probe, &q);
+            nd.update_grid(presets);
+        }
+    }
+
+    pub fn new_doc_set_unit(&mut self, unit: DimensionUnit) {
+        if let Some(nd) = self.new_doc_panel.as_mut() {
+            nd.pull_controls_to_draft();
+            nd.draft.set_unit(unit);
+            nd.push_draft_to_controls();
+        }
+    }
+
+    pub fn new_doc_set_res_unit(&mut self, ru: ResolutionUnit) {
+        if let Some(nd) = self.new_doc_panel.as_mut() {
+            nd.pull_controls_to_draft();
+            nd.draft.set_res_unit(ru);
+            nd.push_draft_to_controls();
+        }
+    }
+
+    pub fn new_doc_set_orientation(&mut self, landscape: bool) {
+        if let Some(nd) = self.new_doc_panel.as_mut() {
+            nd.pull_controls_to_draft();
+            nd.draft.set_orientation(landscape);
+            nd.push_draft_to_controls();
+        }
+    }
+
+    pub fn new_doc_sync_draft_from_fields(&mut self) {
+        if let Some(nd) = self.new_doc_panel.as_mut() {
+            nd.pull_controls_to_draft();
+        }
+    }
+
+    pub fn new_doc_custom_color_picked(&mut self) {
+        if let Some(nd) = self.new_doc_panel.as_mut() {
+            nd.pull_controls_to_draft();
+            nd.draft.background = BackgroundChoice::Custom;
+            nd.push_draft_to_controls();
+        }
+    }
+
+    pub fn new_doc_toggle_advanced(&mut self) {
+        if let Some(nd) = self.new_doc_panel.as_mut() {
+            nd.draft.advanced_expanded = !nd.draft.advanced_expanded;
+            nd.push_draft_to_controls();
+        }
+    }
+
+    pub fn new_doc_save_preset(&mut self) {
+        if let Some(nd) = self.new_doc_panel.as_mut() {
+            nd.pull_controls_to_draft();
+            let preset = nd.draft.to_custom_preset(&nd.draft.name, true);
+            nd.draft.selected_preset_id = preset.id.clone();
+            self.session.new_doc_catalog.save_custom(preset);
+            nd.category = NewDocCategory::Saved;
+            let presets = self.session.new_doc_catalog.presets_for(
+                NewDocCategory::Saved,
+                nd.clipboard_probe,
+                "",
+            );
+            nd.update_grid(presets);
+        }
+    }
+
+    pub fn new_doc_commit_create(&mut self) {
+        let Some(mut nd) = self.new_doc_panel.take() else {
+            return;
+        };
+        nd.pull_controls_to_draft();
+        let draft = nd.draft.clone();
+        nd.panel.orderOut(None);
+        let idx = self.session.create_document_from_draft(&draft);
+        let b = self.main_canvas.bounds();
+        self.session.fit_tab_to_viewport(
+            idx,
+            russet_ui_core::Vec2::new(b.size.width as f32, b.size.height as f32),
+        );
+        self.sync_floating_windows();
+        self.refresh_chrome();
+        self.invalidate_all_canvases();
+        self.main_window.makeKeyAndOrderFront(None);
+        let _ = self.main_window.makeFirstResponder(Some(&self.main_canvas));
+    }
+
     pub fn sync_active_dialog(&mut self) {
         if let Some(dlg) = self.session.active_dialog.as_ref() {
+            if dlg.spec.kind == DialogKind::NewDocument {
+                self.session.active_dialog = None;
+                self.open_new_document_window();
+                return;
+            }
             if self.active_dialog_panel.is_none() {
                 let panel =
                     build_native_dialog_panel(self.mtm, &self.main_window, dlg, &self.target);
@@ -1793,6 +1963,16 @@ impl MacAppState {
             NSPoint::new(10.0, 4.0),
             NSSize::new(w - 20.0, 16.0),
         ));
+
+        let show_home = self.session.is_home_visible();
+        self.home_view.setFrame(NSRect::new(
+            NSPoint::new(0.0, menu_h),
+            NSSize::new(w, (h - menu_h).max(100.0)),
+        ));
+        self.home_view.setHidden(!show_home);
+        if show_home {
+            self.home_view.setNeedsDisplay(true);
+        }
     }
 
     pub fn refresh_chrome(&mut self) {
@@ -2766,10 +2946,30 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         SpectrumDark::CHROME,
     ));
 
+    let opt_home_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(8.0, 6.0), NSSize::new(26.0, 24.0)),
+    );
+    opt_home_btn.setBordered(false);
+    opt_home_btn.setToolTip(Some(&NSString::from_str("Home Screen")));
+    if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("house"),
+        None,
+    ) {
+        opt_home_btn.setImage(Some(&img));
+    } else {
+        opt_home_btn.setTitle(&NSString::from_str("⌂"));
+    }
+    unsafe {
+        opt_home_btn.setTarget(Some(&*target));
+        opt_home_btn.setAction(Some(sel!(homeClicked:)));
+    }
+    options_bar.addSubview(&opt_home_btn);
+
     let opt_tool_label = make_label(
         mtm,
         "Move Tool (V)",
-        NSRect::new(NSPoint::new(12.0, 10.0), NSSize::new(175.0, 18.0)),
+        NSRect::new(NSPoint::new(40.0, 10.0), NSSize::new(150.0, 18.0)),
         12.0,
         true,
     );
@@ -3207,6 +3407,13 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     status_bar.addSubview(&status_label);
     root_view.addSubview(&status_bar);
 
+    // Photoshop 2026 Home Screen overlay (visible on initial launch & whenever no documents are open)
+    let home_view = create_home_view(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(ww, wh)),
+    );
+    root_view.addSubview(&home_view);
+
     main_window.setContentView(Some(&root_view));
 
     let ants_timer = unsafe {
@@ -3267,6 +3474,8 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         global_main_menu,
         minimal_main_menu,
         floating_windows: HashMap::new(),
+        home_view,
+        new_doc_panel: None,
         splash_panel: startup_splash,
         splash_ready_at: None,
         splash_fade_started: None,
