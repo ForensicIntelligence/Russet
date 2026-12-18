@@ -328,8 +328,10 @@ impl LinuxAppState {
                 self.show_about_window();
             }
             CommandOutcome::OpenDialog(kind) => {
-                let dh = self.session.open_dialog(kind);
-                self.apply_hints(dh);
+                if self.session.active_dialog.as_ref().map(|d| d.spec.kind) != Some(kind) {
+                    let dh = self.session.open_dialog(kind);
+                    self.apply_hints(dh);
+                }
                 self.sync_active_dialog();
             }
             CommandOutcome::SwitchDockTab(idx) => {

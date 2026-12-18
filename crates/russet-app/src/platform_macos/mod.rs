@@ -23,20 +23,22 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox,
     NSBoxType, NSButton, NSColor, NSColorSpace, NSColorWell, NSControl, NSControlStateValueOn,
-    NSEvent, NSEventModifierFlags, NSFont, NSImage, NSMenu, NSMenuItem, NSModalResponseOK,
-    NSOpenPanel, NSPopUpButton, NSSavePanel, NSScreen, NSScrollView, NSSegmentedControl, NSSlider,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSFont, NSImage, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel, NSPanel, NSPopUpButton, NSSavePanel, NSScreen, NSScrollView,
+    NSSegmentedControl, NSSlider, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSString, NSTimer};
+use objc2_foundation::{
+    MainThreadMarker, NSData, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString,
+    NSTimer,
+};
 
 use russet_core::{BlendMode, LayerId};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
     build_full_menu_tree, ActiveTool, BackgroundChoice, CommandOutcome, ControlValue, DialogKind,
     DimensionUnit, GradientStyleUi, InteractiveCanvasKind, MenuBarPrefs, MenuNode, NewDocCategory,
-    NewDocPreset, Point2, ResolutionUnit, RussetSession, SelectionCombineMode, SpectrumDark,
-    UpdateHints,
+    NewDocPreset, ResolutionUnit, RussetSession, SelectionCombineMode, SpectrumDark, UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -93,6 +95,109 @@ pub fn close_new_doc_panel_safe() {
         nd.panel.orderOut(None);
     }
 }
+
+/// Safely cancels and closes the active modeless dialog panel outside `MAC_APP`'s `RefCell` borrow.
+pub fn cancel_dialog_panel_safe() {
+    let panel = with_mac_app(|app| {
+        let hints = app.session.cancel_dialog();
+        let old = app.active_dialog_panel.take().map(|d| d.panel);
+        app.apply_hints(hints);
+        app.restore_active_canvas_focus();
+        old
+    })
+    .flatten();
+    if let Some(p) = panel {
+        p.ivars().is_closing.set(true);
+        p.orderOut(None);
+    }
+}
+
+/// Safely commits and closes the active modeless dialog panel outside `MAC_APP`'s `RefCell` borrow.
+pub fn commit_dialog_panel_safe() {
+    let panel = with_mac_app(|app| {
+        let hints = app.session.commit_dialog();
+        let old = app.active_dialog_panel.take().map(|d| d.panel);
+        app.apply_hints(hints);
+        app.sync_floating_windows();
+        app.refresh_chrome();
+        app.restore_active_canvas_focus();
+        old
+    })
+    .flatten();
+    if let Some(p) = panel {
+        p.ivars().is_closing.set(true);
+        p.orderOut(None);
+    }
+}
+
+/// Safely requests closing a floating document window (with dirty save prompt) via its red close button.
+pub fn close_floating_tab_safe(uid: u64) {
+    let closed = with_mac_app(|app| {
+        if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
+            app.request_close_tab(idx)
+        } else {
+            true
+        }
+    })
+    .unwrap_or(true);
+    if !closed {
+        with_mac_app(|app| {
+            if let Some(entry) = app.floating_windows.get(&uid) {
+                entry.window.ivars().is_closing.set(false);
+            }
+        });
+    }
+}
+
+/// Native floating document window (`NSPanel` at floating level 3 so it stays above the main
+/// workspace while freely reordering among sibling floating windows on click!).
+pub struct FloatingDocWindowIvars {
+    pub tab_uid: u64,
+    pub is_closing: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSPanel))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetFloatingDocWindow"]
+    #[ivars = FloatingDocWindowIvars]
+    pub struct RussetFloatingDocWindow;
+
+    impl RussetFloatingDocWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(becomeKeyWindow))]
+        fn become_key_window(&self) {
+            let _: () = unsafe { msg_send![super(self), becomeKeyWindow] };
+            let uid = self.ivars().tab_uid;
+            with_mac_app(|app| {
+                if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
+                    if app.session.active_tab != idx {
+                        app.session.active_tab = idx;
+                        app.refresh_chrome();
+                        app.invalidate_all_canvases();
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(performClose:))]
+        fn perform_close(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().is_closing.get() {
+                self.ivars().is_closing.set(true);
+                close_floating_tab_safe(self.ivars().tab_uid);
+            }
+        }
+    }
+);
 
 /// Forwards interactive dialog studio pointer events (Curves spline, Levels handles, Gradient stops).
 pub fn handle_dialog_canvas_pointer(
@@ -220,6 +325,39 @@ define_class!(
             let gidx = self.ivars().group_idx;
             let opt = event.modifierFlags().contains(NSEventModifierFlags::Option);
             let clicks = event.clickCount().clamp(1, 255) as u8;
+            if self.ivars().has_subtools && !opt && clicks == 1 {
+                let local = self.convertPoint_fromView(event.locationInWindow(), None);
+                let b = self.bounds();
+                let hit_corner =
+                    local.x >= b.size.width - 11.0 && local.y >= b.size.height - 11.0;
+                let open_flyout = if hit_corner {
+                    true
+                } else if let Some(win) = self.window() {
+                    let until = NSDate::dateWithTimeIntervalSinceNow(0.24);
+                    let up_evt = unsafe {
+                        win.nextEventMatchingMask_untilDate_inMode_dequeue(
+                            NSEventMask::LeftMouseUp,
+                            Some(&until),
+                            NSDefaultRunLoopMode,
+                            true,
+                        )
+                    };
+                    up_evt.is_none()
+                } else {
+                    false
+                };
+                if open_flyout {
+                    let menu = with_mac_app(|app| app.build_tool_group_flyout(gidx)).flatten();
+                    if let Some(menu) = menu {
+                        menu.popUpMenuPositioningItem_atLocation_inView(
+                            None,
+                            NSPoint::new(b.size.width + 2.0, 0.0),
+                            Some(self),
+                        );
+                    }
+                    return;
+                }
+            }
             with_mac_app(|app| app.on_tool_rail_click(gidx, opt, clicks));
         }
 
@@ -265,9 +403,17 @@ define_class!(
         }
 
         #[unsafe(method(rightMouseDown:))]
-        fn right_mouse_down(&self, event: &NSEvent) {
+        fn right_mouse_down(&self, _event: &NSEvent) {
             let gidx = self.ivars().group_idx;
-            with_mac_app(|app| app.show_tool_group_flyout(gidx, self, event));
+            let menu = with_mac_app(|app| app.build_tool_group_flyout(gidx)).flatten();
+            if let Some(menu) = menu {
+                let b = self.bounds();
+                menu.popUpMenuPositioningItem_atLocation_inView(
+                    None,
+                    NSPoint::new(b.size.width + 2.0, 0.0),
+                    Some(self),
+                );
+            }
         }
     }
 );
@@ -288,7 +434,15 @@ define_class!(
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, _event: &NSEvent) {
             let uid = self.ivars().tab_uid;
-            with_mac_app(|app| app.show_tab_context_menu(uid, self));
+            let menu = with_mac_app(|app| app.build_tab_context_menu(uid));
+            if let Some(menu) = menu {
+                let b = self.bounds();
+                menu.popUpMenuPositioningItem_atLocation_inView(
+                    None,
+                    NSPoint::new(0.0, b.size.height + 2.0),
+                    Some(self),
+                );
+            }
         }
 
         #[unsafe(method(otherMouseDown:))]
@@ -338,13 +492,27 @@ define_class!(
         }
 
         #[unsafe(method(rightMouseDown:))]
-        fn right_mouse_down(&self, _event: &NSEvent) {
+        fn right_mouse_down(&self, event: &NSEvent) {
             let lid = LayerId(self.ivars().layer_id);
-            with_mac_app(|app| {
-                app.session.select_layer(lid, false, false);
-                app.rebuild_dock_body();
-                app.show_layer_context_menu(self);
+            let win_pt = event.locationInWindow();
+            let popup = with_mac_app(|app| {
+                // Preserve multi-layer selection when right-clicking a layer that is already selected!
+                let already_selected = app
+                    .session
+                    .active_tab_ref()
+                    .is_some_and(|t| t.selected_layers.contains(&lid));
+                if !already_selected {
+                    app.session.select_layer(lid, false, false);
+                    app.rebuild_dock_body();
+                }
+                let anchor = app.dock_body.clone();
+                let pt = anchor.convertPoint_fromView(win_pt, None);
+                let menu = app.build_layer_context_menu();
+                (menu, anchor, pt)
             });
+            if let Some((menu, anchor, pt)) = popup {
+                menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&anchor));
+            }
         }
     }
 );
@@ -369,7 +537,45 @@ define_class!(
         #[unsafe(method(inAppMenuButtonClicked:))]
         fn in_app_menu_button_clicked(&self, sender: &NSButton) {
             let idx = sender.tag() as usize;
-            with_mac_app(|app| app.popup_in_app_menu(idx, sender));
+            let menu = with_mac_app(|app| app.top_level_nsmenus.get(idx).cloned()).flatten();
+            if let Some(menu) = menu {
+                let b = sender.bounds();
+                let loc = NSPoint::new(0.0, b.size.height + 2.0);
+                menu.popUpMenuPositioningItem_atLocation_inView(None, loc, Some(sender));
+            }
+        }
+
+        #[unsafe(method(floatingWindowsMenuClicked:))]
+        fn floating_windows_menu_clicked(&self, sender: &NSButton) {
+            let menu = with_mac_app(|app| app.build_floating_windows_menu()).flatten();
+            if let Some(menu) = menu {
+                let b = sender.bounds();
+                let loc = NSPoint::new(0.0, b.size.height + 2.0);
+                menu.popUpMenuPositioningItem_atLocation_inView(None, loc, Some(sender));
+            }
+        }
+
+        #[unsafe(method(raiseFloatingWindowClicked:))]
+        fn raise_floating_window_clicked(&self, sender: &NSMenuItem) {
+            let uid = sender.tag() as u64;
+            with_mac_app(|app| {
+                if uid == 0 {
+                    // Consolidate All to Tabs
+                    for t in &mut app.session.tabs {
+                        t.floating = false;
+                    }
+                    app.sync_floating_windows();
+                    app.refresh_chrome();
+                    app.invalidate_all_canvases();
+                    app.restore_active_canvas_focus();
+                } else if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
+                    app.session.active_tab = idx;
+                    app.sync_floating_windows();
+                    app.refresh_chrome();
+                    app.invalidate_all_canvases();
+                    app.restore_active_canvas_focus();
+                }
+            });
         }
 
         #[unsafe(method(toolButtonClicked:))]
@@ -389,6 +595,7 @@ define_class!(
                         app.session.select_tool(tool);
                         app.refresh_chrome();
                         app.invalidate_all_canvases();
+                        app.restore_active_canvas_focus();
                     });
                 }
             }
@@ -435,8 +642,10 @@ define_class!(
             with_mac_app(|app| {
                 if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
                     app.session.active_tab = idx;
+                    app.sync_floating_windows();
                     app.refresh_chrome();
                     app.invalidate_all_canvases();
+                    app.restore_active_canvas_focus();
                 }
             });
         }
@@ -505,10 +714,12 @@ define_class!(
                         }
                     }
                     4 => {
+                        app.session.active_tab = idx;
                         app.session.tabs[idx].floating = !app.session.tabs[idx].floating;
                         app.sync_floating_windows();
                         app.refresh_chrome();
                         app.invalidate_all_canvases();
+                        app.restore_active_canvas_focus();
                     }
                     5 => {
                         for t in &mut app.session.tabs {
@@ -517,6 +728,7 @@ define_class!(
                         app.sync_floating_windows();
                         app.refresh_chrome();
                         app.invalidate_all_canvases();
+                        app.restore_active_canvas_focus();
                     }
                     6 => {
                         app.session.active_tab = idx;
@@ -684,9 +896,20 @@ define_class!(
                 16 => "view.actual",
                 17 => "view.rulers",
                 18 => "ps.view.quick_compare",
+                19 => "__toggle_float_active__",
                 _ => return,
             };
             with_mac_app(|app| {
+                if sender.tag() == 19 {
+                    if let Some(tab) = app.session.active_tab_mut() {
+                        tab.floating = !tab.floating;
+                    }
+                    app.sync_floating_windows();
+                    app.refresh_chrome();
+                    app.invalidate_all_canvases();
+                    app.restore_active_canvas_focus();
+                    return;
+                }
                 if sender.tag() == 18 {
                     app.session.quick_compare = !app.session.quick_compare;
                     app.session.status_message = if app.session.quick_compare {
@@ -696,10 +919,12 @@ define_class!(
                     };
                     app.refresh_chrome();
                     app.invalidate_all_canvases();
+                    app.restore_active_canvas_focus();
                     return;
                 }
                 let (outcome, hints) = app.session.execute_command(cmd);
                 app.handle_command_outcome(outcome, hints);
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -712,6 +937,7 @@ define_class!(
                 app.sync_floating_windows();
                 app.refresh_chrome();
                 app.invalidate_all_canvases();
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -749,6 +975,7 @@ define_class!(
             with_mac_app(|app| {
                 app.active_dock_tab = idx;
                 app.rebuild_dock_body();
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -759,6 +986,7 @@ define_class!(
             with_mac_app(|app| {
                 let hints = app.session.channels_select_row(row);
                 app.apply_hints(hints);
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -768,6 +996,7 @@ define_class!(
             with_mac_app(|app| {
                 let hints = app.session.channels_toggle_eye(row);
                 app.apply_hints(hints);
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -776,6 +1005,7 @@ define_class!(
             with_mac_app(|app| {
                 let hints = app.session.channels_save_selection();
                 app.apply_hints(hints);
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -784,6 +1014,7 @@ define_class!(
             with_mac_app(|app| {
                 let hints = app.session.channels_load_selected_as_selection();
                 app.apply_hints(hints);
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -792,6 +1023,7 @@ define_class!(
             with_mac_app(|app| {
                 let hints = app.session.channels_delete_selected();
                 app.apply_hints(hints);
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -801,6 +1033,7 @@ define_class!(
             with_mac_app(|app| {
                 app.session.actions_panel.selected_flat_idx = idx;
                 app.rebuild_dock_body();
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -809,6 +1042,7 @@ define_class!(
             with_mac_app(|app| {
                 let hints = app.session.actions_play_selected();
                 app.apply_hints(hints);
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -838,6 +1072,7 @@ define_class!(
                 app.session.select_layer(id, shift, cmd);
                 app.rebuild_dock_body();
                 app.invalidate_all_canvases();
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -861,6 +1096,7 @@ define_class!(
                 app.rebuild_dock_body();
                 app.refresh_status_bar();
                 app.invalidate_all_canvases();
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -876,6 +1112,7 @@ define_class!(
                     app.session.set_layer_opacity(id, v);
                     app.invalidate_all_canvases();
                 }
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -893,6 +1130,7 @@ define_class!(
                         app.session.set_layer_blend_mode(id, mode);
                         app.invalidate_all_canvases();
                     }
+                    app.restore_active_canvas_focus();
                 });
             }
         }
@@ -906,6 +1144,7 @@ define_class!(
                     app.session.add_layer_below_active();
                     app.refresh_chrome();
                     app.invalidate_all_canvases();
+                    app.restore_active_canvas_focus();
                 });
                 return;
             }
@@ -921,6 +1160,7 @@ define_class!(
             with_mac_app(|app| {
                 let (outcome, hints) = app.session.execute_command(cmd);
                 app.handle_command_outcome(outcome, hints);
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -948,6 +1188,7 @@ define_class!(
                 }
                 app.refresh_chrome();
                 app.invalidate_all_canvases();
+                app.restore_active_canvas_focus();
             });
         }
 
@@ -959,6 +1200,7 @@ define_class!(
                 with_mac_app(|app| {
                     app.session.fg_color = rgb;
                     app.refresh_chrome();
+                    app.restore_active_canvas_focus();
                 });
             }
         }
@@ -1026,22 +1268,12 @@ define_class!(
 
         #[unsafe(method(dialogCancelClicked:))]
         fn dialog_cancel_clicked(&self, _sender: &AnyObject) {
-            with_mac_app(|app| {
-                let hints = app.session.cancel_dialog();
-                app.close_active_dialog_panel();
-                app.apply_hints(hints);
-            });
+            cancel_dialog_panel_safe();
         }
 
         #[unsafe(method(dialogOkClicked:))]
         fn dialog_ok_clicked(&self, _sender: &AnyObject) {
-            with_mac_app(|app| {
-                let hints = app.session.commit_dialog();
-                app.close_active_dialog_panel();
-                app.apply_hints(hints);
-                app.sync_floating_windows();
-                app.refresh_chrome();
-            });
+            commit_dialog_panel_safe();
         }
 
         #[unsafe(method(homeClicked:))]
@@ -1069,7 +1301,7 @@ define_class!(
 );
 
 pub struct FloatingWindowEntry {
-    pub window: Retained<NSWindow>,
+    pub window: Retained<RussetFloatingDocWindow>,
     pub canvas: Retained<RussetCanvasView>,
 }
 
@@ -1193,6 +1425,28 @@ impl MacAppState {
         }
     }
 
+    /// Restores keyboard & window focus to the active document's canvas (docked OR floating)
+    /// without stealing focus from any open dialog/modal panel.
+    pub fn restore_active_canvas_focus(&self) {
+        if self.active_dialog_panel.is_some()
+            || self.new_doc_panel.is_some()
+            || self.about_panel.is_some()
+            || self.session.show_home_screen
+        {
+            return;
+        }
+        if let Some(tab) = self.session.active_tab_ref() {
+            if tab.floating {
+                if let Some(entry) = self.floating_windows.get(&tab.uid) {
+                    entry.window.makeKeyAndOrderFront(None);
+                    let _ = entry.window.makeFirstResponder(Some(&entry.canvas));
+                    return;
+                }
+            }
+        }
+        let _ = self.main_window.makeFirstResponder(Some(&self.main_canvas));
+    }
+
     pub fn apply_hints(&mut self, hints: UpdateHints) {
         if hints.redraw_canvas || hints.update_cursor {
             self.invalidate_all_canvases();
@@ -1240,8 +1494,10 @@ impl MacAppState {
                 self.show_about_panel();
             }
             CommandOutcome::OpenDialog(kind) => {
-                let dh = self.session.open_dialog(kind);
-                self.apply_hints(dh);
+                if self.session.active_dialog.as_ref().map(|d| d.spec.kind) != Some(kind) {
+                    let dh = self.session.open_dialog(kind);
+                    self.apply_hints(dh);
+                }
                 self.sync_active_dialog();
             }
             CommandOutcome::SwitchDockTab(idx) => {
@@ -1348,7 +1604,7 @@ impl MacAppState {
         resp == NSAlertSecondButtonReturn
     }
 
-    pub fn show_canvas_context_menu(&self, view: &RussetCanvasView, pos: Point2) {
+    pub fn build_canvas_context_menu(&self) -> Retained<NSMenu> {
         let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm), &NSString::from_str("Canvas"));
         let add_ctx_item = |m: &NSMenu, title: &str, sel_name: Sel, tag: isize| {
             let item = unsafe {
@@ -1434,6 +1690,18 @@ impl MacAppState {
         );
         add_ctx_item(&menu, "New Layer", sel!(contextCommandTriggered:), 10);
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        let is_floating = self.session.active_tab_ref().is_some_and(|t| t.floating);
+        add_ctx_item(
+            &menu,
+            if is_floating {
+                "Move to Main Window (Dock Tab)"
+            } else {
+                "Float in Window"
+            },
+            sel!(contextCommandTriggered:),
+            19,
+        );
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         add_ctx_item(
             &menu,
             "Fit on Screen (⌘0)",
@@ -1453,15 +1721,10 @@ impl MacAppState {
             sel!(contextCommandTriggered:),
             18,
         );
-
-        menu.popUpMenuPositioningItem_atLocation_inView(
-            None,
-            NSPoint::new(pos.x as f64, pos.y as f64),
-            Some(view),
-        );
+        menu
     }
 
-    pub fn show_tab_context_menu(&self, uid: u64, anchor: &NSButton) {
+    pub fn build_tab_context_menu(&self, uid: u64) -> Retained<NSMenu> {
         let is_floating = self
             .session
             .tabs
@@ -1503,16 +1766,15 @@ impl MacAppState {
         add_item("Duplicate…", 6);
         add_item("Image Size…", 7);
         add_item("Canvas Size…", 8);
-
-        let b = anchor.bounds();
-        menu.popUpMenuPositioningItem_atLocation_inView(
-            None,
-            NSPoint::new(0.0, b.size.height + 2.0),
-            Some(anchor),
-        );
+        menu
     }
 
-    pub fn show_layer_context_menu(&self, anchor: &NSButton) {
+    pub fn build_layer_context_menu(&self) -> Retained<NSMenu> {
+        let sel_count = self
+            .session
+            .active_tab_ref()
+            .map(|t| t.selected_layers.len().max(1))
+            .unwrap_or(1);
         let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm), &NSString::from_str("Layer"));
         let add_item = |title: &str, tag: isize| {
             let item = unsafe {
@@ -1531,7 +1793,12 @@ impl MacAppState {
         };
         add_item("Rename Layer…", 8);
         add_item("Duplicate Layer (⌘J)", 6);
-        add_item("Delete Layer", 9);
+        let del_label = if sel_count > 1 {
+            format!("Delete {sel_count} Layers")
+        } else {
+            "Delete Layer".to_string()
+        };
+        add_item(&del_label, 9);
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         add_item("New Layer", 10);
         add_item("Group Layers (⌘G)", 11);
@@ -1539,13 +1806,58 @@ impl MacAppState {
         add_item("Flatten Image", 13);
         menu.addItem(&NSMenuItem::separatorItem(self.mtm));
         add_item("Blending Options / Layer Style…", 14);
+        menu
+    }
 
-        let b = anchor.bounds();
-        menu.popUpMenuPositioningItem_atLocation_inView(
-            None,
-            NSPoint::new(0.0, b.size.height + 2.0),
-            Some(anchor),
+    pub fn build_floating_windows_menu(&self) -> Option<Retained<NSMenu>> {
+        let floating: Vec<(usize, u64, String)> = self
+            .session
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.floating)
+            .map(|(i, t)| (i, t.uid, t.display_title()))
+            .collect();
+        if floating.is_empty() {
+            return None;
+        }
+        let menu = NSMenu::initWithTitle(
+            NSMenu::alloc(self.mtm),
+            &NSString::from_str("Floating Windows"),
         );
+        for (idx, uid, title) in floating {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(self.mtm),
+                    &NSString::from_str(&title),
+                    Some(sel!(raiseFloatingWindowClicked:)),
+                    &NSString::from_str(""),
+                )
+            };
+            item.setTag(uid as isize);
+            if idx == self.session.active_tab {
+                item.setState(NSControlStateValueOn);
+            }
+            unsafe {
+                item.setTarget(Some(&*self.target));
+            }
+            menu.addItem(&item);
+        }
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        let dock_all = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(self.mtm),
+                &NSString::from_str("Consolidate All to Tabs"),
+                Some(sel!(raiseFloatingWindowClicked:)),
+                &NSString::from_str(""),
+            )
+        };
+        dock_all.setTag(0);
+        unsafe {
+            dock_all.setTarget(Some(&*self.target));
+        }
+        menu.addItem(&dock_all);
+        Some(menu)
     }
 
     fn on_menu_tag(&mut self, tag: usize) {
@@ -1583,14 +1895,6 @@ impl MacAppState {
         self.handle_command_outcome(outcome, hints);
     }
 
-    fn popup_in_app_menu(&self, idx: usize, anchor: &NSButton) {
-        if let Some(menu) = self.top_level_nsmenus.get(idx) {
-            let b = anchor.bounds();
-            let loc = NSPoint::new(0.0, b.size.height + 2.0);
-            menu.popUpMenuPositioningItem_atLocation_inView(None, loc, Some(anchor));
-        }
-    }
-
     fn select_tool_group(&mut self, group_idx: usize) {
         self.on_tool_rail_click(group_idx, false, 1);
     }
@@ -1603,14 +1907,12 @@ impl MacAppState {
             .session
             .on_toolbar_tool_click(group_idx, option_held, click_count, vp);
         self.apply_hints(hints);
-        // Keep keyboard focus on canvas so Photoshop shortcuts & live modifiers work immediately!
-        let _ = self.main_window.makeFirstResponder(Some(&self.main_canvas));
+        // Keep keyboard & window focus on the active document (docked OR floating)!
+        self.restore_active_canvas_focus();
     }
 
-    fn show_tool_group_flyout(&self, group_idx: usize, anchor: &NSButton, _event: &NSEvent) {
-        let Some(group) = ActiveTool::GROUPS.get(group_idx) else {
-            return;
-        };
+    pub fn build_tool_group_flyout(&self, group_idx: usize) -> Option<Retained<NSMenu>> {
+        let group = ActiveTool::GROUPS.get(group_idx)?;
         let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm), &NSString::from_str("Tools"));
         for (sidx, &tool) in group.iter().enumerate() {
             let sc = tool.shortcut();
@@ -1642,12 +1944,7 @@ impl MacAppState {
             }
             menu.addItem(&item);
         }
-        let b = anchor.bounds();
-        menu.popUpMenuPositioningItem_atLocation_inView(
-            None,
-            NSPoint::new(b.size.width + 2.0, 0.0),
-            Some(anchor),
-        );
+        Some(menu)
     }
 
     pub fn show_about_panel(&mut self) {
@@ -1828,10 +2125,21 @@ impl MacAppState {
                 self.open_new_document_window();
                 return;
             }
-            if self.active_dialog_panel.is_none() {
+            let needs_rebuild = match self.active_dialog_panel.as_ref() {
+                None => true,
+                Some(existing) => existing.kind != dlg.spec.kind || !existing.panel.isVisible(),
+            };
+            if needs_rebuild {
+                if let Some(old) = self.active_dialog_panel.take() {
+                    old.panel.ivars().is_closing.set(true);
+                    old.panel.orderOut(None);
+                }
                 let panel =
                     build_native_dialog_panel(self.mtm, &self.main_window, dlg, &self.target);
                 self.active_dialog_panel = Some(panel);
+            } else if let Some(existing) = self.active_dialog_panel.as_ref() {
+                refresh_dialog_canvases(existing);
+                sync_all_dialog_value_labels(existing, dlg);
             }
         } else {
             self.close_active_dialog_panel();
@@ -1840,7 +2148,7 @@ impl MacAppState {
 
     pub fn close_active_dialog_panel(&mut self) {
         if let Some(nd) = self.active_dialog_panel.take() {
-            self.main_window.removeChildWindow(&nd.panel);
+            nd.panel.ivars().is_closing.set(true);
             nd.panel.orderOut(None);
         }
     }
@@ -1879,7 +2187,8 @@ impl MacAppState {
         self.layout_all();
     }
 
-    /// Synchronizes floating `DocTab` entries with native child `NSWindow`s strictly above the main frame.
+    /// Synchronizes floating `DocTab` entries with native floating `RussetFloatingDocWindow`s
+    /// (floating level 3 so they stay above the main workspace while freely reordering on click!).
     pub fn sync_floating_windows(&mut self) {
         let floating_uids: Vec<(u64, String)> = self
             .session
@@ -1888,6 +2197,11 @@ impl MacAppState {
             .filter(|t| t.floating)
             .map(|t| (t.uid, t.display_title()))
             .collect();
+        let active_uid = self
+            .session
+            .active_tab_ref()
+            .filter(|t| t.floating)
+            .map(|t| t.uid);
 
         let stale: Vec<u64> = self
             .floating_windows
@@ -1897,7 +2211,7 @@ impl MacAppState {
             .collect();
         for uid in stale {
             if let Some(entry) = self.floating_windows.remove(&uid) {
-                self.main_window.removeChildWindow(&entry.window);
+                entry.window.ivars().is_closing.set(true);
                 entry.window.orderOut(None);
             }
         }
@@ -1906,6 +2220,9 @@ impl MacAppState {
             if let Some(entry) = self.floating_windows.get(&uid) {
                 entry.window.setTitle(&NSString::from_str(&title));
                 entry.canvas.setNeedsDisplay(true);
+                if active_uid == Some(uid) && self.active_dialog_panel.is_none() {
+                    entry.window.orderFront(None);
+                }
                 continue;
             }
             let pf = self.main_window.frame();
@@ -1920,16 +2237,27 @@ impl MacAppState {
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Resizable
                 | NSWindowStyleMask::Miniaturizable;
-            let win = unsafe {
-                NSWindow::initWithContentRect_styleMask_backing_defer(
-                    NSWindow::alloc(self.mtm),
-                    rect,
-                    style,
-                    NSBackingStoreType::Buffered,
-                    false,
-                )
+            let this =
+                self.mtm
+                    .alloc::<RussetFloatingDocWindow>()
+                    .set_ivars(FloatingDocWindowIvars {
+                        tab_uid: uid,
+                        is_closing: Cell::new(false),
+                    });
+            let win: Retained<RussetFloatingDocWindow> = unsafe {
+                msg_send![
+                    super(this),
+                    initWithContentRect: rect,
+                    styleMask: style,
+                    backing: NSBackingStoreType::Buffered,
+                    defer: false
+                ]
             };
             win.setTitle(&NSString::from_str(&title));
+            win.setFloatingPanel(true);
+            win.setLevel(3); // NSFloatingWindowLevel: above main workspace (0), below dialogs (4)
+            win.setHidesOnDeactivate(true);
+            win.setBecomesKeyOnlyIfNeeded(false);
             if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
                 win.setAppearance(Some(&dark));
             }
@@ -1942,11 +2270,8 @@ impl MacAppState {
                 uid,
             );
             win.setContentView(Some(&canvas));
-            unsafe {
-                self.main_window
-                    .addChildWindow_ordered(&win, NSWindowOrderingMode::Above);
-            }
             win.makeKeyAndOrderFront(None);
+            let _ = win.makeFirstResponder(Some(&canvas));
             self.floating_windows.insert(
                 uid,
                 FloatingWindowEntry {
@@ -2441,11 +2766,15 @@ impl MacAppState {
 
         let mut x = 0.0;
         let active_idx = self.session.active_tab;
+        let floating_count = self.session.tabs.iter().filter(|t| t.floating).count();
+        // Strictly render ONLY docked tabs in the main tab bar so docked & floating never conflict!
         for (i, tab) in self.session.tabs.iter().enumerate() {
+            if tab.floating {
+                continue;
+            }
             let is_active = i == active_idx;
-            let float_tag = if tab.floating { " [Float]" } else { "" };
-            let title = format!("{}{}", tab.display_title(), float_tag);
-            let tw = (title.len() as f64 * 6.4 + 38.0).clamp(140.0, 330.0);
+            let title = tab.display_title();
+            let tw = (title.len() as f64 * 6.4 + 38.0).clamp(140.0, 320.0);
 
             // Flush rectangular Adobe tab cell seamlessly joining the canvas
             let cell = NSBox::initWithFrame(
@@ -2536,18 +2865,20 @@ impl MacAppState {
         }
 
         if !self.session.tabs.is_empty() && bar_w > 120.0 {
+            let mut rx = bar_w - 6.0;
             let is_floating = self
                 .session
                 .active_tab_ref()
                 .map(|t| t.floating)
                 .unwrap_or(false);
+            rx -= 82.0;
             let fbtn = NSButton::initWithFrame(
                 NSButton::alloc(self.mtm),
-                NSRect::new(NSPoint::new(bar_w - 86.0, 3.0), NSSize::new(80.0, 22.0)),
+                NSRect::new(NSPoint::new(rx, 3.0), NSSize::new(82.0, 22.0)),
             );
             fbtn.setBezelStyle(NSBezelStyle::Push);
             fbtn.setTitle(&NSString::from_str(if is_floating {
-                "Dock Tab"
+                "Dock Active"
             } else {
                 "Float Win"
             }));
@@ -2557,6 +2888,24 @@ impl MacAppState {
                 fbtn.setAction(Some(sel!(toggleFloatActiveTab:)));
             }
             self.tab_bar.addSubview(&fbtn);
+
+            if floating_count > 0 && rx > 110.0 {
+                rx -= 104.0;
+                let wbtn = NSButton::initWithFrame(
+                    NSButton::alloc(self.mtm),
+                    NSRect::new(NSPoint::new(rx, 3.0), NSSize::new(98.0, 22.0)),
+                );
+                wbtn.setBezelStyle(NSBezelStyle::Push);
+                wbtn.setTitle(&NSString::from_str(&format!(
+                    "Floating ({floating_count}) ▾"
+                )));
+                wbtn.setFont(Some(&NSFont::systemFontOfSize(10.5)));
+                unsafe {
+                    wbtn.setTarget(Some(&*self.target));
+                    wbtn.setAction(Some(sel!(floatingWindowsMenuClicked:)));
+                }
+                self.tab_bar.addSubview(&wbtn);
+            }
         }
     }
 
@@ -3226,8 +3575,7 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         let splash = create_splash_panel(mtm, &gpu_summary);
         splash.orderFrontRegardless();
         splash.displayIfNeeded();
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
+        app.activate();
         Some(splash)
     } else {
         None
@@ -3887,8 +4235,7 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
 
     main_window.makeKeyAndOrderFront(None);
     let _ = main_window.makeFirstResponder(Some(&main_canvas));
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
+    app.activate();
 
     // Application is now ready: keep splash floating on top for a brief settle frame, then fade out.
     with_mac_app(|st| {
@@ -3935,74 +4282,108 @@ fn build_full_nsmenu_bar(
     let mut top_titles = Vec::new();
     let tree = build_full_menu_tree();
 
-    // macOS Application Menu (first item)
+    // Build ONE unified macOS Application Menu ("Russet") merging catalog items + menu bar toggles.
+    let populate_app_menu =
+        |menu: &NSMenu, catalog_children: &[MenuNode], id_table: &mut Vec<String>| {
+            if catalog_children.is_empty() {
+                add_menu_action(
+                    mtm,
+                    menu,
+                    "About Russet…",
+                    "help.about",
+                    "",
+                    NSEventModifierFlags::empty(),
+                    target,
+                    id_table,
+                );
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                add_menu_action(
+                    mtm,
+                    menu,
+                    "Preferences…",
+                    "edit.preferences.general",
+                    ",",
+                    NSEventModifierFlags::Command,
+                    target,
+                    id_table,
+                );
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                add_menu_action(
+                    mtm,
+                    menu,
+                    "Toggle Global Menu Bar",
+                    "__toggle_global_menu__",
+                    "",
+                    NSEventModifierFlags::empty(),
+                    target,
+                    id_table,
+                );
+                add_menu_action(
+                    mtm,
+                    menu,
+                    "Toggle In-App Menu Bar",
+                    "__toggle_in_app_menu__",
+                    "",
+                    NSEventModifierFlags::empty(),
+                    target,
+                    id_table,
+                );
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                add_menu_action(
+                    mtm,
+                    menu,
+                    "Quit Russet",
+                    "file.quit",
+                    "q",
+                    NSEventModifierFlags::Command,
+                    target,
+                    id_table,
+                );
+            } else {
+                populate_menu_nodes(mtm, menu, catalog_children, target, id_table);
+            }
+        };
+
+    let russet_children: &[MenuNode] = tree
+        .iter()
+        .find_map(|n| match n {
+            MenuNode::Submenu { label, children } if *label == "Russet" => {
+                Some(children.as_slice())
+            }
+            _ => None,
+        })
+        .unwrap_or(&[]);
+
+    // 0th item on `root` is the SINGLE macOS Application Menu ("Russet") — never duplicated!
     let app_item = NSMenuItem::new(mtm);
     let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Russet"));
-    add_menu_action(
-        mtm,
-        &app_menu,
-        "About Russet…",
-        "help.about",
-        "",
-        NSEventModifierFlags::empty(),
-        target,
-        id_table,
-    );
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_menu_action(
-        mtm,
-        &app_menu,
-        "Preferences…",
-        "edit.preferences.general",
-        ",",
-        NSEventModifierFlags::Command,
-        target,
-        id_table,
-    );
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_menu_action(
-        mtm,
-        &app_menu,
-        "Toggle Global Menu Bar",
-        "__toggle_global_menu__",
-        "",
-        NSEventModifierFlags::empty(),
-        target,
-        id_table,
-    );
-    add_menu_action(
-        mtm,
-        &app_menu,
-        "Toggle In-App Menu Bar",
-        "__toggle_in_app_menu__",
-        "",
-        NSEventModifierFlags::empty(),
-        target,
-        id_table,
-    );
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_menu_action(
-        mtm,
-        &app_menu,
-        "Quit Russet",
-        "file.quit",
-        "q",
-        NSEventModifierFlags::Command,
-        target,
-        id_table,
-    );
+    populate_app_menu(&app_menu, russet_children, id_table);
     app_item.setSubmenu(Some(&app_menu));
     root.addItem(&app_item);
 
+    // Independent NSMenu copy for the In-App Menu Bar's "Russet" button
+    let in_app_russet = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Russet"));
+    populate_app_menu(&in_app_russet, russet_children, id_table);
+    top_menus.push(in_app_russet);
+    top_titles.push("Russet".to_string());
+
     for node in &tree {
         if let MenuNode::Submenu { label, children } = node {
+            if *label == "Russet" {
+                continue; // Already merged into the single macOS Application Menu above!
+            }
             let sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(label));
             populate_menu_nodes(mtm, &sub, children, target, id_table);
             let item = NSMenuItem::new(mtm);
             item.setTitle(&NSString::from_str(label));
             item.setSubmenu(Some(&sub));
             root.addItem(&item);
-            top_menus.push(sub);
+
+            // Independent NSMenu instance for the In-App Menu Bar so AppKit never shares
+            // a single NSMenu between `NSApp.mainMenu` and `popUpMenuPositioningItem`.
+            let in_app_sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(label));
+            populate_menu_nodes(mtm, &in_app_sub, children, target, id_table);
+            top_menus.push(in_app_sub);
             top_titles.push((*label).to_string());
         }
     }

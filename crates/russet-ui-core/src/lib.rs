@@ -508,4 +508,116 @@ mod tests {
             "undo after Action playback should restore exact pixels"
         );
     }
+
+    #[test]
+    fn batch_multi_layer_delete_and_undo_preserves_invariant() {
+        let mut s = test_session();
+        let l1 = s.tabs[0].doc.layers[0].id;
+        let l2 = s.add_raster_layer().unwrap();
+        let l3 = s.add_raster_layer().unwrap();
+        let l4 = s.add_raster_layer().unwrap();
+        assert_eq!(s.tabs[0].doc.layers.len(), 4);
+
+        // Shift-select layers l2..=l4 (3 layers) and batch delete them in one step
+        s.select_layer(l2, false, false);
+        s.select_layer(l4, true, false);
+        assert_eq!(s.tabs[0].selected_layers.len(), 3);
+        assert!(s.delete_active_layer());
+        assert_eq!(
+            s.tabs[0].doc.layers.len(),
+            1,
+            "batch deleting 3 of 4 selected layers should leave 1 layer"
+        );
+        assert_eq!(s.tabs[0].doc.layers[0].id, l1);
+
+        // Single undo restores all 4 layers
+        assert!(s.undo());
+        assert_eq!(s.tabs[0].doc.layers.len(), 4);
+
+        // Selecting ALL 4 layers and deleting preserves the bottom-most layer (Photoshop invariant)
+        s.select_layer(l1, false, false);
+        s.select_layer(l4, true, false);
+        assert_eq!(s.tabs[0].selected_layers.len(), 4);
+        assert!(s.delete_active_layer());
+        assert_eq!(s.tabs[0].doc.layers.len(), 1);
+        assert_eq!(s.tabs[0].doc.layers[0].id, l1);
+        let _ = l3;
+    }
+
+    #[test]
+    fn levels_dialog_sliders_and_commit_modify_pixels_on_hardware_gpu() {
+        let eng = Arc::new(ComputeEngine::with_preference(
+            russet_gpu::BackendPreference::AutoHardware,
+        ));
+        let mut s = RussetSession::new(eng);
+        s.new_document("LevelsGPU", 64, 64, PixelDepth::U8, [120, 140, 160, 255]);
+        let before = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+
+        let (outcome, _hints) = s.execute_command("adj.levels");
+        assert!(matches!(
+            outcome,
+            CommandOutcome::OpenDialog(DialogKind::Levels)
+        ));
+        assert!(s.active_dialog.is_some());
+
+        // Adjust sliders directly (simulating macOS NSSlider callbacks)
+        let _ = s.set_dialog_value("input_black", ControlValue::Int(40));
+        let _ = s.set_dialog_value("gamma", ControlValue::Float(1.6));
+        let _ = s.set_dialog_value("input_white", ControlValue::Int(210));
+        let preview = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_ne!(
+            before, preview,
+            "Levels slider changes must update live canvas preview"
+        );
+
+        let _ = s.commit_dialog();
+        assert!(s.active_dialog.is_none());
+        let after = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_eq!(preview, after, "committed Levels must persist on canvas");
+
+        assert!(s.undo());
+        let undone = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_eq!(before, undone, "Undo must restore pre-Levels pixels");
+    }
+
+    #[test]
+    fn brush_ring_only_appears_on_hovered_floating_document() {
+        let mut s = test_session();
+        s.tabs[0].floating = true;
+        let idx1 = s.new_document("Float2", 64, 64, PixelDepth::U8, [80, 90, 100, 255]);
+        s.tabs[idx1].floating = true;
+
+        for tool in [ActiveTool::HealingBrush, ActiveTool::Eraser] {
+            s.select_tool(tool);
+            let vp = Vec2::new(600.0, 400.0);
+            let pos = Point2::new(300.0, 200.0);
+
+            // Hover over floating document 0: ring ONLY on tab 0, NOT on tab 1
+            let _ = s.on_pointer_move(0, pos, vp, Modifiers::default());
+            assert!(
+                s.overlay_frame(0, vp).brush_ring.is_some(),
+                "hovered floating doc 0 should display {tool:?} brush ring"
+            );
+            assert!(
+                s.overlay_frame(1, vp).brush_ring.is_none(),
+                "non-hovered floating doc 1 must NOT display {tool:?} brush ring"
+            );
+
+            // Hover moves to floating document 1: ring ONLY on tab 1, cleared on tab 0
+            let _ = s.on_pointer_move(1, pos, vp, Modifiers::default());
+            assert!(
+                s.overlay_frame(0, vp).brush_ring.is_none(),
+                "previously hovered doc 0 must clear {tool:?} brush ring"
+            );
+            assert!(
+                s.overlay_frame(1, vp).brush_ring.is_some(),
+                "newly hovered doc 1 should display {tool:?} brush ring"
+            );
+
+            // Pointer exits doc 1: neither floating doc displays a brush ring
+            let _ = s.on_pointer_leave(1);
+            assert!(s.overlay_frame(0, vp).brush_ring.is_none());
+            assert!(s.overlay_frame(1, vp).brush_ring.is_none());
+        }
+    }
 }

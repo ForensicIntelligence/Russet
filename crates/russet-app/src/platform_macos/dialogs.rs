@@ -11,18 +11,18 @@ use objc2_app_kit::{
     NSBezelStyle, NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSColorWell,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventType, NSFont, NSImage,
     NSImageScaling, NSImageView, NSPanel, NSPopUpButton, NSSlider, NSTextAlignment, NSTextField,
-    NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSString};
 
 use russet_ui_core::{
-    ActiveDialogState, ControlValue, DialogControl, InteractiveCanvasKind, SpectrumDark,
+    ActiveDialogState, ControlValue, DialogControl, DialogKind, InteractiveCanvasKind, SpectrumDark,
 };
 
 use super::canvas_view::draw_rgba8_surface;
 use super::{
-    close_about_panel_safe, dismiss_splash_now, handle_dialog_canvas_pointer, with_mac_app,
-    MacActionTarget,
+    cancel_dialog_panel_safe, close_about_panel_safe, commit_dialog_panel_safe, dismiss_splash_now,
+    handle_dialog_canvas_pointer, with_mac_app, MacActionTarget,
 };
 
 const SPLASH_JPG: &[u8] = include_bytes!("../../assets/russet_splash.jpg");
@@ -360,10 +360,73 @@ impl RussetInteractiveCanvasView {
     }
 }
 
+pub struct DialogPanelIvars {
+    pub is_closing: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSPanel))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetDialogPanel"]
+    #[ivars = DialogPanelIvars]
+    pub struct RussetDialogPanel;
+
+    impl RussetDialogPanel {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(performClose:))]
+        fn perform_close(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().is_closing.get() {
+                self.ivars().is_closing.set(true);
+                cancel_dialog_panel_safe();
+            }
+        }
+
+        #[unsafe(method(close))]
+        fn close_window(&self) {
+            let was_closing = self.ivars().is_closing.replace(true);
+            let _: () = unsafe { msg_send![super(self), close] };
+            if !was_closing {
+                cancel_dialog_panel_safe();
+            }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            match event.keyCode() {
+                53 => {
+                    // Escape -> Cancel dialog
+                    if !self.ivars().is_closing.get() {
+                        self.ivars().is_closing.set(true);
+                        cancel_dialog_panel_safe();
+                    }
+                    return;
+                }
+                36 | 76 => {
+                    // Return / Enter -> Commit dialog
+                    if !self.ivars().is_closing.get() {
+                        self.ivars().is_closing.set(true);
+                        commit_dialog_panel_safe();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+        }
+    }
+);
+
 /// Holds a live native macOS movable `NSPanel` built dynamically from any `DialogSpec`.
 pub struct NativeDialogPanel {
-    pub panel: Retained<NSPanel>,
+    pub kind: DialogKind,
+    pub panel: Retained<RussetDialogPanel>,
     pub value_labels: Vec<(String, Retained<NSTextField>, &'static str, u8)>,
+    pub sliders: Vec<(String, Retained<NSSlider>)>,
+    pub toggles: Vec<(String, Retained<NSButton>)>,
     pub control_keys: Vec<String>,
     pub interactive_canvases: Vec<Retained<RussetInteractiveCanvasView>>,
 }
@@ -393,17 +456,29 @@ pub fn build_native_dialog_panel(
 
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
     let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
-    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        rect,
-        style,
-        NSBackingStoreType::Buffered,
-        false,
-    );
+    let this = mtm
+        .alloc::<RussetDialogPanel>()
+        .set_ivars(DialogPanelIvars {
+            is_closing: Cell::new(false),
+        });
+    let panel: Retained<RussetDialogPanel> = unsafe {
+        msg_send![
+            super(this),
+            initWithContentRect: rect,
+            styleMask: style,
+            backing: NSBackingStoreType::Buffered,
+            defer: false
+        ]
+    };
     panel.setTitle(&NSString::from_str(dlg.spec.title));
     panel.setMovable(true);
-    panel.setFloatingPanel(false);
-    panel.setHidesOnDeactivate(false);
+    panel.setFloatingPanel(true);
+    // Level 4 sits cleanly above floating document windows (level 3) and main workspace (level 0).
+    panel.setLevel(4);
+    panel.setHidesOnDeactivate(true);
+    unsafe {
+        panel.setReleasedWhenClosed(false);
+    }
     let bg = SpectrumDark::PANEL.to_f64_rgba();
     panel.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
         bg.0, bg.1, bg.2, bg.3,
@@ -415,6 +490,8 @@ pub fn build_native_dialog_panel(
     let content = NSView::initWithFrame(NSView::alloc(mtm), rect);
     let mut y = height - top_pad;
     let mut value_labels = Vec::new();
+    let mut sliders = Vec::new();
+    let mut toggles = Vec::new();
     let mut control_keys = Vec::new();
     let mut interactive_canvases = Vec::new();
 
@@ -481,6 +558,7 @@ pub fn build_native_dialog_panel(
                     sl.setAction(Some(sel!(dialogSliderChanged:)));
                 }
                 content.addSubview(&sl);
+                sliders.push((key.to_string(), sl));
 
                 let vtxt = format!("{:.*} {}", decimals as usize, val, unit);
                 let vlbl = make_label(
@@ -533,6 +611,7 @@ pub fn build_native_dialog_panel(
                         sl.setAction(Some(sel!(dialogIntSliderChanged:)));
                     }
                     content.addSubview(&sl);
+                    sliders.push((key.to_string(), sl));
 
                     let vtxt = format!("{val} {unit}");
                     let vlbl = make_label(
@@ -594,6 +673,7 @@ pub fn build_native_dialog_panel(
                     cb.setAction(Some(sel!(dialogToggleChanged:)));
                 }
                 content.addSubview(&cb);
+                toggles.push((key.to_string(), cb));
             }
             DialogControl::Dropdown {
                 key,
@@ -777,14 +857,14 @@ pub fn build_native_dialog_panel(
     let ox = (pf.origin.x + pf.size.width - width - 300.0).max(pf.origin.x + 64.0);
     let oy = pf.origin.y + (pf.size.height - height) * 0.5;
     panel.setFrameOrigin(NSPoint::new(ox, oy));
-    unsafe {
-        parent.addChildWindow_ordered(&panel, NSWindowOrderingMode::Above);
-    }
     panel.makeKeyAndOrderFront(None);
 
     NativeDialogPanel {
+        kind: dlg.spec.kind,
         panel,
         value_labels,
+        sliders,
+        toggles,
         control_keys,
         interactive_canvases,
     }
@@ -800,6 +880,24 @@ pub fn sync_all_dialog_value_labels(panel: &NativeDialogPanel, dlg: &ActiveDialo
     for (k, _, _, _) in &panel.value_labels {
         if let Some(v) = dlg.values.get(k) {
             update_dialog_value_label(panel, k, v);
+        }
+    }
+    for (k, sl) in &panel.sliders {
+        if let Some(v) = dlg.values.get(k) {
+            match *v {
+                ControlValue::Float(f) => sl.setDoubleValue(f),
+                ControlValue::Int(i) => sl.setDoubleValue(i as f64),
+                _ => {}
+            }
+        }
+    }
+    for (k, cb) in &panel.toggles {
+        if let Some(ControlValue::Bool(b)) = dlg.values.get(k) {
+            cb.setState(if *b {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
         }
     }
 }

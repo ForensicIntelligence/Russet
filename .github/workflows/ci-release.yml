@@ -138,6 +138,9 @@ jobs:
             <key>CFBundleShortVersionString</key><string>${TAG#v}</string>
             <key>CFBundleExecutable</key><string>russet-app</string>
             <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>LSApplicationCategoryType</key><string>public.app-category.graphics-design</string>
+            <key>NSPrincipalClass</key><string>NSApplication</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>
           </plist>
@@ -173,10 +176,66 @@ jobs:
           name: russet-${{ matrix.label }}
           path: dist/*
 
-  # 3. Publish all 6 OS/CPU downloadable binaries directly to GitHub Releases on v* tags
+  # 2b. Package macOS Universal (.app) combining Apple Silicon arm64 + Intel x86_64
+  #     so Mac users never accidentally launch x86_64 under Rosetta 2 (macOS 28 warning).
+  macos-universal:
+    name: Build macOS Universal (.app)
+    needs: build-matrix
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: russet-macos-arm64
+          path: in-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: russet-macos-x64
+          path: in-x64
+      - name: Create Universal Mach-O Russet.app
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          mkdir -p dist/Russet.app/Contents/MacOS dist/Russet.app/Contents/Resources
+          lipo -create in-arm64/russet-macos-arm64 in-x64/russet-macos-x64 -output dist/Russet.app/Contents/MacOS/russet-app
+          chmod +x dist/Russet.app/Contents/MacOS/russet-app
+          lipo -info dist/Russet.app/Contents/MacOS/russet-app
+          cp "crates/russet-app/assets/Russet.icns" "dist/Russet.app/Contents/Resources/Russet.icns"
+          cat > "dist/Russet.app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Russet</string>
+            <key>CFBundleDisplayName</key><string>Russet - Photato on Rust</string>
+            <key>CFBundleIdentifier</key><string>ca.forensicintelligence.russet</string>
+            <key>CFBundleIconFile</key><string>Russet</string>
+            <key>CFBundleVersion</key><string>${TAG#v}</string>
+            <key>CFBundleShortVersionString</key><string>${TAG#v}</string>
+            <key>CFBundleExecutable</key><string>russet-app</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>LSApplicationCategoryType</key><string>public.app-category.graphics-design</string>
+            <key>NSPrincipalClass</key><string>NSApplication</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "dist/Russet.app"
+          codesign --verify --deep --strict "dist/Russet.app"
+          ditto -c -k --sequesterRsrc --keepParent "dist/Russet.app" "dist/Russet-${TAG}-macos-universal.app.zip"
+          rm -rf "dist/Russet.app"
+          (cd dist && shasum -a 256 "Russet-${TAG}-macos-universal.app.zip" > "SHA256SUMS-macos-universal.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: russet-macos-universal
+          path: dist/*
+
+  # 3. Publish all 6 OS/CPU + macOS Universal downloadable binaries directly to GitHub Releases on v* tags
   publish-release:
     name: Publish GitHub Release Assets
-    needs: build-matrix
+    needs: [build-matrix, macos-universal]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

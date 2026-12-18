@@ -110,6 +110,15 @@ define_class!(
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             NSCursor::arrowCursor().set();
+            let uid = self.ivars().tab_uid.get();
+            with_mac_app(|app| {
+                if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    let hints = app.session.on_pointer_leave(tab_idx);
+                    if hints.redraw_canvas {
+                        app.invalidate_all_canvases();
+                    }
+                }
+            });
             self.setNeedsDisplay(true);
         }
 
@@ -144,14 +153,31 @@ define_class!(
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
+            if let Some(win) = self.window() {
+                win.makeKeyAndOrderFront(None);
+                let _ = win.makeFirstResponder(Some(self));
+            }
             let pos = self.local_point(event);
             let uid = self.ivars().tab_uid.get();
-            with_mac_app(|app| {
+            // Build menu inside `with_mac_app`, then release RefCell borrow BEFORE popping up
+            // so clicking any menu item isn't dropped by re-entrant `try_borrow_mut()`.
+            let menu = with_mac_app(|app| {
                 if let Some(tab_idx) = app.resolve_tab_index(uid) {
                     app.session.active_tab = tab_idx;
-                    app.show_canvas_context_menu(self, pos);
+                    app.refresh_chrome();
+                    Some(app.build_canvas_context_menu())
+                } else {
+                    None
                 }
-            });
+            })
+            .flatten();
+            if let Some(menu) = menu {
+                menu.popUpMenuPositioningItem_atLocation_inView(
+                    None,
+                    NSPoint::new(pos.x as f64, pos.y as f64),
+                    Some(self),
+                );
+            }
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -328,7 +354,7 @@ impl RussetCanvasView {
                 let ov = app.session.overlay_frame(tab_idx, vp);
                 apply_native_cursor(ov.cursor);
                 if hints.redraw_canvas {
-                    self.setNeedsDisplay(true);
+                    app.invalidate_all_canvases();
                 }
             }
         });

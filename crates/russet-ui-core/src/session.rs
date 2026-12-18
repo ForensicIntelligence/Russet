@@ -271,6 +271,7 @@ pub struct RussetSession {
     modifiers: Modifiers,
     pointer_down: bool,
     last_pointer_screen: Option<Point2>,
+    pub hovered_tab_uid: Option<u64>,
     marquee_drag: Option<MarqueeDrag>,
     lasso_points: Vec<Point2>,
     drag_start_canvas: Option<Point2>,
@@ -353,6 +354,7 @@ impl RussetSession {
             modifiers: Modifiers::default(),
             pointer_down: false,
             last_pointer_screen: None,
+            hovered_tab_uid: None,
             marquee_drag: None,
             lasso_points: Vec::new(),
             drag_start_canvas: None,
@@ -797,19 +799,46 @@ impl RussetSession {
         if tab.doc.layers.len() <= 1 {
             return false;
         }
-        let Some(aid) = tab.doc.active_layer_id else {
+        let mut to_delete: HashSet<LayerId> = tab.selected_layers.clone();
+        if to_delete.is_empty() {
+            if let Some(aid) = tab.doc.active_layer_id {
+                to_delete.insert(aid);
+            }
+        }
+        to_delete.retain(|id| tab.doc.layers.iter().any(|l| l.id == *id));
+        if to_delete.is_empty() {
             return false;
-        };
-        let pos = tab.doc.layers.iter().position(|l| l.id == aid);
-        tab.doc.layers.retain(|l| l.id != aid);
-        tab.selected_layers.remove(&aid);
-        if let Some(p) = pos {
-            let next_i = p.min(tab.doc.layers.len().saturating_sub(1));
+        }
+        // Keep at least one layer in the document (Photoshop invariant).
+        if to_delete.len() >= tab.doc.layers.len() {
+            let keep_id = tab.doc.layers[0].id;
+            to_delete.remove(&keep_id);
+        }
+        if to_delete.is_empty() {
+            return false;
+        }
+        let anchor_pos = tab
+            .doc
+            .active_layer_id
+            .and_then(|aid| tab.doc.layers.iter().position(|l| l.id == aid))
+            .unwrap_or(0);
+        let deleted_count = to_delete.len();
+        tab.doc.layers.retain(|l| !to_delete.contains(&l.id));
+        tab.selected_layers.clear();
+        if !tab.doc.layers.is_empty() {
+            let next_i = anchor_pos.min(tab.doc.layers.len() - 1);
             let next_id = tab.doc.layers[next_i].id;
             tab.doc.active_layer_id = Some(next_id);
             tab.selected_layers.insert(next_id);
+        } else {
+            tab.doc.active_layer_id = None;
         }
-        tab.commit_state("Delete Layer");
+        let label = if deleted_count > 1 {
+            format!("Delete {deleted_count} Layers")
+        } else {
+            "Delete Layer".to_string()
+        };
+        tab.commit_state(label);
         true
     }
 
@@ -1655,7 +1684,11 @@ impl RussetSession {
         if self.dialog_backup.is_none() {
             let tab_idx = self.active_tab;
             if let Some(tab) = self.tabs.get(tab_idx) {
-                if let Some(aid) = tab.doc.active_layer_id {
+                let target_id = tab
+                    .doc
+                    .active_layer_id
+                    .or_else(|| tab.doc.layers.last().map(|l| l.id));
+                if let Some(aid) = target_id {
                     if let Some(orig) = tab.doc.layer(aid).and_then(|l| l.raster_surface()) {
                         self.dialog_backup = Some((tab_idx, aid, orig.clone()));
                     }
@@ -1898,6 +1931,7 @@ impl RussetSession {
         }
         self.modifiers = mods;
         self.last_pointer_screen = Some(screen_pos);
+        self.hovered_tab_uid = self.tabs.get(tab_idx).map(|t| t.uid);
 
         if button == PointerButton::Secondary {
             if self.tool == ActiveTool::Zoom {
@@ -2329,13 +2363,17 @@ impl RussetSession {
     ) -> UpdateHints {
         let prev_screen = self.last_pointer_screen;
         self.last_pointer_screen = Some(screen_pos);
+        let new_hover_uid = self.tabs.get(tab_idx).map(|t| t.uid);
+        let hover_changed = self.hovered_tab_uid != new_hover_uid;
+        self.hovered_tab_uid = new_hover_uid;
         self.modifiers = mods;
 
         let mut hints = UpdateHints {
             update_cursor: true,
             redraw_canvas: self.tool.is_brush_tool()
                 || self.pointer_down
-                || !self.lasso_points.is_empty(),
+                || !self.lasso_points.is_empty()
+                || hover_changed,
             ..Default::default()
         };
         if !self.pointer_down || tab_idx != self.active_tab || tab_idx >= self.tabs.len() {
@@ -3165,6 +3203,7 @@ impl RussetSession {
             return frame;
         };
         tab.ensure_selection_contour();
+        let tab_uid = tab.uid;
         let doc_w = tab.doc.width as f32;
         let doc_h = tab.doc.height as f32;
         let zoom = tab.zoom;
@@ -3508,24 +3547,47 @@ impl RussetSession {
             CursorBadge::None
         };
 
-        frame.cursor_pos = self.last_pointer_screen;
-        if let Some(hp) = self.last_pointer_screen {
-            let hide_ring_for_caps = mods.caps_lock;
-            let show_ring = (self.tool.is_brush_tool() || self.tool == ActiveTool::QuickSelection)
-                && !temp_hand
-                && !temp_zoom
-                && !temp_move
-                && !temp_eye
-                && !hide_ring_for_caps
-                && self.brush_hud_drag.is_none()
-                && !(matches!(self.tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush)
-                    && mods.alt);
-            if show_ring {
-                let r = (self.brush.size * 0.5 * zoom).clamp(2.5, 400.0);
-                frame.brush_ring = Some((hp, r));
+        let is_hovered = self.hovered_tab_uid == Some(tab_uid);
+        if is_hovered {
+            frame.cursor_pos = self.last_pointer_screen;
+            if let Some(hp) = self.last_pointer_screen {
+                let hide_ring_for_caps = mods.caps_lock;
+                let show_ring = (self.tool.is_brush_tool()
+                    || self.tool == ActiveTool::QuickSelection)
+                    && !temp_hand
+                    && !temp_zoom
+                    && !temp_move
+                    && !temp_eye
+                    && !hide_ring_for_caps
+                    && self.brush_hud_drag.is_none()
+                    && !(matches!(self.tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush)
+                        && mods.alt);
+                if show_ring {
+                    let r = (self.brush.size * 0.5 * zoom).clamp(2.5, 400.0);
+                    frame.brush_ring = Some((hp, r));
+                }
             }
+        } else {
+            frame.cursor_badge = CursorBadge::None;
         }
         frame
+    }
+
+    /// Clears hover tracking when the pointer exits `tab_idx`'s canvas view.
+    pub fn on_pointer_leave(&mut self, tab_idx: usize) -> UpdateHints {
+        let uid = self.tabs.get(tab_idx).map(|t| t.uid);
+        if uid.is_some() && self.hovered_tab_uid == uid {
+            self.hovered_tab_uid = None;
+            if !self.pointer_down {
+                self.last_pointer_screen = None;
+            }
+            return UpdateHints {
+                redraw_canvas: true,
+                update_cursor: true,
+                ..Default::default()
+            };
+        }
+        UpdateHints::default()
     }
 
     fn point_in_selection(&self, tab_idx: usize, pt: Point2) -> bool {
