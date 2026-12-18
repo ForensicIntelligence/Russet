@@ -142,6 +142,7 @@ pub struct WinAppState {
     pub status_hwnd: HWND,
     pub ui_font: HFONT,
     pub panel_brush: HBRUSH,
+    #[allow(dead_code)]
     pub chrome_brush: HBRUSH,
     pub field_brush: HBRUSH,
     pub global_hmenu: HMENU,
@@ -1736,6 +1737,7 @@ unsafe fn register_class(
     let _ = RegisterClassExW(&wc);
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn create_child_label(
     hinst: HINSTANCE,
     parent: HWND,
@@ -1853,7 +1855,7 @@ unsafe extern "system" fn main_wnd_proc(
                 COLORREF(SpectrumDark::TEXT_PRIMARY.to_win32_colorref()),
             );
             SetBkColor(hdc, COLORREF(SpectrumDark::PANEL.to_win32_colorref()));
-            return with_win_app(|app| LRESULT(app.panel_brush.0 as isize)).unwrap_or(LRESULT(0));
+            with_win_app(|app| LRESULT(app.panel_brush.0 as isize)).unwrap_or(LRESULT(0))
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
@@ -1862,7 +1864,7 @@ unsafe extern "system" fn main_wnd_proc(
                 COLORREF(SpectrumDark::TEXT_PRIMARY.to_win32_colorref()),
             );
             SetBkColor(hdc, COLORREF(SpectrumDark::FIELD.to_win32_colorref()));
-            return with_win_app(|app| LRESULT(app.field_brush.0 as isize)).unwrap_or(LRESULT(0));
+            with_win_app(|app| LRESULT(app.field_brush.0 as isize)).unwrap_or(LRESULT(0))
         }
         WM_HSCROLL => {
             let sl = HWND(lparam.0 as *mut _);
@@ -1902,7 +1904,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as usize;
+            let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let ctrl = HWND(lparam.0 as *mut _);
             if id >= TAB_CTX_CMD_BASE {

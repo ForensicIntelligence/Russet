@@ -649,7 +649,7 @@ pub unsafe extern "system" fn dialog_wnd_proc(
                 COLORREF(SpectrumDark::TEXT_PRIMARY.to_win32_colorref()),
             );
             SetBkColor(hdc, COLORREF(SpectrumDark::PANEL.to_win32_colorref()));
-            return with_win_app(|app| LRESULT(app.panel_brush.0 as isize)).unwrap_or(LRESULT(0));
+            with_win_app(|app| LRESULT(app.panel_brush.0 as isize)).unwrap_or(LRESULT(0))
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
@@ -658,7 +658,7 @@ pub unsafe extern "system" fn dialog_wnd_proc(
                 COLORREF(SpectrumDark::TEXT_PRIMARY.to_win32_colorref()),
             );
             SetBkColor(hdc, COLORREF(SpectrumDark::FIELD.to_win32_colorref()));
-            return with_win_app(|app| LRESULT(app.field_brush.0 as isize)).unwrap_or(LRESULT(0));
+            with_win_app(|app| LRESULT(app.field_brush.0 as isize)).unwrap_or(LRESULT(0))
         }
         WM_CLOSE => {
             with_win_app(|app| {
