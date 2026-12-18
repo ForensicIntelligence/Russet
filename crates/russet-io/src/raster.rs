@@ -27,6 +27,9 @@ pub enum ImageFormat {
     WebP,
     OpenExr,
     Jxl,
+    Avif,
+    Heif,
+    Video,
     CameraRaw,
     Bmp,
     Gif,
@@ -66,6 +69,33 @@ impl ImageFormat {
             }
             return Some(Self::Tiff);
         }
+        if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+            let brand = &bytes[8..12];
+            if brand == b"avif" || brand == b"avis" {
+                return Some(Self::Avif);
+            }
+            if brand == b"heic"
+                || brand == b"heix"
+                || brand == b"hevc"
+                || brand == b"hevx"
+                || brand == b"mif1"
+                || brand == b"msf1"
+            {
+                return Some(Self::Heif);
+            }
+            if brand == b"isom"
+                || brand == b"iso2"
+                || brand == b"mp41"
+                || brand == b"mp42"
+                || brand == b"M4V "
+                || brand == b"qt  "
+            {
+                return Some(Self::Video);
+            }
+        }
+        if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+            return Some(Self::Video);
+        }
         if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
             return Some(Self::WebP);
         }
@@ -104,6 +134,9 @@ impl ImageFormat {
             "webp" => Some(Self::WebP),
             "exr" => Some(Self::OpenExr),
             "jxl" => Some(Self::Jxl),
+            "avif" => Some(Self::Avif),
+            "heic" | "heif" | "hif" => Some(Self::Heif),
+            "mp4" | "mov" | "m4v" | "webm" | "mkv" => Some(Self::Video),
             "dng" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "raf" | "rw2" | "pef" | "srw"
             | "rwl" | "nrw" | "3fr" | "iiq" => Some(Self::CameraRaw),
             "bmp" => Some(Self::Bmp),
@@ -578,6 +611,8 @@ pub fn decode_standard(bytes: &[u8], fmt: ImageFormat) -> IoResult<DecodedRaster
         ImageFormat::Tiff => return decode_tiff(bytes),
         ImageFormat::OpenExr => return decode_exr(bytes),
         ImageFormat::Jxl => return decode_jxl(bytes),
+        ImageFormat::Avif => return decode_heif_or_avif(bytes, ImageFormat::Avif),
+        ImageFormat::Heif => return decode_heif_or_avif(bytes, ImageFormat::Heif),
         ImageFormat::CameraRaw => return decode_camera_raw(bytes),
         other => {
             return Err(IoError::Unsupported(format!(
@@ -829,6 +864,8 @@ pub fn encode_raster(
             .map_err(|e| IoError::InvalidFormat(format!("QOI encode failed: {e}")))?;
             Ok(out)
         }
+        ImageFormat::Avif => encode_heif_or_avif(surface, ImageFormat::Avif, opts),
+        ImageFormat::Heif => encode_heif_or_avif(surface, ImageFormat::Heif, opts),
         other => Err(IoError::Unsupported(format!(
             "cannot encode flat raster as {other:?}"
         ))),
@@ -926,4 +963,209 @@ pub fn decode_camera_raw(bytes: &[u8]) -> IoResult<DecodedRaster> {
         dpi: 300.0,
         icc_profile: None,
     })
+}
+
+fn temp_media_dir(prefix: &str) -> IoResult<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("russet_{prefix}_{}_{id}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Decodes HEIC/HEIF or AVIF images using native macOS `sips` (ImageIO) or `ffmpeg`.
+pub fn decode_heif_or_avif(bytes: &[u8], fmt: ImageFormat) -> IoResult<DecodedRaster> {
+    let dir = temp_media_dir("heif_dec")?;
+    let ext = if fmt == ImageFormat::Avif {
+        "avif"
+    } else {
+        "heic"
+    };
+    let in_path = dir.join(format!("input.{ext}"));
+    let out_path = dir.join("output.png");
+    std::fs::write(&in_path, bytes)?;
+
+    let mut decoded_png = None;
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(st) = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(&in_path)
+            .arg("--out")
+            .arg(&out_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            if st.success() && out_path.exists() {
+                decoded_png = std::fs::read(&out_path).ok();
+            }
+        }
+    }
+    if decoded_png.is_none() {
+        if let Ok(st) = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(&in_path)
+            .args(["-frames:v", "1"])
+            .arg(&out_path)
+            .status()
+        {
+            if st.success() && out_path.exists() {
+                decoded_png = std::fs::read(&out_path).ok();
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let png_bytes = decoded_png.ok_or_else(|| {
+        IoError::Unsupported(format!(
+            "{fmt:?} decode requires macOS ImageIO (sips) or ffmpeg on PATH"
+        ))
+    })?;
+    decode_png(&png_bytes)
+}
+
+/// Encodes HEIC/HEIF or AVIF images using native macOS `sips` (ImageIO) or `ffmpeg`.
+pub fn encode_heif_or_avif(
+    surface: &Surface,
+    fmt: ImageFormat,
+    opts: &RasterEncodeOptions,
+) -> IoResult<Vec<u8>> {
+    let dir = temp_media_dir("heif_enc")?;
+    let in_path = dir.join("input.png");
+    let ext = if fmt == ImageFormat::Avif {
+        "avif"
+    } else {
+        "heic"
+    };
+    let out_path = dir.join(format!("output.{ext}"));
+    let png_bytes = encode_png(surface, opts)?;
+    std::fs::write(&in_path, &png_bytes)?;
+
+    let mut encoded = None;
+    #[cfg(target_os = "macos")]
+    if fmt == ImageFormat::Heif {
+        if let Ok(st) = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "heic"])
+            .arg(&in_path)
+            .arg("--out")
+            .arg(&out_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            if st.success() && out_path.exists() {
+                encoded = std::fs::read(&out_path).ok();
+            }
+        }
+    }
+    if encoded.is_none() {
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args(["-y", "-loglevel", "error", "-i"]).arg(&in_path);
+        if fmt == ImageFormat::Avif {
+            cmd.args(["-c:v", "libaom-av1", "-still-picture", "1"]);
+        }
+        cmd.arg(&out_path);
+        if let Ok(st) = cmd.status() {
+            if st.success() && out_path.exists() {
+                encoded = std::fs::read(&out_path).ok();
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    encoded.ok_or_else(|| {
+        IoError::Unsupported(format!(
+            "{fmt:?} encode requires macOS sips (HEIC) or ffmpeg with AV1/HEVC support"
+        ))
+    })
+}
+
+/// Extracts up to `max_frames` video frames from `.mp4`/`.mov`/`.m4v`/`.webm`/`.mkv` bytes
+/// using `ffmpeg` (matching Photoshop `File > Import > Video Frames to Layers`).
+pub fn decode_video_frames(bytes: &[u8], max_frames: usize) -> IoResult<Vec<Surface>> {
+    let dir = temp_media_dir("vid_dec")?;
+    let in_path = dir.join("clip.mp4");
+    let frame_pat = dir.join("frame_%04d.png");
+    std::fs::write(&in_path, bytes)?;
+
+    let limit = max_frames.clamp(1, 240).to_string();
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(&in_path)
+        .args(["-vframes", &limit])
+        .arg(&frame_pat)
+        .status()
+        .map_err(|e| IoError::Unsupported(format!("Video import requires ffmpeg on PATH: {e}")))?;
+
+    let mut frames = Vec::new();
+    if status.success() {
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("frame_") && n.ends_with(".png"))
+            })
+            .collect();
+        paths.sort();
+        for p in paths {
+            if let Ok(b) = std::fs::read(&p) {
+                if let Ok(dec) = decode_png(&b) {
+                    frames.push(dec.surface);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if frames.is_empty() {
+        return Err(IoError::InvalidFormat(
+            "Video decode produced no frames (ensure ffmpeg supports the video codec)".into(),
+        ));
+    }
+    Ok(frames)
+}
+
+/// Encodes a sequence of `Surface` frames into an H.264 MP4/MOV video via `ffmpeg`.
+pub fn encode_video_frames(frames: &[Surface], fps: u32, ext: &str) -> IoResult<Vec<u8>> {
+    if frames.is_empty() {
+        return Err(IoError::InvalidFormat("no frames to encode".into()));
+    }
+    let dir = temp_media_dir("vid_enc")?;
+    let opts = RasterEncodeOptions::default();
+    for (i, frame) in frames.iter().enumerate() {
+        // Ensure even dimensions for YUV420P H.264 compatibility
+        let png_bytes = encode_png(frame, &opts)?;
+        std::fs::write(dir.join(format!("f_{:04}.png", i + 1)), png_bytes)?;
+    }
+    let out_ext = if ext.eq_ignore_ascii_case("mov") {
+        "mov"
+    } else {
+        "mp4"
+    };
+    let out_path = dir.join(format!("out.{out_ext}"));
+    let fps_str = fps.clamp(1, 120).to_string();
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-framerate", &fps_str, "-i"])
+        .arg(dir.join("f_%04d.png"))
+        .args([
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&out_path)
+        .status()
+        .map_err(|e| IoError::Unsupported(format!("Video export requires ffmpeg on PATH: {e}")))?;
+
+    let result = if status.success() && out_path.exists() {
+        std::fs::read(&out_path).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result.ok_or_else(|| IoError::InvalidFormat("ffmpeg video encode failed".into()))
 }

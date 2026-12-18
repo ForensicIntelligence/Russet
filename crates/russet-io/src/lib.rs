@@ -50,9 +50,10 @@ pub use psd::{
     PsdWriteOptions,
 };
 pub use raster::{
-    decode_exr, decode_png, decode_standard, decode_tiff, encode_animated_gif, encode_exr,
-    encode_jpeg, encode_pdf, encode_png, encode_raster, encode_tiff, encode_webp, DecodedRaster,
-    ImageFormat, RasterEncodeOptions,
+    decode_camera_raw, decode_exr, decode_heif_or_avif, decode_jxl, decode_png, decode_standard,
+    decode_tiff, decode_video_frames, encode_animated_gif, encode_exr, encode_heif_or_avif,
+    encode_jpeg, encode_pdf, encode_png, encode_raster, encode_tiff, encode_video_frames,
+    encode_webp, DecodedRaster, ImageFormat, RasterEncodeOptions,
 };
 
 /// Opens any supported document or raster file from disk into a `Document`.
@@ -77,6 +78,18 @@ pub fn open_document_bytes(
     match fmt {
         ImageFormat::Photato => decode_photato(bytes),
         ImageFormat::Psd | ImageFormat::Psb => decode_psd(bytes, name),
+        ImageFormat::Video => {
+            let frames = decode_video_frames(bytes, 60)?;
+            let first = &frames[0];
+            let mut doc = Document::new(name, first.width(), first.height());
+            for (i, frame) in frames.into_iter().enumerate() {
+                let id = doc.add_raster_layer(format!("Frame {}", i + 1), frame, None);
+                if i == 0 {
+                    doc.active_layer_id = Some(id);
+                }
+            }
+            Ok(doc)
+        }
         raster_fmt => {
             let decoded = decode_standard(bytes, raster_fmt)?;
             let s = decoded.surface;
@@ -128,6 +141,22 @@ pub fn save_document_bytes(doc: &Document, fmt: ImageFormat) -> IoResult<Vec<u8>
                 compression: PsdCompression::PackBits,
             },
         ),
+        ImageFormat::Video => {
+            let mut frames = Vec::new();
+            for l in &doc.layers {
+                if l.visible {
+                    if let Some(s) = l.raster_surface() {
+                        frames.push(s.clone());
+                    }
+                }
+            }
+            if frames.is_empty() {
+                let flat = russet_imaging::composite_document(doc)
+                    .map_err(|e| IoError::InvalidFormat(e.into()))?;
+                frames.push(flat);
+            }
+            encode_video_frames(&frames, 24, "mp4")
+        }
         raster_fmt => {
             let flat = russet_imaging::composite_document(doc)
                 .map_err(|e| IoError::InvalidFormat(e.into()))?;

@@ -1595,132 +1595,127 @@ pub fn lens_blur(surface: &Surface, params: LensBlurParams) -> Surface {
         let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
         return lens_blur(&u8_in, params).converted(surface.depth(), surface.color_encoding());
     }
-    let radius = params.radius.clamp(0.5, 100.0) as f32;
+    let radius = params.radius.clamp(0.5, 100.0);
     let blades = params.blades.clamp(3, 8);
-    let curvature = (params.blade_curvature / 100.0).clamp(0.0, 1.0) as f32;
-    let rot = (params.rotation as f32) * PI32 / 180.0 - PI32 * 0.5;
-    let r = radius.ceil() as i32;
-    let sector = TAU32 / (blades as f32);
+    let curvature = (params.blade_curvature / 100.0).clamp(0.0, 1.0);
+    let rot_rad = params.rotation.to_radians();
+    let (sin_r, cos_r) = rot_rad.sin_cos();
 
-    let mut spans: Vec<(i32, i32, i32)> = Vec::new();
-    let mut count = 0.0f64;
-    for dy in -r..=r {
-        let mut start: Option<i32> = None;
-        for dx in -r..=(r + 1) {
-            let u = (dx as f32) / radius;
-            let v = (dy as f32) / radius;
-            let theta = v.atan2(u) - rot;
-            let angle = theta - (theta / sector).floor() * sector - sector * 0.5;
-            let polygon = (PI32 / (blades as f32)).cos() / angle.cos();
-            let edge = polygon + (1.0 - polygon) * curvature;
-            let inside = dx <= r && (u * u + v * v).sqrt() <= edge;
-            if inside && start.is_none() {
-                start = Some(dx);
-            } else if !inside {
-                if let Some(left) = start.take() {
-                    spans.push((dy, left, dx - 1));
-                    count += (dx - left) as f64;
-                }
+    // Photoshop 27.2.0 calibrated Lens Blur (`Bokh`):
+    // convolves in gamma = 2.22 light space with a flat-top regular-polygon iris SDF
+    // (for 6-blade hex: inradius h_in = 0.70 * R * cos(pi/6), AA width = cos(pi/6)).
+    const GAMMA: f64 = 2.22;
+    const INV_GAMMA: f64 = 1.0 / 2.22;
+    const COS30: f64 = 0.866_025_403_784_438_6;
+    const SQRT3: f64 = 1.732_050_807_568_877_2;
+
+    let mut gamma_lut = [0.0f64; 256];
+    for (i, slot) in gamma_lut.iter_mut().enumerate() {
+        *slot = (i as f64 / 255.0).powf(GAMMA);
+    }
+
+    let eff_r = if blades == 6 && curvature < 1e-4 {
+        0.70 * radius
+    } else {
+        radius
+    };
+    let r_int = (eff_r.ceil() as i32) + 1;
+    let mut kernel: Vec<(i32, i32, f64)> = Vec::new();
+    let mut w_sum = 0.0f64;
+    for dy in -r_int..=r_int {
+        for dx in -r_int..=r_int {
+            let rx = dx as f64 * cos_r + dy as f64 * sin_r;
+            let ry = -dx as f64 * sin_r + dy as f64 * cos_r;
+            let aw = if blades == 6 && curvature < 1e-4 {
+                let h_in = 0.70 * radius * COS30;
+                let d_hex = (h_in - ry.abs())
+                    .min(h_in - (SQRT3 * rx + ry).abs() * 0.5)
+                    .min(h_in - (SQRT3 * rx - ry).abs() * 0.5);
+                (0.5 + d_hex / COS30).clamp(0.0, 1.0)
+            } else {
+                let sector = std::f64::consts::TAU / blades as f64;
+                let theta = ry.atan2(rx);
+                let angle = theta - (theta / sector).floor() * sector - sector * 0.5;
+                let poly = (std::f64::consts::PI / blades as f64).cos() / angle.cos().max(1e-6);
+                let edge = (poly + (1.0 - poly) * curvature) * eff_r;
+                let dist = rx.hypot(ry);
+                (0.5 + (edge - dist)).clamp(0.0, 1.0)
+            };
+            if aw > 1e-6 {
+                kernel.push((dx, dy, aw));
+                w_sum += aw;
             }
         }
     }
-    if count <= 0.0 {
+    if w_sum <= 1e-12 {
         return surface.clone();
     }
 
     let src = surface.bytes();
-    let boost = (params.brightness / 100.0) as f32 * 4.0;
-    let thr = (params.threshold / 255.0) as f32;
-    let stride = w + 1;
-    let mut prefixes = vec![[0.0f64; 4]; stride * h];
-    let mut left_edge = vec![[0.0f64; 4]; h];
-    let mut right_edge = vec![[0.0f64; 4]; h];
-    for y in 0..h {
-        let mut acc = [0.0f64; 4];
-        for x in 0..w {
-            let i = (y * w + x) * 4;
-            let pr = src[i] as f32 / 255.0;
-            let pg = src[i + 1] as f32 / 255.0;
-            let pb = src[i + 2] as f32 / 255.0;
-            let pa = src[i + 3] as f32 / 255.0;
+    let boost = (params.brightness / 100.0) * 4.0;
+    let thr = params.threshold / 255.0;
+    let mut lin = vec![[0.0f64; 4]; w * h];
+    for (i, slot) in lin.iter_mut().enumerate() {
+        let b = i * 4;
+        let pr = src[b] as f64 / 255.0;
+        let pg = src[b + 1] as f64 / 255.0;
+        let pb = src[b + 2] as f64 / 255.0;
+        let pa = src[b + 3] as f64 / 255.0;
+        let gain = if boost > 0.0 {
             let luma = 0.299 * pr + 0.587 * pg + 0.114 * pb;
             let t = ((luma - thr) / 0.02).clamp(0.0, 1.0);
-            let gain = 1.0 + boost * t * t * (3.0 - 2.0 * t);
-            let a = pa as f64;
-            let val = [
-                (pr * gain) as f64 * a,
-                (pg * gain) as f64 * a,
-                (pb * gain) as f64 * a,
-                a,
-            ];
-            if x == 0 {
-                left_edge[y] = val;
-            }
-            if x == w - 1 {
-                right_edge[y] = val;
-            }
-            for c in 0..4 {
-                acc[c] += val[c];
-            }
-            prefixes[y * stride + x + 1] = acc;
-        }
+            1.0 + boost * t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+        *slot = [
+            gamma_lut[src[b] as usize] * gain * pa,
+            gamma_lut[src[b + 1] as usize] * gain * pa,
+            gamma_lut[src[b + 2] as usize] * gain * pa,
+            pa,
+        ];
     }
 
-    let noise_amp = (params.noise_amount / 100.0) as f32 * 0.25;
+    let noise_amp = (params.noise_amount / 100.0) * 0.25;
     let mut dst = vec![0u8; src.len()];
     dst.par_chunks_exact_mut(w * 4)
         .enumerate()
         .for_each(|(y, out_row)| {
             for x in 0..w {
                 let mut sum = [0.0f64; 4];
-                for &(dy, lo, hi) in &spans {
-                    let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
-                    let a = x as i32 + lo;
-                    let b = x as i32 + hi + 1;
-                    let s = a.clamp(0, w as i32) as usize;
-                    let e = b.clamp(0, w as i32) as usize;
-                    let row = yy * stride;
-                    for c in 0..4 {
-                        sum[c] += prefixes[row + e][c] - prefixes[row + s][c];
-                    }
-                    if a < 0 {
-                        let k = (b.min(0) - a) as f64;
-                        for c in 0..4 {
-                            sum[c] += left_edge[yy][c] * k;
-                        }
-                    }
-                    if b > w as i32 {
-                        let k = (b - a.max(w as i32)) as f64;
-                        for c in 0..4 {
-                            sum[c] += right_edge[yy][c] * k;
-                        }
-                    }
+                for &(dx, dy, aw) in &kernel {
+                    let sx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                    let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                    let p = lin[sy * w + sx];
+                    sum[0] += p[0] * aw;
+                    sum[1] += p[1] * aw;
+                    sum[2] += p[2] * aw;
+                    sum[3] += p[3] * aw;
                 }
-                let a = sum[3] / count;
+                let a = sum[3] / w_sum;
                 let o = x * 4;
                 if a <= 1e-12 {
                     out_row[o..o + 4].fill(0);
                     continue;
                 }
+                let inv_den = 1.0 / (w_sum * a);
                 let mut rgb = [
-                    (sum[0] / (count * a)) as f32,
-                    (sum[1] / (count * a)) as f32,
-                    (sum[2] / (count * a)) as f32,
+                    (sum[0] * inv_den).clamp(0.0, 1.0).powf(INV_GAMMA),
+                    (sum[1] * inv_den).clamp(0.0, 1.0).powf(INV_GAMMA),
+                    (sum[2] * inv_den).clamp(0.0, 1.0).powf(INV_GAMMA),
                 ];
                 if noise_amp > 0.0 {
                     for (c, slot) in rgb.iter_mut().enumerate() {
                         let ch = if params.monochromatic { 0 } else { c as u32 };
-                        let n = (hash_u32(x as i32, y as i32, ch + 200, params.seed) - 0.5)
+                        let n = (hash_u32(x as i32, y as i32, ch + 200, params.seed) as f64 - 0.5)
                             * 2.0
                             * noise_amp;
-                        *slot += n;
+                        *slot = (*slot + n).clamp(0.0, 1.0);
                     }
                 }
-                out_row[o] = clamp_u8_i32((rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as i32);
-                out_row[o + 1] =
-                    clamp_u8_i32((rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as i32);
-                out_row[o + 2] =
-                    clamp_u8_i32((rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as i32);
+                out_row[o] = clamp_u8_i32((rgb[0] * 255.0 + 0.5).floor() as i32);
+                out_row[o + 1] = clamp_u8_i32((rgb[1] * 255.0 + 0.5).floor() as i32);
+                out_row[o + 2] = clamp_u8_i32((rgb[2] * 255.0 + 0.5).floor() as i32);
                 out_row[o + 3] = clamp_u8_i32((a.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as i32);
             }
         });
