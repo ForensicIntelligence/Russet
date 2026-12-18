@@ -3985,6 +3985,7 @@ dependencies = [
  "russet-gpu",
  "russet-imaging",
  "russet-io",
+ "russet-ui-core",
  "serde",
  "serde_json",
  "tokio",
@@ -4038,6 +4039,21 @@ dependencies = [
  "thiserror 2.0.21",
  "tiff 0.9.1",
  "zip",
+]
+
+[[package]]
+name = "russet-ui-core"
+version = "0.3.2"
+dependencies = [
+ "fontdue",
+ "russet-ai",
+ "russet-api",
+ "russet-core",
+ "russet-gpu",
+ "russet-imaging",
+ "russet-io",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

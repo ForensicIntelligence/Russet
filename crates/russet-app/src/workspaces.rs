@@ -1279,7 +1279,9 @@ pub fn show_wave_d_dialog(
             egui::Window::new("Batch Image Processor")
                 .collapsible(false)
                 .default_width(480.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .movable(true)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
                 .show(ctx, |ui| {
                     ui.strong("1. Select Source & Output Folders");
                     ui.horizontal(|ui| {
@@ -1465,7 +1467,9 @@ pub fn show_wave_d_dialog(
             egui::Window::new("Export As…")
                 .collapsible(false)
                 .default_width(420.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .movable(true)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Format:");

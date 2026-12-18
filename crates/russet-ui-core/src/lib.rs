@@ -1,0 +1,123 @@
+//! `russet-ui-core`: UI-agnostic pure-Rust application controller powering Russet's native
+//! macOS (AppKit), Windows (Win32/Direct2D/Mica), and Linux (GTK4/libadwaita) shells.
+
+pub mod dialog_spec;
+pub mod menu_catalog;
+pub mod overlays;
+pub mod session;
+pub mod theme;
+pub mod tools;
+
+pub use dialog_spec::{
+    apply_dialog_surface_op, build_dialog_spec, ActiveDialogState, ControlValue, DialogControl,
+    DialogKind, DialogSpec,
+};
+pub use menu_catalog::{build_full_menu_tree, collect_all_item_ids, MenuNode};
+pub use overlays::{
+    apply_anchored_zoom, build_selection_contour, canvas_to_screen, compute_constrained_rect,
+    ellipse_polyline, flood_fill_mask, hsv_to_rgb, rasterize_polygon_mask, rgb_to_hsv,
+    sample_averaged_pixel, screen_to_canvas, snap_point_45, OverlayFrame, Point2, Rect2, Vec2,
+};
+pub use session::{CommandOutcome, DocTab, RussetSession, UpdateHints};
+pub use theme::{MenuBarPrefs, Rgba8, SpectrumDark};
+pub use tools::{
+    ActiveTool, BrushOptions, CursorBadge, CursorKind, GradientOptions, GradientStyleUi, KeyCode,
+    Modifiers, PointerButton, ScreenMode, SelectionCombineMode, SelectionOptions, ShapeOptions,
+    TypeOptions,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russet_core::PixelDepth;
+    use russet_gpu::{BackendPreference, ComputeEngine};
+    use std::sync::Arc;
+
+    fn test_session() -> RussetSession {
+        let engine = Arc::new(ComputeEngine::with_preference(BackendPreference::CpuOnly));
+        let mut s = RussetSession::new(engine);
+        s.new_document("Test", 128, 128, PixelDepth::U8, [40, 60, 80, 255]);
+        s
+    }
+
+    #[test]
+    fn all_65_tools_present_in_21_groups() {
+        let total: usize = ActiveTool::GROUPS.iter().map(|g| g.len()).sum();
+        assert_eq!(ActiveTool::GROUPS.len(), 21);
+        assert_eq!(total, 65);
+    }
+
+    #[test]
+    fn all_718_menu_commands_present() {
+        let tree = build_full_menu_tree();
+        let mut items = Vec::new();
+        collect_all_item_ids(&tree, &mut items, "");
+        assert!(items.len() >= 718, "Expected >= 718 menu commands, got {}", items.len());
+    }
+
+    #[test]
+    fn all_dialog_specs_build_cleanly() {
+        assert!(DialogKind::ALL.len() >= 61);
+        for &kind in DialogKind::ALL {
+            let spec = build_dialog_spec(kind);
+            assert!(!spec.title.is_empty());
+            assert!(spec.width >= 280.0);
+        }
+    }
+
+    #[test]
+    fn menu_bar_invariant_never_allows_both_disabled() {
+        let mut prefs = MenuBarPrefs {
+            show_global_menu: true,
+            show_in_app_menu: false,
+        };
+        assert!(!prefs.set_global(false));
+        assert!(prefs.show_global_menu);
+        assert!(prefs.set_in_app(true));
+        assert!(prefs.set_global(false));
+        assert!(!prefs.show_global_menu && prefs.show_in_app_menu);
+    }
+
+    #[test]
+    fn marquee_live_preview_shift_alt_and_commit_work() {
+        let mut s = test_session();
+        s.select_tool(ActiveTool::Marquee);
+        let vp = Vec2::new(400.0, 400.0);
+        // Shift constrains to 1:1 square on empty canvas
+        let mods = Modifiers { shift: true, ..Default::default() };
+        s.on_pointer_down(0, Point2::new(160.0, 160.0), vp, PointerButton::Primary, mods);
+        s.on_pointer_move(0, Point2::new(220.0, 190.0), vp, mods);
+        let ov = s.overlay_frame(0, vp);
+        assert_eq!(ov.live_ants_polylines.len(), 1);
+        assert_eq!(ov.cursor, CursorKind::Crosshair);
+        s.on_pointer_up(0, Point2::new(220.0, 190.0), vp, mods);
+        assert!(s.tabs[0].doc.selection.is_some());
+    }
+
+    #[test]
+    fn dialog_live_preview_and_cancel_restores_exact_pixels() {
+        let mut s = test_session();
+        let before = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        s.open_dialog(DialogKind::BrightnessContrast);
+        s.set_dialog_value("brightness", ControlValue::Float(80.0));
+        let during = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_ne!(before, during);
+        s.cancel_dialog();
+        let after = s.tabs[0].ensure_composite_rgba8().unwrap().bytes().to_vec();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn option_delete_and_cmd_delete_fill_colors() {
+        let mut s = test_session();
+        s.fg_color = [200, 10, 20];
+        s.bg_color = [5, 220, 15];
+        let vp = Vec2::new(400.0, 400.0);
+        s.on_key_down(KeyCode::Backspace, Modifiers { alt: true, ..Default::default() }, vp);
+        let px = s.tabs[0].ensure_composite_rgba8().unwrap().get_pixel(10, 10);
+        assert_eq!(px, [200, 10, 20, 255]);
+        s.on_key_down(KeyCode::Backspace, Modifiers { cmd: true, ..Default::default() }, vp);
+        let px2 = s.tabs[0].ensure_composite_rgba8().unwrap().get_pixel(10, 10);
+        assert_eq!(px2, [5, 220, 15, 255]);
+    }
+}

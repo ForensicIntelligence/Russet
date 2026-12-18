@@ -874,71 +874,6 @@ fn gaussian_plane(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     out
 }
 
-fn box_plane_multi(src: &[f32], w: usize, h: usize, ch: usize, r: usize) -> Vec<f32> {
-    if r == 0 {
-        return src.to_vec();
-    }
-    let norm = 1.0 / ((2 * r + 1) as f32);
-    let mut tmp = vec![0.0f32; src.len()];
-    for y in 0..h {
-        for c in 0..ch {
-            let mut acc = 0.0f32;
-            for k in -(r as i32)..=(r as i32) {
-                let xx = k.clamp(0, w as i32 - 1) as usize;
-                acc += src[(y * w + xx) * ch + c];
-            }
-            for x in 0..w {
-                tmp[(y * w + x) * ch + c] = acc * norm;
-                let ax = (x + r + 1).min(w - 1);
-                let sx = x.saturating_sub(r);
-                acc += src[(y * w + ax) * ch + c] - src[(y * w + sx) * ch + c];
-            }
-        }
-    }
-    let mut out = vec![0.0f32; src.len()];
-    for x in 0..w {
-        for c in 0..ch {
-            let mut acc = 0.0f32;
-            for k in -(r as i32)..=(r as i32) {
-                let yy = k.clamp(0, h as i32 - 1) as usize;
-                acc += tmp[(yy * w + x) * ch + c];
-            }
-            for y in 0..h {
-                out[(y * w + x) * ch + c] = acc * norm;
-                let ay = (y + r + 1).min(h - 1);
-                let sy = y.saturating_sub(r);
-                acc += tmp[(ay * w + x) * ch + c] - tmp[(sy * w + x) * ch + c];
-            }
-        }
-    }
-    out
-}
-
-fn guided_filter(guide: &[f32], plane: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
-    let n = w * h;
-    let mut m = vec![0.0f32; n * 4];
-    for i in 0..n {
-        m[i * 4] = guide[i];
-        m[i * 4 + 1] = plane[i];
-        m[i * 4 + 2] = guide[i] * guide[i];
-        m[i * 4 + 3] = guide[i] * plane[i];
-    }
-    let mb = box_plane_multi(&m, w, h, 4, r);
-    let mut ab = vec![0.0f32; n * 2];
-    for i in 0..n {
-        let g = mb[i * 4];
-        let p = mb[i * 4 + 1];
-        let var = (mb[i * 4 + 2] - g * g).max(0.0);
-        let a = (mb[i * 4 + 3] - g * p) / (var + eps);
-        ab[i * 2] = a;
-        ab[i * 2 + 1] = p - a * g;
-    }
-    let abb = box_plane_multi(&ab, w, h, 2, r);
-    (0..n)
-        .map(|i| abb[i * 2] * guide[i] + abb[i * 2 + 1])
-        .collect()
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct SmartSharpenParams {
     pub amount: f64,
@@ -1074,94 +1009,522 @@ impl Default for ReduceNoiseParams {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Calibrated Photoshop 27.2.0 Reduce Noise (D50 CIE L*a*b*)
+//
+// Empirically derived from live Adobe Photoshop 27.2.0 16-bit/8-bit probes:
+// 1. Color space: ICC D50 sRGB <-> CIE L*a*b* (L* in [0, 100], a*/b* in [-128, 127]).
+// 2. Strength + Preserve Details (L* only): 3-level coarse-to-fine dyadic pyramid
+//    (2x2 box downsample + pixel-center [0.75, 0.25] bilinear delta upsample) with
+//    non-divergence Structure-Tensor Anisotropic Trace Diffusion:
+//      J = box3([gx^2, gx*gy; gx*gy, gy^2]) computed once per level
+//      sc = 1 / (1 + alpha * tr(J))
+//      D = sc * [Jyy + K^2, -Jxy; -Jxy, Jxx + K^2] / (tr(J) + K^2)
+//      u <- u + dt * (a * u_xx + 2*b * u_xy + c * u_yy), dt = 0.0545, K_l = 0.70 / 2^l
+// 3. Remove JPEG Artifact (L* only): 3-step 2D Jacobi Poisson relaxation on 8x8 seam
+//    2nd-difference field r: L += 0.25 * (r + K_cross(r) + K_cross^2(r)).
+// 4. Sharpen Details (L* only): 3rd-order Taylor series of exp(beta * D_5pt),
+//    beta = 0.512 * (shrp / 100)^2.
+// 5. Reduce Color Noise (a*, b* independently): exact Photoshop Surface Blur
+//    with R = floor(1 + 0.12 * clns), T = 3*R, T_range = 7.5*R.
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn rn_srgb_to_lin(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn rn_lin_to_srgb(c: f64) -> f64 {
+    let v = c.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn rn_lab_f(t: f64) -> f64 {
+    const EPS: f64 = 216.0 / 24_389.0;
+    if t > EPS {
+        t.cbrt()
+    } else {
+        (841.0 / 108.0) * t + (4.0 / 29.0)
+    }
+}
+
+#[inline]
+fn rn_lab_finv(f: f64) -> f64 {
+    const DELTA: f64 = 6.0 / 29.0;
+    if f > DELTA {
+        f * f * f
+    } else {
+        (108.0 / 841.0) * (f - 4.0 / 29.0)
+    }
+}
+
+#[inline]
+fn rn_srgb_to_lab_d50(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let rl = rn_srgb_to_lin(r);
+    let gl = rn_srgb_to_lin(g);
+    let bl = rn_srgb_to_lin(b);
+    let x = 0.436_074_7 * rl + 0.385_064_9 * gl + 0.143_080_4 * bl;
+    let y = 0.222_504_5 * rl + 0.716_878_6 * gl + 0.060_616_9 * bl;
+    let z = 0.013_932_2 * rl + 0.097_104_5 * gl + 0.714_173_3 * bl;
+    let fx = rn_lab_f(x / 0.964_22);
+    let fy = rn_lab_f(y);
+    let fz = rn_lab_f(z / 0.825_21);
+    (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
+#[inline]
+fn rn_lab_d50_to_srgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let fy = (l + 16.0) / 116.0;
+    let fx = a / 500.0 + fy;
+    let fz = fy - b / 200.0;
+    let x = rn_lab_finv(fx) * 0.964_22;
+    let y = rn_lab_finv(fy);
+    let z = rn_lab_finv(fz) * 0.825_21;
+    let rl = 3.133_856_1 * x - 1.616_866_7 * y - 0.490_614_6 * z;
+    let gl = -0.978_768_4 * x + 1.916_141_5 * y + 0.033_454_0 * z;
+    let bl = 0.071_945_3 * x - 0.228_991_4 * y + 1.405_242_7 * z;
+    (rn_lin_to_srgb(rl), rn_lin_to_srgb(gl), rn_lin_to_srgb(bl))
+}
+
+fn rn_box3(src: &[f64], w: usize, h: usize) -> Vec<f64> {
+    let mut tmp = vec![0.0f64; w * h];
+    tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let base = y * w;
+        for (x, slot) in row.iter_mut().enumerate() {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            *slot = (src[base + xm] + src[base + x] + src[base + xp]) * (1.0 / 3.0);
+        }
+    });
+    let mut out = vec![0.0f64; w * h];
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let ym = y.saturating_sub(1) * w;
+        let yc = y * w;
+        let yp = (y + 1).min(h - 1) * w;
+        for (x, slot) in row.iter_mut().enumerate() {
+            *slot = (tmp[ym + x] + tmp[yc + x] + tmp[yp + x]) * (1.0 / 3.0);
+        }
+    });
+    out
+}
+
+fn rn_diffuse_level(u0: &[f64], w: usize, h: usize, k_scale: f64, n_iter: usize, alpha: f64) -> Vec<f64> {
+    if n_iter == 0 || w == 0 || h == 0 {
+        return u0.to_vec();
+    }
+    const DT: f64 = 0.0545;
+    let n = w * h;
+    let mut gxx = vec![0.0f64; n];
+    let mut gxy = vec![0.0f64; n];
+    let mut gyy = vec![0.0f64; n];
+    for y in 0..h {
+        let ym = y.saturating_sub(1) * w;
+        let yc = y * w;
+        let yp = (y + 1).min(h - 1) * w;
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let gx = 0.5 * (u0[yc + xp] - u0[yc + xm]);
+            let gy = 0.5 * (u0[yp + x] - u0[ym + x]);
+            let i = yc + x;
+            gxx[i] = gx * gx;
+            gxy[i] = gx * gy;
+            gyy[i] = gy * gy;
+        }
+    }
+    let jxx = rn_box3(&gxx, w, h);
+    let jxy = rn_box3(&gxy, w, h);
+    let jyy = rn_box3(&gyy, w, h);
+
+    let k2 = k_scale * k_scale;
+    let mut a_c = vec![0.0f64; n];
+    let mut b_c = vec![0.0f64; n];
+    let mut c_c = vec![0.0f64; n];
+    for i in 0..n {
+        let tr = jxx[i] + jyy[i];
+        let inv_den = 1.0 / (tr + k2);
+        let sc = if alpha > 0.0 {
+            1.0 / (1.0 + alpha * tr)
+        } else {
+            1.0
+        };
+        let f = sc * inv_den;
+        a_c[i] = (jyy[i] + k2) * f;
+        b_c[i] = -jxy[i] * f;
+        c_c[i] = (jxx[i] + k2) * f;
+    }
+
+    let mut u = u0.to_vec();
+    let mut next = vec![0.0f64; n];
+    for _ in 0..n_iter {
+        next.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+            let ym = y.saturating_sub(1) * w;
+            let yc = y * w;
+            let yp = (y + 1).min(h - 1) * w;
+            for (x, slot) in row.iter_mut().enumerate() {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(w - 1);
+                let uc = u[yc + x];
+                let uxx = u[yc + xp] - 2.0 * uc + u[yc + xm];
+                let uyy = u[yp + x] - 2.0 * uc + u[ym + x];
+                let uxy = 0.25 * (u[yp + xp] - u[yp + xm] - u[ym + xp] + u[ym + xm]);
+                let i = yc + x;
+                *slot = uc + DT * (a_c[i] * uxx + 2.0 * b_c[i] * uxy + c_c[i] * uyy);
+            }
+        });
+        std::mem::swap(&mut u, &mut next);
+    }
+    u
+}
+
+fn rn_down2(u: &[f64], w: usize, h: usize) -> (Vec<f64>, usize, usize) {
+    let cw = (w / 2).max(1);
+    let ch = (h / 2).max(1);
+    let mut out = vec![0.0f64; cw * ch];
+    for y in 0..ch {
+        let y0 = (y * 2).min(h - 1);
+        let y1 = (y * 2 + 1).min(h - 1);
+        for x in 0..cw {
+            let x0 = (x * 2).min(w - 1);
+            let x1 = (x * 2 + 1).min(w - 1);
+            out[y * cw + x] = 0.25
+                * (u[y0 * w + x0] + u[y0 * w + x1] + u[y1 * w + x0] + u[y1 * w + x1]);
+        }
+    }
+    (out, cw, ch)
+}
+
+fn rn_up2(c: &[f64], cw: usize, ch: usize, out_w: usize, out_h: usize) -> Vec<f64> {
+    let mut hx = vec![0.0f64; ch * out_w];
+    for y in 0..ch {
+        let base = y * cw;
+        for x in 0..out_w {
+            let i = (x / 2).min(cw - 1);
+            let nbr = if x % 2 == 0 {
+                i.saturating_sub(1)
+            } else {
+                (i + 1).min(cw - 1)
+            };
+            hx[y * out_w + x] = 0.75 * c[base + i] + 0.25 * c[base + nbr];
+        }
+    }
+    let mut out = vec![0.0f64; out_h * out_w];
+    for y in 0..out_h {
+        let j = (y / 2).min(ch - 1);
+        let nbr = if y % 2 == 0 {
+            j.saturating_sub(1)
+        } else {
+            (j + 1).min(ch - 1)
+        };
+        let r0 = j * out_w;
+        let r1 = nbr * out_w;
+        let ro = y * out_w;
+        for x in 0..out_w {
+            out[ro + x] = 0.75 * hx[r0 + x] + 0.25 * hx[r1 + x];
+        }
+    }
+    out
+}
+
+fn rn_preserve_alpha(strength: f64, preserve: f64) -> f64 {
+    let p = preserve.clamp(0.0, 100.0);
+    if p <= 0.0 {
+        return 0.0;
+    }
+    // Calibrated against live Photoshop 27.2.0 across p = 0..100% and s = 1..10.
+    // Smooth quadratic-onset curve at p=0..25% (p=10 -> 0.055, p=20 -> 0.224 at s=1).
+    const PK: [f64; 11] = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0];
+    const A_S1: [f64; 11] = [0.0, 0.055, 0.16, 0.29, 0.43, 0.57, 0.73, 0.90, 1.08, 1.28, 1.48];
+    const A_S5: [f64; 11] = [0.0, 0.065, 0.20, 0.37, 0.55, 0.75, 1.00, 1.30, 1.68, 2.22, 2.91];
+    const A_S10: [f64; 11] = [0.0, 0.085, 0.26, 0.50, 0.80, 1.13, 1.72, 2.48, 3.30, 4.15, 5.00];
+    let interp = |tbl: &[f64; 11]| -> f64 {
+        for i in 0..10 {
+            if p <= PK[i + 1] {
+                let t = (p - PK[i]) / (PK[i + 1] - PK[i]);
+                return tbl[i] + t * (tbl[i + 1] - tbl[i]);
+            }
+        }
+        tbl[10]
+    };
+    let s = strength.clamp(1.0, 10.0);
+    if s <= 5.0 {
+        let t = (s - 1.0) / 4.0;
+        interp(&A_S1) * (1.0 - t) + interp(&A_S5) * t
+    } else {
+        let t = (s - 5.0) / 5.0;
+        interp(&A_S5) * (1.0 - t) + interp(&A_S10) * t
+    }
+}
+
+fn rn_pyramid_denoise(l: &[f64], w: usize, h: usize, strength: f64, preserve: f64) -> Vec<f64> {
+    let s_int = (strength.round() as i32).clamp(0, 10) as usize;
+    if s_int == 0 {
+        return l.to_vec();
+    }
+    const SCHEDULE: [(usize, usize, usize); 11] = [
+        (0, 0, 0),
+        (0, 0, 4),
+        (0, 4, 4),
+        (0, 4, 8),
+        (0, 6, 8),
+        (0, 8, 8),
+        (4, 8, 12),
+        (8, 8, 12),
+        (8, 10, 12),
+        (10, 10, 12),
+        (12, 12, 16),
+    ];
+    let (n2, n1, n0) = SCHEDULE[s_int];
+    let alpha = rn_preserve_alpha(strength, preserve);
+
+    if n2 > 0 && w >= 4 && h >= 4 {
+        let (c1, w1, h1) = rn_down2(l, w, h);
+        let (c2, w2, h2) = rn_down2(&c1, w1, h1);
+        let d2 = rn_diffuse_level(&c2, w2, h2, 0.175, n2, alpha);
+        let diff2: Vec<f64> = d2.iter().zip(&c2).map(|(a, b)| a - b).collect();
+        let up1 = rn_up2(&diff2, w2, h2, w1, h1);
+        let u1: Vec<f64> = c1.iter().zip(&up1).map(|(a, b)| a + b).collect();
+        let d1 = rn_diffuse_level(&u1, w1, h1, 0.35, n1, alpha);
+        let diff1: Vec<f64> = d1.iter().zip(&c1).map(|(a, b)| a - b).collect();
+        let up0 = rn_up2(&diff1, w1, h1, w, h);
+        let u0: Vec<f64> = l.iter().zip(&up0).map(|(a, b)| a + b).collect();
+        rn_diffuse_level(&u0, w, h, 0.70, n0, alpha)
+    } else if n1 > 0 && w >= 2 && h >= 2 {
+        let (c1, w1, h1) = rn_down2(l, w, h);
+        let d1 = rn_diffuse_level(&c1, w1, h1, 0.35, n1, alpha);
+        let diff1: Vec<f64> = d1.iter().zip(&c1).map(|(a, b)| a - b).collect();
+        let up0 = rn_up2(&diff1, w1, h1, w, h);
+        let u0: Vec<f64> = l.iter().zip(&up0).map(|(a, b)| a + b).collect();
+        rn_diffuse_level(&u0, w, h, 0.70, n0, alpha)
+    } else {
+        rn_diffuse_level(l, w, h, 0.70, n0, alpha)
+    }
+}
+
+fn rn_k_cross(x: &[f64], w: usize, h: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; w * h];
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let ym = y.saturating_sub(1) * w;
+        let yc = y * w;
+        let yp = (y + 1).min(h - 1) * w;
+        for (xi, slot) in row.iter_mut().enumerate() {
+            let xm = xi.saturating_sub(1);
+            let xp = (xi + 1).min(w - 1);
+            *slot = 0.25 * (x[ym + xi] + x[yp + xi] + x[yc + xm] + x[yc + xp]);
+        }
+    });
+    out
+}
+
+fn rn_remove_jpeg_artifact(l: &[f64], w: usize, h: usize) -> Vec<f64> {
+    let mut r = vec![0.0f64; w * h];
+    let mut b = 8usize;
+    while b + 1 < w {
+        for y in 0..h {
+            let row = y * w;
+            r[row + b - 1] += l[row + b - 2] - 2.0 * l[row + b - 1] + l[row + b];
+            r[row + b] += l[row + b - 1] - 2.0 * l[row + b] + l[row + b + 1];
+        }
+        b += 8;
+    }
+    let mut by = 8usize;
+    while by + 1 < h {
+        for x in 0..w {
+            r[(by - 1) * w + x] +=
+                l[(by - 2) * w + x] - 2.0 * l[(by - 1) * w + x] + l[by * w + x];
+            r[by * w + x] +=
+                l[(by - 1) * w + x] - 2.0 * l[by * w + x] + l[(by + 1) * w + x];
+        }
+        by += 8;
+    }
+    let kr = rn_k_cross(&r, w, h);
+    let k2r = rn_k_cross(&kr, w, h);
+    (0..w * h)
+        .map(|i| l[i] + 0.25 * (r[i] + kr[i] + k2r[i]))
+        .collect()
+}
+
+fn rn_lap4(x: &[f64], w: usize, h: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; w * h];
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let ym = y.saturating_sub(1) * w;
+        let yc = y * w;
+        let yp = (y + 1).min(h - 1) * w;
+        for (xi, slot) in row.iter_mut().enumerate() {
+            let xm = xi.saturating_sub(1);
+            let xp = (xi + 1).min(w - 1);
+            *slot = 4.0 * x[yc + xi] - x[ym + xi] - x[yp + xi] - x[yc + xm] - x[yc + xp];
+        }
+    });
+    out
+}
+
+fn rn_sharpen_details(l: &[f64], w: usize, h: usize, shrp: f64) -> Vec<f64> {
+    if shrp <= 0.0 {
+        return l.to_vec();
+    }
+    let s = (shrp / 100.0).clamp(0.0, 1.0);
+    let beta = 0.512 * s * s;
+    let d1 = rn_lap4(l, w, h);
+    let d2 = rn_lap4(&d1, w, h);
+    let d3 = rn_lap4(&d2, w, h);
+    let c2 = 0.5 * beta * beta;
+    let c3 = (1.0 / 6.0) * beta * beta * beta;
+    (0..w * h)
+        .map(|i| l[i] + beta * d1[i] + c2 * d2[i] + c3 * d3[i])
+        .collect()
+}
+
+fn rn_surface_blur_plane(plane: &[f64], w: usize, h: usize, rad: usize, t_range: f64) -> Vec<f64> {
+    let inv_t = 1.0 / t_range.max(1e-9);
+    let r = rad as isize;
+    let mut out = vec![0.0f64; w * h];
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let yi = y as isize;
+        for (x, slot) in row.iter_mut().enumerate() {
+            let xi = x as isize;
+            let ctr = plane[y * w + x];
+            let mut sum_w = 0.0f64;
+            let mut sum_v = 0.0f64;
+            for dy in -r..=r {
+                let yy = (yi + dy).clamp(0, h as isize - 1) as usize;
+                let base = yy * w;
+                for dx in -r..=r {
+                    let xx = (xi + dx).clamp(0, w as isize - 1) as usize;
+                    let v = plane[base + xx];
+                    let wt = 1.0 - (v - ctr).abs() * inv_t;
+                    if wt > 0.0 {
+                        sum_w += wt;
+                        sum_v += wt * v;
+                    }
+                }
+            }
+            *slot = if sum_w > 0.0 { sum_v / sum_w } else { ctr };
+        }
+    });
+    out
+}
+
 pub fn reduce_noise(surface: &Surface, params: ReduceNoiseParams) -> Surface {
     let w = surface.width() as usize;
     let h = surface.height() as usize;
     if w == 0 || h == 0 {
         return surface.clone();
     }
-    if surface.depth() != PixelDepth::U8 {
-        let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
-        return reduce_noise(&u8_in, params).converted(surface.depth(), surface.color_encoding());
+    let s_int = (params.strength.round() as i32).clamp(0, 10);
+    if s_int == 0
+        && params.reduce_color_noise <= 0.0
+        && params.sharpen_details <= 0.0
+        && !params.remove_jpeg_artifact
+    {
+        return surface.clone();
     }
-    let n = w * h;
-    let src = surface.bytes();
-    let mut r_ch = vec![0.0f32; n];
-    let mut g_ch = vec![0.0f32; n];
-    let mut b_ch = vec![0.0f32; n];
-    for i in 0..n {
-        r_ch[i] = src[i * 4] as f32 / 255.0;
-        g_ch[i] = src[i * 4 + 1] as f32 / 255.0;
-        b_ch[i] = src[i * 4 + 2] as f32 / 255.0;
-    }
-    let mut luma: Vec<f32> = (0..n)
-        .map(|i| 0.299 * r_ch[i] + 0.587 * g_ch[i] + 0.114 * b_ch[i])
-        .collect();
-    let mut cb: Vec<f32> = (0..n).map(|i| b_ch[i] - luma[i]).collect();
-    let mut cr: Vec<f32> = (0..n).map(|i| r_ch[i] - luma[i]).collect();
 
-    if params.remove_jpeg_artifact && w > 2 && h > 2 {
-        let orig = luma.clone();
-        for y in 1..(h - 1) {
-            for x in 1..(w - 1) {
-                let dx = x % 8;
-                let dy = y % 8;
-                if dx == 0 || dx == 7 || dy == 0 || dy == 7 {
-                    let mut tot = 0.0f32;
-                    for j in -1..=1i32 {
-                        for k in -1..=1i32 {
-                            tot += orig[(y as i32 + j) as usize * w + (x as i32 + k) as usize];
-                        }
-                    }
-                    luma[y * w + x] = 0.5 * orig[y * w + x] + 0.5 * (tot / 9.0);
+    let n = w * h;
+    let mut l_ch = vec![0.0f64; n];
+    let mut a_ch = vec![0.0f64; n];
+    let mut b_ch = vec![0.0f64; n];
+
+    match surface.depth() {
+        PixelDepth::U8 => {
+            let src = surface.bytes();
+            for i in 0..n {
+                let o = i * 4;
+                let (l, a, b) = rn_srgb_to_lab_d50(
+                    src[o] as f64 / 255.0,
+                    src[o + 1] as f64 / 255.0,
+                    src[o + 2] as f64 / 255.0,
+                );
+                l_ch[i] = l;
+                a_ch[i] = a;
+                b_ch[i] = b;
+            }
+        }
+        PixelDepth::U16 => {
+            if let russet_core::PixelStorage::Rgba16(src) = surface.storage() {
+                for i in 0..n {
+                    let o = i * 4;
+                    let (l, a, bb) = rn_srgb_to_lab_d50(
+                        src[o] as f64 / 65535.0,
+                        src[o + 1] as f64 / 65535.0,
+                        src[o + 2] as f64 / 65535.0,
+                    );
+                    l_ch[i] = l;
+                    a_ch[i] = a;
+                    b_ch[i] = bb;
                 }
             }
         }
-    }
-
-    if params.strength > 0.0 {
-        let s = (params.strength / 10.0).clamp(0.0, 1.0) as f32;
-        let eps = (0.004 + 0.05 * s).powi(2) * (1.05 - (params.preserve_details / 100.0) as f32);
-        let rad = ((1.0 + params.strength * 0.4).round() as usize).clamp(1, 5);
-        let d = guided_filter(&luma, &luma, w, h, rad, eps.max(1e-6));
-        let k = s.sqrt();
-        for i in 0..n {
-            luma[i] += (d[i] - luma[i]) * k;
+        PixelDepth::F32 => {
+            let u16_in = surface.converted(PixelDepth::U16, ColorEncoding::SRgb);
+            return reduce_noise(&u16_in, params)
+                .converted(surface.depth(), surface.color_encoding());
         }
     }
 
-    if params.reduce_color_noise > 0.0 {
-        let col = (params.reduce_color_noise / 100.0).clamp(0.0, 1.0) as f32;
-        let rad = ((1.0 + col * 8.0).round() as usize).clamp(1, 9);
-        let eps = (0.01 + 0.05 * col).powi(2);
-        let bp = guided_filter(&luma, &cb, w, h, rad, eps);
-        let rp = guided_filter(&luma, &cr, w, h, rad, eps);
-        for i in 0..n {
-            cb[i] += (bp[i] - cb[i]) * col;
-            cr[i] += (rp[i] - cr[i]) * col;
-        }
+    // Stage 1: Luminance Strength + Preserve Details
+    if s_int > 0 {
+        l_ch = rn_pyramid_denoise(&l_ch, w, h, params.strength, params.preserve_details);
     }
-
+    // Stage 2: Remove JPEG Artifact (L* only)
+    if params.remove_jpeg_artifact {
+        l_ch = rn_remove_jpeg_artifact(&l_ch, w, h);
+    }
+    // Stage 3: Sharpen Details (L* only)
     if params.sharpen_details > 0.0 {
-        let blurred = gaussian_plane(&luma, w, h, 1.0);
-        let k = (params.sharpen_details / 100.0) as f32 * 1.2;
-        for i in 0..n {
-            luma[i] += (luma[i] - blurred[i]) * k;
-        }
+        l_ch = rn_sharpen_details(&l_ch, w, h, params.sharpen_details);
+    }
+    // Stage 4: Reduce Color Noise (a* and b* independently)
+    if params.reduce_color_noise > 0.0 {
+        let clns = params.reduce_color_noise.clamp(0.0, 100.0);
+        let rad = (1.0 + 0.12 * clns).floor().max(1.0) as usize;
+        let t_range = 7.5 * (rad as f64);
+        a_ch = rn_surface_blur_plane(&a_ch, w, h, rad, t_range);
+        b_ch = rn_surface_blur_plane(&b_ch, w, h, rad, t_range);
     }
 
-    let mut dst = vec![0u8; src.len()];
-    for i in 0..n {
-        let r = (cr[i] + luma[i]).clamp(0.0, 1.0);
-        let b = (cb[i] + luma[i]).clamp(0.0, 1.0);
-        let g = ((luma[i] - 0.299 * r - 0.114 * b) / 0.587).clamp(0.0, 1.0);
-        let o = i * 4;
-        dst[o] = (r * 255.0 + 0.5).floor() as u8;
-        dst[o + 1] = (g * 255.0 + 0.5).floor() as u8;
-        dst[o + 2] = (b * 255.0 + 0.5).floor() as u8;
-        dst[o + 3] = src[o + 3];
+    match surface.depth() {
+        PixelDepth::U8 => {
+            let src = surface.bytes();
+            let mut dst = vec![0u8; src.len()];
+            for i in 0..n {
+                let (r, g, b) = rn_lab_d50_to_srgb(l_ch[i].clamp(0.0, 100.0), a_ch[i], b_ch[i]);
+                let o = i * 4;
+                dst[o] = (r * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+                dst[o + 1] = (g * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+                dst[o + 2] = (b * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+                dst[o + 3] = src[o + 3];
+            }
+            Surface::from_rgba8(surface.width(), surface.height(), dst)
+                .unwrap_or_else(|_| surface.clone())
+        }
+        PixelDepth::U16 => {
+            let mut dst = vec![0u16; n * 4];
+            if let russet_core::PixelStorage::Rgba16(src) = surface.storage() {
+                for i in 0..n {
+                    let (r, g, b) = rn_lab_d50_to_srgb(l_ch[i].clamp(0.0, 100.0), a_ch[i], b_ch[i]);
+                    let o = i * 4;
+                    dst[o] = (r * 65535.0 + 0.5).floor().clamp(0.0, 65535.0) as u16;
+                    dst[o + 1] = (g * 65535.0 + 0.5).floor().clamp(0.0, 65535.0) as u16;
+                    dst[o + 2] = (b * 65535.0 + 0.5).floor().clamp(0.0, 65535.0) as u16;
+                    dst[o + 3] = src[o + 3];
+                }
+            }
+            Surface::from_rgba16(surface.width(), surface.height(), dst)
+                .unwrap_or_else(|_| surface.clone())
+        }
+        PixelDepth::F32 => unreachable!(),
     }
-    Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -1837,4 +2200,163 @@ pub fn match_color(
         );
     });
     Surface::from_rgba8(surface.width(), surface.height(), dst).unwrap_or_else(|_| surface.clone())
+}
+
+#[cfg(test)]
+mod reduce_noise_tests {
+    use super::*;
+
+    fn read_uncompressed_rgb16_tiff(path: &str) -> Option<Surface> {
+        let b = std::fs::read(path).ok()?;
+        if b.len() < 16 || &b[0..2] != b"II" {
+            return None;
+        }
+        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let ifd = u32_at(4) as usize;
+        let count = u16_at(ifd) as usize;
+        let (mut w, mut h, mut spp) = (0usize, 0usize, 3usize);
+        let (mut off_cnt, mut off_val, mut bc_cnt, mut bc_val) = (0usize, 0usize, 0usize, 0usize);
+        for i in 0..count {
+            let e = ifd + 2 + i * 12;
+            let tag = u16_at(e);
+            let typ = u16_at(e + 2);
+            let cnt = u32_at(e + 4) as usize;
+            let val = if typ == 3 && cnt == 1 {
+                u16_at(e + 8) as usize
+            } else {
+                u32_at(e + 8) as usize
+            };
+            match tag {
+                256 => w = val,
+                257 => h = val,
+                277 => spp = val,
+                273 => {
+                    off_cnt = cnt;
+                    off_val = val;
+                }
+                279 => {
+                    bc_cnt = cnt;
+                    bc_val = val;
+                }
+                _ => {}
+            }
+        }
+        let mut raw = Vec::new();
+        if off_cnt == 1 {
+            raw.extend_from_slice(&b[off_val..off_val + bc_val]);
+        } else {
+            for i in 0..off_cnt.min(bc_cnt) {
+                let o = u32_at(off_val + i * 4) as usize;
+                let c = u32_at(bc_val + i * 4) as usize;
+                raw.extend_from_slice(&b[o..o + c]);
+            }
+        }
+        let mut rgba16 = vec![65535u16; w * h * 4];
+        for i in 0..(w * h) {
+            for c in 0..3 {
+                let off = (i * spp + c) * 2;
+                rgba16[i * 4 + c] = u16::from_le_bytes([raw[off], raw[off + 1]]);
+            }
+        }
+        Surface::from_rgba16(w as u32, h as u32, rgba16).ok()
+    }
+
+    #[test]
+    fn reduce_noise_identity_and_live_photoshop_27_oracle() {
+        // 1. Identity check
+        let mut data = vec![128u8; 32 * 32 * 4];
+        for px in data.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let flat = Surface::from_rgba8(32, 32, data).unwrap();
+        let id = reduce_noise(
+            &flat,
+            ReduceNoiseParams {
+                strength: 0.0,
+                preserve_details: 0.0,
+                reduce_color_noise: 0.0,
+                sharpen_details: 0.0,
+                remove_jpeg_artifact: false,
+            },
+        );
+        assert_eq!(id.bytes(), flat.bytes());
+
+        // 2. Live Photoshop 27.2.0 16-bit portrait oracle (when captures exist in /tmp)
+        let Some(src) = read_uncompressed_rgb16_tiff("/tmp/reduce_noise_probe/exp8/photo_noisy_16bit.tif") else {
+            return;
+        };
+        let cases = [
+            (
+                "photo_s10_p0_c0_sh0_j0",
+                ReduceNoiseParams {
+                    strength: 10.0,
+                    preserve_details: 0.0,
+                    reduce_color_noise: 0.0,
+                    sharpen_details: 0.0,
+                    remove_jpeg_artifact: false,
+                },
+                0.08,
+                99.5,
+            ),
+            (
+                "photo_s3_p15_c25_sh10_j0",
+                ReduceNoiseParams {
+                    strength: 3.0,
+                    preserve_details: 15.0,
+                    reduce_color_noise: 25.0,
+                    sharpen_details: 10.0,
+                    remove_jpeg_artifact: false,
+                },
+                0.15,
+                99.5,
+            ),
+            (
+                "photo_s6_p25_c40_sh20_j0",
+                ReduceNoiseParams {
+                    strength: 6.0,
+                    preserve_details: 25.0,
+                    reduce_color_noise: 40.0,
+                    sharpen_details: 20.0,
+                    remove_jpeg_artifact: false,
+                },
+                0.20,
+                99.5,
+            ),
+        ];
+        for (name, params, max_mae, min_within1) in cases {
+            let Some(ps) = read_uncompressed_rgb16_tiff(&format!("/tmp/reduce_noise_probe/exp8/{name}.tif")) else {
+                continue;
+            };
+            let out = reduce_noise(&src, params);
+            let (russet_core::PixelStorage::Rgba16(ob), russet_core::PixelStorage::Rgba16(pb)) =
+                (out.storage(), ps.storage())
+            else {
+                panic!("expected Rgba16");
+            };
+            let w = src.width() as usize;
+            let h = src.height() as usize;
+            let (mut sum_err, mut within1, mut cnt) = (0.0f64, 0usize, 0usize);
+            for y in 8..(h - 8) {
+                for x in 8..(w - 8) {
+                    let base = (y * w + x) * 4;
+                    for c in 0..3 {
+                        let ov = ob[base + c] as f64 / 257.0;
+                        let pv = pb[base + c] as f64 / 257.0;
+                        let e = (ov - pv).abs();
+                        sum_err += e;
+                        if (ov.round() as i32 - pv.round() as i32).abs() <= 1 {
+                            within1 += 1;
+                        }
+                        cnt += 1;
+                    }
+                }
+            }
+            let mae = sum_err / cnt as f64;
+            let pct1 = 100.0 * within1 as f64 / cnt as f64;
+            eprintln!("Russet ReduceNoise {name}: MAE={mae:.4} LSB, <=1 LSB={pct1:.2}%");
+            assert!(mae <= max_mae, "{name} MAE {mae:.4} > {max_mae}");
+            assert!(pct1 >= min_within1, "{name} <=1 LSB {pct1:.2}% < {min_within1}%");
+        }
+    }
 }

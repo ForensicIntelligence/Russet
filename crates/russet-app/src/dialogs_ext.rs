@@ -174,7 +174,9 @@ fn show_settings_dialog(
     egui::Window::new("Settings — Russet Preferences")
         .collapsible(false)
         .resizable(true)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_size([720.0, 500.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -537,7 +539,9 @@ fn show_command_search_dialog(
     egui::Window::new("Search Commands (All 718+ Photoshop & Russet Commands)")
         .collapsible(false)
         .resizable(true)
-        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+        .movable(true)
+        .pivot(egui::Align2::CENTER_TOP)
+        .default_pos(egui::pos2(ctx.screen_rect().center().x, 72.0))
         .default_size([560.0, 420.0])
         .show(ctx, |ui| {
             let te = ui.add(
@@ -611,7 +615,9 @@ fn show_fade_dialog(
 ) {
     egui::Window::new("Fade Last Operation")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(360.0)
         .show(ctx, |ui| {
             ui.add(egui::Slider::new(opacity, 0.0..=100.0).text("Opacity (%)"));
@@ -751,7 +757,9 @@ fn show_find_replace_text_dialog(
 ) {
     egui::Window::new("Find and Replace Text")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(380.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -844,7 +852,9 @@ fn show_trim_dialog(
 ) {
     egui::Window::new("Trim")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(320.0)
         .show(ctx, |ui| {
             ui.strong("Based On:");
@@ -965,7 +975,9 @@ fn show_arbitrary_rotation_dialog(
 ) {
     egui::Window::new("Rotate Canvas — Arbitrary")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(320.0)
         .show(ctx, |ui| {
             ui.add(egui::Slider::new(angle_deg, 0.0..=360.0).text("Angle (°)"));
@@ -1059,7 +1071,9 @@ fn show_global_light_dialog(
 ) {
     egui::Window::new("Global Light")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(320.0)
         .show(ctx, |ui| {
             ui.add(egui::Slider::new(angle, -180.0..=180.0).text("Angle (°)"));
@@ -1107,7 +1121,9 @@ fn show_scale_effects_dialog(
 ) {
     egui::Window::new("Scale Effects")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(300.0)
         .show(ctx, |ui| {
             ui.add(egui::Slider::new(scale_pct, 10.0..=1000.0).text("Scale (%)"));
@@ -1168,7 +1184,9 @@ fn show_new_guide_layout_dialog(
 ) {
     egui::Window::new("New Guide Layout")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(340.0)
         .show(ctx, |ui| {
             ui.add(egui::Slider::new(columns, 0..=24).text("Columns"));
@@ -1239,7 +1257,9 @@ fn show_save_selection_dialog(
 ) {
     egui::Window::new("Save Selection")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(320.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1280,7 +1300,9 @@ fn show_load_selection_dialog(
 ) {
     egui::Window::new("Load Selection")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(340.0)
         .show(ctx, |ui| {
             if app.saved_selections.is_empty() {
@@ -1354,7 +1376,9 @@ fn show_warp_text_dialog(
     ];
     egui::Window::new("Warp Text")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(340.0)
         .show(ctx, |ui| {
             let idx = (*style_idx).min(STYLES.len() - 1);
@@ -1409,7 +1433,9 @@ fn show_fit_image_dialog(
 ) {
     egui::Window::new("Fit Image")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(320.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1481,7 +1507,9 @@ fn show_calculations_dialog(
     const CHANNELS: [&str; 4] = ["Gray (Luminance)", "Red", "Green", "Blue"];
     egui::Window::new("Calculations")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(380.0)
         .show(ctx, |ui| {
             let layer_names: Vec<String> = app
@@ -1601,7 +1629,9 @@ fn show_trap_dialog(
 ) {
     egui::Window::new("Trap")
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .default_width(280.0)
         .show(ctx, |ui| {
             ui.add(egui::Slider::new(width_px, 1..=16).text("Width (px)"));

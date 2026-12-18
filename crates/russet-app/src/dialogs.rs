@@ -641,7 +641,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 egui::Window::new("New Document")
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .default_width(640.0)
                     .show(ctx, |ui| {
                         ui.columns(2, |cols| {
@@ -823,7 +825,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 egui::Window::new("Fill")
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Contents:");
@@ -899,7 +903,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 egui::Window::new("Image Size")
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Units:");
@@ -1002,7 +1008,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 egui::Window::new("Canvas Size")
                     .collapsible(false)
                     .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Width (px):");
@@ -1132,7 +1140,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Levels")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         const CHANS: [&str; 4] = ["RGB", "Red", "Green", "Blue"];
                         ui.horizontal(|ui| {
@@ -1235,7 +1245,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Curves")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             if ui.small_button("Linear").clicked() {
@@ -1410,7 +1422,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Brightness / Contrast")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(brightness, -150..=150).text("Brightness"));
                         ui.add(egui::Slider::new(contrast, -50..=100).text("Contrast"));
@@ -1441,7 +1455,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Exposure")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(exp, -10.0..=10.0).text("Exposure (EV)"));
                         ui.add(egui::Slider::new(offset, -0.5..=0.5).text("Offset"));
@@ -1471,7 +1487,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Vibrance")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(vibrance, -100.0..=100.0).text("Vibrance"));
                         ui.add(egui::Slider::new(saturation, -100.0..=100.0).text("Saturation"));
@@ -1502,7 +1520,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Color Balance")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Tone Balance:");
@@ -1577,7 +1597,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 ];
                 egui::Window::new("Photo Filter")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Filter Preset:");
@@ -1633,7 +1655,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Black & White (6-Channel)")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(red, -200.0..=300.0).text("Reds"));
                         ui.add(egui::Slider::new(yellow, -200.0..=300.0).text("Yellows"));
@@ -1698,7 +1722,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Hue / Saturation")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         const RANGES: [(&str, Option<[i32; 4]>); 7] = [
                             ("Master", None),
@@ -1781,7 +1807,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Channel Mixer")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.checkbox(monochrome, "Monochrome");
                         ui.strong("Red Output Channel");
@@ -1836,7 +1864,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 ];
                 egui::Window::new("Selective Color")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Colors:");
@@ -1881,7 +1911,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Gradient Map")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Shadows:");
@@ -1922,7 +1954,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::Posterize { levels: lv } => {
                 egui::Window::new("Posterize")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(lv, 2..=255).text("Levels"));
                         ui.separator();
@@ -1955,7 +1989,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::Threshold { level } => {
                 egui::Window::new("Threshold")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(level, 1..=255).text("Threshold Level"));
                         ui.separator();
@@ -1995,7 +2031,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::GaussianBlur { radius } => {
                 egui::Window::new("Gaussian Blur")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(radius, 0.1..=40.0).text("Radius (px)"));
                         ui.separator();
@@ -2025,7 +2063,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::BoxBlur { radius } => {
                 egui::Window::new("Box Blur")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(radius, 1..=50).text("Radius (px)"));
                         ui.separator();
@@ -2057,7 +2097,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Unsharp Mask")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(amount, 1.0..=500.0).text("Amount %"));
                         ui.add(egui::Slider::new(radius, 0.1..=25.0).text("Radius (px)"));
@@ -2088,7 +2130,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::HighPass { radius } => {
                 egui::Window::new("High Pass")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(radius, 0.1..=40.0).text("Radius (px)"));
                         ui.separator();
@@ -2117,7 +2161,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::MotionBlur { angle, distance } => {
                 egui::Window::new("Motion Blur")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(angle, -90.0..=90.0).text("Angle (°)"));
                         ui.add(egui::Slider::new(distance, 1.0..=200.0).text("Distance (px)"));
@@ -2147,7 +2193,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::RadialBlur { amount } => {
                 egui::Window::new("Radial Blur (Spin / Zoom)")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Blur Method:");
@@ -2207,7 +2255,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::SurfaceBlur { radius, threshold } => {
                 egui::Window::new("Surface Blur")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(radius, 1..=30).text("Radius (px)"));
                         ui.add(egui::Slider::new(threshold, 1..=255).text("Threshold"));
@@ -2237,7 +2287,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::Median { radius } => {
                 egui::Window::new("Noise: Median")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(radius, 1..=12).text("Radius (px)"));
                         ui.separator();
@@ -2266,7 +2318,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::DustAndScratches { radius, threshold } => {
                 egui::Window::new("Noise: Dust & Scratches")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(radius, 1..=12).text("Radius (px)"));
                         ui.add(egui::Slider::new(threshold, 0..=255).text("Threshold"));
@@ -2296,7 +2350,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::Mosaic { cell_size } => {
                 egui::Window::new("Pixelate: Mosaic")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(cell_size, 2..=128).text("Cell Size (px)"));
                         ui.separator();
@@ -2329,7 +2385,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Stylize: Emboss")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(angle, -180.0..=180.0).text("Angle (°)"));
                         ui.add(egui::Slider::new(height, 1..=10).text("Height (px)"));
@@ -2360,7 +2418,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::Twirl { angle } => {
                 egui::Window::new("Distort: Twirl")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(angle, -999.0..=999.0).text("Angle (°)"));
                         ui.separator();
@@ -2387,7 +2447,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::Spherize { amount, mode } => {
                 egui::Window::new("Distort: Spherize")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(amount, -100.0..=100.0).text("Amount %"));
                         ui.horizontal(|ui| {
@@ -2434,7 +2496,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::Pinch { amount } => {
                 egui::Window::new("Distort: Pinch")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(amount, -100.0..=100.0).text("Amount %"));
                         ui.separator();
@@ -2461,7 +2525,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::PolarCoordinates { mode } => {
                 egui::Window::new("Distort: Polar Coordinates")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.radio_value(mode, PolarMode::RectangularToPolar, "Rectangular to Polar");
                         ui.radio_value(mode, PolarMode::PolarToRectangular, "Polar to Rectangular");
@@ -2495,7 +2561,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Distort: ZigZag")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(amount, -100.0..=100.0).text("Amount"));
                         ui.add(egui::Slider::new(ridges, 1.0..=20.0).text("Ridges"));
@@ -2547,7 +2615,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::Ripple { amount, size } => {
                 egui::Window::new("Distort: Ripple")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(amount, -999.0..=999.0).text("Amount %"));
                         ui.horizontal(|ui| {
@@ -2603,7 +2673,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("Layer Style & Blending Options (lfx2)")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .default_width(440.0)
                     .show(ctx, |ui| {
                         ui.strong("Blending Options");
@@ -2919,7 +2991,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::SelectionModify { kind, radius_px } => {
                 egui::Window::new(format!("Modify Selection: {kind:?}"))
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.add(egui::Slider::new(radius_px, 1.0..=64.0).text("Radius (px)"));
                         ui.separator();
@@ -2996,7 +3070,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("New Guide")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.radio_value(horizontal, true, "Horizontal");
@@ -3057,7 +3133,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
                 ];
                 egui::Window::new("Convert to Profile (ICC Bradford D50)")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Source Space:");
@@ -3129,7 +3207,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::RenameLayer { name } => {
                 egui::Window::new("Rename Layer")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .movable(true)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         let mut commit = false;
                         ui.horizontal(|ui| {
@@ -3188,7 +3268,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             } => {
                 egui::Window::new("BYOK Generative AI Studio (OpenRouter / OpenUncensored / Custom)")
                 .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .movable(true)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
                 .default_width(520.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -3288,7 +3370,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::LocalApiServer => {
                 egui::Window::new("Local HTTP API & Browser Web Studios")
                 .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .movable(true)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
                 .default_width(480.0)
                 .show(ctx, |ui| {
                     if let Some(srv) = &app.live_server {
@@ -3334,7 +3418,9 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
             ActiveDialog::SystemInfo => {
                 egui::Window::new("System Info & GPU Compatibility")
                 .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .movable(true)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
                 .default_width(520.0)
                 .show(ctx, |ui| {
                     let adapters = ComputeEngine::enumerate_adapters();
@@ -3397,40 +3483,100 @@ pub fn show_active_dialog(app: &mut RussetApp, ctx: &egui::Context) {
 
             ActiveDialog::About => {
                 let tex_id = ensure_splash_texture(app, ctx);
-                egui::Window::new("About Russet")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .default_width(580.0)
-                .show(ctx, |ui| {
-                    if let Some(tid) = tex_id {
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                            tid,
-                            egui::vec2(560.0, 315.0),
-                        )));
+                let mut about_open = keep_open;
+                let about_id = egui::Id::new("russet_about_window");
+                let opened_key = egui::Id::new("russet_about_opened_frame");
+                let seen_key = egui::Id::new("russet_about_last_seen_frame");
+                let cur_frame = ctx.cumulative_pass_nr();
+                let last_seen: u64 = ctx.data(|d| d.get_temp(seen_key)).unwrap_or(0);
+                let opened_frame: u64 = if last_seen == 0 || cur_frame > last_seen.saturating_add(1) {
+                    ctx.data_mut(|d| d.insert_temp(opened_key, cur_frame));
+                    cur_frame
+                } else {
+                    ctx.data(|d| d.get_temp(opened_key)).unwrap_or(cur_frame)
+                };
+                ctx.data_mut(|d| d.insert_temp(seen_key, cur_frame));
+
+                let center = ctx.screen_rect().center();
+                let default_pos = egui::pos2(
+                    (center.x - 290.0).max(24.0),
+                    (center.y - 245.0).max(48.0),
+                );
+                let win_resp = egui::Window::new("About Russet")
+                    .id(about_id)
+                    .collapsible(false)
+                    .resizable(false)
+                    .movable(true)
+                    .open(&mut about_open)
+                    .default_pos(default_pos)
+                    .default_width(580.0)
+                    .show(ctx, |ui| {
+                        if let Some(tid) = tex_id {
+                            ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                tid,
+                                egui::vec2(560.0, 315.0),
+                            )));
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Russet — Photato on Rust")
+                                .strong()
+                                .size(18.0),
+                        );
+                        ui.label(format!(
+                            "Version {}  •  Baseline: Photato Build 1091 (411/415 PS 27.2.0 Oracle Parity • 718 Menus • 65 Tools • 369 API Commands)",
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                        ui.label(format!(
+                            "Active GPU Compute: {} — {} (22 Universal WGSL Shaders)",
+                            app.engine.kind().label(),
+                            app.engine.device_name()
+                        ));
+                        ui.label("100% Pure Rust • Zero Electron • Zero WebView • Cross-Platform Metal / Vulkan / DirectX 12");
+                        ui.label("© 2026 Forensic Intelligence  •  https://www.forensicintelligence.ca/photato/");
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("OK").clicked() {
+                                keep_open = false;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.small("Click inside/outside or press Esc to close • Drag to move");
+                            });
+                        });
+                    });
+                if !about_open {
+                    keep_open = false;
+                }
+                // After the opening click frame, clicking outside OR plain-clicking inside
+                // (without dragging) dismisses the About box just like Photoshop.
+                if keep_open && cur_frame > opened_frame.saturating_add(1) {
+                    if let Some(resp) = win_resp {
+                        let win_rect = resp.response.rect;
+                        let clicked_outside = ctx.input(|i| {
+                            i.pointer.any_pressed()
+                                && i.pointer
+                                    .interact_pos()
+                                    .map(|p| !win_rect.contains(p))
+                                    .unwrap_or(false)
+                        });
+                        let plain_clicked_inside = ctx.input(|i| {
+                            if !i.pointer.primary_released() {
+                                return false;
+                            }
+                            match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+                                (Some(origin), Some(pos)) => {
+                                    win_rect.contains(origin)
+                                        && win_rect.contains(pos)
+                                        && origin.distance(pos) < 4.0
+                                }
+                                _ => false,
+                            }
+                        });
+                        if clicked_outside || plain_clicked_inside {
+                            keep_open = false;
+                        }
                     }
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new("Russet — Photato on Rust")
-                            .strong()
-                            .size(18.0),
-                    );
-                    ui.label(format!(
-                        "Version {}  •  Baseline: Photato Build 1091 (411/415 PS 27.2.0 Oracle Parity • 718 Menus • 65 Tools • 369 API Commands)",
-                        env!("CARGO_PKG_VERSION")
-                    ));
-                    ui.label(format!(
-                        "Active GPU Compute: {} — {} (22 Universal WGSL Shaders)",
-                        app.engine.kind().label(),
-                        app.engine.device_name()
-                    ));
-                    ui.label("100% Pure Rust • Zero Electron • Zero WebView • Cross-Platform Metal / Vulkan / DirectX 12");
-                    ui.label("© 2026 Forensic Intelligence  •  https://www.forensicintelligence.ca/photato/");
-                    ui.separator();
-                    if ui.button("OK").clicked() {
-                        keep_open = false;
-                    }
-                });
+                }
             }
             _ => {}
         }
