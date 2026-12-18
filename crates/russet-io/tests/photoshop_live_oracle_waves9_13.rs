@@ -387,7 +387,7 @@ fn ps27_2_0_live_final11_and_final5_probe_corpus() {
     for &(file, vib, min_pct) in &[
         ("vib_tri_v40.psd", 40.0, 99.0),
         ("vib_tri_v100.psd", 100.0, 99.0),
-        ("vib_tri_vm100.psd", -100.0, 45.0),
+        ("vib_tri_vm100.psd", -100.0, 99.0),
     ] {
         let exp = load_surf(f5.join(file));
         let act = vibrance(&in_vib, vib, 0.0);
@@ -499,6 +499,13 @@ fn ps27_2_0_live_final11_and_final5_probe_corpus() {
             "f11/vib_wheel_v80",
             &vw80,
             &load_surf(f11.join("vib_wheel_v80.psd")),
+            98.0,
+        );
+        let vwm40 = vibrance(&wheel, -40.0, 0.0);
+        check_u8(
+            "f11/vib_wheel_vm40",
+            &vwm40,
+            &load_surf(f11.join("vib_wheel_vm40.psd")),
             98.0,
         );
     }

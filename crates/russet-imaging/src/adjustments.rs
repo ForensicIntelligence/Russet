@@ -1617,10 +1617,12 @@ pub fn vibrance(surface: &Surface, vibrance_val: f64, saturation_val: f64) -> Su
                         .min(1.0);
                     (s1, mx1)
                 } else {
+                    let u = s0 * (1.0 - s0);
                     let s1 =
-                        (s0 * (1.0 + v * shad * (1.0 - 0.75 * s0.powf(2.0 + 0.5 * v)))).max(0.0);
+                        (s0 * (1.0 + 0.25 * v) * (1.0 + v * (1.0 - 0.5 * shad * s0 * (1.0 + s0))))
+                            .max(0.0);
                     let mx1 =
-                        (mx * (1.0 + 1.80 * v * shad * (1.0 - mx) * s0 * (1.0 - s0))).max(0.0);
+                        (mx * (1.0 + 2.0 * v * shad * (1.0 - mx) * u * (1.0 - 0.5 * u))).max(0.0);
                     (s1, mx1)
                 };
                 let mn1 = mx1 * (1.0 - s1);
