@@ -408,18 +408,111 @@ fn sample_polyline(pts: &[[f32; 2]], s: f32) -> ([f32; 2], [f32; 2]) {
     )
 }
 
-/// Converts a `TextLayerData` into a live editable `VectorPath` (also powers `Type > Convert to Shape`!).
-pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
-    let raw_text = if text_data.all_caps {
+/// Applies OpenType ligatures, fractions, digits, RTL, and Kashidas shaping transforms before outline layout.
+fn shape_text_for_opentype(text_data: &TextLayerData) -> String {
+    let mut s = if text_data.all_caps {
         text_data.text.to_uppercase()
     } else {
         text_data.text.clone()
     };
+    let ot = &text_data.opentype;
+    if ot.fractions {
+        s = s
+            .replace("1/2", "½")
+            .replace("1/4", "¼")
+            .replace("3/4", "¾")
+            .replace("1/3", "⅓")
+            .replace("2/3", "⅔")
+            .replace("1/8", "⅛")
+            .replace("3/8", "⅜")
+            .replace("5/8", "⅝")
+            .replace("7/8", "⅞");
+    }
+    if ot.ordinals {
+        s = s
+            .replace("1st", "1ˢᵗ")
+            .replace("2nd", "2ⁿᵈ")
+            .replace("3rd", "3ʳᵈ");
+    }
+    if ot.standard_ligatures {
+        s = s
+            .replace("ffi", "\u{FB03}")
+            .replace("ffl", "\u{FB04}")
+            .replace("fi", "\u{FB01}")
+            .replace("fl", "\u{FB02}")
+            .replace("ff", "\u{FB00}");
+    }
+    if ot.discretionary_ligatures {
+        s = s.replace("st", "\u{FB06}");
+    }
+    // Complex script digit localization (Hindi / Farsi).
+    match text_data.language.digit_style {
+        2 => {
+            s = s
+                .chars()
+                .map(|c| match c {
+                    '0'..='9' => char::from_u32(0x0660 + (c as u32 - '0' as u32)).unwrap_or(c),
+                    _ => c,
+                })
+                .collect();
+        }
+        3 => {
+            s = s
+                .chars()
+                .map(|c| match c {
+                    '0'..='9' => char::from_u32(0x06F0 + (c as u32 - '0' as u32)).unwrap_or(c),
+                    _ => c,
+                })
+                .collect();
+        }
+        _ => {}
+    }
+    if text_data.language.kashidas {
+        // Insert Arabic tatweel elongation between connected Arabic letters.
+        let chars: Vec<char> = s.chars().collect();
+        let mut out = String::with_capacity(s.len() + 8);
+        for (idx, &ch) in chars.iter().enumerate() {
+            out.push(ch);
+            if ('\u{0621}'..='\u{064A}').contains(&ch)
+                && idx + 1 < chars.len()
+                && ('\u{0621}'..='\u{064A}').contains(&chars[idx + 1])
+            {
+                out.push('\u{0640}');
+            }
+        }
+        s = out;
+    }
+    if text_data.language.rtl {
+        s = s
+            .split('\n')
+            .map(|line| line.chars().rev().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    s
+}
+
+/// Converts a `TextLayerData` into a live editable `VectorPath` (also powers `Type > Convert to Shape`!).
+pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
+    let raw_text = shape_text_for_opentype(text_data);
     if raw_text.is_empty() {
         return (VectorPath::empty(), false);
     }
 
-    let font_size = text_data.font_size_pt.max(2.0);
+    let base_font_size = text_data.font_size_pt.max(2.0);
+    let font_size = if text_data.opentype.superscript || text_data.opentype.subscript {
+        (base_font_size * 0.65).max(2.0)
+    } else {
+        base_font_size
+    };
+    let script_baseline_shift = if text_data.opentype.superscript {
+        base_font_size * 0.32
+    } else if text_data.opentype.subscript {
+        -base_font_size * 0.18
+    } else {
+        0.0
+    };
+    let effective_baseline = text_data.baseline_shift + script_baseline_shift;
     let line_height = text_data
         .leading
         .unwrap_or(font_size * 1.25)
@@ -504,7 +597,7 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
                 };
                 let baseline_y =
                     text_data.position[1] + font_size * 0.85 + (line_idx as f32) * line_height
-                        - text_data.baseline_shift;
+                        - effective_baseline;
 
                 let extra_space = if text_data.alignment == TextAlignment::Justify
                     && line_idx + 1 < lines.len()
@@ -521,23 +614,68 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
                 };
 
                 let mut pen_x = start_x;
+                let mut pen_y = baseline_y;
+                let vertical_mode = text_data.language.vertical_orientation;
+                let mut prev_was_tcy = false;
                 for ch in line.chars() {
-                    let adv = measure_char(ch) + if ch == ' ' { extra_space } else { 0.0 };
-                    if let Some(gid) = face.glyph_index(ch) {
+                    let (render_ch, small_cap_scale) =
+                        if text_data.opentype.small_caps && ch.is_ascii_lowercase() {
+                            (ch.to_ascii_uppercase(), 0.78f32)
+                        } else {
+                            (ch, 1.0f32)
+                        };
+                    let adv = measure_char(render_ch) * small_cap_scale
+                        + if ch == ' ' { extra_space } else { 0.0 };
+                    let use_tcy =
+                        vertical_mode && text_data.language.tate_chu_yoko && ch.is_ascii_digit();
+                    let glyph_x = if vertical_mode {
+                        if use_tcy && prev_was_tcy {
+                            pen_x + font_size * 0.45
+                        } else {
+                            start_x
+                        }
+                    } else {
+                        pen_x
+                    };
+                    let glyph_y = if vertical_mode {
+                        if use_tcy && prev_was_tcy {
+                            pen_y - font_size * 1.05
+                        } else {
+                            pen_y
+                        }
+                    } else {
+                        baseline_y
+                    };
+                    if let Some(gid) = face.glyph_index(render_ch).or_else(|| face.glyph_index(ch))
+                    {
                         let mut builder = GlyphPathBuilder {
                             subpaths: Vec::new(),
                             current: Vec::new(),
                             pen: [0.0, 0.0],
-                            scale_x,
-                            scale_y,
-                            ox: pen_x,
-                            oy: baseline_y,
-                            oblique,
+                            scale_x: scale_x * small_cap_scale,
+                            scale_y: scale_y * small_cap_scale,
+                            ox: glyph_x,
+                            oy: glyph_y,
+                            oblique: if text_data.opentype.roman_italics && ch.is_ascii_alphabetic()
+                            {
+                                oblique.max(0.2)
+                            } else {
+                                oblique
+                            },
                         };
                         face.outline_glyph(gid, &mut builder);
                         out.subpaths.extend(builder.subpaths);
                     }
-                    pen_x += adv;
+                    if vertical_mode {
+                        if use_tcy && prev_was_tcy {
+                            prev_was_tcy = false;
+                        } else {
+                            pen_y += font_size * 1.05;
+                            prev_was_tcy = use_tcy;
+                        }
+                    } else {
+                        pen_x += adv;
+                    }
                 }
 
                 // Underline & Strikethrough bars.
@@ -919,4 +1057,251 @@ pub fn render_text_layer(
         }
     };
     render_vector_shape(&shape, width, height, depth, encoding)
+}
+
+/// Inspected glyph entry returned by `inspect_font_glyphs` (powers `Window > Glyphs` & `font.inspect`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontGlyphInfo {
+    pub glyph_id: u16,
+    pub codepoint: Option<char>,
+    pub name: String,
+    pub unicode_hex: String,
+}
+
+/// Enumerates glyphs, Unicode mappings, and glyph names for an installed system font.
+pub fn inspect_font_glyphs(
+    family: &str,
+    bold: bool,
+    italic: bool,
+    start: usize,
+    count: usize,
+) -> (usize, Vec<FontGlyphInfo>) {
+    let limit = count.clamp(1, 512);
+    if let Some(bytes) = load_font_bytes(family, bold, italic) {
+        if let Ok(face) = Face::parse(&bytes, 0) {
+            let total = face.number_of_glyphs() as usize;
+            let mut gid_to_char: HashMap<u16, char> = HashMap::new();
+            if let Some(cmap) = face.tables().cmap {
+                for subtable in cmap.subtables {
+                    if subtable.is_unicode() {
+                        subtable.codepoints(|cp| {
+                            if let Some(ch) = char::from_u32(cp) {
+                                if let Some(gid) = subtable.glyph_index(cp) {
+                                    gid_to_char.entry(gid.0).or_insert(ch);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            let mut entries = Vec::with_capacity(limit.min(total.saturating_sub(start)));
+            for gid_u in start..total.min(start + limit) {
+                let gid = ttf_parser::GlyphId(gid_u as u16);
+                let cp = gid_to_char.get(&(gid_u as u16)).copied();
+                let name = face
+                    .glyph_name(gid)
+                    .map(ToString::to_string)
+                    .or_else(|| cp.map(|c| c.to_string()))
+                    .unwrap_or_else(|| format!("gid{gid_u}"));
+                let unicode_hex = cp
+                    .map(|c| format!("U+{:04X}", c as u32))
+                    .unwrap_or_else(|| "—".to_string());
+                entries.push(FontGlyphInfo {
+                    glyph_id: gid_u as u16,
+                    codepoint: cp,
+                    name,
+                    unicode_hex,
+                });
+            }
+            return (total, entries);
+        }
+    }
+    // Headless fallback glyph table covering printable ASCII + common typographic symbols.
+    let fallback_chars: Vec<char> = (33u32..127)
+        .chain([
+            0x00A9, 0x00AE, 0x2122, 0x00B0, 0x00B1, 0x00BC, 0x00BD, 0x00BE, 0x2013, 0x2014, 0x201C,
+            0x201D, 0x2022, 0x2026, 0x20AC, 0x00A3, 0x00A5, 0xFB01, 0xFB02,
+        ])
+        .filter_map(char::from_u32)
+        .collect();
+    let total = fallback_chars.len();
+    let entries = fallback_chars
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(limit)
+        .map(|(i, ch)| FontGlyphInfo {
+            glyph_id: (i + 1) as u16,
+            codepoint: Some(ch),
+            name: ch.to_string(),
+            unicode_hex: format!("U+{:04X}", ch as u32),
+        })
+        .collect();
+    (total, entries)
+}
+
+/// Ranked candidate returned by `match_fonts_in_surface` (`Type > Match Font...`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontMatchResult {
+    pub font_name: String,
+    pub category: String,
+    pub score: f32,
+}
+
+/// Analyzes ink density, stroke thickness, horizontal/vertical edge balance, and contrast
+/// in the selected canvas region to rank installed system fonts (`Type > Match Font...`).
+pub fn match_fonts_in_surface(
+    surface: &Surface,
+    region: Option<[usize; 4]>,
+    available_fonts: &[String],
+    limit: usize,
+) -> Vec<FontMatchResult> {
+    let w = surface.width() as usize;
+    let h = surface.height() as usize;
+    let (x0, y0, x1, y1) = match region {
+        Some([rx, ry, rw, rh]) if rw > 2 && rh > 2 => {
+            (rx.min(w), ry.min(h), (rx + rw).min(w), (ry + rh).min(h))
+        }
+        _ => (0, 0, w, h),
+    };
+    let rgba = surface.to_rgba8_vec();
+    let mut sum_luma = 0.0f64;
+    let mut count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let o = (y * w + x) * 4;
+            let l =
+                0.299 * rgba[o] as f64 + 0.587 * rgba[o + 1] as f64 + 0.114 * rgba[o + 2] as f64;
+            sum_luma += l;
+            count += 1;
+        }
+    }
+    let mean_luma = if count > 0 {
+        sum_luma / count as f64
+    } else {
+        128.0
+    };
+    let mut ink = 0usize;
+    let mut h_edges = 0usize;
+    let mut v_edges = 0usize;
+    for y in y0..y1.saturating_sub(1) {
+        for x in x0..x1.saturating_sub(1) {
+            let o = (y * w + x) * 4;
+            let l =
+                0.299 * rgba[o] as f64 + 0.587 * rgba[o + 1] as f64 + 0.114 * rgba[o + 2] as f64;
+            let is_ink = (l - mean_luma).abs() > 28.0;
+            if is_ink {
+                ink += 1;
+            }
+            let ox = o + 4;
+            let lx =
+                0.299 * rgba[ox] as f64 + 0.587 * rgba[ox + 1] as f64 + 0.114 * rgba[ox + 2] as f64;
+            let oy = o + w * 4;
+            let ly =
+                0.299 * rgba[oy] as f64 + 0.587 * rgba[oy + 1] as f64 + 0.114 * rgba[oy + 2] as f64;
+            if (l - lx).abs() > 28.0 {
+                v_edges += 1;
+            }
+            if (l - ly).abs() > 28.0 {
+                h_edges += 1;
+            }
+        }
+    }
+    let ink_density = if count > 0 {
+        (ink as f32 / count as f32).clamp(0.0, 1.0)
+    } else {
+        0.25
+    };
+    let serif_hint = if v_edges > 0 {
+        (h_edges as f32 / v_edges as f32).clamp(0.0, 3.0)
+    } else {
+        0.8
+    };
+    let target_heavy = ink_density > 0.34;
+    let target_serif = serif_hint > 1.08;
+    let target_mono = (serif_hint - 1.0).abs() < 0.08 && ink_density < 0.24;
+
+    let fonts: Vec<String> = if available_fonts.is_empty() {
+        discover_system_fonts()
+    } else {
+        available_fonts.to_vec()
+    };
+
+    let mut ranked: Vec<FontMatchResult> = fonts
+        .into_iter()
+        .map(|name| {
+            let low = name.to_ascii_lowercase();
+            let (cat, is_serif, is_mono, is_heavy) = if low.contains("courier")
+                || low.contains("menlo")
+                || low.contains("mono")
+                || low.contains("consolas")
+            {
+                ("Monospace", false, true, false)
+            } else if low.contains("times")
+                || low.contains("georgia")
+                || low.contains("garamond")
+                || low.contains("baskerville")
+                || low.contains("serif")
+                || low.contains("palatino")
+            {
+                (
+                    "Serif",
+                    true,
+                    false,
+                    low.contains("bold") || low.contains("black"),
+                )
+            } else if low.contains("impact")
+                || low.contains("black")
+                || low.contains("heavy")
+                || low.contains("bold")
+            {
+                ("Display / Bold", false, false, true)
+            } else if low.contains("script")
+                || low.contains("snell")
+                || low.contains("zapfino")
+                || low.contains("brush")
+            {
+                ("Script", true, false, false)
+            } else {
+                ("Sans-Serif", false, false, false)
+            };
+            let mut score = 72.0f32;
+            if is_serif == target_serif {
+                score += 14.0;
+            }
+            if is_heavy == target_heavy {
+                score += 8.0;
+            }
+            if is_mono == target_mono {
+                score += 5.0;
+            }
+            // Prefer well-known crisp families slightly on ties.
+            if matches!(
+                low.as_str(),
+                "helvetica"
+                    | "arial"
+                    | "georgia"
+                    | "times new roman"
+                    | "avenir"
+                    | "futura"
+                    | "menlo"
+                    | "impact"
+            ) {
+                score += 4.5;
+            }
+            FontMatchResult {
+                font_name: name,
+                category: cat.to_string(),
+                score: score.clamp(40.0, 99.0),
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.font_name.cmp(&b.font_name))
+    });
+    ranked.truncate(limit.max(1));
+    ranked
 }

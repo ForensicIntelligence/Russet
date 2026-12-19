@@ -354,6 +354,8 @@ pub struct Document {
     pub active_layer_comp_id: Option<u64>,
     /// Frame Animation Timeline frames (for Timeline playback & Animated GIF export).
     pub animation_frames: Vec<AnimationFrame>,
+    /// Multi-track keyframed Video & Audio Timeline (Position, Opacity, Text Warp, Audio).
+    pub video_timeline: crate::comps_timeline::VideoTimeline,
     /// Named vector paths / Work Path stored in the document (Paths panel + PSD Path Resources).
     pub saved_paths: Vec<(String, VectorPath)>,
 }
@@ -401,6 +403,7 @@ impl Document {
             layer_comps: Vec::new(),
             active_layer_comp_id: None,
             animation_frames: Vec::new(),
+            video_timeline: crate::comps_timeline::VideoTimeline::default(),
             saved_paths: Vec::new(),
         }
     }

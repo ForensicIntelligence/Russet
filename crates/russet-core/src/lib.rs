@@ -28,7 +28,8 @@ pub use color::{
     Pixel, PixelDepth,
 };
 pub use comps_timeline::{
-    AnimationFrame, BrushDynamicsSpec, BrushSymmetryMode, LayerComp, LayerCompEntry,
+    AnimationFrame, BrushDynamicsSpec, BrushSymmetryMode, EvaluatedLayerTrack, KeyframeEasing,
+    LayerComp, LayerCompEntry, LayerKeyframe, TimelineAudioTrack, VideoLayerTrack, VideoTimeline,
 };
 pub use document::{
     AdjustmentSpec, AlphaChannel, Artboard, Document, Guide, Layer, LayerContent, LayerId,
@@ -52,7 +53,9 @@ pub use surface::{
     NativeChannelPlanes, PagedSurface, PixelStorage, Surface, TileCoord, MAX_CANVAS_DIMENSION,
     MAX_DENSE_PIXELS, TILE_SIZE,
 };
-pub use text::{TextAlignment, TextLayerData, TextWarp, TextWarpStyle};
+pub use text::{
+    OpenTypeFeatures, TextAlignment, TextLayerData, TextWarp, TextWarpStyle, TypeLanguageOptions,
+};
 pub use vector::{
     BezierKnot, PathBooleanOp, StrokeAlign, StrokeCap, StrokeJoin, SubPath, VectorFill,
     VectorMaskData, VectorPath, VectorShapeData, VectorStroke,

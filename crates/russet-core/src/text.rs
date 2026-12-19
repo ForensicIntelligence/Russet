@@ -156,6 +156,115 @@ impl Default for TextWarp {
     }
 }
 
+/// Full Adobe Photoshop 27.2.0 OpenType feature flag set (17 OpenType menu items + Character case/position).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTypeFeatures {
+    pub standard_ligatures: bool,
+    pub contextual_alternates: bool,
+    pub discretionary_ligatures: bool,
+    pub swash: bool,
+    pub oldstyle: bool,
+    pub stylistic_alternates: bool,
+    pub titling_alternates: bool,
+    pub ornaments: bool,
+    pub ordinals: bool,
+    pub fractions: bool,
+    pub justification_alternates: bool,
+    pub japanese_78: bool,
+    pub japanese_expert: bool,
+    pub japanese_traditional: bool,
+    pub proportional_metrics: bool,
+    pub kana: bool,
+    pub roman_italics: bool,
+    pub small_caps: bool,
+    pub superscript: bool,
+    pub subscript: bool,
+}
+
+impl Default for OpenTypeFeatures {
+    fn default() -> Self {
+        Self {
+            standard_ligatures: true,
+            contextual_alternates: true,
+            discretionary_ligatures: false,
+            swash: false,
+            oldstyle: false,
+            stylistic_alternates: false,
+            titling_alternates: false,
+            ornaments: false,
+            ordinals: false,
+            fractions: false,
+            justification_alternates: false,
+            japanese_78: false,
+            japanese_expert: false,
+            japanese_traditional: false,
+            proportional_metrics: false,
+            kana: false,
+            roman_italics: false,
+            small_caps: false,
+            superscript: false,
+            subscript: false,
+        }
+    }
+}
+
+impl OpenTypeFeatures {
+    /// Toggles any Photoshop OpenType feature by its menu suffix or 4-char OpenType tag.
+    pub fn toggle_by_key(&mut self, key: &str) -> Option<(&'static str, bool)> {
+        let (label, slot) = match key {
+            "standard_ligatures" | "liga" => ("Standard Ligatures", &mut self.standard_ligatures),
+            "contextual_alternates" | "calt" => {
+                ("Contextual Alternates", &mut self.contextual_alternates)
+            }
+            "discretionary_ligatures" | "dlig" => {
+                ("Discretionary Ligatures", &mut self.discretionary_ligatures)
+            }
+            "swash" | "swsh" => ("Swash", &mut self.swash),
+            "oldstyle" | "onum" => ("Oldstyle", &mut self.oldstyle),
+            "stylistic_alternates" | "salt" => {
+                ("Stylistic Alternates", &mut self.stylistic_alternates)
+            }
+            "titling_alternates" | "titl" => ("Titling Alternates", &mut self.titling_alternates),
+            "ornaments" | "ornm" => ("Ornaments", &mut self.ornaments),
+            "ordinals" | "ordn" => ("Ordinals", &mut self.ordinals),
+            "fractions" | "frac" => ("Fractions", &mut self.fractions),
+            "justification_alternates" | "jalt" => (
+                "Justification Alternates",
+                &mut self.justification_alternates,
+            ),
+            "japanese_78" | "jp78" => ("Japanese 78", &mut self.japanese_78),
+            "japanese_expert" | "expt" => ("Japanese Expert", &mut self.japanese_expert),
+            "japanese_traditional" | "trad" => {
+                ("Japanese Traditional", &mut self.japanese_traditional)
+            }
+            "proportional_metrics" | "palt" => {
+                ("Proportional Metrics", &mut self.proportional_metrics)
+            }
+            "kana" | "hkna" => ("Kana", &mut self.kana),
+            "roman_italics" | "ital" => ("Roman Italics", &mut self.roman_italics),
+            "small_caps" | "smcp" => ("Small Caps", &mut self.small_caps),
+            "superscript" | "sups" => ("Superscript", &mut self.superscript),
+            "subscript" | "subs" => ("Subscript", &mut self.subscript),
+            _ => return None,
+        };
+        *slot = !*slot;
+        Some((label, *slot))
+    }
+}
+
+/// Complex script, Middle Eastern, and East Asian language options (`Type > Language Options`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TypeLanguageOptions {
+    pub vertical_orientation: bool,
+    pub tate_chu_yoko: bool,
+    pub kashidas: bool,
+    pub rtl: bool,
+    pub middle_eastern_features: bool,
+    pub east_asian_features: bool,
+    /// `0 = Default`, `1 = Arabic`, `2 = Hindi`, `3 = Farsi`.
+    pub digit_style: u8,
+}
+
 /// Complete editable typography payload for a live `LayerContent::Text` layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextLayerData {
@@ -187,6 +296,8 @@ pub struct TextLayerData {
     /// Optional polyline / flattened path to render text along a curve (`Type on a Path`).
     pub path_points: Option<Vec<[f32; 2]>>,
     pub anti_alias: bool,
+    pub opentype: OpenTypeFeatures,
+    pub language: TypeLanguageOptions,
 }
 
 impl Default for TextLayerData {
@@ -212,6 +323,8 @@ impl Default for TextLayerData {
             warp: TextWarp::default(),
             path_points: None,
             anti_alias: true,
+            opentype: OpenTypeFeatures::default(),
+            language: TypeLanguageOptions::default(),
         }
     }
 }

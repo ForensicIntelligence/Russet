@@ -1427,4 +1427,161 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn ps272_closing_waves_opentype_glyphs_procedural_vanishing_cmyk_timeline_uxp() {
+        let mut s = test_session();
+        s.new_document("PS272Close", 96, 96, PixelDepth::U8, [40, 90, 230, 255]);
+
+        // 1. OpenType + Language Options + Glyphs + Match Font
+        let _ = s.execute_command("ps.type.panels.glyphs_panel");
+        assert_eq!(
+            s.active_dialog.as_ref().unwrap().spec.kind,
+            DialogKind::Glyphs
+        );
+        let _ = s.commit_dialog(); // creates a Text layer with ©
+        let tab_idx = s.active_tab;
+        assert!(matches!(
+            s.tabs[tab_idx].doc.layers.last().unwrap().content,
+            russet_core::LayerContent::Text(_)
+        ));
+        let _ = s.execute_command("ps.type.opentype.fractions");
+        let _ = s.execute_command("ps.type.opentype.discretionary_ligatures");
+        let _ = s.execute_command("ps.type.language_options.kashidas");
+        let _ = s.execute_command("ps.type.orientation.vertical");
+        if let russet_core::LayerContent::Text(ref td) =
+            s.tabs[tab_idx].doc.layers.last().unwrap().content
+        {
+            assert!(td.opentype.fractions);
+            assert!(td.opentype.discretionary_ligatures);
+            assert!(td.language.kashidas);
+            assert!(td.language.vertical_orientation);
+        } else {
+            panic!("Expected live Type layer");
+        }
+        let _ = s.execute_command("ps.type.match_font");
+        assert_eq!(
+            s.active_dialog.as_ref().unwrap().spec.kind,
+            DialogKind::MatchFont
+        );
+        let _ = s.commit_dialog();
+
+        // 2. Procedural Render Suite (Flame, Tree, Picture Frame), Vanishing Point, Trap, Calculations
+        s.new_document("Procedural", 96, 96, PixelDepth::U8, [30, 30, 36, 255]);
+        let before = s.tabs[s.active_tab]
+            .ensure_composite_rgba8()
+            .unwrap()
+            .bytes()
+            .to_vec();
+        for cmd in [
+            "ps.filter.render.flame",
+            "ps.filter.render.tree",
+            "ps.filter.render.picture_frame",
+            "ps.filter.vanishing_point",
+            "ps.image.trap",
+        ] {
+            let _ = s.execute_command(cmd);
+            let _ = s.commit_dialog();
+        }
+        let after = s.tabs[s.active_tab]
+            .ensure_composite_rgba8()
+            .unwrap()
+            .bytes()
+            .to_vec();
+        assert_ne!(
+            before, after,
+            "Procedural renders + Vanishing Point + Trap must visibly modify pixels"
+        );
+
+        // Calculations -> New Channel adds an Alpha channel cleanly
+        let ch_before = s.tabs[s.active_tab].doc.alpha_channels.len();
+        let _ = s.execute_command("ps.image.calculations");
+        let _ = s.commit_dialog();
+        assert_eq!(s.tabs[s.active_tab].doc.alpha_channels.len(), ch_before + 1);
+
+        // 3. Live CMYK Soft Proofing & Gamut Warning modify display surface non-destructively
+        s.new_document("NeonProof", 32, 32, PixelDepth::U8, [0, 20, 255, 255]);
+        let t_idx = s.active_tab;
+        let raw_px = s.ensure_display_rgba8_for_tab(t_idx).unwrap().bytes()[0..4].to_vec();
+        let _ = s.execute_command("ps.view.proof_setup.working_cmyk");
+        let cmyk_px = s.ensure_display_rgba8_for_tab(t_idx).unwrap().bytes()[0..4].to_vec();
+        assert_ne!(
+            raw_px, cmyk_px,
+            "Working CMYK soft proof must visibly compress neon sRGB blue"
+        );
+        let _ = s.execute_command("ps.view.gamut_warning");
+        let gw_px = s.ensure_display_rgba8_for_tab(t_idx).unwrap().bytes()[0..4].to_vec();
+        assert_eq!(
+            &gw_px[0..3],
+            &[142, 142, 142],
+            "Gamut Warning must flag out-of-gamut neon RGB"
+        );
+        let _ = s.execute_command("ps.view.gamut_warning");
+        let _ = s.execute_command("ps.view.proof_colors");
+
+        // 4. Multi-Track Keyframed Video Timeline interpolation
+        let lid = s.tabs[t_idx].doc.active_layer_id.unwrap();
+        s.tabs[t_idx].doc.video_timeline.add_keyframe(
+            lid,
+            russet_core::LayerKeyframe {
+                frame: 0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                opacity: 0.0,
+                text_warp_bend: 0.0,
+                easing: russet_core::KeyframeEasing::Linear,
+            },
+        );
+        s.tabs[t_idx].doc.video_timeline.add_keyframe(
+            lid,
+            russet_core::LayerKeyframe {
+                frame: 10,
+                offset_x: 100.0,
+                offset_y: 50.0,
+                opacity: 1.0,
+                text_warp_bend: 40.0,
+                easing: russet_core::KeyframeEasing::Linear,
+            },
+        );
+        let mid = s.tabs[t_idx]
+            .doc
+            .video_timeline
+            .evaluate_layer(lid, 5)
+            .unwrap();
+        assert_eq!(mid.offset_x, 50);
+        assert_eq!(mid.offset_y, 25);
+        assert!((mid.opacity - 0.5).abs() < 1e-3);
+        assert!((mid.text_warp_bend - 20.0).abs() < 1e-3);
+
+        // 5. UXP HTML <script src> + inline <script> extraction & execution
+        let tmp_uxp = std::env::temp_dir().join("russet_test_uxp_html_plugin");
+        let _ = std::fs::remove_dir_all(&tmp_uxp);
+        std::fs::create_dir_all(&tmp_uxp).unwrap();
+        std::fs::write(
+            tmp_uxp.join("manifest.json"),
+            r#"{"id":"com.fi.test.uxp","name":"UXP HTML Test","version":"1.0.0","main":"index.html","entrypoints":[{"type":"command","id":"run"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_uxp.join("index.html"),
+            r#"<html><body><script src="logic.js"></script><script>$.writeln("inline ok");</script></body></html>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_uxp.join("logic.js"),
+            r#"const { action } = require("photoshop"); action.batchPlay([{ _obj: "invert" }], {});"#,
+        )
+        .unwrap();
+        let meta = s.plugin_manager.register_path(&tmp_uxp).unwrap();
+        let rep = s
+            .plugin_manager
+            .run_plugin(&meta, &mut s.tabs[t_idx].doc)
+            .unwrap();
+        assert!(
+            rep.ok,
+            "UXP HTML plugin should execute cleanly: {}",
+            rep.message
+        );
+        let _ = std::fs::remove_dir_all(&tmp_uxp);
+    }
 }

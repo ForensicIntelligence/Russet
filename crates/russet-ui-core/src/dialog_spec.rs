@@ -13,16 +13,18 @@ use crate::interactive_studios::{
 use russet_core::{GradientInterpolationMethod, PixelDepth, Surface};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{
-    black_and_white_calibrated, blur_gallery, box_blur, brightness_contrast, build_levels_lut8,
-    channel_mixer, color_balance, color_halftone, crystallize, curves, develop_camera_raw,
-    dust_and_scratches, emboss, exposure, find_edges, gradient_map, hue_saturation, lens_blur,
-    levels, median, oil_paint, pointillize, polar_coordinates, radial_blur_spin, radial_blur_zoom,
-    reduce_noise, ripple, selective_color, shadows_highlights, smart_blur, smart_sharpen, wave,
-    zigzag, BlackWhiteWeights, BlurGalleryParams, CameraRawParams, ColorBalanceParams,
-    ColorBalanceTriplet, HueSatRange, HueSatValues, HueSaturationParams, LensBlurParams,
-    LevelsChannel, OilPaintParams, PolarMode, ReduceNoiseParams, RippleSize,
-    ShadowsHighlightsParams, SmartBlurMode, SmartBlurQuality, SmartSharpenParams, SphereMode,
-    WaveParams, WaveType, ZigZagStyle,
+    apply_calculations, apply_trap, apply_vanishing_point_plane, black_and_white_calibrated,
+    blur_gallery, box_blur, brightness_contrast, build_levels_lut8, channel_mixer, color_balance,
+    color_halftone, crystallize, curves, develop_camera_raw, dust_and_scratches, emboss, exposure,
+    find_edges, gradient_map, hue_saturation, lens_blur, levels, median, oil_paint, pointillize,
+    polar_coordinates, radial_blur_spin, radial_blur_zoom, reduce_noise, render_flame,
+    render_picture_frame, render_tree, ripple, selective_color, shadows_highlights, smart_blur,
+    smart_sharpen, wave, zigzag, BlackWhiteWeights, BlurGalleryParams, CalcChannel,
+    CalculationsParams, CameraRawParams, ColorBalanceParams, ColorBalanceTriplet, FlameParams,
+    HueSatRange, HueSatValues, HueSaturationParams, LensBlurParams, LevelsChannel, OilPaintParams,
+    PictureFrameParams, PolarMode, ReduceNoiseParams, RippleSize, ShadowsHighlightsParams,
+    SmartBlurMode, SmartBlurQuality, SmartSharpenParams, SphereMode, TreeParams,
+    VanishingPointParams, WaveParams, WaveType, ZigZagStyle,
 };
 
 /// All 21 Photoshop 27.2.0 Settings / Preferences categories.
@@ -596,6 +598,13 @@ pub enum DialogKind {
     FadeLastOp,
     FindReplaceText,
     WarpText,
+    Glyphs,
+    MatchFont,
+    RenderFlame,
+    RenderTree,
+    RenderPictureFrame,
+    VanishingPoint,
+    RenderVideo,
     NewGuideLayout,
     SaveSelection,
     LoadSelection,
@@ -691,6 +700,13 @@ impl DialogKind {
         Self::FadeLastOp,
         Self::FindReplaceText,
         Self::WarpText,
+        Self::Glyphs,
+        Self::MatchFont,
+        Self::RenderFlame,
+        Self::RenderTree,
+        Self::RenderPictureFrame,
+        Self::VanishingPoint,
+        Self::RenderVideo,
         Self::NewGuideLayout,
         Self::SaveSelection,
         Self::LoadSelection,
@@ -1994,13 +2010,18 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                     key: "action",
                     label: "Action",
                     options: &[
-                        "Browse & Run Plugin (.8bf / .plugin / UXP manifest.json / .jsx)",
+                        "Run Plugin Path Below (.8bf / UXP folder / .jsx)",
                         "Rescan Standard Plugin Folders",
                     ],
                     default: 0,
                 },
+                DialogControl::TextField {
+                    key: "plugin_path",
+                    label: "Plugin Path",
+                    default: "",
+                },
                 DialogControl::InfoText {
-                    text: "Standard folders: ~/Library/Application Support/Russet/Plugins, ~/.russet/plugins, %APPDATA%/Russet/Plugins.",
+                    text: "Standard folders: ~/Library/Application Support/Russet/Plugins, ~/Library/Application Support/Photato/Plugins, ~/.russet/plugins, %APPDATA%/Russet/Plugins.",
                 },
             ],
         },
@@ -2526,6 +2547,278 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             ],
         },
         // Remaining specialized dialogs all get clean movable native parameter panels
+        DialogKind::Glyphs => DialogSpec {
+            kind,
+            title: "Glyphs",
+            ok_label: "Insert Glyph",
+            width: 440.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::TextField {
+                    key: "font_family",
+                    label: "Font Family",
+                    default: "Helvetica",
+                },
+                dropdown(
+                    "preset_glyph",
+                    "Glyph",
+                    &[
+                        "© Copyright (U+00A9)",
+                        "® Registered (U+00AE)",
+                        "™ Trademark (U+2122)",
+                        "° Degree (U+00B0)",
+                        "± Plus-Minus (U+00B1)",
+                        "½ One Half (U+00BD)",
+                        "¼ One Quarter (U+00BC)",
+                        "¾ Three Quarters (U+00BE)",
+                        "ﬁ Ligature fi (U+FB01)",
+                        "ﬂ Ligature fl (U+FB02)",
+                        "• Bullet (U+2022)",
+                        "… Ellipsis (U+2026)",
+                        "— Em Dash (U+2014)",
+                        "– En Dash (U+2013)",
+                        "€ Euro (U+20AC)",
+                        "£ Pound (U+00A3)",
+                        "¥ Yen (U+00A5)",
+                        "§ Section (U+00A7)",
+                        "¶ Pilcrow (U+00B6)",
+                        "∞ Infinity (U+221E)",
+                        "★ Black Star (U+2605)",
+                        "→ Right Arrow (U+2192)",
+                    ],
+                    0,
+                ),
+                DialogControl::TextField {
+                    key: "custom_glyph",
+                    label: "Custom / Unicode",
+                    default: "",
+                },
+                DialogControl::TextField {
+                    key: "glyph_summary",
+                    label: "Font Inventory",
+                    default: "Loading glyphs…",
+                },
+            ],
+        },
+        DialogKind::MatchFont => DialogSpec {
+            kind,
+            title: "Match Font",
+            ok_label: "Apply Font",
+            width: 440.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::InfoText {
+                    text: "Analyzes stroke weight, contrast, and geometry in the active selection (or canvas) to rank installed local fonts.",
+                },
+                DialogControl::TextField {
+                    key: "top_match",
+                    label: "Best Match",
+                    default: "Helvetica",
+                },
+                DialogControl::TextField {
+                    key: "candidates",
+                    label: "Ranked Matches",
+                    default: "Scanning local fonts…",
+                },
+                dropdown(
+                    "pick_rank",
+                    "Select Match",
+                    &[
+                        "1st Ranked Match",
+                        "2nd Ranked Match",
+                        "3rd Ranked Match",
+                        "4th Ranked Match",
+                        "5th Ranked Match",
+                    ],
+                    0,
+                ),
+                toggle("apply_to_layer", "Apply to Active Type Layer", true),
+            ],
+        },
+        DialogKind::RenderFlame => DialogSpec {
+            kind,
+            title: "Flame",
+            ok_label: "OK",
+            width: 400.0,
+            previewable: true,
+            controls: vec![
+                dropdown(
+                    "flame_type",
+                    "Flame Type",
+                    &["One Flame", "Multiple Flames", "Candle Light", "Violet Plasma"],
+                    0,
+                ),
+                slider("length", "Length", 15.0, 140.0, 72.0, "%", 0),
+                slider("width", "Width", 8.0, 90.0, 26.0, "%", 0),
+                slider("angle", "Angle", -180.0, 180.0, 0.0, "°", 0),
+                slider("turbulence", "Turbulence", 0.0, 100.0, 55.0, "%", 0),
+                slider("jagged", "Jagged", 0.0, 100.0, 35.0, "%", 0),
+                slider("opacity", "Opacity", 10.0, 100.0, 92.0, "%", 0),
+            ],
+        },
+        DialogKind::RenderTree => DialogSpec {
+            kind,
+            title: "Tree",
+            ok_label: "OK",
+            width: 410.0,
+            previewable: true,
+            controls: vec![
+                dropdown(
+                    "tree_type",
+                    "Base Tree Type",
+                    &[
+                        "Oak Tree",
+                        "Pine Tree",
+                        "Maple Tree (Autumn)",
+                        "Birch Tree",
+                        "Sakura Tree",
+                        "Palm Tree",
+                    ],
+                    0,
+                ),
+                slider("light_dir", "Light Direction", 0.0, 360.0, 45.0, "°", 0),
+                slider("leaves_amount", "Leaves Amount", 0.0, 100.0, 75.0, "%", 0),
+                slider("leaves_size", "Leaves Size", 15.0, 140.0, 55.0, "%", 0),
+                slider("branches_height", "Branches Height", 25.0, 95.0, 72.0, "%", 0),
+                slider("branches_thickness", "Branches Thickness", 15.0, 140.0, 50.0, "%", 0),
+                int_field("seed", "Random Seed", 1, 9999, 7, ""),
+            ],
+        },
+        DialogKind::RenderPictureFrame => DialogSpec {
+            kind,
+            title: "Picture Frame",
+            ok_label: "OK",
+            width: 410.0,
+            previewable: true,
+            controls: vec![
+                dropdown(
+                    "frame_style",
+                    "Frame Style",
+                    &[
+                        "Classic Molded",
+                        "Baroque Gold",
+                        "Art Deco",
+                        "Beveled Wood",
+                        "Floral Vine",
+                        "Minimal Gallery",
+                    ],
+                    0,
+                ),
+                slider("margin", "Margin", 0.0, 100.0, 12.0, "px", 0),
+                slider("size", "Frame Width", 4.0, 160.0, 32.0, "px", 0),
+                slider("thickness", "Relief Depth", 10.0, 150.0, 70.0, "%", 0),
+                DialogControl::ColorRgb {
+                    key: "frame_color",
+                    label: "Frame Color",
+                    default: [176, 138, 72],
+                },
+            ],
+        },
+        DialogKind::VanishingPoint => DialogSpec {
+            kind,
+            title: "Vanishing Point",
+            ok_label: "OK",
+            width: 420.0,
+            previewable: true,
+            controls: vec![
+                dropdown(
+                    "vp_mode",
+                    "Plane Tool",
+                    &[
+                        "Perspective Plane Grid",
+                        "Clone Stamp Along Plane",
+                        "Perspective Plane Fill",
+                    ],
+                    0,
+                ),
+                slider("pinch", "Perspective Pinch", 0.0, 45.0, 22.0, "%", 0),
+                slider("top_offset", "Horizon Top", 0.0, 55.0, 18.0, "%", 0),
+                slider("clone_u", "Clone Shift U", -50.0, 50.0, 15.0, "%", 0),
+                slider("clone_v", "Clone Shift V", -50.0, 50.0, 0.0, "%", 0),
+                int_field("grid_spacing", "Grid Subdivisions", 4, 48, 12, ""),
+                DialogControl::ColorRgb {
+                    key: "plane_color",
+                    label: "Grid / Paint Color",
+                    default: [38, 128, 235],
+                },
+                slider("opacity", "Opacity", 10.0, 100.0, 85.0, "%", 0),
+            ],
+        },
+        DialogKind::Trap => DialogSpec {
+            kind,
+            title: "Trap",
+            ok_label: "OK",
+            width: 360.0,
+            previewable: true,
+            controls: vec![
+                DialogControl::InfoText {
+                    text: "Expands lighter colors under adjacent darker ink plates to prevent press registration gaps.",
+                },
+                int_field("width", "Width", 1, 32, 2, "px"),
+            ],
+        },
+        DialogKind::Calculations => DialogSpec {
+            kind,
+            title: "Calculations",
+            ok_label: "OK",
+            width: 420.0,
+            previewable: true,
+            controls: vec![
+                dropdown("ch1", "Source 1 Channel", &["Gray", "Red", "Green", "Blue", "Alpha"], 1),
+                toggle("inv1", "Invert Source 1", false),
+                dropdown("ch2", "Source 2 Channel", &["Gray", "Red", "Green", "Blue", "Alpha"], 2),
+                toggle("inv2", "Invert Source 2", false),
+                DialogControl::Separator,
+                dropdown(
+                    "blend",
+                    "Blending",
+                    &[
+                        "Multiply",
+                        "Screen",
+                        "Overlay",
+                        "Soft Light",
+                        "Hard Light",
+                        "Darken",
+                        "Lighten",
+                        "Linear Burn",
+                        "Linear Dodge (Add)",
+                        "Difference",
+                        "Normal",
+                    ],
+                    0,
+                ),
+                slider("opacity", "Opacity", 0.0, 100.0, 100.0, "%", 0),
+                dropdown(
+                    "result",
+                    "Result",
+                    &["New Channel", "Selection", "Apply to Active Layer"],
+                    0,
+                ),
+            ],
+        },
+        DialogKind::RenderVideo => DialogSpec {
+            kind,
+            title: "Render Video",
+            ok_label: "Render",
+            width: 420.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::TextField {
+                    key: "output_path",
+                    label: "Output Path",
+                    default: "/tmp/russet_render.gif",
+                },
+                dropdown(
+                    "format",
+                    "Format",
+                    &["Animated GIF", "PNG Image Sequence", "H.264 MP4 (ffmpeg)"],
+                    0,
+                ),
+                int_field("fps", "Frame Rate (fps)", 1, 60, 24, "fps"),
+                int_field("start_frame", "Start Frame", 0, 10000, 0, ""),
+                int_field("end_frame", "End Frame", 1, 10000, 24, ""),
+            ],
+        },
         other => {
             let (title, previewable) = match other {
                 DialogKind::BatchProcessor => ("Batch Image Processor", false),
@@ -3133,6 +3426,96 @@ pub fn apply_dialog_surface_op(
                 ..Default::default()
             };
             *surface = wave(surface, p);
+            true
+        }
+        DialogKind::RenderFlame => {
+            let p = FlameParams {
+                flame_type: dlg.choice("flame_type", 0),
+                length: (dlg.float("length", 72.0) / 100.0) as f32,
+                width: (dlg.float("width", 26.0) / 100.0) as f32,
+                angle_deg: dlg.float("angle", 0.0) as f32,
+                turbulence: (dlg.float("turbulence", 55.0) / 100.0) as f32,
+                jagged: (dlg.float("jagged", 35.0) / 100.0) as f32,
+                opacity: (dlg.float("opacity", 92.0) / 100.0) as f32,
+                seed: 42,
+            };
+            *surface = render_flame(surface, p);
+            true
+        }
+        DialogKind::RenderTree => {
+            let p = TreeParams {
+                tree_type: dlg.choice("tree_type", 0),
+                light_direction_deg: dlg.float("light_dir", 45.0) as f32,
+                leaves_amount: (dlg.float("leaves_amount", 75.0) / 100.0) as f32,
+                leaves_size: (dlg.float("leaves_size", 55.0) / 100.0) as f32,
+                branches_height: (dlg.float("branches_height", 72.0) / 100.0) as f32,
+                branches_thickness: (dlg.float("branches_thickness", 50.0) / 100.0) as f32,
+                seed: dlg.int("seed", 7).clamp(1, 9999) as u32,
+            };
+            *surface = render_tree(surface, p);
+            true
+        }
+        DialogKind::RenderPictureFrame => {
+            let p = PictureFrameParams {
+                frame_style: dlg.choice("frame_style", 0),
+                margin_px: dlg.float("margin", 12.0) as f32,
+                size_px: dlg.float("size", 32.0) as f32,
+                thickness: (dlg.float("thickness", 70.0) / 100.0) as f32,
+                color: dlg.rgb("frame_color", [176, 138, 72]),
+            };
+            *surface = render_picture_frame(surface, p);
+            true
+        }
+        DialogKind::VanishingPoint => {
+            let p = VanishingPointParams {
+                mode: dlg.choice("vp_mode", 0),
+                perspective_pinch: (dlg.float("pinch", 22.0) / 100.0) as f32,
+                top_offset: (dlg.float("top_offset", 18.0) / 100.0) as f32,
+                clone_shift_u: (dlg.float("clone_u", 15.0) / 100.0) as f32,
+                clone_shift_v: (dlg.float("clone_v", 0.0) / 100.0) as f32,
+                grid_spacing: dlg.int("grid_spacing", 12).clamp(4, 48) as usize,
+                paint_color: dlg.rgb("plane_color", [38, 128, 235]),
+                opacity: (dlg.float("opacity", 85.0) / 100.0) as f32,
+            };
+            *surface = apply_vanishing_point_plane(surface, p);
+            true
+        }
+        DialogKind::Trap => {
+            let w_px = dlg.int("width", 2).clamp(1, 32) as u32;
+            *surface = apply_trap(surface, w_px);
+            true
+        }
+        DialogKind::Calculations => {
+            let map_ch = |idx: usize| match idx {
+                1 => CalcChannel::Red,
+                2 => CalcChannel::Green,
+                3 => CalcChannel::Blue,
+                4 => CalcChannel::Alpha,
+                _ => CalcChannel::Gray,
+            };
+            let bm = match dlg.choice("blend", 0) {
+                1 => russet_core::BlendMode::Screen,
+                2 => russet_core::BlendMode::Overlay,
+                3 => russet_core::BlendMode::SoftLight,
+                4 => russet_core::BlendMode::HardLight,
+                5 => russet_core::BlendMode::Darken,
+                6 => russet_core::BlendMode::Lighten,
+                7 => russet_core::BlendMode::LinearBurn,
+                8 => russet_core::BlendMode::LinearDodge,
+                9 => russet_core::BlendMode::Difference,
+                10 => russet_core::BlendMode::Normal,
+                _ => russet_core::BlendMode::Multiply,
+            };
+            let p = CalculationsParams {
+                source1_channel: map_ch(dlg.choice("ch1", 1)),
+                invert1: dlg.bool("inv1", false),
+                source2_channel: map_ch(dlg.choice("ch2", 2)),
+                invert2: dlg.bool("inv2", false),
+                blend_mode: bm,
+                opacity: (dlg.float("opacity", 100.0) / 100.0) as f32,
+            };
+            let (_, out) = apply_calculations(surface, p);
+            *surface = out;
             true
         }
         _ => false,

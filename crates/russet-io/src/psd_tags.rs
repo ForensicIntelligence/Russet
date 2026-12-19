@@ -573,6 +573,7 @@ pub fn decode_tysh(data: &[u8]) -> Option<TextLayerData> {
                         },
                         path_points: dto.path_points,
                         anti_alias: dto.anti_alias,
+                        ..TextLayerData::default()
                     });
                 }
             }

@@ -27,6 +27,7 @@ pub mod layer_styles;
 pub mod liquify;
 pub mod modern_adjustments;
 pub mod pro_workflows;
+pub mod procedural_render;
 pub mod resample;
 pub mod smart_object_engine;
 pub mod text_engine;
@@ -91,12 +92,21 @@ pub use pro_workflows::{
     focus_stack_blend, generate_contact_sheet, merge_to_hdr_pro, photomerge_panorama,
     refine_select_and_mask, SelectAndMaskParams,
 };
+pub use procedural_render::{
+    apply_calculations, apply_soft_proof_and_gamut_warning, apply_trap,
+    apply_vanishing_point_plane, render_flame, render_picture_frame, render_tree, CalcChannel,
+    CalculationsParams, FlameParams, PictureFrameParams, ProofSetupMode, TreeParams,
+    VanishingPointParams,
+};
 pub use resample::{resize, ResamplingMethod};
 pub use russet_core::BlendMode;
 pub use smart_object_engine::{
     execute_smart_filter, render_smart_object, resample_affine, resolve_smart_object_source,
 };
-pub use text_engine::{discover_system_fonts, render_text_layer, text_to_vector_path, warp_point};
+pub use text_engine::{
+    discover_system_fonts, inspect_font_glyphs, match_fonts_in_surface, render_text_layer,
+    text_to_vector_path, warp_point, FontGlyphInfo, FontMatchResult,
+};
 pub use vector_engine::{
     eval_cubic, flatten_subpath, rasterize_path_coverage, rasterize_vector_mask,
     render_vector_shape, stroke_cap_psd_key, stroke_join_psd_key,

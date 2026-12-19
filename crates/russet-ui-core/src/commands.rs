@@ -216,6 +216,7 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "ps.file.scripts.script_events_manager" | "ps.file.scripts.console" => {
             return open_dlg(session, DialogKind::ScriptConsole);
         }
+        "ps.file.export.render_video" => return open_dlg(session, DialogKind::RenderVideo),
         "ps.file.scripts.delete_all_empty_layers" => {
             let mut removed = 0usize;
             if let Some(tab) = session.active_tab_mut() {
@@ -1438,19 +1439,41 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         }
         _ if id.starts_with("ps.layer.video_layers.") => {
             session.show_timeline = true;
-            match id {
-                "ps.layer.video_layers.delete_frame" => {
-                    session.timeline_frame_count =
-                        session.timeline_frame_count.saturating_sub(1).max(1);
+            let frame = session.active_timeline_frame;
+            if id == "ps.layer.video_layers.delete_frame" {
+                session.timeline_frame_count =
+                    session.timeline_frame_count.saturating_sub(1).max(1);
+                session.active_timeline_frame = session
+                    .active_timeline_frame
+                    .min(session.timeline_frame_count - 1);
+            } else {
+                session.timeline_frame_count += 1;
+                session.active_timeline_frame = session.timeline_frame_count - 1;
+            }
+            let kf_frame = session.active_timeline_frame.max(frame);
+            if let Some(tab) = session.active_tab_mut() {
+                if let Some(aid) = tab.doc.active_layer_id {
+                    if let Some(l) = tab.doc.layer(aid) {
+                        let bend = match &l.content {
+                            LayerContent::Text(td) => td.warp.bend,
+                            _ => 0.0,
+                        };
+                        let kf = russet_core::LayerKeyframe {
+                            frame: kf_frame,
+                            offset_x: l.offset_x as f32,
+                            offset_y: l.offset_y as f32,
+                            opacity: l.opacity,
+                            text_warp_bend: bend,
+                            easing: russet_core::KeyframeEasing::EaseInOut,
+                        };
+                        tab.doc.video_timeline.add_keyframe(aid, kf);
+                    }
                 }
-                _ => {
-                    session.timeline_frame_count += 1;
-                    session.active_timeline_frame = session.timeline_frame_count - 1;
-                }
+                tab.doc.revision += 1;
             }
             session.status_message = format!(
-                "Updated Video / Timeline frame ({} frames)",
-                session.timeline_frame_count
+                "Video Timeline keyframe updated ({} frames · {} fps)",
+                session.timeline_frame_count, session.timeline_fps
             );
             return (CommandOutcome::Handled, UpdateHints::all());
         }
@@ -1520,6 +1543,137 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
                 }
             }
             session.status_message = "Applied Dynamic Text layout".to_string();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.type.panels.glyphs_panel" | "ps.window.glyphs" => {
+            return open_dlg(session, DialogKind::Glyphs);
+        }
+        "ps.type.match_font" => return open_dlg(session, DialogKind::MatchFont),
+        "ps.type.orientation.horizontal" | "ps.type.orientation.vertical" => {
+            let vertical = id == "ps.type.orientation.vertical";
+            if let Some(tab) = session.active_tab_mut() {
+                let aid = tab.doc.active_layer_id;
+                if let Some(l) = aid.and_then(|id| tab.doc.layer_mut(id)) {
+                    if let LayerContent::Text(ref mut td) = l.content {
+                        td.language.vertical_orientation = vertical;
+                        tab.commit_state(if vertical {
+                            "Type Orientation: Vertical"
+                        } else {
+                            "Type Orientation: Horizontal"
+                        });
+                    }
+                }
+            }
+            session.status_message = format!(
+                "Type orientation set to {}",
+                if vertical { "Vertical" } else { "Horizontal" }
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        _ if id.starts_with("ps.type.opentype.") => {
+            let key = id.trim_start_matches("ps.type.opentype.");
+            let mut report = None;
+            if let Some(tab) = session.active_tab_mut() {
+                let aid = tab.doc.active_layer_id;
+                if let Some(l) = aid.and_then(|id| tab.doc.layer_mut(id)) {
+                    if let LayerContent::Text(ref mut td) = l.content {
+                        if let Some((lbl, enabled)) = td.opentype.toggle_by_key(key) {
+                            tab.commit_state(format!("OpenType: {lbl}"));
+                            report = Some((lbl, enabled));
+                        }
+                    }
+                }
+            }
+            session.status_message = match report {
+                Some((lbl, on)) => format!("OpenType {lbl}: {}", if on { "On" } else { "Off" }),
+                None => format!("Toggled OpenType option ({key})"),
+            };
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        _ if id.starts_with("ps.type.language_options.") => {
+            let key = id.trim_start_matches("ps.type.language_options.");
+            if let Some(tab) = session.active_tab_mut() {
+                let aid = tab.doc.active_layer_id;
+                if let Some(l) = aid.and_then(|id| tab.doc.layer_mut(id)) {
+                    if let LayerContent::Text(ref mut td) = l.content {
+                        match key {
+                            "tate_chu_yoko" => {
+                                td.language.tate_chu_yoko = !td.language.tate_chu_yoko
+                            }
+                            "kashidas" => td.language.kashidas = !td.language.kashidas,
+                            "east_asian_features" => {
+                                td.language.east_asian_features = !td.language.east_asian_features
+                            }
+                            "middle_eastern_features" => {
+                                td.language.middle_eastern_features =
+                                    !td.language.middle_eastern_features
+                            }
+                            "right_to_left_character_direction" => td.language.rtl = true,
+                            "left_to_right_character_direction" | "default_direction" => {
+                                td.language.rtl = false
+                            }
+                            "ltr_arabic_digits_123" | "rtl_arabic_digits_123" => {
+                                td.language.digit_style = 1
+                            }
+                            "hindi_digits" => td.language.digit_style = 2,
+                            "farsi_digits" => td.language.digit_style = 3,
+                            "default_features" => {
+                                td.language = russet_core::TypeLanguageOptions::default()
+                            }
+                            _ => {}
+                        }
+                        tab.commit_state(format!("Language Option: {key}"));
+                    }
+                }
+            }
+            session.status_message = format!("Applied Language Option: {}", key.replace('_', " "));
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        _ if id.starts_with("ps.type.anti_alias.") => {
+            let enabled = id != "ps.type.anti_alias.none";
+            if let Some(tab) = session.active_tab_mut() {
+                let aid = tab.doc.active_layer_id;
+                if let Some(l) = aid.and_then(|id| tab.doc.layer_mut(id)) {
+                    if let LayerContent::Text(ref mut td) = l.content {
+                        td.anti_alias = enabled;
+                        tab.commit_state("Type Anti-Alias");
+                    }
+                }
+            }
+            session.status_message = format!(
+                "Type Anti-Alias: {}",
+                id.trim_start_matches("ps.type.anti_alias.")
+            );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.type.convert_to_shape" | "ps.type.create_work_path" => {
+            if let Some(tab) = session.active_tab_mut() {
+                let aid = tab.doc.active_layer_id;
+                if let Some(l) = aid.and_then(|id| tab.doc.layer_mut(id)) {
+                    if let LayerContent::Text(ref td) = l.content {
+                        let (path, _) = russet_imaging::text_to_vector_path(td);
+                        let color = td.color;
+                        if id == "ps.type.convert_to_shape" {
+                            l.content =
+                                LayerContent::VectorShape(Box::new(russet_core::VectorShapeData {
+                                    path,
+                                    fill: russet_core::VectorFill::Solid(color),
+                                    stroke: None,
+                                    anti_alias: td.anti_alias,
+                                }));
+                            tab.commit_state("Convert Type to Shape");
+                        } else {
+                            tab.doc.saved_paths.push(("Work Path".to_string(), path));
+                            tab.commit_state("Create Work Path from Type");
+                        }
+                    }
+                }
+            }
+            session.status_message = if id == "ps.type.convert_to_shape" {
+                "Converted Type layer to Vector Shape".to_string()
+            } else {
+                "Created Work Path from Type outlines".to_string()
+            };
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         _ if id.starts_with("ps.type.panels.") || id == "ps.type.type_properties" => {
@@ -1964,6 +2118,12 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             });
             return (CommandOutcome::Handled, UpdateHints::all());
         }
+        "ps.filter.render.flame" => return open_dlg(session, DialogKind::RenderFlame),
+        "ps.filter.render.tree" => return open_dlg(session, DialogKind::RenderTree),
+        "ps.filter.render.picture_frame" => {
+            return open_dlg(session, DialogKind::RenderPictureFrame);
+        }
+        "ps.filter.vanishing_point" => return open_dlg(session, DialogKind::VanishingPoint),
         "ps.filter.other.maximum" => {
             session.apply_active_layer_op("Maximum", |_, s| {
                 *s = maximum(s, 2.0, PreserveShape::Roundness);
@@ -2091,6 +2251,49 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
                 "Pattern Preview {}",
                 if session.pattern_preview { "ON" } else { "OFF" }
             );
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        _ if id.starts_with("ps.view.proof_setup.") => {
+            use russet_imaging::ProofSetupMode;
+            let (mode, lbl) = match id {
+                "ps.view.proof_setup.working_cyan_plate" => {
+                    (ProofSetupMode::WorkingCyanPlate, "Working Cyan Plate")
+                }
+                "ps.view.proof_setup.working_magenta_plate" => {
+                    (ProofSetupMode::WorkingMagentaPlate, "Working Magenta Plate")
+                }
+                "ps.view.proof_setup.working_yellow_plate" => {
+                    (ProofSetupMode::WorkingYellowPlate, "Working Yellow Plate")
+                }
+                "ps.view.proof_setup.working_black_plate" => {
+                    (ProofSetupMode::WorkingBlackPlate, "Working Black Plate")
+                }
+                "ps.view.proof_setup.working_cmy_plates" => {
+                    (ProofSetupMode::WorkingCmyPlates, "Working CMY Plates")
+                }
+                "ps.view.proof_setup.legacy_macintosh_rgb_gamma_1_8" => (
+                    ProofSetupMode::LegacyMacGamma18,
+                    "Legacy Macintosh RGB (Gamma 1.8)",
+                ),
+                "ps.view.proof_setup.internet_standard_rgb_srgb" => {
+                    (ProofSetupMode::InternetSrgb, "Internet Standard RGB (sRGB)")
+                }
+                "ps.view.proof_setup.monitor_rgb" => (ProofSetupMode::MonitorRgb, "Monitor RGB"),
+                "ps.view.proof_setup.color_blindness_protanopia_type" => {
+                    (ProofSetupMode::Protanopia, "Color Blindness - Protanopia")
+                }
+                "ps.view.proof_setup.color_blindness_deuteranopia_type" => (
+                    ProofSetupMode::Deuteranopia,
+                    "Color Blindness - Deuteranopia",
+                ),
+                _ => (
+                    ProofSetupMode::WorkingCmyk,
+                    "Working CMYK (SWOP v2, 300% TAC)",
+                ),
+            };
+            session.proof_mode = mode;
+            session.proof_colors = true;
+            session.status_message = format!("Proof Setup: {lbl} (ON)");
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.view.proof_colors" => {

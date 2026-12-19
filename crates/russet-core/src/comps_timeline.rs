@@ -48,6 +48,188 @@ impl AnimationFrame {
     }
 }
 
+/// Interpolation easing curve between two video timeline keyframes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyframeEasing {
+    #[default]
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    Hold,
+}
+
+impl KeyframeEasing {
+    pub fn apply(self, t: f32) -> f32 {
+        let u = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => u,
+            Self::EaseIn => u * u * u,
+            Self::EaseOut => {
+                let inv = 1.0 - u;
+                1.0 - inv * inv * inv
+            }
+            Self::EaseInOut => u * u * (3.0 - 2.0 * u),
+            Self::Hold => 0.0,
+        }
+    }
+}
+
+/// Single keyframe on a video layer track (Position, Opacity, Text Warp Bend).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerKeyframe {
+    pub frame: usize,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub opacity: f32,
+    pub text_warp_bend: f32,
+    pub easing: KeyframeEasing,
+}
+
+/// Evaluated layer state at a specific video timeline frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvaluatedLayerTrack {
+    pub visible: bool,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub opacity: f32,
+    pub text_warp_bend: f32,
+}
+
+/// Per-layer video timeline track with trim In/Out points and sorted keyframes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoLayerTrack {
+    pub layer_id: LayerId,
+    pub in_frame: usize,
+    pub out_frame: usize,
+    pub keyframes: Vec<LayerKeyframe>,
+}
+
+impl VideoLayerTrack {
+    pub fn set_keyframe(&mut self, kf: LayerKeyframe) {
+        if let Some(existing) = self.keyframes.iter_mut().find(|k| k.frame == kf.frame) {
+            *existing = kf;
+        } else {
+            self.keyframes.push(kf);
+            self.keyframes.sort_by_key(|k| k.frame);
+        }
+    }
+
+    pub fn evaluate(&self, frame: usize) -> Option<EvaluatedLayerTrack> {
+        let in_range = frame >= self.in_frame && frame <= self.out_frame;
+        if self.keyframes.is_empty() {
+            return Some(EvaluatedLayerTrack {
+                visible: in_range,
+                offset_x: 0,
+                offset_y: 0,
+                opacity: 1.0,
+                text_warp_bend: 0.0,
+            });
+        }
+        if frame <= self.keyframes[0].frame {
+            let k = &self.keyframes[0];
+            return Some(EvaluatedLayerTrack {
+                visible: in_range,
+                offset_x: k.offset_x.round() as i32,
+                offset_y: k.offset_y.round() as i32,
+                opacity: k.opacity.clamp(0.0, 1.0),
+                text_warp_bend: k.text_warp_bend,
+            });
+        }
+        if let Some(last) = self.keyframes.last() {
+            if frame >= last.frame {
+                return Some(EvaluatedLayerTrack {
+                    visible: in_range,
+                    offset_x: last.offset_x.round() as i32,
+                    offset_y: last.offset_y.round() as i32,
+                    opacity: last.opacity.clamp(0.0, 1.0),
+                    text_warp_bend: last.text_warp_bend,
+                });
+            }
+        }
+        for pair in self.keyframes.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if frame >= a.frame && frame <= b.frame {
+                let span = (b.frame - a.frame).max(1) as f32;
+                let t = a.easing.apply((frame - a.frame) as f32 / span);
+                return Some(EvaluatedLayerTrack {
+                    visible: in_range,
+                    offset_x: (a.offset_x + (b.offset_x - a.offset_x) * t).round() as i32,
+                    offset_y: (a.offset_y + (b.offset_y - a.offset_y) * t).round() as i32,
+                    opacity: (a.opacity + (b.opacity - a.opacity) * t).clamp(0.0, 1.0),
+                    text_warp_bend: a.text_warp_bend + (b.text_warp_bend - a.text_warp_bend) * t,
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Audio track attached to the multi-track Video Timeline (`TimelineAudio`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineAudioTrack {
+    pub name: String,
+    pub path: String,
+    pub start_frame: usize,
+    pub duration_frames: usize,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+/// Multi-track keyframed Video & Audio Timeline matching Photato's `VideoTimeline`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoTimeline {
+    pub fps: u32,
+    pub total_frames: usize,
+    pub tracks: Vec<VideoLayerTrack>,
+    pub audio_tracks: Vec<TimelineAudioTrack>,
+}
+
+impl Default for VideoTimeline {
+    fn default() -> Self {
+        Self {
+            fps: 24,
+            total_frames: 72,
+            tracks: Vec::new(),
+            audio_tracks: Vec::new(),
+        }
+    }
+}
+
+impl VideoTimeline {
+    pub fn track_mut(&mut self, layer_id: LayerId) -> &mut VideoLayerTrack {
+        if let Some(pos) = self.tracks.iter().position(|t| t.layer_id == layer_id) {
+            return &mut self.tracks[pos];
+        }
+        let out_frame = self.total_frames.saturating_sub(1);
+        self.tracks.push(VideoLayerTrack {
+            layer_id,
+            in_frame: 0,
+            out_frame,
+            keyframes: Vec::new(),
+        });
+        self.tracks.last_mut().expect("just pushed")
+    }
+
+    pub fn add_keyframe(&mut self, layer_id: LayerId, kf: LayerKeyframe) {
+        if kf.frame >= self.total_frames {
+            self.total_frames = kf.frame + 1;
+        }
+        let track = self.track_mut(layer_id);
+        if kf.frame > track.out_frame {
+            track.out_frame = kf.frame;
+        }
+        track.set_keyframe(kf);
+    }
+
+    pub fn evaluate_layer(&self, layer_id: LayerId, frame: usize) -> Option<EvaluatedLayerTrack> {
+        self.tracks
+            .iter()
+            .find(|t| t.layer_id == layer_id)
+            .and_then(|t| t.evaluate(frame))
+    }
+}
+
 /// Paint symmetry axis mode matching Photoshop's Paint Symmetry butterfly toolbar icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BrushSymmetryMode {

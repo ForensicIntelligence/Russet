@@ -669,6 +669,14 @@ fn resolve_8bf_binary_path(path: &Path) -> Result<PathBuf, String> {
 
 // ── Adobe UXP Plugin Manifest (`manifest.json`) & Registry ───────────────────────────────────────
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UxpEntrypoint {
+    #[serde(default)]
+    pub r#type: String,
+    #[serde(default)]
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UxpManifest {
     #[serde(default)]
@@ -679,6 +687,8 @@ pub struct UxpManifest {
     pub version: String,
     #[serde(default)]
     pub main: String,
+    #[serde(default)]
+    pub entrypoints: Vec<UxpEntrypoint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,10 +737,14 @@ impl PluginManager {
         if let Ok(home) = std::env::var("HOME") {
             let h = PathBuf::from(home);
             out.push(h.join("Library/Application Support/Russet/Plugins"));
+            out.push(h.join("Library/Application Support/Photato/Plugins"));
             out.push(h.join(".russet/plugins"));
+            out.push(h.join(".photato/plugins"));
+            out.push(h.join(".config/russet/plugins"));
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
-            out.push(PathBuf::from(appdata).join("Russet/Plugins"));
+            out.push(PathBuf::from(&appdata).join("Russet/Plugins"));
+            out.push(PathBuf::from(appdata).join("Photato/Plugins"));
         }
         out
     }
@@ -851,9 +865,11 @@ impl PluginManager {
                 } else {
                     mf.main
                 };
-                let js_path = plugin.path.join(&entry);
-                let src = std::fs::read_to_string(&js_path)
-                    .map_err(|e| format!("Failed reading UXP main '{}': {e}", js_path.display()))?;
+                let entry_path = plugin.path.join(&entry);
+                let raw_entry = std::fs::read_to_string(&entry_path).map_err(|e| {
+                    format!("Failed reading UXP main '{}': {e}", entry_path.display())
+                })?;
+                let src = extract_uxp_script_source(&raw_entry, &entry_path, &plugin.path);
                 let rep = run_extendscript_on_document(doc, &src);
                 Ok(PluginRunReport {
                     plugin_name: plugin.name.clone(),
@@ -886,6 +902,59 @@ impl PluginManager {
             },
         }
     }
+}
+
+/// Extracts external `<script src="...">` files and inline `<script>...</script>` blocks when a UXP plugin's `main` is an `.html` file.
+pub fn extract_uxp_script_source(raw_entry: &str, entry_path: &Path, plugin_root: &Path) -> String {
+    let ext = entry_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "html" && ext != "htm" {
+        return raw_entry.to_string();
+    }
+    let mut chunks = Vec::new();
+    let lower = raw_entry.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel_start) = lower[pos..].find("<script") {
+        let tag_start = pos + rel_start;
+        let Some(rel_gt) = raw_entry[tag_start..].find('>') else {
+            break;
+        };
+        let attrs_end = tag_start + rel_gt;
+        let attrs = &raw_entry[tag_start + 7..attrs_end];
+        let body_start = attrs_end + 1;
+        let Some(rel_close) = lower[body_start..].find("</script>") else {
+            break;
+        };
+        let body_end = body_start + rel_close;
+        let attrs_low = attrs.to_ascii_lowercase();
+        if let Some(src_idx) = attrs_low.find("src=") {
+            let rest = attrs[src_idx + 4..].trim_start();
+            let quote = rest.chars().next();
+            if let Some(q) = quote.filter(|&c| c == '"' || c == '\'') {
+                if let Some(end_q) = rest[1..].find(q) {
+                    let rel_js = &rest[1..1 + end_q];
+                    let js_path = plugin_root.join(rel_js);
+                    if let Ok(ext_js) = std::fs::read_to_string(&js_path) {
+                        chunks.push(ext_js);
+                    }
+                }
+            }
+        }
+        let body = raw_entry[body_start..body_end].trim();
+        if !body.is_empty() {
+            chunks.push(body.to_string());
+        }
+        pos = body_end + 9;
+    }
+    if chunks.is_empty() {
+        if let Ok(fallback) = std::fs::read_to_string(plugin_root.join("index.js")) {
+            return fallback;
+        }
+    }
+    chunks.join("\n")
 }
 
 #[cfg(test)]

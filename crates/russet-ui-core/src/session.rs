@@ -389,6 +389,7 @@ pub struct RussetSession {
     pub show_layer_edges: bool,
     pub pattern_preview: bool,
     pub proof_colors: bool,
+    pub proof_mode: russet_imaging::ProofSetupMode,
     pub gamut_warning: bool,
     pub show_snap: bool,
     pub quick_mask_mode: bool,
@@ -642,6 +643,7 @@ impl RussetSession {
             show_layer_edges: false,
             pattern_preview: false,
             proof_colors: false,
+            proof_mode: russet_imaging::ProofSetupMode::WorkingCmyk,
             gamut_warning: false,
             show_snap: true,
             quick_mask_mode: false,
@@ -2025,6 +2027,94 @@ impl RussetSession {
                     ControlValue::Rgb(state.color_range_studio.target_rgb),
                 );
             }
+        } else if kind == DialogKind::Glyphs {
+            let fam = self
+                .active_tab_ref()
+                .and_then(|t| t.doc.active_layer_id.and_then(|id| t.doc.layer(id)))
+                .and_then(|l| match &l.content {
+                    LayerContent::Text(td) => Some(td.font_family.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.type_opts.font_family.clone());
+            let (total, glyphs) = russet_imaging::inspect_font_glyphs(&fam, false, false, 0, 24);
+            let preview_chars: String = glyphs
+                .iter()
+                .filter_map(|g| g.codepoint)
+                .filter(|c| !c.is_control())
+                .take(18)
+                .collect();
+            state
+                .values
+                .insert("font_family".into(), ControlValue::Text(fam.clone()));
+            state.values.insert(
+                "glyph_summary".into(),
+                ControlValue::Text(format!("{fam}: {total} glyphs ({preview_chars})")),
+            );
+        } else if kind == DialogKind::MatchFont {
+            let tab_idx = self.active_tab;
+            let region = self
+                .tabs
+                .get(tab_idx)
+                .and_then(|t| t.doc.selection.as_ref())
+                .and_then(|s| {
+                    let sw = s.width as usize;
+                    let sh = s.height as usize;
+                    let (mut x0, mut y0, mut x1, mut y1) = (sw, sh, 0usize, 0usize);
+                    for y in 0..sh {
+                        for x in 0..sw {
+                            if s.coverage.get(y * sw + x).copied().unwrap_or(0) > 127 {
+                                x0 = x0.min(x);
+                                y0 = y0.min(y);
+                                x1 = x1.max(x);
+                                y1 = y1.max(y);
+                            }
+                        }
+                    }
+                    if x1 > x0 && y1 > y0 {
+                        Some([x0, y0, x1 - x0 + 1, y1 - y0 + 1])
+                    } else {
+                        None
+                    }
+                });
+            let matches = if let Some(surf) = self
+                .tabs
+                .get_mut(tab_idx)
+                .and_then(|t| t.ensure_composite_rgba8().cloned())
+            {
+                let fonts = russet_imaging::discover_system_fonts();
+                russet_imaging::match_fonts_in_surface(&surf, region, &fonts, 5)
+            } else {
+                Vec::new()
+            };
+            let top = matches
+                .first()
+                .map(|m| m.font_name.clone())
+                .unwrap_or_else(|| "Helvetica".to_string());
+            let summary = matches
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    format!(
+                        "{}. {} ({}, {:.0}%)",
+                        i + 1,
+                        m.font_name,
+                        m.category,
+                        m.score
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            state
+                .values
+                .insert("top_match".into(), ControlValue::Text(top));
+            state.values.insert(
+                "candidates".into(),
+                ControlValue::Text(if summary.is_empty() {
+                    "Helvetica (Sans-Serif, 90%)".to_string()
+                } else {
+                    summary
+                }),
+            );
         } else if kind == DialogKind::LayerStyle {
             let tab_idx = self.active_tab;
             if let Some(tab) = self.tabs.get(tab_idx) {
@@ -2814,18 +2904,33 @@ impl RussetSession {
     }
 
     /// Returns the display RGBA8 surface for `tab_idx`, applying live Channels panel solo/visibility
-    /// filtering only when non-default (zero-copy fast path in normal RGB mode).
+    /// filtering plus Soft Proofing / Gamut Warning only when active (zero-copy fast path otherwise).
     pub fn ensure_display_rgba8_for_tab(&mut self, tab_idx: usize) -> Option<Cow<'_, Surface>> {
         let channels = self.channels_panel.clone();
+        let proof_on = self.proof_colors;
+        let proof_mode = self.proof_mode;
+        let gamut_on = self.gamut_warning;
         let tab = self.tabs.get_mut(tab_idx)?;
-        if channels.is_composite_default() {
+        if channels.is_composite_default() && !proof_on && !gamut_on {
             return tab.ensure_composite_rgba8().map(Cow::Borrowed);
         }
         let doc_snapshot = tab.doc.clone();
         let base = tab.ensure_composite_rgba8()?;
-        Some(Cow::Owned(
-            channels.filter_display_surface(base, &doc_snapshot),
-        ))
+        let mut out = if channels.is_composite_default() {
+            base.clone()
+        } else {
+            channels.filter_display_surface(base, &doc_snapshot)
+        };
+        if proof_on || gamut_on {
+            russet_imaging::apply_soft_proof_and_gamut_warning(
+                out.bytes_mut(),
+                proof_on,
+                proof_mode,
+                gamut_on,
+                [142, 142, 142],
+            );
+        }
+        Some(Cow::Owned(out))
     }
 
     pub fn channels_select_row(&mut self, row: usize) -> UpdateHints {
@@ -3366,6 +3471,75 @@ impl RussetSession {
             self.status_message = "Applied Layer Style".into();
             return UpdateHints::all();
         }
+        if dlg.spec.kind == DialogKind::Calculations {
+            let result_mode = dlg.choice("result", 0);
+            if result_mode != 2 {
+                // Restore original active layer pixels (live preview was temporary) and emit
+                // the calculated mask into a New Alpha Channel (0) or Selection (1).
+                self.restore_dialog_backup();
+                let tab_idx = self.active_tab;
+                if let Some(surf) = self
+                    .tabs
+                    .get_mut(tab_idx)
+                    .and_then(|t| t.ensure_composite_rgba8().cloned())
+                {
+                    let map_ch = |idx: usize| match idx {
+                        1 => russet_imaging::CalcChannel::Red,
+                        2 => russet_imaging::CalcChannel::Green,
+                        3 => russet_imaging::CalcChannel::Blue,
+                        4 => russet_imaging::CalcChannel::Alpha,
+                        _ => russet_imaging::CalcChannel::Gray,
+                    };
+                    let bm = match dlg.choice("blend", 0) {
+                        1 => BlendMode::Screen,
+                        2 => BlendMode::Overlay,
+                        3 => BlendMode::SoftLight,
+                        4 => BlendMode::HardLight,
+                        5 => BlendMode::Darken,
+                        6 => BlendMode::Lighten,
+                        7 => BlendMode::LinearBurn,
+                        8 => BlendMode::LinearDodge,
+                        9 => BlendMode::Difference,
+                        10 => BlendMode::Normal,
+                        _ => BlendMode::Multiply,
+                    };
+                    let p = russet_imaging::CalculationsParams {
+                        source1_channel: map_ch(dlg.choice("ch1", 1)),
+                        invert1: dlg.bool("inv1", false),
+                        source2_channel: map_ch(dlg.choice("ch2", 2)),
+                        invert2: dlg.bool("inv2", false),
+                        blend_mode: bm,
+                        opacity: (dlg.float("opacity", 100.0) / 100.0) as f32,
+                    };
+                    let (mask_bytes, calc_surf) = russet_imaging::apply_calculations(&surf, p);
+                    if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                        if result_mode == 0 {
+                            let idx = tab.doc.alpha_channels.len() + 1;
+                            tab.doc.alpha_channels.push(russet_core::AlphaChannel {
+                                name: format!("Alpha {idx}"),
+                                is_spot: false,
+                                color: russet_core::Pixel::new(1.0, 0.0, 0.0, 1.0),
+                                opacity: 0.5,
+                                data: Arc::new(calc_surf),
+                            });
+                            tab.commit_state("Calculations (New Channel)");
+                            self.status_message = format!("Calculations created Alpha {idx}");
+                        } else {
+                            tab.doc.selection = Some(Arc::new(SelectionMask {
+                                width: surf.width(),
+                                height: surf.height(),
+                                coverage: mask_bytes,
+                            }));
+                            tab.clear_contour_cache();
+                            tab.commit_state("Calculations (Selection)");
+                            self.status_message = "Calculations loaded as Selection".into();
+                        }
+                    }
+                }
+                return UpdateHints::all();
+            }
+        }
+
         if dlg.spec.previewable {
             if had_liquify || dlg.spec.kind == DialogKind::Liquify {
                 self.dialog_backup = None;
@@ -3578,8 +3752,217 @@ impl RussetSession {
                 };
                 return self.run_extendscript_source(&src);
             }
+            DialogKind::RenderVideo => {
+                let path_str = dlg.text("output_path", "/tmp/russet_render.gif");
+                let fmt = dlg.choice("format", 0);
+                let fps = dlg.int("fps", 24).clamp(1, 60) as u32;
+                let f0 = dlg.int("start_frame", 0).max(0) as usize;
+                let f1 = dlg.int("end_frame", 24).max(f0 as i64 + 1) as usize;
+                let frame_count = (f1 - f0 + 1).min(240);
+                let out_path = std::path::PathBuf::from(&path_str);
+                let mut rendered_frames: Vec<Surface> = Vec::with_capacity(frame_count);
+                if let Some(tab) = self.active_tab_ref() {
+                    let mut scratch_doc = tab.doc.clone();
+                    for f in f0..(f0 + frame_count) {
+                        for layer in &mut scratch_doc.layers {
+                            if let Some(ev) = scratch_doc.video_timeline.evaluate_layer(layer.id, f)
+                            {
+                                layer.visible = ev.visible;
+                                layer.offset_x = ev.offset_x;
+                                layer.offset_y = ev.offset_y;
+                                layer.opacity = ev.opacity;
+                                if let LayerContent::Text(ref mut td) = layer.content {
+                                    td.warp.bend = ev.text_warp_bend;
+                                }
+                            }
+                        }
+                        if let Ok(comp) = composite_document(&scratch_doc) {
+                            rendered_frames.push(comp);
+                        }
+                    }
+                }
+                if rendered_frames.is_empty() {
+                    self.status_message = "Render Video: no document frames to export".into();
+                } else if fmt == 1 {
+                    // PNG Image Sequence
+                    let dir = if out_path.extension().is_some() {
+                        out_path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("/tmp"))
+                            .join("russet_sequence")
+                    } else {
+                        out_path.clone()
+                    };
+                    let _ = std::fs::create_dir_all(&dir);
+                    let enc_opts = russet_io::RasterEncodeOptions::default();
+                    for (idx, frame) in rendered_frames.iter().enumerate() {
+                        let fp = dir.join(format!("frame_{idx:04}.png"));
+                        if let Ok(bytes) = russet_io::encode_png(frame, &enc_opts) {
+                            let _ = std::fs::write(&fp, bytes);
+                        }
+                    }
+                    self.status_message = format!(
+                        "Rendered {} PNG frames to {}",
+                        rendered_frames.len(),
+                        dir.display()
+                    );
+                } else if fmt == 2 {
+                    // H.264 MP4 via ffmpeg (with automatic PNG sequence export + mux)
+                    let tmp_dir = std::env::temp_dir().join("russet_render_mp4_seq");
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    let _ = std::fs::create_dir_all(&tmp_dir);
+                    let enc_opts = russet_io::RasterEncodeOptions::default();
+                    for (idx, frame) in rendered_frames.iter().enumerate() {
+                        if let Ok(bytes) = russet_io::encode_png(frame, &enc_opts) {
+                            let _ =
+                                std::fs::write(tmp_dir.join(format!("frame_{idx:04}.png")), bytes);
+                        }
+                    }
+                    let status = std::process::Command::new("ffmpeg")
+                        .args([
+                            "-y",
+                            "-framerate",
+                            &fps.to_string(),
+                            "-i",
+                            tmp_dir.join("frame_%04d.png").to_str().unwrap_or(""),
+                            "-c:v",
+                            "libx264",
+                            "-pix_fmt",
+                            "yuv420p",
+                            out_path.to_str().unwrap_or("/tmp/russet_render.mp4"),
+                        ])
+                        .status();
+                    match status {
+                        Ok(st) if st.success() => {
+                            self.status_message = format!(
+                                "Rendered {} frames ({fps} fps) to {}",
+                                rendered_frames.len(),
+                                out_path.display()
+                            );
+                        }
+                        _ => {
+                            self.status_message = format!(
+                                "Saved {} PNG frames to {} (install ffmpeg for MP4 muxing)",
+                                rendered_frames.len(),
+                                tmp_dir.display()
+                            );
+                        }
+                    }
+                } else {
+                    // Animated GIF
+                    let delay_ms = (1000 / fps.max(1)).max(20);
+                    let frames_with_delay: Vec<(Surface, u32)> =
+                        rendered_frames.into_iter().map(|s| (s, delay_ms)).collect();
+                    match russet_io::encode_animated_gif(&frames_with_delay, true)
+                        .and_then(|b| std::fs::write(&out_path, b).map_err(Into::into))
+                    {
+                        Ok(()) => {
+                            self.status_message = format!(
+                                "Rendered {} animated GIF frames ({fps} fps) to {}",
+                                frames_with_delay.len(),
+                                out_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Render Video GIF failed: {e}");
+                        }
+                    }
+                }
+            }
+            DialogKind::Glyphs => {
+                const GLYPH_PRESETS: &[&str] = &[
+                    "©", "®", "™", "°", "±", "½", "¼", "¾", "\u{FB01}", "\u{FB02}", "•", "…", "—",
+                    "–", "€", "£", "¥", "§", "¶", "∞", "★", "→",
+                ];
+                let custom = dlg.text("custom_glyph", "").trim().to_string();
+                let glyph_str = if !custom.is_empty() {
+                    if let Some(hex) = custom
+                        .strip_prefix("U+")
+                        .or_else(|| custom.strip_prefix("u+"))
+                    {
+                        u32::from_str_radix(hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string())
+                            .unwrap_or(custom)
+                    } else {
+                        custom
+                    }
+                } else {
+                    let idx = dlg.choice("preset_glyph", 0);
+                    GLYPH_PRESETS.get(idx).copied().unwrap_or("©").to_string()
+                };
+                let fam = dlg.text("font_family", &self.type_opts.font_family);
+                let fg = self.fg_color;
+                let default_size = self.type_opts.size_pt.max(36.0);
+                if let Some(tab) = self.active_tab_mut() {
+                    let aid = tab.doc.active_layer_id;
+                    let mut inserted = false;
+                    if let Some(l) = aid.and_then(|id| tab.doc.layer_mut(id)) {
+                        if let LayerContent::Text(ref mut td) = l.content {
+                            td.text.push_str(&glyph_str);
+                            if !fam.is_empty() {
+                                td.font_family = fam.clone();
+                            }
+                            inserted = true;
+                        }
+                    }
+                    if !inserted {
+                        let w = tab.doc.width as f32;
+                        let h = tab.doc.height as f32;
+                        let td = russet_core::TextLayerData::new(
+                            glyph_str.clone(),
+                            if fam.is_empty() { "Helvetica" } else { &fam },
+                            default_size,
+                            russet_core::Pixel::new(
+                                fg[0] as f32 / 255.0,
+                                fg[1] as f32 / 255.0,
+                                fg[2] as f32 / 255.0,
+                                1.0,
+                            ),
+                            [w * 0.25, h * 0.45],
+                        );
+                        let lid = tab
+                            .doc
+                            .add_text_layer(format!("Glyph {glyph_str}"), td, None);
+                        tab.selected_layers.clear();
+                        tab.selected_layers.insert(lid);
+                    }
+                    tab.commit_state("Insert Glyph");
+                }
+                self.status_message = format!("Inserted glyph '{glyph_str}'");
+            }
+            DialogKind::MatchFont => {
+                let rank = dlg.choice("pick_rank", 0);
+                let cand = dlg.text("candidates", "");
+                let picked = cand
+                    .split(" | ")
+                    .nth(rank)
+                    .and_then(|entry| {
+                        let after_num = entry.split_once(". ").map(|(_, r)| r).unwrap_or(entry);
+                        after_num.split(" (").next()
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| dlg.text("top_match", "Helvetica"));
+                self.type_opts.font_family = picked.clone();
+                if dlg.bool("apply_to_layer", true) {
+                    if let Some(tab) = self.active_tab_mut() {
+                        let aid = tab.doc.active_layer_id;
+                        if let Some(l) = aid.and_then(|id| tab.doc.layer_mut(id)) {
+                            if let LayerContent::Text(ref mut td) = l.content {
+                                td.font_family = picked.clone();
+                                tab.commit_state(format!("Match Font: {picked}"));
+                            }
+                        }
+                    }
+                }
+                self.status_message = format!("Matched font applied: {picked}");
+            }
             DialogKind::PluginManager => {
                 let act = dlg.choice("action", 0);
+                let path_str = dlg.text("plugin_path", "").trim().to_string();
                 if act == 1 {
                     for dir in russet_scripting::PluginManager::default_plugin_dirs() {
                         self.plugin_manager.scan_directory(&dir);
@@ -3588,9 +3971,30 @@ impl RussetSession {
                         "Plugin folders scanned: {} plugins registered",
                         self.plugin_manager.plugins.len()
                     );
+                } else if !path_str.is_empty() {
+                    let p = std::path::PathBuf::from(&path_str);
+                    match self.plugin_manager.register_path(&p) {
+                        Ok(meta) => {
+                            let pm = self.plugin_manager.clone();
+                            if let Some(tab) = self.active_tab_mut() {
+                                match pm.run_plugin(&meta, &mut tab.doc) {
+                                    Ok(rep) => {
+                                        tab.commit_state(format!("Plugin: {}", rep.plugin_name));
+                                        self.status_message = rep.message;
+                                    }
+                                    Err(e) => {
+                                        self.status_message = format!("Plugin error: {e}");
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Plugin load error: {e}");
+                        }
+                    }
                 } else {
                     self.status_message =
-                        "Select a .8bf, .plugin, UXP manifest.json, or .jsx file via Plugins > Browse".into();
+                        "Enter a .8bf, .plugin, UXP folder/manifest.json, or .jsx path, or choose Rescan.".into();
                 }
             }
             DialogKind::RenameLayer => {
