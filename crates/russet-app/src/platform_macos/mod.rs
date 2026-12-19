@@ -333,7 +333,7 @@ impl RussetColor2DView {
         with_mac_app(|app| {
             let (mut hh, mut ss, mut vv) = app.session.color_hsv;
             if is_hue {
-                hh = ((pt.y / h).clamp(0.0, 1.0) * 360.0) as f32;
+                hh = (pt.y / h).clamp(0.0, 1.0) as f32;
             } else {
                 ss = (pt.x / sv_w).clamp(0.0, 1.0) as f32;
                 vv = (1.0 - (pt.y / h).clamp(0.0, 1.0)) as f32;
@@ -356,7 +356,7 @@ fn render_hsb_2d_square(w: u32, h: u32, hsv: (f32, f32, f32)) -> Vec<u8> {
     let (cur_h, cur_s, cur_v) = hsv;
     for y in 0..h {
         let vy = 1.0 - (y as f32 / (h.saturating_sub(1).max(1)) as f32);
-        let hy = (y as f32 / (h.saturating_sub(1).max(1)) as f32) * 360.0;
+        let hy = y as f32 / (h.saturating_sub(1).max(1)) as f32;
         let hue_rgb = russet_ui_core::hsv_to_rgb(hy, 1.0, 1.0);
         for x in 0..w {
             let o = ((y * w + x) * 4) as usize;
@@ -408,7 +408,7 @@ fn render_hsb_2d_square(w: u32, h: u32, hsv: (f32, f32, f32)) -> Vec<u8> {
             }
         }
     }
-    let hy_pos = ((cur_h.rem_euclid(360.0) / 360.0) * (h.saturating_sub(1)) as f32).round() as i32;
+    let hy_pos = (cur_h.clamp(0.0, 1.0) * (h.saturating_sub(1)) as f32).round() as i32;
     for x in (hue_x0 as i32 - 2)..=(hue_x1 as i32 + 1) {
         set_px(&mut buf, x, hy_pos - 1, [20, 20, 24, 255]);
         set_px(&mut buf, x, hy_pos, [255, 255, 255, 255]);

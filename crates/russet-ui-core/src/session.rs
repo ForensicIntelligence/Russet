@@ -158,6 +158,12 @@ impl DocTab {
             PixelDepth::U16 => "16",
             PixelDepth::F32 => "32",
         };
+        let short_name = if self.doc.name.chars().count() > 24 {
+            let s: String = self.doc.name.chars().take(23).collect();
+            format!("{s}…")
+        } else {
+            self.doc.name.clone()
+        };
         let layer_name = self
             .doc
             .active_layer_id
@@ -166,7 +172,7 @@ impl DocTab {
             .unwrap_or("No layer");
         format!(
             "{} @ {:.0}% ({}, {}/{}){}",
-            self.doc.name,
+            short_name,
             self.zoom * 100.0,
             layer_name,
             mode,
@@ -2066,13 +2072,12 @@ impl RussetSession {
                         }
                     }
                 }
-                DialogKind::Liquify => {
-                    if key == "reset_mesh" && matches!(value, ControlValue::Bool(true)) {
-                        dlg.values
-                            .insert("reset_mesh".into(), ControlValue::Bool(false));
-                        need_sync = true;
-                        // Reset mesh immediately below once borrow of self.active_dialog ends
-                    }
+                DialogKind::Liquify
+                    if key == "reset_mesh" && matches!(value, ControlValue::Bool(true)) =>
+                {
+                    dlg.values
+                        .insert("reset_mesh".into(), ControlValue::Bool(false));
+                    need_sync = true;
                 }
                 _ => {}
             }
