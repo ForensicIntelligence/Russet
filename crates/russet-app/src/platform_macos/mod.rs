@@ -22,12 +22,12 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox,
-    NSBoxType, NSButton, NSColor, NSColorSpace, NSColorWell, NSControl, NSControlStateValueOn,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView,
-    NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel, NSPopUpButton, NSSavePanel,
-    NSScreen, NSScrollView, NSSegmentedControl, NSSlider, NSTextAlignment, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowOrderingMode,
-    NSWindowStyleMask,
+    NSBoxType, NSButton, NSColor, NSColorSpace, NSColorWell, NSControl, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSFont, NSImage,
+    NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel,
+    NSPopUpButton, NSSavePanel, NSScreen, NSScrollView, NSSegmentedControl, NSSlider,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
@@ -1532,6 +1532,33 @@ define_class!(
             commit_dialog_panel_safe();
         }
 
+        #[unsafe(method(menuWindowDocSelected:))]
+        fn menu_window_doc_selected(&self, sender: &NSMenuItem) {
+            let tag = sender.tag();
+            if tag >= 90_000 {
+                let idx = (tag - 90_000) as usize;
+                with_mac_app(|app| {
+                    if idx < app.session.tabs.len() {
+                        app.session.active_tab = idx;
+                        app.session.set_home_visible(false);
+                        app.apply_hints(UpdateHints::all());
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(menuRecentFileSelected:))]
+        fn menu_recent_file_selected(&self, sender: &NSMenuItem) {
+            let idx = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                if let Some(entry) = app.session.recent_files.items.get(idx).cloned() {
+                    let _ = app.session.open_file(&entry.path);
+                    app.session.set_home_visible(false);
+                    app.apply_hints(UpdateHints::all());
+                }
+            });
+        }
+
         #[unsafe(method(homeClicked:))]
         fn home_clicked(&self, _sender: &AnyObject) {
             with_mac_app(|app| {
@@ -2878,6 +2905,180 @@ impl MacAppState {
         self.rebuild_tab_bar();
         self.rebuild_dock_body();
         self.refresh_status_bar();
+        self.refresh_dynamic_menus();
+    }
+
+    pub fn refresh_dynamic_menus(&mut self) {
+        let can_undo = self
+            .session
+            .active_tab_ref()
+            .is_some_and(|t| t.history.can_undo());
+        let can_redo = self
+            .session
+            .active_tab_ref()
+            .is_some_and(|t| t.history.can_redo());
+        let has_sel = self
+            .session
+            .active_tab_ref()
+            .is_some_and(|t| t.doc.selection.is_some());
+        let has_file = self
+            .session
+            .active_tab_ref()
+            .is_some_and(|t| t.file_path.is_some());
+        let multi_tabs = self.session.tabs.len() > 1;
+        let has_doc = !self.session.tabs.is_empty();
+
+        // Update contextual enabled states on File, Edit, Image, Select items
+        let update_enabled = |menu: &NSMenu| {
+            let count = menu.numberOfItems();
+            for i in 0..count {
+                if let Some(item) = menu.itemAtIndex(i) {
+                    let tag = item.tag();
+                    if tag >= 0 {
+                        if let Some(cmd_id) = self.menu_id_by_tag.get(tag as usize) {
+                            let enabled = match cmd_id.as_str() {
+                                "edit.undo" | "ps.edit.undo" => can_undo,
+                                "edit.redo" | "ps.edit.redo" => can_redo,
+                                "sel.deselect" | "ps.select.deselect" | "image.crop" => has_sel,
+                                "file.close_others" => multi_tabs,
+                                "ps.file.revert" => has_file,
+                                "file.close" | "file.close_all" | "file.save" | "file.save_as" => {
+                                    has_doc
+                                }
+                                _ => true,
+                            };
+                            item.setEnabled(enabled);
+                        }
+                    }
+                }
+            }
+        };
+
+        // 1. Update contextual enabling + dynamic Open Recent submenu on File menu
+        if let Some(file_top) = self
+            .global_main_menu
+            .itemWithTitle(&NSString::from_str("File"))
+        {
+            if let Some(file_menu) = file_top.submenu() {
+                file_menu.setAutoenablesItems(false);
+                update_enabled(&file_menu);
+                if let Some(recent_item) =
+                    file_menu.itemWithTitle(&NSString::from_str("Open Recent"))
+                {
+                    if let Some(recent_sub) = recent_item.submenu() {
+                        recent_sub.setAutoenablesItems(false);
+                        recent_sub.removeAllItems();
+                        let entries = self.session.recent_files.items.clone();
+                        if entries.is_empty() {
+                            let empty = unsafe {
+                                NSMenuItem::initWithTitle_action_keyEquivalent(
+                                    NSMenuItem::alloc(self.mtm),
+                                    &NSString::from_str("No Recent Files"),
+                                    None,
+                                    &NSString::from_str(""),
+                                )
+                            };
+                            empty.setEnabled(false);
+                            recent_sub.addItem(&empty);
+                        } else {
+                            for (idx, ent) in entries.iter().take(12).enumerate() {
+                                let label = ent
+                                    .path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(&ent.name);
+                                let it = unsafe {
+                                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                                        NSMenuItem::alloc(self.mtm),
+                                        &NSString::from_str(label),
+                                        Some(sel!(menuRecentFileSelected:)),
+                                        &NSString::from_str(""),
+                                    )
+                                };
+                                it.setTag(idx as isize);
+                                unsafe {
+                                    it.setTarget(Some(&*self.target));
+                                }
+                                recent_sub.addItem(&it);
+                            }
+                            recent_sub.addItem(&NSMenuItem::separatorItem(self.mtm));
+                        }
+                        if let Some(clear_tag) = self
+                            .menu_id_by_tag
+                            .iter()
+                            .position(|id| id == "file.clear_recent")
+                        {
+                            let clr = unsafe {
+                                NSMenuItem::initWithTitle_action_keyEquivalent(
+                                    NSMenuItem::alloc(self.mtm),
+                                    &NSString::from_str("Clear Recent File List"),
+                                    Some(sel!(menuCommandTriggered:)),
+                                    &NSString::from_str(""),
+                                )
+                            };
+                            clr.setTag(clear_tag as isize);
+                            clr.setEnabled(!entries.is_empty());
+                            unsafe {
+                                clr.setTarget(Some(&*self.target));
+                            }
+                            recent_sub.addItem(&clr);
+                        }
+                    }
+                }
+            }
+        }
+        for name in ["Edit", "Image", "Select"] {
+            if let Some(top) = self
+                .global_main_menu
+                .itemWithTitle(&NSString::from_str(name))
+            {
+                if let Some(sub) = top.submenu() {
+                    sub.setAutoenablesItems(false);
+                    update_enabled(&sub);
+                }
+            }
+        }
+
+        // 2. Dynamic open documents list at bottom of Window menu (with checkmark on active tab)
+        if let Some(win_top) = self
+            .global_main_menu
+            .itemWithTitle(&NSString::from_str("Window"))
+        {
+            if let Some(win_menu) = win_top.submenu() {
+                for idx in (0..win_menu.numberOfItems()).rev() {
+                    if let Some(it) = win_menu.itemAtIndex(idx) {
+                        if it.tag() >= 89_999 {
+                            win_menu.removeItemAtIndex(idx);
+                        }
+                    }
+                }
+                if !self.session.tabs.is_empty() {
+                    let sep = NSMenuItem::separatorItem(self.mtm);
+                    sep.setTag(89_999);
+                    win_menu.addItem(&sep);
+                    for (i, tab) in self.session.tabs.iter().enumerate() {
+                        let it = unsafe {
+                            NSMenuItem::initWithTitle_action_keyEquivalent(
+                                NSMenuItem::alloc(self.mtm),
+                                &NSString::from_str(&tab.display_title()),
+                                Some(sel!(menuWindowDocSelected:)),
+                                &NSString::from_str(""),
+                            )
+                        };
+                        it.setTag((90_000 + i) as isize);
+                        it.setState(if i == self.session.active_tab {
+                            NSControlStateValueOn
+                        } else {
+                            NSControlStateValueOff
+                        });
+                        unsafe {
+                            it.setTarget(Some(&*self.target));
+                        }
+                        win_menu.addItem(&it);
+                    }
+                }
+            }
+        }
     }
 
     fn layout_tool_rail_items(&self) {
@@ -5574,41 +5775,118 @@ fn add_menu_action(
 
 fn macos_menu_shortcut_for_command(cmd_id: &str, shortcut: &str) -> (String, NSEventModifierFlags) {
     let cmd = NSEventModifierFlags::Command;
-    let cmd_shift = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+    let shift = NSEventModifierFlags::Shift;
+    let opt = NSEventModifierFlags::Option;
+    let cmd_shift = cmd | shift;
+    let cmd_opt = cmd | opt;
+    let cmd_opt_shift = cmd | opt | shift;
     match cmd_id {
+        // Russet App menu
+        "ps.russet.settings.general" => ("k".into(), cmd),
+        "ps.russet.hide_photato" => ("h".into(), cmd),
+        "ps.russet.hide_others" => ("h".into(), cmd_opt),
+        "app.quit" | "file.quit" => ("q".into(), cmd),
+        // File menu
         "file.new" | "ps.file.new" => ("n".into(), cmd),
         "file.open" | "ps.file.open" => ("o".into(), cmd),
         "file.close" | "ps.file.close" => ("w".into(), cmd),
+        "file.close_all" => ("w".into(), cmd_opt),
+        "file.close_others" => ("p".into(), cmd_opt),
         "file.save" | "ps.file.save" => ("s".into(), cmd),
         "file.save_as" | "ps.file.save_as" => ("s".into(), cmd_shift),
-        "app.quit" | "file.quit" => ("q".into(), cmd),
+        "ps.file.save_a_copy" => ("s".into(), cmd_opt),
+        "ps.file.revert" => ("\u{f70f}".into(), NSEventModifierFlags::empty()), // F12
+        "ps.file.export.export_as" => ("w".into(), cmd_opt_shift),
+        "ps.file.export.save_for_web" => ("s".into(), cmd_opt_shift),
+        "ps.file.file_info" => ("i".into(), cmd_opt_shift),
+        "ps.file.print" => ("p".into(), cmd),
+        "ps.file.print_one_copy" => ("p".into(), cmd_opt_shift),
+        // Edit menu
         "edit.undo" | "ps.edit.undo" => ("z".into(), cmd),
         "edit.redo" | "ps.edit.redo" => ("z".into(), cmd_shift),
+        "ps.edit.toggle_last_state" => ("z".into(), cmd_opt),
+        "ps.edit.fade" => ("f".into(), cmd_shift),
         "edit.cut" | "ps.edit.cut" => ("x".into(), cmd),
         "edit.copy" | "ps.edit.copy" => ("c".into(), cmd),
         "edit.copy_merged" | "ps.edit.copy_merged" => ("c".into(), cmd_shift),
         "edit.paste" | "ps.edit.paste" => ("v".into(), cmd),
         "ps.edit.paste_special.paste_in_place" => ("v".into(), cmd_shift),
+        "ps.edit.paste_special.paste_into" => ("v".into(), cmd_opt_shift),
+        "ps.edit.search" => ("f".into(), cmd),
+        "edit.fill" => ("\u{f708}".into(), shift), // Shift+F5
+        "ps.edit.content_aware_scale" => ("c".into(), cmd_opt_shift),
         "edit.free_transform" => ("t".into(), cmd),
-        "sel.all" | "ps.select.all" => ("a".into(), cmd),
-        "sel.deselect" | "ps.select.deselect" => ("d".into(), cmd),
-        "sel.reselect" | "ps.select.reselect" => ("d".into(), cmd_shift),
-        "sel.inverse" | "ps.select.inverse" => ("i".into(), cmd_shift),
+        "ps.edit.transform.again" => ("t".into(), cmd_shift),
+        "ps.edit.color_settings" => ("k".into(), cmd_shift),
+        "ps.edit.keyboard_shortcuts" => ("k".into(), cmd_opt_shift),
+        "ps.edit.menus" => ("m".into(), cmd_opt_shift),
+        // Image menu
         "adj.levels" | "ps.image.adjustments.levels" => ("l".into(), cmd),
         "adj.curves" | "ps.image.adjustments.curves" => ("m".into(), cmd),
         "adj.hue_sat" | "ps.image.adjustments.hue_saturation" => ("u".into(), cmd),
         "adj.color_bal" | "ps.image.adjustments.color_balance" => ("b".into(), cmd),
+        "adj.bw" | "ps.image.adjustments.black_and_white" => ("b".into(), cmd_opt_shift),
         "adj.invert" | "ps.image.adjustments.invert" => ("i".into(), cmd),
         "adj.desaturate" | "ps.image.adjustments.desaturate" => ("u".into(), cmd_shift),
-        "layer.duplicate" | "ps.layer.duplicate_layer" => ("j".into(), cmd),
+        "image.auto_tone" => ("l".into(), cmd_shift),
+        "image.auto_contrast" => ("l".into(), cmd_opt_shift),
+        "image.auto_color" => ("b".into(), cmd_shift),
+        "image.size" | "ps.image.image_size" => ("i".into(), cmd_opt),
+        "image.canvas_size" | "ps.image.canvas_size" => ("c".into(), cmd_opt),
+        // Layer menu
         "ps.layer.new.layer" => ("n".into(), cmd_shift),
-        "ps.layer.merge_down" => ("e".into(), cmd),
+        "ps.layer.new.layer_via_copy" | "layer.duplicate" | "ps.layer.duplicate_layer" => {
+            ("j".into(), cmd)
+        }
+        "ps.layer.new.layer_via_cut" => ("j".into(), cmd_shift),
+        "ps.layer.create_clipping_mask" => ("g".into(), cmd_opt),
         "ps.layer.group_layers" => ("g".into(), cmd),
+        "ps.layer.ungroup_layers" => ("g".into(), cmd_shift),
+        "ps.layer.hide_layers" => (",".into(), cmd),
+        "ps.layer.arrange.bring_to_front" => ("]".into(), cmd_shift),
+        "ps.layer.arrange.bring_forward" => ("]".into(), cmd),
+        "ps.layer.arrange.send_backward" => ("[".into(), cmd),
+        "ps.layer.arrange.send_to_back" => ("[".into(), cmd_shift),
+        "ps.layer.lock_layers" => ("/".into(), cmd),
+        "ps.layer.merge_layers" | "ps.layer.merge_down" => ("e".into(), cmd),
+        "ps.layer.merge_visible" => ("e".into(), cmd_shift),
+        "ps.layer.stamp_down" => ("e".into(), cmd_opt),
+        "ps.layer.stamp_visible" => ("e".into(), cmd_opt_shift),
+        // Select menu
+        "sel.all" | "ps.select.all" => ("a".into(), cmd),
+        "sel.deselect" | "ps.select.deselect" => ("d".into(), cmd),
+        "sel.reselect" | "ps.select.reselect" => ("d".into(), cmd_shift),
+        "sel.inverse" | "ps.select.inverse" => ("i".into(), cmd_shift),
+        "ps.select.all_layers" => ("a".into(), cmd_opt),
+        "ps.select.find_layers" => ("f".into(), cmd_opt_shift),
+        "sel.select_and_mask" => ("r".into(), cmd_opt),
+        "sel.feather" => ("\u{f709}".into(), shift), // Shift+F6
+        // Filter menu
+        "ps.filter.last_filter" => ("f".into(), cmd_opt),
+        "filter.camera_raw" => ("a".into(), cmd_shift),
+        "filter.adaptive_wide_angle" => ("a".into(), cmd_opt_shift),
+        "ps.filter.lens_correction" => ("r".into(), cmd_shift),
+        "ps.filter.liquify" => ("x".into(), cmd_shift),
+        "ps.filter.vanishing_point" => ("v".into(), cmd_opt),
+        // View menu
         "view.fit" | "ps.view.fit_on_screen" => ("0".into(), cmd),
         "view.actual" | "ps.view.100" => ("1".into(), cmd),
         "view.zoom_in" | "ps.view.zoom_in" => ("=".into(), cmd),
         "view.zoom_out" | "ps.view.zoom_out" => ("-".into(), cmd),
+        "ps.view.proof_colors" => ("y".into(), cmd),
+        "ps.view.gamut_warning" => ("y".into(), cmd_shift),
+        "ps.view.extras" => ("h".into(), cmd_shift),
+        "ps.view.show.grid" => ("'".into(), cmd),
+        "ps.view.show.guides" => (";".into(), cmd),
         "view.rulers" | "ps.view.rulers" => ("r".into(), cmd),
+        "ps.view.snap" => (";".into(), cmd_shift),
+        "ps.view.guides.lock_guides" => (";".into(), cmd_opt),
+        // Window menu
+        "window.brush_settings" => ("\u{f708}".into(), NSEventModifierFlags::empty()), // F5
+        "window.color" => ("\u{f709}".into(), NSEventModifierFlags::empty()),          // F6
+        "window.layers" => ("\u{f70a}".into(), NSEventModifierFlags::empty()),         // F7
+        "window.info" => ("\u{f70b}".into(), NSEventModifierFlags::empty()),           // F8
+        "window.actions" => ("\u{f70c}".into(), opt),                                  // Opt+F9
         _ => parse_macos_shortcut(shortcut),
     }
 }

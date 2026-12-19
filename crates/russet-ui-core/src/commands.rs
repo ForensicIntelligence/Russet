@@ -51,9 +51,11 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
                     "ps.russet.settings.image_processing" => 9,
                     "ps.russet.settings.scratch_disks" => 10,
                     "ps.russet.settings.cursors" => 11,
-                    "ps.russet.settings.transparency_gamut" => 12,
-                    "ps.russet.settings.units_rulers" => 13,
-                    "ps.russet.settings.guides_grid_slices" => 14,
+                    "ps.russet.settings.transparency_and_gamut"
+                    | "ps.russet.settings.transparency_gamut" => 12,
+                    "ps.russet.settings.units_and_rulers" | "ps.russet.settings.units_rulers" => 13,
+                    "ps.russet.settings.guides_grid_and_slices"
+                    | "ps.russet.settings.guides_grid_slices" => 14,
                     "ps.russet.settings.plugins" => 15,
                     "ps.russet.settings.type" => 16,
                     "ps.russet.settings.enhanced_controls" => 17,
@@ -74,6 +76,13 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         }
         "ps.russet.about_photato" | "ps.russet.about_russet" | "help.about" => {
             return (CommandOutcome::OpenAbout, UpdateHints::default());
+        }
+        "ps.russet.about_plugins" => return open_dlg(session, DialogKind::PluginManager),
+        "file.clear_recent" => {
+            session.recent_files.items.clear();
+            session.recent_files.persist();
+            session.status_message = "Cleared recent files list".into();
+            return (CommandOutcome::Handled, UpdateHints::all());
         }
         "app.settings_ai"
         | "ps.russet.generated_results"
