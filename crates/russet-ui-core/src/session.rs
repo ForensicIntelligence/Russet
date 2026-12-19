@@ -452,6 +452,8 @@ pub struct RussetSession {
     rotate_drag: Option<(Point2, f32)>, // (start_screen, start_rot_rad)
     solo_layer_backup: Option<Vec<(LayerId, bool)>>,
     stroke_active: bool,
+    stroke_base_snapshot: Option<Arc<Surface>>,
+    stroke_alpha_accum: Vec<f32>,
     last_paint_pos: Option<Point2>,
     last_brush_endpoint: Option<Point2>,
     brush_axis_lock: Option<bool>,
@@ -696,6 +698,8 @@ impl RussetSession {
             rotate_drag: None,
             solo_layer_backup: None,
             stroke_active: false,
+            stroke_base_snapshot: None,
+            stroke_alpha_accum: Vec::new(),
             last_paint_pos: None,
             last_brush_endpoint: None,
             brush_axis_lock: None,
@@ -4485,6 +4489,7 @@ impl RussetSession {
             t if t.is_brush_tool() => {
                 if matches!(t, ActiveTool::CloneStamp | ActiveTool::HealingBrush) && mods.alt {
                     self.clone_source = Some(pt);
+                    self.clone_offset = None;
                     self.status_message =
                         format!("{} source set at ({:.0}, {:.0})", t.title(), pt.x, pt.y);
                 } else {
@@ -4493,6 +4498,9 @@ impl RussetSession {
                             self.clone_offset = Some(Vec2::new(src.x - pt.x, src.y - pt.y));
                         }
                     }
+                    // Capture a single pre-stroke snapshot + zeroed coverage accumulator so continuous
+                    // drags respect Photoshop's stroke-level Opacity ceiling and Clone Stamp never self-smears.
+                    self.begin_brush_stroke_buffer(tab_idx);
                     self.brush_axis_lock = None;
                     if mods.shift {
                         if let Some(prev) = self.last_brush_endpoint {
@@ -5045,6 +5053,8 @@ impl RussetSession {
 
         if self.stroke_active {
             self.stroke_active = false;
+            self.stroke_base_snapshot = None;
+            self.stroke_alpha_accum.clear();
             if let Some(ep) = self.last_paint_pos.take() {
                 self.last_brush_endpoint = Some(ep);
             }
@@ -5888,6 +5898,24 @@ impl RussetSession {
                     }
                 }
             }
+            // Live Adobe Photoshop Clone Stamp / Healing Brush tracking `+` source crosshair
+            if matches!(self.tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush) {
+                let src_pt_canvas = if self.stroke_active {
+                    self.last_paint_pos
+                        .zip(self.clone_offset)
+                        .map(|(p, off)| Point2::new(p.x + off.x, p.y + off.y))
+                } else if let (Some(hp_s), Some(off)) =
+                    (self.last_pointer_screen, self.clone_offset)
+                {
+                    let hp_c = screen_to_canvas(hp_s, center, doc_w, doc_h, zoom, rot);
+                    Some(Point2::new(hp_c.x + off.x, hp_c.y + off.y))
+                } else {
+                    self.clone_source
+                };
+                if let Some(sp_c) = src_pt_canvas {
+                    frame.clone_source_screen = Some(c2s(sp_c));
+                }
+            }
             // Live Blur Gallery Focal Pin Gizmo
             if self.active_dialog.as_ref().is_some_and(|d| {
                 matches!(
@@ -6265,6 +6293,29 @@ impl RussetSession {
         }
     }
 
+    fn begin_brush_stroke_buffer(&mut self, tab_idx: usize) {
+        self.stroke_base_snapshot = None;
+        self.stroke_alpha_accum.clear();
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let Some(aid) = tab.doc.active_layer_id else {
+            return;
+        };
+        let Some(layer) = tab.doc.layer(aid) else {
+            return;
+        };
+        if tab.editing_mask {
+            if let Some(ref mask) = layer.mask {
+                self.stroke_base_snapshot = Some(Arc::clone(mask));
+                self.stroke_alpha_accum = vec![0.0f32; (mask.width() * mask.height()) as usize];
+            }
+        } else if let LayerContent::Raster(ref surf) = layer.content {
+            self.stroke_base_snapshot = Some(Arc::clone(surf));
+            self.stroke_alpha_accum = vec![0.0f32; (surf.width() * surf.height()) as usize];
+        }
+    }
+
     fn stamp_dab_single(&mut self, pt: Point2) {
         let tool = self.tool;
         let radius = (self.brush.size * 0.5).max(0.5);
@@ -6273,8 +6324,10 @@ impl RussetSession {
         } else {
             self.brush.hardness.clamp(0.0, 1.0)
         };
-        let opacity = (self.brush.opacity * self.brush.flow).clamp(0.01, 1.0);
+        let stroke_opacity = self.brush.opacity.clamp(0.01, 1.0);
+        let flow = self.brush.flow.clamp(0.01, 1.0);
         let fg = self.fg_color;
+        let bg = self.bg_color;
         let is_erase = matches!(tool, ActiveTool::Eraser | ActiveTool::BackgroundEraser);
         let is_clone = matches!(tool, ActiveTool::CloneStamp | ActiveTool::HealingBrush);
         let clone_off = self.clone_offset;
@@ -6287,6 +6340,11 @@ impl RussetSession {
         let Some(aid) = tab.doc.active_layer_id else {
             return;
         };
+        let is_background_layer = tab
+            .doc
+            .layers
+            .first()
+            .is_some_and(|l| l.id == aid && l.name.eq_ignore_ascii_case("Background"));
         let Some(layer) = tab.doc.layer_mut(aid) else {
             return;
         };
@@ -6339,12 +6397,22 @@ impl RussetSession {
                                         }
                                     })
                                     .unwrap_or(1.0);
-                                let a = (falloff * opacity * sel_w).clamp(0.0, 1.0);
-                                if a <= 0.0 {
+                                let dab_a = (falloff * flow * sel_w).clamp(0.0, 1.0);
+                                if dab_a <= 0.0 {
                                     continue;
                                 }
-                                let p = ((y as u32 * w as u32 + x as u32) as usize) * 4;
-                                let nv = (b[p] as f32 * (1.0 - a) + target_v * a)
+                                let p_idx = (y as u32 * w as u32 + x as u32) as usize;
+                                let p = p_idx * 4;
+                                let (base_v, eff_a) = if let (Some(base), Some(acc_slot)) = (
+                                    self.stroke_base_snapshot.as_ref(),
+                                    self.stroke_alpha_accum.get_mut(p_idx),
+                                ) {
+                                    *acc_slot = (*acc_slot + dab_a * (1.0 - *acc_slot)).min(1.0);
+                                    (base.bytes()[p] as f32, *acc_slot * stroke_opacity)
+                                } else {
+                                    (b[p] as f32, (dab_a * stroke_opacity).min(1.0))
+                                };
+                                let nv = (base_v * (1.0 - eff_a) + target_v * eff_a)
                                     .round()
                                     .clamp(0.0, 255.0)
                                     as u8;
@@ -6379,10 +6447,59 @@ impl RussetSession {
         if x0 > x1 || y0 > y1 {
             return;
         }
-        let src_snapshot = if is_clone { Some(surf.clone()) } else { None };
+        let use_stroke_accum = self
+            .stroke_base_snapshot
+            .as_ref()
+            .is_some_and(|s| s.width() as i32 == w && s.height() as i32 == h)
+            && self.stroke_alpha_accum.len() == (w as usize * h as usize);
+        let clone_fallback = if is_clone && !use_stroke_accum {
+            Some(surf.clone())
+        } else {
+            None
+        };
         let b = surf.bytes_mut();
         let inner = radius * hardness;
         let feather = (radius - inner).max(1e-4);
+
+        let sample_bilinear = |snap: &Surface, sx: f32, sy: f32| -> [f32; 4] {
+            let sw = snap.width() as i32;
+            let sh = snap.height() as i32;
+            let cx = sx.clamp(0.0, (sw - 1) as f32);
+            let cy = sy.clamp(0.0, (sh - 1) as f32);
+            let ix0 = cx.floor() as i32;
+            let iy0 = cy.floor() as i32;
+            let ix1 = (ix0 + 1).min(sw - 1);
+            let iy1 = (iy0 + 1).min(sh - 1);
+            let fx = cx - ix0 as f32;
+            let fy = cy - iy0 as f32;
+            let sb = snap.bytes();
+            let i00 = ((iy0 * sw + ix0) as usize) * 4;
+            let i10 = ((iy0 * sw + ix1) as usize) * 4;
+            let i01 = ((iy1 * sw + ix0) as usize) * 4;
+            let i11 = ((iy1 * sw + ix1) as usize) * 4;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            [
+                sb[i00] as f32 * w00
+                    + sb[i10] as f32 * w10
+                    + sb[i01] as f32 * w01
+                    + sb[i11] as f32 * w11,
+                sb[i00 + 1] as f32 * w00
+                    + sb[i10 + 1] as f32 * w10
+                    + sb[i01 + 1] as f32 * w01
+                    + sb[i11 + 1] as f32 * w11,
+                sb[i00 + 2] as f32 * w00
+                    + sb[i10 + 2] as f32 * w10
+                    + sb[i01 + 2] as f32 * w01
+                    + sb[i11 + 2] as f32 * w11,
+                sb[i00 + 3] as f32 * w00
+                    + sb[i10 + 3] as f32 * w10
+                    + sb[i01 + 3] as f32 * w01
+                    + sb[i11 + 3] as f32 * w11,
+            ]
+        };
 
         for y in y0..=y1 {
             for x in x0..=x1 {
@@ -6408,42 +6525,81 @@ impl RussetSession {
                         }
                     })
                     .unwrap_or(1.0);
-                let a = opacity * falloff * sel_w;
-                if a <= 0.0 {
+                let dab_a = (flow * falloff * sel_w).clamp(0.0, 1.0);
+                if dab_a <= 0.0 {
                     continue;
                 }
-                let idx = ((y * w + x) as usize) * 4;
+                let p_idx = (y * w + x) as usize;
+                let idx = p_idx * 4;
+                let (base_px, a) = if use_stroke_accum {
+                    let acc = &mut self.stroke_alpha_accum[p_idx];
+                    *acc = (*acc + dab_a * (1.0 - *acc)).min(1.0);
+                    let sb = self.stroke_base_snapshot.as_ref().unwrap().bytes();
+                    (
+                        [sb[idx], sb[idx + 1], sb[idx + 2], sb[idx + 3]],
+                        (*acc * stroke_opacity).clamp(0.0, 1.0),
+                    )
+                } else {
+                    (
+                        [b[idx], b[idx + 1], b[idx + 2], b[idx + 3]],
+                        (dab_a * stroke_opacity).clamp(0.0, 1.0),
+                    )
+                };
+
                 if is_erase {
-                    b[idx + 3] = (b[idx + 3] as f32 * (1.0 - a)).round() as u8;
-                } else if let (Some(snap), Some(off)) = (&src_snapshot, clone_off) {
-                    let sx = ((x as f32 + off.x).round() as i32).clamp(0, w - 1) as u32;
-                    let sy = ((y as f32 + off.y).round() as i32).clamp(0, h - 1) as u32;
-                    let sp = snap.get_pixel(sx, sy);
-                    let inv = 1.0 - a;
-                    b[idx] = (b[idx] as f32 * inv + sp[0] as f32 * a).round() as u8;
-                    b[idx + 1] = (b[idx + 1] as f32 * inv + sp[1] as f32 * a).round() as u8;
-                    b[idx + 2] = (b[idx + 2] as f32 * inv + sp[2] as f32 * a).round() as u8;
-                    b[idx + 3] = (b[idx + 3] as f32 * inv + sp[3] as f32 * a).round() as u8;
+                    if is_background_layer {
+                        // Photoshop Background layer erase paints with Background Color (keeps alpha opaque).
+                        let inv = 1.0 - a;
+                        b[idx] = (base_px[0] as f32 * inv + bg[0] as f32 * a).round() as u8;
+                        b[idx + 1] = (base_px[1] as f32 * inv + bg[1] as f32 * a).round() as u8;
+                        b[idx + 2] = (base_px[2] as f32 * inv + bg[2] as f32 * a).round() as u8;
+                        b[idx + 3] = base_px[3];
+                    } else {
+                        b[idx + 3] = (base_px[3] as f32 * (1.0 - a)).round() as u8;
+                    }
+                } else if is_clone {
+                    if let (Some(snap), Some(off)) = (
+                        self.stroke_base_snapshot
+                            .as_deref()
+                            .or(clone_fallback.as_ref()),
+                        clone_off,
+                    ) {
+                        let sp = sample_bilinear(snap, x as f32 + off.x, y as f32 + off.y);
+                        let inv = 1.0 - a;
+                        b[idx] = (base_px[0] as f32 * inv + sp[0] * a).round() as u8;
+                        b[idx + 1] = (base_px[1] as f32 * inv + sp[1] * a).round() as u8;
+                        b[idx + 2] = (base_px[2] as f32 * inv + sp[2] * a).round() as u8;
+                        b[idx + 3] = (base_px[3] as f32 * inv + sp[3] * a).round() as u8;
+                    }
                 } else {
                     let inv = 1.0 - a;
                     let col = match tool {
                         ActiveTool::Dodge => [
-                            (b[idx] as f32 * 1.15).min(255.0) as u8,
-                            (b[idx + 1] as f32 * 1.15).min(255.0) as u8,
-                            (b[idx + 2] as f32 * 1.15).min(255.0) as u8,
+                            (base_px[0] as f32 * 1.15).min(255.0) as u8,
+                            (base_px[1] as f32 * 1.15).min(255.0) as u8,
+                            (base_px[2] as f32 * 1.15).min(255.0) as u8,
                         ],
                         ActiveTool::Burn => [
-                            (b[idx] as f32 * 0.85) as u8,
-                            (b[idx + 1] as f32 * 0.85) as u8,
-                            (b[idx + 2] as f32 * 0.85) as u8,
+                            (base_px[0] as f32 * 0.85) as u8,
+                            (base_px[1] as f32 * 0.85) as u8,
+                            (base_px[2] as f32 * 0.85) as u8,
                         ],
                         _ => fg,
                     };
-                    b[idx] = (b[idx] as f32 * inv + col[0] as f32 * a).round() as u8;
-                    b[idx + 1] = (b[idx + 1] as f32 * inv + col[1] as f32 * a).round() as u8;
-                    b[idx + 2] = (b[idx + 2] as f32 * inv + col[2] as f32 * a).round() as u8;
-                    b[idx + 3] =
-                        (b[idx + 3] as f32 + (255.0 - b[idx + 3] as f32) * a).round() as u8;
+                    let out_a = base_px[3] as f32 / 255.0;
+                    let res_a = a + out_a * inv;
+                    if res_a > 1e-4 {
+                        b[idx] = ((col[0] as f32 * a + base_px[0] as f32 * out_a * inv) / res_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        b[idx + 1] = ((col[1] as f32 * a + base_px[1] as f32 * out_a * inv) / res_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        b[idx + 2] = ((col[2] as f32 * a + base_px[2] as f32 * out_a * inv) / res_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        b[idx + 3] = (res_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
         }

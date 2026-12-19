@@ -76,6 +76,8 @@ pub struct OverlayFrame {
     pub live_ants_polylines: Vec<(Vec<Point2>, bool)>,
     /// Live brush outline ring on canvas hover `(center_screen, radius_px)`.
     pub brush_ring: Option<(Point2, f32)>,
+    /// Live Adobe Photoshop Clone Stamp / Healing Brush tracking source `+` crosshair in screen coordinates.
+    pub clone_source_screen: Option<Point2>,
     /// Live Gradient or Ruler vector line `(start_screen, end_screen)`.
     pub vector_line: Option<(Point2, Point2)>,
     /// Active Crop rectangle in screen coordinates.

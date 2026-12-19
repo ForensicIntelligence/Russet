@@ -1584,4 +1584,94 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&tmp_uxp);
     }
+
+    #[test]
+    fn photoshop_brush_opacity_ceiling_eraser_and_clone_crosshair_parity() {
+        let mut s = test_session();
+        let vp = Vec2::new(600.0, 600.0);
+        let tab = &s.tabs[0];
+        let center = Point2::new(vp.x * 0.5 + tab.pan.x, vp.y * 0.5 + tab.pan.y);
+        let z = tab.zoom;
+        let rot = tab.view_rotation_rad;
+        let pt = |x: f32, y: f32| canvas_to_screen(x, y, center, 128.0, 128.0, z, rot);
+
+        // 1. Continuous 50% opacity brush drag must NEVER exceed 50% opacity mid-stroke (PS parity)
+        s.select_tool(ActiveTool::Brush);
+        s.fg_color = [255, 0, 0];
+        s.brush.size = 16.0;
+        s.brush.hardness = 1.0;
+        s.brush.opacity = 0.5;
+        s.brush.flow = 1.0;
+        let _ = s.on_pointer_down(
+            0,
+            pt(20.0, 64.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        for step in 1..=10 {
+            let _ = s.on_pointer_move(
+                0,
+                pt(20.0 + step as f32 * 4.0, 64.0),
+                vp,
+                Modifiers::default(),
+            );
+        }
+        let _ = s.on_pointer_up(0, pt(60.0, 64.0), vp, Modifiers::default());
+        let px = s.tabs[0].doc.layers[0]
+            .raster_surface()
+            .unwrap()
+            .get_pixel(40, 64);
+        // Base red is 40, fg red is 255 -> 50% opacity gives ~148, NOT 255!
+        assert!(
+            (px[0] as i32 - 148).abs() <= 3,
+            "50% opacity continuous brush drag must stay at 50% (~148), got {}",
+            px[0]
+        );
+
+        // 2. Background layer eraser paints with Background Color while keeping alpha opaque (255)
+        s.select_tool(ActiveTool::Eraser);
+        s.bg_color = [250, 250, 250];
+        s.brush.opacity = 1.0;
+        let _ = s.on_pointer_down(
+            0,
+            pt(90.0, 64.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(0, pt(90.0, 64.0), vp, Modifiers::default());
+        let er_bg = s.tabs[0].doc.layers[0]
+            .raster_surface()
+            .unwrap()
+            .get_pixel(90, 64);
+        assert_eq!(er_bg, [250, 250, 250, 255]);
+
+        // 3. Clone Stamp Alt-click sets source and emits live tracking `+` crosshair during drag
+        s.select_tool(ActiveTool::CloneStamp);
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let _ = s.on_pointer_down(0, pt(90.0, 64.0), vp, PointerButton::Primary, alt);
+        let _ = s.on_pointer_up(0, pt(90.0, 64.0), vp, alt);
+        let _ = s.on_pointer_down(
+            0,
+            pt(30.0, 30.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let ov = s.overlay_frame(0, vp);
+        assert!(
+            ov.clone_source_screen.is_some(),
+            "Clone Stamp must emit live tracking `+` crosshair overlay while stamping"
+        );
+        let _ = s.on_pointer_up(0, pt(30.0, 30.0), vp, Modifiers::default());
+        let stamped = s.tabs[0].doc.layers[0]
+            .raster_surface()
+            .unwrap()
+            .get_pixel(30, 30);
+        assert_eq!(stamped, [250, 250, 250, 255]);
+    }
 }

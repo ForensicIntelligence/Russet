@@ -573,6 +573,27 @@ impl RussetCanvasView {
                 }
             }
 
+            // Live Adobe Photoshop Clone Stamp / Healing Brush tracking `+` source crosshair
+            if let Some(cs) = ov.clone_source_screen {
+                let arm = 7.5f64;
+                let back = NSBezierPath::bezierPath();
+                back.setLineWidth(2.6);
+                back.moveToPoint(NSPoint::new(cs.x as f64 - arm, cs.y as f64));
+                back.lineToPoint(NSPoint::new(cs.x as f64 + arm, cs.y as f64));
+                back.moveToPoint(NSPoint::new(cs.x as f64, cs.y as f64 - arm));
+                back.lineToPoint(NSPoint::new(cs.x as f64, cs.y as f64 + arm));
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.85).setStroke();
+                back.stroke();
+                let fore = NSBezierPath::bezierPath();
+                fore.setLineWidth(1.2);
+                fore.moveToPoint(NSPoint::new(cs.x as f64 - arm + 0.5, cs.y as f64));
+                fore.lineToPoint(NSPoint::new(cs.x as f64 + arm - 0.5, cs.y as f64));
+                fore.moveToPoint(NSPoint::new(cs.x as f64, cs.y as f64 - arm + 0.5));
+                fore.lineToPoint(NSPoint::new(cs.x as f64, cs.y as f64 + arm - 0.5));
+                NSColor::whiteColor().setStroke();
+                fore.stroke();
+            }
+
             // Live Adobe Photoshop modifier cursor badge (+, -, x, Copy, Eyedropper, CloseLoop, Constrain, Center, BG)
             if ov.cursor_badge != CursorBadge::None {
                 if let Some(cp) = ov.cursor_pos {
