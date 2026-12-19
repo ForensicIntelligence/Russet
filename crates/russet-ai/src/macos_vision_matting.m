@@ -359,3 +359,20 @@ int russet_macos_birefnet_matte(
         return 1;
     }
 }
+
+int russet_macos_compile_mlpackage(const char *src_mlpackage, const char *dst_mlmodelc) {
+    if (!src_mlpackage || !dst_mlmodelc) return 0;
+    @autoreleasepool {
+        NSURL *srcURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:src_mlpackage]];
+        NSURL *dstURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dst_mlmodelc]];
+        NSError *err = nil;
+        NSURL *compiled = [MLModel compileModelAtURL:srcURL error:&err];
+        if (compiled == nil || err != nil) return 0;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:dstURL.path]) {
+            [fm removeItemAtURL:dstURL error:nil];
+        }
+        BOOL ok = [fm copyItemAtURL:compiled toURL:dstURL error:&err];
+        return ok ? 1 : 0;
+    }
+}

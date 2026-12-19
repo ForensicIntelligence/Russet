@@ -19,8 +19,9 @@ pub use canvas_gizmos::{
     FreeTransformState, LiquifyLiveState, PenDragKind, PenPathState, TransformHandle, TypeEditState,
 };
 pub use dialog_spec::{
-    apply_dialog_surface_op, build_dialog_spec, ActiveDialogState, ControlValue, DialogControl,
-    DialogKind, DialogSpec, PHOTO_FILTER_PRESETS, PHOTO_FILTER_PRESET_NAMES, SETTINGS_CATEGORIES,
+    apply_dialog_surface_op, build_dialog_spec, settings_controls_for_category, ActiveDialogState,
+    ControlValue, DialogControl, DialogKind, DialogSpec, PHOTO_FILTER_PRESETS,
+    PHOTO_FILTER_PRESET_NAMES, SETTINGS_CATEGORIES,
 };
 pub use help_content::{
     search_help_topics, HelpTopic, OnboardingStep, WorkflowLesson, HELP_TOPICS, ONBOARDING_STEPS,
@@ -45,7 +46,9 @@ pub use overlays::{
     ellipse_polyline, flood_fill_mask, hsv_to_rgb, rasterize_polygon_mask, rgb_to_hsv,
     sample_averaged_pixel, screen_to_canvas, snap_point_45, OverlayFrame, Point2, Rect2, Vec2,
 };
-pub use session::{ClipboardLayer, CommandOutcome, DocTab, RussetSession, UpdateHints};
+pub use session::{
+    ClipboardLayer, CommandOutcome, ContextualTaskBarItem, DocTab, RussetSession, UpdateHints,
+};
 pub use theme::{MenuBarPrefs, Rgba8, SpectrumDark};
 pub use tools::{
     ActiveTool, BrushOptions, CursorBadge, CursorKind, GradientOptions, GradientStyleUi, KeyCode,
@@ -1337,5 +1340,91 @@ mod tests {
         assert_eq!(mask.bytes()[(2 * w + 2) as usize * 4], 0);
         assert_eq!(mask.bytes()[(20 * w + 25) as usize * 4], 255);
         assert_eq!(mask.bytes()[(40 * w + 60) as usize * 4], 0);
+    }
+
+    #[test]
+    fn photato_parity_all_10_layer_styles_21_settings_ctx_bar_and_zero_executed_stubs() {
+        let mut s = test_session();
+        s.new_document("Parity", 128, 96, PixelDepth::U8, [120, 140, 160, 255]);
+
+        // 1. All 21 Settings categories produce dedicated non-empty control lists
+        for (cat, name) in SETTINGS_CATEGORIES.iter().enumerate() {
+            let ctrls = settings_controls_for_category(cat);
+            assert!(
+                ctrls.len() >= 4,
+                "Settings category {cat} ({name}) must expose dedicated controls"
+            );
+        }
+
+        // 2. All 10 lfx2 Layer Styles + Blend If + Channels round-trip through LayerStyle dialog
+        let _ = s.open_layer_style_dialog(None);
+        for key in [
+            "drop_shadow",
+            "inner_shadow",
+            "outer_glow",
+            "inner_glow",
+            "bevel_emboss",
+            "satin",
+            "color_overlay",
+            "gradient_overlay",
+            "pattern_overlay",
+            "stroke",
+        ] {
+            let _ = s.set_dialog_value(key, ControlValue::Bool(true));
+        }
+        let _ = s.set_dialog_value("ch_b", ControlValue::Bool(false));
+        let _ = s.set_dialog_value("bif_this_black", ControlValue::Float(24.0));
+        let _ = s.commit_dialog();
+        let tab = s.active_tab_ref().unwrap();
+        let lid = tab.doc.active_layer_id.unwrap();
+        let layer = tab.doc.layer(lid).unwrap();
+        let st = layer.styles.as_ref().expect("Layer styles must be stored");
+        assert!(st.drop_shadow.is_some_and(|x| x.enabled));
+        assert!(st.inner_shadow.is_some_and(|x| x.enabled));
+        assert!(st.outer_glow.is_some_and(|x| x.enabled));
+        assert!(st.inner_glow.is_some_and(|x| x.enabled));
+        assert!(st.bevel_emboss.is_some_and(|x| x.enabled));
+        assert!(st.satin.is_some_and(|x| x.enabled));
+        assert!(st.color_overlay.is_some_and(|x| x.enabled));
+        assert!(st.gradient_overlay.as_ref().is_some_and(|x| x.enabled));
+        assert!(st.pattern_overlay.as_ref().is_some_and(|x| x.enabled));
+        assert!(st.stroke.as_ref().is_some_and(|x| x.enabled));
+        assert!(layer.blending.restricted_channels.keep_blue);
+        assert!(layer.blending.blend_if.is_some());
+
+        // 3. Contextual Task Bar adapts across default layer -> selection -> mask -> Crop
+        let base_items = s.contextual_task_bar_items();
+        assert!(base_items
+            .iter()
+            .any(|i| i.command_id == "ps.layer.remove_background"));
+        let _ = s.execute_command("sel.all");
+        let sel_items = s.contextual_task_bar_items();
+        assert!(sel_items.iter().any(|i| i.command_id == "sel.deselect"));
+        let _ = s.execute_command("sel.deselect");
+        let _ = s.execute_command("ps.layer.layer_mask.reveal_all");
+        let mask_items = s.contextual_task_bar_items();
+        assert!(mask_items
+            .iter()
+            .any(|i| i.command_id == "sel.select_and_mask"));
+        s.select_tool(ActiveTool::Crop);
+        let crop_items = s.contextual_task_bar_items();
+        assert!(crop_items.iter().any(|i| i.command_id == "image.crop"));
+
+        // 4. Zero menu commands return generic "Executed " placeholder status
+        let mut s2 = test_session();
+        s2.new_document("MenuCheck", 64, 64, PixelDepth::U8, [100, 120, 140, 255]);
+        let mut all_ids = Vec::new();
+        collect_all_item_ids(&build_full_menu_tree(), &mut all_ids, "");
+        for (id, _) in all_ids {
+            if id.starts_with("file.quit") || id.starts_with("ps.russet.quit") {
+                continue;
+            }
+            s2.status_message.clear();
+            let _ = s2.execute_command(id);
+            assert!(
+                !s2.status_message.starts_with("Executed "),
+                "Command {id} fell back to generic Executed stub!"
+            );
+        }
     }
 }

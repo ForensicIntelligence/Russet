@@ -49,9 +49,9 @@ const TBM_GETPOS: u32 = WM_USER;
 use russet_core::{BlendMode, LayerId};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
-    build_full_menu_tree, ActiveTool, CommandOutcome, ControlValue, DialogKind, GradientStyleUi,
-    MenuBarPrefs, MenuNode, NewDocCategory, Point2, PropertyControl, PropertyValue, RussetSession,
-    SelectionCombineMode, SpectrumDark, UpdateHints,
+    build_full_menu_tree, hsv_to_rgb, rgb_to_hsv, ActiveTool, CommandOutcome, ControlValue,
+    DialogKind, GradientStyleUi, MenuBarPrefs, MenuNode, NewDocCategory, Point2, PropertyControl,
+    PropertyValue, RussetSession, SelectionCombineMode, SpectrumDark, UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -110,6 +110,13 @@ const ID_PROP_SLIDER_BASE: isize = 7500;
 const ID_PROP_TOGGLE_BASE: isize = 7600;
 const ID_PROP_CHOICE_BASE: isize = 7700;
 const ID_PROP_ACTION_BASE: isize = 7800;
+const ID_CTX_BAR_BASE: isize = 7900;
+const ID_TIMELINE_PLAY: isize = 7950;
+const ID_TIMELINE_ADD: isize = 7951;
+const ID_TIMELINE_DEL: isize = 7952;
+const ID_COLOR_HUE: isize = 7960;
+const ID_COLOR_SAT: isize = 7961;
+const ID_COLOR_VAL: isize = 7962;
 
 thread_local! {
     static WIN_APP: RefCell<Option<WinAppState>> = const { RefCell::new(None) };
@@ -179,6 +186,11 @@ pub struct WinAppState {
     pub rail_hwnd: HWND,
     pub tabbar_hwnd: HWND,
     pub main_canvas_hwnd: HWND,
+    pub ctx_bar_hwnd: HWND,
+    pub ctx_bar_children: Vec<HWND>,
+    pub ctx_bar_cmds: Vec<String>,
+    pub timeline_hwnd: HWND,
+    pub timeline_children: Vec<HWND>,
     pub dock_hwnd: HWND,
     pub dock_body_hwnd: HWND,
     pub status_hwnd: HWND,
@@ -826,14 +838,48 @@ impl WinAppState {
             );
 
             let center_w = (w - rail_w - dock_w).max(160);
+            let show_home = self.session.is_home_visible();
+            let ctx_items = self.session.contextual_task_bar_items();
+            let ctx_h = if !show_home && !ctx_items.is_empty() {
+                34
+            } else {
+                0
+            };
+            let timeline_h = if !show_home && self.session.show_timeline {
+                38
+            } else {
+                0
+            };
+            let canvas_h = (body_h - tab_h - ctx_h - timeline_h).max(60);
             let _ = MoveWindow(self.tabbar_hwnd, rail_w, body_y, center_w, tab_h, true);
             let _ = MoveWindow(
                 self.main_canvas_hwnd,
                 rail_w,
                 body_y + tab_h,
                 center_w,
-                (body_h - tab_h).max(60),
+                canvas_h,
                 true,
+            );
+            let _ = MoveWindow(
+                self.ctx_bar_hwnd,
+                rail_w,
+                body_y + tab_h + canvas_h,
+                center_w,
+                ctx_h,
+                true,
+            );
+            let _ = ShowWindow(self.ctx_bar_hwnd, if ctx_h > 0 { SW_SHOW } else { SW_HIDE });
+            let _ = MoveWindow(
+                self.timeline_hwnd,
+                rail_w,
+                body_y + tab_h + canvas_h + ctx_h,
+                center_w,
+                timeline_h,
+                true,
+            );
+            let _ = ShowWindow(
+                self.timeline_hwnd,
+                if timeline_h > 0 { SW_SHOW } else { SW_HIDE },
             );
 
             let _ = MoveWindow(
@@ -875,12 +921,117 @@ impl WinAppState {
     pub fn refresh_chrome(&mut self) {
         self.layout_all();
         self.refresh_options_labels();
+        self.rebuild_contextual_task_bar();
+        self.rebuild_timeline_bar();
         self.rebuild_dock_body();
         self.refresh_status_bar();
         unsafe {
             let _ = InvalidateRect(self.rail_hwnd, None, true);
             let _ = InvalidateRect(self.tabbar_hwnd, None, true);
             let _ = InvalidateRect(self.in_app_menu_hwnd, None, true);
+        }
+    }
+
+    fn rebuild_contextual_task_bar(&mut self) {
+        unsafe {
+            for h in self.ctx_bar_children.drain(..) {
+                let _ = DestroyWindow(h);
+            }
+            self.ctx_bar_cmds.clear();
+            let items = self.session.contextual_task_bar_items();
+            if self.session.is_home_visible() || items.is_empty() {
+                return;
+            }
+            let btn_cls = utf16_null("BUTTON");
+            let font_wp = WPARAM(self.ui_font.0 as usize);
+            let mut x = 12i32;
+            for (i, item) in items.iter().enumerate() {
+                let bw = ((item.label.len() as i32) * 7 + 22).max(84);
+                self.ctx_bar_cmds.push(item.command_id.to_string());
+                let t = utf16_null(item.label);
+                if let Ok(b) = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(btn_cls.as_ptr()),
+                    PCWSTR(t.as_ptr()),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                    x,
+                    5,
+                    bw,
+                    24,
+                    self.ctx_bar_hwnd,
+                    HMENU((ID_CTX_BAR_BASE + i as isize) as *mut _),
+                    self.hinst,
+                    None,
+                ) {
+                    SendMessageW(b, WM_SETFONT, font_wp, LPARAM(1));
+                    self.ctx_bar_children.push(b);
+                }
+                x += bw + 6;
+            }
+        }
+    }
+
+    fn rebuild_timeline_bar(&mut self) {
+        unsafe {
+            for h in self.timeline_children.drain(..) {
+                let _ = DestroyWindow(h);
+            }
+            if !self.session.show_timeline || self.session.is_home_visible() {
+                return;
+            }
+            let static_cls = utf16_null("STATIC");
+            let btn_cls = utf16_null("BUTTON");
+            let font_wp = WPARAM(self.ui_font.0 as usize);
+            let info = utf16_null(&format!(
+                "Timeline: {} frames @ {} fps",
+                self.session.timeline_frame_count, self.session.timeline_fps
+            ));
+            if let Ok(lh) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(static_cls.as_ptr()),
+                PCWSTR(info.as_ptr()),
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                12,
+                10,
+                200,
+                18,
+                self.timeline_hwnd,
+                None,
+                self.hinst,
+                None,
+            ) {
+                SendMessageW(lh, WM_SETFONT, font_wp, LPARAM(1));
+                self.timeline_children.push(lh);
+            }
+            let play_lbl = if self.session.timeline_playing {
+                "Stop"
+            } else {
+                "Play"
+            };
+            for (lbl, id, bx, bw) in [
+                (play_lbl, ID_TIMELINE_PLAY, 220, 64),
+                ("+ Frame", ID_TIMELINE_ADD, 290, 74),
+                ("Del", ID_TIMELINE_DEL, 370, 56),
+            ] {
+                let t = utf16_null(lbl);
+                if let Ok(b) = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(btn_cls.as_ptr()),
+                    PCWSTR(t.as_ptr()),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                    bx,
+                    7,
+                    bw,
+                    24,
+                    self.timeline_hwnd,
+                    HMENU(id as *mut _),
+                    self.hinst,
+                    None,
+                ) {
+                    SendMessageW(b, WM_SETFONT, font_wp, LPARAM(1));
+                    self.timeline_children.push(b);
+                }
+            }
         }
     }
 
@@ -1409,6 +1560,55 @@ impl WinAppState {
                             self.dock_children.push(b);
                         }
                     }
+                    let (h0, s0, v0) = rgb_to_hsv(fg[0], fg[1], fg[2]);
+                    let track_cls = utf16_null("msctls_trackbar32");
+                    for (row_idx, (lbl, id, max_v, cur_v)) in [
+                        ("H", ID_COLOR_HUE, 360, h0.round() as i32),
+                        ("S", ID_COLOR_SAT, 100, (s0 * 100.0).round() as i32),
+                        ("B", ID_COLOR_VAL, 100, (v0 * 100.0).round() as i32),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let ry = 66 + row_idx as i32 * 24;
+                        let lt = utf16_null(lbl);
+                        if let Ok(lh) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            PCWSTR(static_cls.as_ptr()),
+                            PCWSTR(lt.as_ptr()),
+                            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                            10,
+                            ry + 2,
+                            18,
+                            18,
+                            self.dock_body_hwnd,
+                            None,
+                            self.hinst,
+                            None,
+                        ) {
+                            SendMessageW(lh, WM_SETFONT, font_wp, LPARAM(1));
+                            self.dock_children.push(lh);
+                        }
+                        if let Ok(sl) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            PCWSTR(track_cls.as_ptr()),
+                            PCWSTR::null(),
+                            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+                            30,
+                            ry,
+                            w - 40,
+                            22,
+                            self.dock_body_hwnd,
+                            HMENU(*id as *mut _),
+                            self.hinst,
+                            None,
+                        ) {
+                            SendMessageW(sl, TBM_SETRANGEMIN, WPARAM(0), LPARAM(0));
+                            SendMessageW(sl, TBM_SETRANGEMAX, WPARAM(0), LPARAM(*max_v as isize));
+                            SendMessageW(sl, TBM_SETPOS, WPARAM(1), LPARAM(*cur_v as isize));
+                            self.dock_children.push(sl);
+                        }
+                    }
                     for (i, &(name, _)) in spectrum_swatches().iter().enumerate() {
                         let r = i as i32 / 3;
                         let c = i as i32 % 3;
@@ -1419,7 +1619,7 @@ impl WinAppState {
                             PCWSTR(t.as_ptr()),
                             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
                             10 + c * 82,
-                            72 + r * 28,
+                            144 + r * 28,
                             78,
                             24,
                             self.dock_body_hwnd,
@@ -2288,6 +2488,38 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
         )
         .map_err(|e| format!("dock_body: {e}"))?;
 
+        let ctx_bar_hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(static_cls.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_CHILD.0 | WS_CLIPCHILDREN.0),
+            46,
+            h - 58,
+            w - 316,
+            34,
+            main_hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .map_err(|e| format!("ctx_bar: {e}"))?;
+
+        let timeline_hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(static_cls.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_CHILD.0 | WS_CLIPCHILDREN.0),
+            46,
+            h - 62,
+            w - 316,
+            38,
+            main_hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .map_err(|e| format!("timeline: {e}"))?;
+
         let status_hwnd = create_child_label(
             hinst,
             main_hwnd,
@@ -2336,6 +2568,11 @@ pub fn run_native_windows(engine: ComputeEngine, cfg: LaunchConfig) -> Result<()
                 rail_hwnd,
                 tabbar_hwnd,
                 main_canvas_hwnd,
+                ctx_bar_hwnd,
+                ctx_bar_children: Vec::new(),
+                ctx_bar_cmds: Vec::new(),
+                timeline_hwnd,
+                timeline_children: Vec::new(),
                 dock_hwnd,
                 dock_body_hwnd,
                 status_hwnd,
@@ -2603,6 +2840,20 @@ unsafe extern "system" fn main_wnd_proc(
                             .set_layer_opacity(lid, (pos / 100.0).clamp(0.0, 1.0));
                         app.invalidate_all_canvases();
                     }
+                }
+                ID_COLOR_HUE | ID_COLOR_SAT | ID_COLOR_VAL => {
+                    let (mut ch, mut cs, mut cv) = rgb_to_hsv(
+                        app.session.fg_color[0],
+                        app.session.fg_color[1],
+                        app.session.fg_color[2],
+                    );
+                    match id {
+                        ID_COLOR_HUE => ch = pos.clamp(0.0, 359.9),
+                        ID_COLOR_SAT => cs = (pos / 100.0).clamp(0.0, 1.0),
+                        _ => cv = (pos / 100.0).clamp(0.0, 1.0),
+                    }
+                    app.session.fg_color = hsv_to_rgb(ch, cs, cv);
+                    app.invalidate_all_canvases();
                 }
                 _ if (ID_PROP_SLIDER_BASE..ID_PROP_TOGGLE_BASE).contains(&id) => {
                     let idx = (id - ID_PROP_SLIDER_BASE) as usize;
@@ -2949,7 +3200,7 @@ unsafe extern "system" fn main_wnd_proc(
                             app.invalidate_all_canvases();
                         }
                     }
-                } else if (ID_PROP_ACTION_BASE..ID_PROP_ACTION_BASE + 100).contains(&iid) {
+                } else if (ID_PROP_ACTION_BASE..ID_CTX_BAR_BASE).contains(&iid) {
                     let idx = (iid - ID_PROP_ACTION_BASE) as usize;
                     if let Some(key) = app.prop_keys.get(idx).cloned() {
                         if app
@@ -2960,6 +3211,27 @@ unsafe extern "system" fn main_wnd_proc(
                             app.invalidate_all_canvases();
                         }
                     }
+                } else if (ID_CTX_BAR_BASE..ID_TIMELINE_PLAY).contains(&iid) {
+                    let idx = (iid - ID_CTX_BAR_BASE) as usize;
+                    if let Some(cmd) = app.ctx_bar_cmds.get(idx).cloned() {
+                        let (o, h) = app.session.execute_command(&cmd);
+                        app.handle_command_outcome(o, h);
+                    }
+                } else if iid == ID_TIMELINE_PLAY {
+                    app.session.timeline_playing = !app.session.timeline_playing;
+                    app.rebuild_timeline_bar();
+                } else if iid == ID_TIMELINE_ADD {
+                    app.session.timeline_frame_count += 1;
+                    app.session.active_timeline_frame = app.session.timeline_frame_count - 1;
+                    app.rebuild_timeline_bar();
+                } else if iid == ID_TIMELINE_DEL {
+                    app.session.timeline_frame_count =
+                        app.session.timeline_frame_count.saturating_sub(1).max(1);
+                    app.session.active_timeline_frame = app
+                        .session
+                        .active_timeline_frame
+                        .min(app.session.timeline_frame_count - 1);
+                    app.rebuild_timeline_bar();
                 }
             });
             LRESULT(0)

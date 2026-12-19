@@ -30,9 +30,9 @@ use libadwaita::prelude::*;
 use russet_core::BlendMode;
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
-    build_full_menu_tree, ActiveTool, CommandOutcome, DialogKind, GradientStyleUi, MenuBarPrefs,
-    MenuNode, Point2, PropertyControl, PropertyValue, RussetSession, SelectionCombineMode,
-    UpdateHints,
+    build_full_menu_tree, hsv_to_rgb, rgb_to_hsv, ActiveTool, CommandOutcome, DialogKind,
+    GradientStyleUi, MenuBarPrefs, MenuNode, Point2, PropertyControl, PropertyValue, RussetSession,
+    SelectionCombineMode, UpdateHints,
 };
 
 use crate::launch::LaunchConfig;
@@ -158,6 +158,23 @@ button.russet-newdoc-tab-active {
     border-bottom: 2.5px solid #FFFFFF;
     border-radius: 0px;
 }
+.russet-ctx-bar {
+    background-color: #212328;
+    border: 1px solid #4A4E58;
+    border-radius: 8px;
+    padding: 4px 8px;
+    margin: 4px 12px;
+}
+button.russet-ctx-primary {
+    background-color: #2680EB;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+.russet-timeline {
+    background-color: #232428;
+    border-top: 1px solid #1A1B1E;
+    padding: 4px 8px;
+}
 "#;
 
 thread_local! {
@@ -199,8 +216,14 @@ pub struct LinuxAppState {
     pub tool_grid: Grid,
     pub tab_bar: GtkBox,
     pub main_canvas: DrawingArea,
+    pub ctx_task_bar: GtkBox,
+    pub timeline_box: GtkBox,
     pub dock_panel: GtkBox,
+    pub dock_top_body: GtkBox,
+    pub dock_mid_body: GtkBox,
     pub dock_body: GtkBox,
+    pub active_dock_top: usize,
+    pub active_dock_mid: usize,
     pub status_label: Label,
     pub opt_tool_label: Label,
     pub opt_size_scale: Scale,
@@ -683,9 +706,13 @@ impl LinuxAppState {
             .set_visible(!show_home && self.session.show_options_bar);
         self.tool_rail.set_visible(self.session.show_tools_rail);
         self.dock_panel.set_visible(self.session.show_right_dock);
+        self.timeline_box
+            .set_visible(!show_home && self.session.show_timeline);
         self.refresh_tool_rail();
         self.refresh_options_labels();
         self.rebuild_tab_bar();
+        self.rebuild_contextual_task_bar();
+        self.rebuild_timeline_bar();
         self.rebuild_dock_body();
         self.refresh_status_bar();
     }
@@ -1156,17 +1183,98 @@ impl LinuxAppState {
         }
     }
 
+    fn rebuild_contextual_task_bar(&self) {
+        clear_gtk_box(&self.ctx_task_bar);
+        let items = self.session.contextual_task_bar_items();
+        if self.session.is_home_visible() || items.is_empty() {
+            self.ctx_task_bar.set_visible(false);
+            return;
+        }
+        self.ctx_task_bar.set_visible(true);
+        for item in items {
+            let btn = Button::with_label(item.label);
+            if item.primary {
+                btn.add_css_class("russet-ctx-primary");
+            }
+            let cmd = item.command_id;
+            btn.connect_clicked(move |_| {
+                with_linux_app(|app| {
+                    let (outcome, hints) = app.session.execute_command(cmd);
+                    app.handle_command_outcome(outcome, hints);
+                });
+            });
+            self.ctx_task_bar.append(&btn);
+        }
+    }
+
+    fn rebuild_timeline_bar(&self) {
+        clear_gtk_box(&self.timeline_box);
+        if !self.session.show_timeline || self.session.is_home_visible() {
+            return;
+        }
+        let lbl = Label::new(Some(&format!(
+            "Timeline ({} frames · {} fps)",
+            self.session.timeline_frame_count, self.session.timeline_fps
+        )));
+        self.timeline_box.append(&lbl);
+        let play = Button::with_label(if self.session.timeline_playing {
+            "■ Stop"
+        } else {
+            "▶ Play"
+        });
+        play.connect_clicked(|_| {
+            with_linux_app(|app| {
+                app.session.timeline_playing = !app.session.timeline_playing;
+                app.rebuild_timeline_bar();
+            });
+        });
+        let add_f = Button::with_label("+ Frame");
+        add_f.connect_clicked(|_| {
+            with_linux_app(|app| {
+                app.session.timeline_frame_count += 1;
+                app.session.active_timeline_frame = app.session.timeline_frame_count - 1;
+                app.rebuild_timeline_bar();
+            });
+        });
+        let del_f = Button::with_label("Del");
+        del_f.connect_clicked(|_| {
+            with_linux_app(|app| {
+                app.session.timeline_frame_count =
+                    app.session.timeline_frame_count.saturating_sub(1).max(1);
+                app.session.active_timeline_frame = app
+                    .session
+                    .active_timeline_frame
+                    .min(app.session.timeline_frame_count - 1);
+                app.rebuild_timeline_bar();
+            });
+        });
+        self.timeline_box.append(&play);
+        self.timeline_box.append(&add_f);
+        self.timeline_box.append(&del_f);
+    }
+
     fn rebuild_dock_body(&self) {
+        // 3-Pane Stacked Right Dock (matches macOS AppKit & Photato layout):
+        // Top: Color (2D HSB Color Square + Hue Bar) / Swatch / Info
+        clear_gtk_box(&self.dock_top_body);
+        match self.active_dock_top {
+            0 => self.build_color_dock(&self.dock_top_body),
+            1 => self.build_swatches_dock_into(&self.dock_top_body),
+            _ => self.build_info_dock_into(&self.dock_top_body),
+        }
+        // Middle: Props (with Remove Background & Select Subject) / 4x4 Adjust / Actions / History
+        clear_gtk_box(&self.dock_mid_body);
+        match self.active_dock_mid {
+            0 => self.build_properties_dock_into(&self.dock_mid_body),
+            1 => self.build_adjust_dock_into(&self.dock_mid_body),
+            2 => self.build_actions_dock_into(&self.dock_mid_body),
+            _ => self.build_history_dock_into(&self.dock_mid_body),
+        }
+        // Bottom: Layers / Channels
         clear_gtk_box(&self.dock_body);
         match self.active_dock_tab {
             0 => self.build_layers_dock(),
-            1 => self.build_channels_dock(),
-            2 => self.build_actions_dock(),
-            3 => self.build_color_dock(),
-            4 => self.build_adjust_dock(),
-            5 => self.build_history_dock(),
-            6 => self.build_properties_dock(),
-            _ => self.build_info_dock(),
+            _ => self.build_channels_dock(),
         }
     }
 
@@ -1260,14 +1368,14 @@ impl LinuxAppState {
         self.dock_body.append(&bar);
     }
 
-    fn build_actions_dock(&self) {
+    fn build_actions_dock_into(&self, container: &GtkBox) {
         let items = self.session.actions_panel.flat_items();
         let sel_idx = self.session.actions_panel.selected_flat_idx;
         let hdr = Label::new(Some(&format!("{} Actions (.atn Studio)", items.len())));
         hdr.set_halign(Align::Start);
         hdr.set_margin_start(8);
         hdr.set_margin_top(4);
-        self.dock_body.append(&hdr);
+        container.append(&hdr);
 
         for (flat_idx, item) in items.iter().enumerate() {
             let prefix = if flat_idx == sel_idx { "▶ " } else { "  " };
@@ -1283,7 +1391,7 @@ impl LinuxAppState {
                     app.rebuild_dock_body();
                 });
             });
-            self.dock_body.append(&b);
+            container.append(&b);
         }
 
         if !self.session.actions_panel.last_report.is_empty() {
@@ -1291,7 +1399,7 @@ impl LinuxAppState {
             rep.set_halign(Align::Start);
             rep.set_margin_start(8);
             rep.add_css_class("dim-label");
-            self.dock_body.append(&rep);
+            container.append(&rep);
         }
 
         let bar = GtkBox::new(Orientation::Horizontal, 4);
@@ -1315,7 +1423,7 @@ impl LinuxAppState {
         });
         bar.append(&play_b);
         bar.append(&load_b);
-        self.dock_body.append(&bar);
+        container.append(&bar);
     }
 
     fn build_layers_dock(&self) {
@@ -1569,27 +1677,107 @@ impl LinuxAppState {
         self.dock_body.append(&actions_row2);
     }
 
-    fn build_color_dock(&self) {
+    fn build_color_dock(&self, container: &GtkBox) {
         let fg = self.session.fg_color;
         let bg = self.session.bg_color;
-        let lbl = Label::new(Some(&format!(
-            "FG #{:02X}{:02X}{:02X}   BG #{:02X}{:02X}{:02X}",
-            fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
-        )));
-        lbl.set_margin_top(8);
-        self.dock_body.append(&lbl);
+        let (h0, s0, v0) = rgb_to_hsv(fg[0], fg[1], fg[2]);
 
-        let row = GtkBox::new(Orientation::Horizontal, 6);
+        // Interactive 2D HSB Color Square + Rainbow Hue Bar (matches macOS & Photato)
+        let hsb_area = DrawingArea::new();
+        hsb_area.set_size_request(246, 112);
+        hsb_area.set_margin_start(8);
+        hsb_area.set_margin_end(8);
+        hsb_area.set_margin_top(4);
+        hsb_area.set_draw_func(move |_, cr, w, h| {
+            let wf = w.max(1) as f64;
+            let hf = h.max(1) as f64;
+            let sq_w = (wf - 22.0).max(40.0);
+            let steps = 28;
+            for gy in 0..steps {
+                let val = 1.0 - (gy as f32 + 0.5) / steps as f32;
+                let y0 = (gy as f64 / steps as f64) * hf;
+                let rh = (hf / steps as f64) + 1.0;
+                for gx in 0..steps {
+                    let sat = (gx as f32 + 0.5) / steps as f32;
+                    let x0 = (gx as f64 / steps as f64) * sq_w;
+                    let rw = (sq_w / steps as f64) + 1.0;
+                    let [r, g, b] = hsv_to_rgb(h0, sat, val);
+                    cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+                    cr.rectangle(x0, y0, rw, rh);
+                    let _ = cr.fill();
+                }
+            }
+            // Rainbow Hue strip on right
+            let hx = sq_w + 6.0;
+            let hw = (wf - hx).max(12.0);
+            let hsteps = 36;
+            for hy in 0..hsteps {
+                let hue = (hy as f32 / hsteps as f32) * 360.0;
+                let [r, g, b] = hsv_to_rgb(hue, 1.0, 1.0);
+                cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+                cr.rectangle(
+                    hx,
+                    (hy as f64 / hsteps as f64) * hf,
+                    hw,
+                    (hf / hsteps as f64) + 1.0,
+                );
+                let _ = cr.fill();
+            }
+            // Active S/V crosshair ring
+            let cx = (s0 as f64) * sq_w;
+            let cy = (1.0 - v0 as f64) * hf;
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.set_line_width(1.6);
+            cr.arc(cx, cy, 4.5, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+            // Active Hue indicator line
+            let hy_pos = (h0 as f64 / 360.0) * hf;
+            cr.rectangle(hx - 1.0, hy_pos - 1.5, hw + 2.0, 3.0);
+            let _ = cr.stroke();
+        });
+        let click = GestureClick::new();
+        let hsb_ref = hsb_area.clone();
+        click.connect_pressed(move |_, _, x, y| {
+            let wf = hsb_ref.width().max(1) as f64;
+            let hf = hsb_ref.height().max(1) as f64;
+            let sq_w = (wf - 22.0).max(40.0);
+            with_linux_app(|app| {
+                let (mut ch, mut cs, mut cv) = rgb_to_hsv(
+                    app.session.fg_color[0],
+                    app.session.fg_color[1],
+                    app.session.fg_color[2],
+                );
+                if x <= sq_w {
+                    cs = (x / sq_w).clamp(0.0, 1.0) as f32;
+                    cv = (1.0 - y / hf).clamp(0.0, 1.0) as f32;
+                } else {
+                    ch = ((y / hf).clamp(0.0, 0.999) * 360.0) as f32;
+                }
+                app.session.fg_color = hsv_to_rgb(ch, cs, cv);
+                app.refresh_chrome();
+            });
+        });
+        hsb_area.add_controller(click);
+        container.append(&hsb_area);
+
+        let row = GtkBox::new(Orientation::Horizontal, 4);
         row.set_margin_start(8);
         row.set_margin_end(8);
-        let swap = Button::with_label("Swap (X)");
+        let lbl = Label::new(Some(&format!(
+            "#{:02X}{:02X}{:02X} / #{:02X}{:02X}{:02X}",
+            fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
+        )));
+        lbl.set_hexpand(true);
+        let swap = Button::with_label("X");
+        swap.set_tooltip_text(Some("Swap FG/BG (X)"));
         swap.connect_clicked(|_| {
             with_linux_app(|app| {
                 std::mem::swap(&mut app.session.fg_color, &mut app.session.bg_color);
                 app.refresh_chrome();
             });
         });
-        let reset = Button::with_label("Default (D)");
+        let reset = Button::with_label("D");
+        reset.set_tooltip_text(Some("Default FG/BG (D)"));
         reset.connect_clicked(|_| {
             with_linux_app(|app| {
                 app.session.fg_color = [0, 0, 0];
@@ -1597,16 +1785,48 @@ impl LinuxAppState {
                 app.refresh_chrome();
             });
         });
+        row.append(&lbl);
         row.append(&swap);
         row.append(&reset);
-        self.dock_body.append(&row);
+        container.append(&row);
+    }
 
-        let grid_box = GtkBox::new(Orientation::Vertical, 4);
-        grid_box.set_margin_start(8);
-        grid_box.set_margin_end(8);
-        grid_box.set_margin_top(8);
+    fn build_adjust_dock_into(&self, container: &GtkBox) {
+        let scroller = ScrolledWindow::new();
+        scroller.set_vexpand(true);
+        let grid = Grid::new();
+        grid.set_row_spacing(3);
+        grid.set_column_spacing(3);
+        grid.set_margin_start(6);
+        grid.set_margin_end(6);
+        grid.set_margin_top(4);
+        // Compact 4-column Photoshop Adjustments Grid (matches macOS & Photato)
+        for (i, &(title, cmd)) in quick_adjust_commands().iter().enumerate() {
+            let short = title.split_whitespace().next().unwrap_or(title);
+            let b = Button::with_label(short);
+            b.set_tooltip_text(Some(title));
+            b.set_hexpand(true);
+            b.connect_clicked(move |_| {
+                with_linux_app(|app| {
+                    let (outcome, hints) = app.session.execute_command(cmd);
+                    app.handle_command_outcome(outcome, hints);
+                });
+            });
+            grid.attach(&b, (i % 4) as i32, (i / 4) as i32, 1, 1);
+        }
+        scroller.set_child(Some(&grid));
+        container.append(&scroller);
+    }
+
+    fn build_swatches_dock_into(&self, container: &GtkBox) {
+        let scroller = ScrolledWindow::new();
+        scroller.set_vexpand(true);
+        let grid_box = GtkBox::new(Orientation::Vertical, 3);
+        grid_box.set_margin_start(6);
+        grid_box.set_margin_end(6);
+        grid_box.set_margin_top(4);
         for chunk in spectrum_swatches().chunks(3) {
-            let r = GtkBox::new(Orientation::Horizontal, 4);
+            let r = GtkBox::new(Orientation::Horizontal, 3);
             for &(name, rgb) in chunk {
                 let b = Button::with_label(name);
                 b.set_hexpand(true);
@@ -1620,31 +1840,11 @@ impl LinuxAppState {
             }
             grid_box.append(&r);
         }
-        self.dock_body.append(&grid_box);
+        scroller.set_child(Some(&grid_box));
+        container.append(&scroller);
     }
 
-    fn build_adjust_dock(&self) {
-        let scroller = ScrolledWindow::new();
-        scroller.set_vexpand(true);
-        let vbox = GtkBox::new(Orientation::Vertical, 4);
-        vbox.set_margin_start(8);
-        vbox.set_margin_end(8);
-        vbox.set_margin_top(6);
-        for &(title, cmd) in quick_adjust_commands() {
-            let b = Button::with_label(title);
-            b.connect_clicked(move |_| {
-                with_linux_app(|app| {
-                    let (outcome, hints) = app.session.execute_command(cmd);
-                    app.handle_command_outcome(outcome, hints);
-                });
-            });
-            vbox.append(&b);
-        }
-        scroller.set_child(Some(&vbox));
-        self.dock_body.append(&scroller);
-    }
-
-    fn build_history_dock(&self) {
+    fn build_history_dock_into(&self, container: &GtkBox) {
         let Some(tab) = self.session.active_tab_ref() else {
             return;
         };
@@ -1675,10 +1875,10 @@ impl LinuxAppState {
             vbox.append(&b);
         }
         scroller.set_child(Some(&vbox));
-        self.dock_body.append(&scroller);
+        container.append(&scroller);
     }
 
-    fn build_properties_dock(&self) {
+    fn build_properties_dock_into(&self, container: &GtkBox) {
         let snap = self.session.active_layer_properties();
         let scroller = ScrolledWindow::new();
         scroller.set_vexpand(true);
@@ -1800,10 +2000,10 @@ impl LinuxAppState {
             }
         }
         scroller.set_child(Some(&vbox));
-        self.dock_body.append(&scroller);
+        container.append(&scroller);
     }
 
-    fn build_info_dock(&self) {
+    fn build_info_dock_into(&self, container: &GtkBox) {
         let info = self.session.info_readout();
         let vbox = GtkBox::new(Orientation::Vertical, 5);
         vbox.set_margin_start(8);
@@ -1852,7 +2052,10 @@ impl LinuxAppState {
             lbl.set_halign(Align::Start);
             vbox.append(&lbl);
         }
-        self.dock_body.append(&vbox);
+        let scroller = ScrolledWindow::new();
+        scroller.set_vexpand(true);
+        scroller.set_child(Some(&vbox));
+        container.append(&scroller);
     }
 
     fn refresh_status_bar(&self) {
@@ -2412,26 +2615,74 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
 
         let main_canvas = build_canvas_widget(0);
         center_col.append(&main_canvas);
+
+        // Floating Contextual Task Bar (Photoshop 27.2.0 / Photato)
+        let ctx_task_bar = GtkBox::new(Orientation::Horizontal, 6);
+        ctx_task_bar.add_css_class("russet-ctx-bar");
+        ctx_task_bar.set_halign(Align::Center);
+        center_col.append(&ctx_task_bar);
+
+        // Collapsible Bottom Timeline Dock (Window > Timeline)
+        let timeline_box = GtkBox::new(Orientation::Horizontal, 6);
+        timeline_box.add_css_class("russet-timeline");
+        timeline_box.set_visible(false);
+        center_col.append(&timeline_box);
+
         body.append(&center_col);
 
-        // Right Dock Inspector
-        let dock_panel = GtkBox::new(Orientation::Vertical, 4);
+        // Right 3-Pane Stacked Dock Inspector (Color/Info | Props/Adjust/Actions/History | Layers/Channels)
+        let dock_panel = GtkBox::new(Orientation::Vertical, 2);
         dock_panel.add_css_class("russet-panel");
-        dock_panel.set_size_request(270, -1);
+        dock_panel.set_size_request(276, -1);
 
-        let dock_tabs_row1 = GtkBox::new(Orientation::Horizontal, 3);
-        dock_tabs_row1.set_margin_top(6);
-        dock_tabs_row1.set_margin_start(6);
-        dock_tabs_row1.set_margin_end(6);
-        let dock_tabs_row2 = GtkBox::new(Orientation::Horizontal, 3);
-        dock_tabs_row2.set_margin_start(6);
-        dock_tabs_row2.set_margin_end(6);
-        for (idx, title) in [
-            "Layers", "Chans", "Acts", "Color", "Adj", "Hist", "Props", "Info",
-        ]
-        .iter()
-        .enumerate()
-        {
+        // Pane 1: Color (2D HSB) / Swatch / Info
+        let top_tabs = GtkBox::new(Orientation::Horizontal, 3);
+        top_tabs.set_margin_top(4);
+        top_tabs.set_margin_start(6);
+        top_tabs.set_margin_end(6);
+        for (idx, title) in ["Color", "Swatch", "Info"].iter().enumerate() {
+            let b = Button::with_label(title);
+            b.set_hexpand(true);
+            b.connect_clicked(move |_| {
+                with_linux_app(|st| {
+                    st.active_dock_top = idx;
+                    st.rebuild_dock_body();
+                });
+            });
+            top_tabs.append(&b);
+        }
+        dock_panel.append(&top_tabs);
+        let dock_top_body = GtkBox::new(Orientation::Vertical, 2);
+        dock_top_body.set_size_request(-1, 152);
+        dock_panel.append(&dock_top_body);
+        dock_panel.append(&Separator::new(Orientation::Horizontal));
+
+        // Pane 2: Props / Adjust / Actions / History
+        let mid_tabs = GtkBox::new(Orientation::Horizontal, 3);
+        mid_tabs.set_margin_start(6);
+        mid_tabs.set_margin_end(6);
+        for (idx, title) in ["Props", "Adjust", "Actions", "History"].iter().enumerate() {
+            let b = Button::with_label(title);
+            b.set_hexpand(true);
+            b.connect_clicked(move |_| {
+                with_linux_app(|st| {
+                    st.active_dock_mid = idx;
+                    st.rebuild_dock_body();
+                });
+            });
+            mid_tabs.append(&b);
+        }
+        dock_panel.append(&mid_tabs);
+        let dock_mid_body = GtkBox::new(Orientation::Vertical, 2);
+        dock_mid_body.set_size_request(-1, 185);
+        dock_panel.append(&dock_mid_body);
+        dock_panel.append(&Separator::new(Orientation::Horizontal));
+
+        // Pane 3: Layers / Channels
+        let bot_tabs = GtkBox::new(Orientation::Horizontal, 3);
+        bot_tabs.set_margin_start(6);
+        bot_tabs.set_margin_end(6);
+        for (idx, title) in ["Layers", "Channels"].iter().enumerate() {
             let b = Button::with_label(title);
             b.set_hexpand(true);
             b.connect_clicked(move |_| {
@@ -2440,14 +2691,9 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                     st.rebuild_dock_body();
                 });
             });
-            if idx < 4 {
-                dock_tabs_row1.append(&b);
-            } else {
-                dock_tabs_row2.append(&b);
-            }
+            bot_tabs.append(&b);
         }
-        dock_panel.append(&dock_tabs_row1);
-        dock_panel.append(&dock_tabs_row2);
+        dock_panel.append(&bot_tabs);
 
         let dock_body = GtkBox::new(Orientation::Vertical, 4);
         dock_body.set_vexpand(true);
@@ -2484,8 +2730,14 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                 tool_grid,
                 tab_bar,
                 main_canvas,
+                ctx_task_bar,
+                timeline_box,
                 dock_panel,
+                dock_top_body,
+                dock_mid_body,
                 dock_body,
+                active_dock_top: 0,
+                active_dock_mid: 0,
                 status_label,
                 opt_tool_label,
                 opt_size_scale,

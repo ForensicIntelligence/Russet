@@ -374,6 +374,7 @@ pub struct RussetSession {
     pub show_tools_rail: bool,
     pub show_options_bar: bool,
     pub show_right_dock: bool,
+    pub show_contextual_task_bar: bool,
     pub show_timeline: bool,
     pub timeline_frame_count: usize,
     pub active_timeline_frame: usize,
@@ -459,6 +460,142 @@ pub struct RussetSession {
     opacity_key_buf: Option<(u8, Instant)>,
 }
 
+/// Single button entry on the floating Photoshop-style Contextual Task Bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextualTaskBarItem {
+    pub label: &'static str,
+    pub command_id: &'static str,
+    pub primary: bool,
+}
+
+impl RussetSession {
+    /// Context-aware Photoshop 27.2.0 / Photato Contextual Task Bar actions for the active
+    /// document, tool, selection, and layer mask state. Shared across macOS, Windows, and Linux.
+    pub fn contextual_task_bar_items(&self) -> Vec<ContextualTaskBarItem> {
+        if !self.show_contextual_task_bar || self.show_home_screen {
+            return Vec::new();
+        }
+        let Some(tab) = self.active_tab_ref() else {
+            return Vec::new();
+        };
+        if self.tool == ActiveTool::Crop {
+            return vec![
+                ContextualTaskBarItem {
+                    label: "Crop to Selection",
+                    command_id: "image.crop",
+                    primary: true,
+                },
+                ContextualTaskBarItem {
+                    label: "Trim",
+                    command_id: "image.trim",
+                    primary: false,
+                },
+                ContextualTaskBarItem {
+                    label: "Canvas Size…",
+                    command_id: "image.canvas_size",
+                    primary: false,
+                },
+            ];
+        }
+        if tab.doc.selection.is_some() {
+            return vec![
+                ContextualTaskBarItem {
+                    label: "Generative Fill…",
+                    command_id: "ai.generative_fill",
+                    primary: true,
+                },
+                ContextualTaskBarItem {
+                    label: "Create Mask",
+                    command_id: "ps.layer.layer_mask.reveal_selection",
+                    primary: false,
+                },
+                ContextualTaskBarItem {
+                    label: "Feather…",
+                    command_id: "sel.feather",
+                    primary: false,
+                },
+                ContextualTaskBarItem {
+                    label: "Invert",
+                    command_id: "sel.inverse",
+                    primary: false,
+                },
+                ContextualTaskBarItem {
+                    label: "Deselect",
+                    command_id: "sel.deselect",
+                    primary: false,
+                },
+            ];
+        }
+        if let Some(layer) = tab.doc.active_layer_id.and_then(|id| tab.doc.layer(id)) {
+            if matches!(layer.content, LayerContent::Text(_)) {
+                return vec![
+                    ContextualTaskBarItem {
+                        label: "Warp Text…",
+                        command_id: "ps.type.warp_text",
+                        primary: true,
+                    },
+                    ContextualTaskBarItem {
+                        label: "Layer Style…",
+                        command_id: "ps.layer.layer_style.blending_options",
+                        primary: false,
+                    },
+                    ContextualTaskBarItem {
+                        label: "Rasterize Type",
+                        command_id: "ps.type.rasterize_type_layer",
+                        primary: false,
+                    },
+                ];
+            }
+            if layer.mask.is_some() {
+                return vec![
+                    ContextualTaskBarItem {
+                        label: "Generate Background…",
+                        command_id: "ai.generate_image",
+                        primary: true,
+                    },
+                    ContextualTaskBarItem {
+                        label: "Select and Mask…",
+                        command_id: "sel.select_and_mask",
+                        primary: false,
+                    },
+                    ContextualTaskBarItem {
+                        label: "Apply Mask",
+                        command_id: "ps.layer.layer_mask.apply",
+                        primary: false,
+                    },
+                    ContextualTaskBarItem {
+                        label: "Delete Mask",
+                        command_id: "ps.layer.layer_mask.delete",
+                        primary: false,
+                    },
+                ];
+            }
+        }
+        vec![
+            ContextualTaskBarItem {
+                label: "Select Subject",
+                command_id: "ps.select.subject",
+                primary: true,
+            },
+            ContextualTaskBarItem {
+                label: "Remove Background",
+                command_id: "ps.layer.remove_background",
+                primary: false,
+            },
+            ContextualTaskBarItem {
+                label: "Levels…",
+                command_id: "adj.levels",
+                primary: false,
+            },
+            ContextualTaskBarItem {
+                label: "Camera Raw…",
+                command_id: "ps.filter.camera_raw_filter",
+                primary: false,
+            },
+        ]
+    }
+}
+
 impl RussetSession {
     pub fn new(engine: Arc<ComputeEngine>) -> Self {
         let mut remembered_tools = HashMap::new();
@@ -490,6 +627,7 @@ impl RussetSession {
             show_tools_rail: true,
             show_options_bar: true,
             show_right_dock: true,
+            show_contextual_task_bar: true,
             show_timeline: false,
             timeline_frame_count: 3,
             active_timeline_frame: 0,
@@ -1777,6 +1915,7 @@ impl RussetSession {
                     .saturating_sub(1),
             );
             dlg.settings_category = cat;
+            dlg.spec.controls = crate::dialog_spec::settings_controls_for_category(cat);
             dlg.values
                 .insert("category".into(), ControlValue::Choice(cat));
         }
@@ -1846,6 +1985,10 @@ impl RussetSession {
             state
                 .values
                 .insert("open_as_tabs".into(), ControlValue::Bool(self.open_as_tabs));
+            state.values.insert(
+                "show_contextual_bar".into(),
+                ControlValue::Bool(self.show_contextual_task_bar),
+            );
         } else if matches!(kind, DialogKind::ImageSize | DialogKind::CanvasSize) {
             if let Some(tab) = self.active_tab_ref() {
                 state.orig_doc_dims = (tab.doc.width.max(1), tab.doc.height.max(1));
@@ -1922,17 +2065,72 @@ impl RussetSession {
                         state
                             .values
                             .insert("knockout".into(), ControlValue::Choice(ko_idx));
+                        state.values.insert(
+                            "blend_interior".into(),
+                            ControlValue::Bool(layer.blending.blend_interior_as_group),
+                        );
+                        state.values.insert(
+                            "blend_clipped".into(),
+                            ControlValue::Bool(layer.blending.blend_clipped_as_group),
+                        );
+                        state.values.insert(
+                            "ch_r".into(),
+                            ControlValue::Bool(!layer.blending.restricted_channels.keep_red),
+                        );
+                        state.values.insert(
+                            "ch_g".into(),
+                            ControlValue::Bool(!layer.blending.restricted_channels.keep_green),
+                        );
+                        state.values.insert(
+                            "ch_b".into(),
+                            ControlValue::Bool(!layer.blending.restricted_channels.keep_blue),
+                        );
+                        if let Some(bif) = layer.blending.blend_if {
+                            let band = bif.band(russet_core::BlendIfChannel::Gray);
+                            state.values.insert(
+                                "bif_this_black".into(),
+                                ControlValue::Float(band.this_layer.black_start as f64),
+                            );
+                            state.values.insert(
+                                "bif_this_white".into(),
+                                ControlValue::Float(band.this_layer.white_end as f64),
+                            );
+                            state.values.insert(
+                                "bif_under_black".into(),
+                                ControlValue::Float(band.underlying_layer.black_start as f64),
+                            );
+                            state.values.insert(
+                                "bif_under_white".into(),
+                                ControlValue::Float(band.underlying_layer.white_end as f64),
+                            );
+                        }
                         if let Some(st) = &layer.styles {
                             state
                                 .values
                                 .insert("enable_effects".into(), ControlValue::Bool(st.enabled));
+                            state.values.insert(
+                                "global_light_angle".into(),
+                                ControlValue::Float(st.global_light_angle),
+                            );
+                            state.values.insert(
+                                "global_light_alt".into(),
+                                ControlValue::Float(st.global_light_altitude),
+                            );
                             if let Some(ds) = st.drop_shadow {
                                 state
                                     .values
                                     .insert("drop_shadow".into(), ControlValue::Bool(ds.enabled));
+                                state.values.insert(
+                                    "ds_angle".into(),
+                                    ControlValue::Float(ds.angle_degrees),
+                                );
                                 state
                                     .values
                                     .insert("ds_distance".into(), ControlValue::Float(ds.distance));
+                                state.values.insert(
+                                    "ds_spread".into(),
+                                    ControlValue::Float(ds.spread_percent),
+                                );
                                 state
                                     .values
                                     .insert("ds_size".into(), ControlValue::Float(ds.size));
@@ -1943,6 +2141,29 @@ impl RussetSession {
                                 state
                                     .values
                                     .insert("ds_color".into(), ControlValue::Rgb(ds.color));
+                            }
+                            if let Some(ish) = st.inner_shadow {
+                                state
+                                    .values
+                                    .insert("inner_shadow".into(), ControlValue::Bool(ish.enabled));
+                                state.values.insert(
+                                    "is_distance".into(),
+                                    ControlValue::Float(ish.distance),
+                                );
+                                state.values.insert(
+                                    "is_choke".into(),
+                                    ControlValue::Float(ish.choke_percent),
+                                );
+                                state
+                                    .values
+                                    .insert("is_size".into(), ControlValue::Float(ish.size));
+                                state.values.insert(
+                                    "is_opacity".into(),
+                                    ControlValue::Float((ish.opacity * 100.0) as f64),
+                                );
+                                state
+                                    .values
+                                    .insert("is_color".into(), ControlValue::Rgb(ish.color));
                             }
                             if let Some(sk) = &st.stroke {
                                 state
@@ -1960,6 +2181,10 @@ impl RussetSession {
                                 state
                                     .values
                                     .insert("stroke_pos".into(), ControlValue::Choice(sp));
+                                state.values.insert(
+                                    "stroke_opacity".into(),
+                                    ControlValue::Float((sk.opacity * 100.0) as f64),
+                                );
                                 state
                                     .values
                                     .insert("stroke_color".into(), ControlValue::Rgb(sk.color));
@@ -1971,17 +2196,98 @@ impl RussetSession {
                                 state
                                     .values
                                     .insert("og_size".into(), ControlValue::Float(og.size));
+                                state.values.insert(
+                                    "og_spread".into(),
+                                    ControlValue::Float(og.spread_percent),
+                                );
+                                state.values.insert(
+                                    "og_opacity".into(),
+                                    ControlValue::Float((og.opacity * 100.0) as f64),
+                                );
                                 state
                                     .values
                                     .insert("og_color".into(), ControlValue::Rgb(og.color));
+                            }
+                            if let Some(ig) = st.inner_glow {
+                                state
+                                    .values
+                                    .insert("inner_glow".into(), ControlValue::Bool(ig.enabled));
+                                state.values.insert(
+                                    "ig_source".into(),
+                                    ControlValue::Choice(if ig.source_center { 1 } else { 0 }),
+                                );
+                                state
+                                    .values
+                                    .insert("ig_size".into(), ControlValue::Float(ig.size));
+                                state.values.insert(
+                                    "ig_choke".into(),
+                                    ControlValue::Float(ig.choke_percent),
+                                );
+                                state.values.insert(
+                                    "ig_opacity".into(),
+                                    ControlValue::Float((ig.opacity * 100.0) as f64),
+                                );
+                                state
+                                    .values
+                                    .insert("ig_color".into(), ControlValue::Rgb(ig.color));
+                            }
+                            if let Some(sat) = st.satin {
+                                state
+                                    .values
+                                    .insert("satin".into(), ControlValue::Bool(sat.enabled));
+                                state.values.insert(
+                                    "satin_angle".into(),
+                                    ControlValue::Float(sat.angle_degrees),
+                                );
+                                state.values.insert(
+                                    "satin_distance".into(),
+                                    ControlValue::Float(sat.distance),
+                                );
+                                state
+                                    .values
+                                    .insert("satin_size".into(), ControlValue::Float(sat.size));
+                                state.values.insert(
+                                    "satin_opacity".into(),
+                                    ControlValue::Float((sat.opacity * 100.0) as f64),
+                                );
+                                state
+                                    .values
+                                    .insert("satin_invert".into(), ControlValue::Bool(sat.invert));
+                                state
+                                    .values
+                                    .insert("satin_color".into(), ControlValue::Rgb(sat.color));
                             }
                             if let Some(bv) = st.bevel_emboss {
                                 state
                                     .values
                                     .insert("bevel_emboss".into(), ControlValue::Bool(bv.enabled));
+                                let bs = match bv.style {
+                                    russet_core::BevelStyle::OuterBevel => 0,
+                                    russet_core::BevelStyle::InnerBevel => 1,
+                                    russet_core::BevelStyle::Emboss => 2,
+                                    russet_core::BevelStyle::PillowEmboss => 3,
+                                };
+                                let bt = match bv.technique {
+                                    russet_core::BevelTechnique::Smooth => 0,
+                                    russet_core::BevelTechnique::ChiselHard => 1,
+                                    russet_core::BevelTechnique::ChiselSoft => 2,
+                                };
+                                state
+                                    .values
+                                    .insert("bevel_style".into(), ControlValue::Choice(bs));
+                                state
+                                    .values
+                                    .insert("bevel_tech".into(), ControlValue::Choice(bt));
+                                state.values.insert(
+                                    "bevel_depth".into(),
+                                    ControlValue::Float(bv.depth_percent),
+                                );
                                 state
                                     .values
                                     .insert("bevel_size".into(), ControlValue::Float(bv.size));
+                                state
+                                    .values
+                                    .insert("bevel_soften".into(), ControlValue::Float(bv.soften));
                             }
                             if let Some(co) = st.color_overlay {
                                 state
@@ -1993,6 +2299,63 @@ impl RussetSession {
                                 state.values.insert(
                                     "co_opacity".into(),
                                     ControlValue::Float((co.opacity * 100.0) as f64),
+                                );
+                            }
+                            if let Some(go) = &st.gradient_overlay {
+                                state.values.insert(
+                                    "gradient_overlay".into(),
+                                    ControlValue::Bool(go.enabled),
+                                );
+                                let gs = match go.style {
+                                    russet_core::GradientOverlayKind::Linear => 0,
+                                    russet_core::GradientOverlayKind::Radial => 1,
+                                    russet_core::GradientOverlayKind::Angle => 2,
+                                    russet_core::GradientOverlayKind::Reflected => 3,
+                                    russet_core::GradientOverlayKind::Diamond => 4,
+                                };
+                                state
+                                    .values
+                                    .insert("go_style".into(), ControlValue::Choice(gs));
+                                state.values.insert(
+                                    "go_angle".into(),
+                                    ControlValue::Float(go.angle_degrees),
+                                );
+                                state.values.insert(
+                                    "go_scale".into(),
+                                    ControlValue::Float(go.scale_percent),
+                                );
+                                state.values.insert(
+                                    "go_opacity".into(),
+                                    ControlValue::Float((go.opacity * 100.0) as f64),
+                                );
+                                state
+                                    .values
+                                    .insert("go_reverse".into(), ControlValue::Bool(go.reverse));
+                                if let Some(first) = go.stops.first() {
+                                    state.values.insert(
+                                        "go_start".into(),
+                                        ControlValue::Rgb([first.1[0], first.1[1], first.1[2]]),
+                                    );
+                                }
+                                if let Some(last) = go.stops.last() {
+                                    state.values.insert(
+                                        "go_end".into(),
+                                        ControlValue::Rgb([last.1[0], last.1[1], last.1[2]]),
+                                    );
+                                }
+                            }
+                            if let Some(po) = &st.pattern_overlay {
+                                state.values.insert(
+                                    "pattern_overlay".into(),
+                                    ControlValue::Bool(po.enabled),
+                                );
+                                state.values.insert(
+                                    "po_scale".into(),
+                                    ControlValue::Float(po.scale_percent),
+                                );
+                                state.values.insert(
+                                    "po_opacity".into(),
+                                    ControlValue::Float((po.opacity * 100.0) as f64),
                                 );
                             }
                         }
@@ -2307,7 +2670,14 @@ impl RussetSession {
                 DialogKind::Settings => {
                     if key == "category" {
                         if let ControlValue::Choice(cat) = value {
-                            dlg.settings_category = cat;
+                            let c = cat.min(
+                                crate::dialog_spec::SETTINGS_CATEGORIES
+                                    .len()
+                                    .saturating_sub(1),
+                            );
+                            dlg.settings_category = c;
+                            dlg.spec.controls =
+                                crate::dialog_spec::settings_controls_for_category(c);
                             need_sync = true;
                         }
                     }
@@ -2736,21 +3106,61 @@ impl RussetSession {
             2 => Some(russet_core::LayerKnockout::Deep),
             _ => None,
         };
+        layer.blending.blend_interior_as_group = dlg.bool("blend_interior", false);
+        layer.blending.blend_clipped_as_group = dlg.bool("blend_clipped", true);
+        layer.blending.restricted_channels = russet_core::ChannelRestrictions {
+            keep_red: !dlg.bool("ch_r", true),
+            keep_green: !dlg.bool("ch_g", true),
+            keep_blue: !dlg.bool("ch_b", true),
+        };
+        let tb = dlg.float("bif_this_black", 0.0).clamp(0.0, 255.0) as u8;
+        let tw = dlg.float("bif_this_white", 255.0).clamp(tb as f64, 255.0) as u8;
+        let ub = dlg.float("bif_under_black", 0.0).clamp(0.0, 255.0) as u8;
+        let uw = dlg.float("bif_under_white", 255.0).clamp(ub as f64, 255.0) as u8;
+        let band = russet_core::BlendIfBand {
+            this_layer: russet_core::BlendIfRange::new(tb, tb, tw, tw),
+            underlying_layer: russet_core::BlendIfRange::new(ub, ub, uw, uw),
+        };
+        if band.is_full() {
+            layer.blending.blend_if = None;
+        } else {
+            let mut bif = layer.blending.blend_if.unwrap_or_default();
+            bif.set_band(russet_core::BlendIfChannel::Gray, band);
+            layer.blending.blend_if = Some(bif);
+        }
+
         let mut st = layer.styles.clone().unwrap_or_default();
         st.enabled = dlg.bool("enable_effects", true);
         st.fill_opacity = fill_op;
         st.layer_opacity = op;
         st.layer_blend_mode = bm;
+        st.blend_interior_as_group = layer.blending.blend_interior_as_group;
+        st.global_light_angle = dlg.float("global_light_angle", 120.0);
+        st.global_light_altitude = dlg.float("global_light_alt", 30.0);
 
         let ds_on = dlg.bool("drop_shadow", false);
         if ds_on || st.drop_shadow.is_some() {
             let mut ds = st.drop_shadow.unwrap_or_default();
             ds.enabled = ds_on;
+            ds.angle_degrees = dlg.float("ds_angle", st.global_light_angle);
             ds.distance = dlg.float("ds_distance", 8.0);
+            ds.spread_percent = dlg.float("ds_spread", 0.0);
             ds.size = dlg.float("ds_size", 10.0);
             ds.opacity = (dlg.float("ds_opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32;
             ds.color = dlg.rgb("ds_color", [0, 0, 0]);
             st.drop_shadow = Some(ds);
+        }
+        let is_on = dlg.bool("inner_shadow", false);
+        if is_on || st.inner_shadow.is_some() {
+            let mut ish = st.inner_shadow.unwrap_or_default();
+            ish.enabled = is_on;
+            ish.angle_degrees = st.global_light_angle;
+            ish.distance = dlg.float("is_distance", 5.0);
+            ish.choke_percent = dlg.float("is_choke", 0.0);
+            ish.size = dlg.float("is_size", 5.0);
+            ish.opacity = (dlg.float("is_opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32;
+            ish.color = dlg.rgb("is_color", [0, 0, 0]);
+            st.inner_shadow = Some(ish);
         }
         let sk_on = dlg.bool("stroke", false);
         if sk_on || st.stroke.is_some() {
@@ -2762,6 +3172,7 @@ impl RussetSession {
                 2 => russet_core::StrokePosition::Center,
                 _ => russet_core::StrokePosition::Outside,
             };
+            sk.opacity = (dlg.float("stroke_opacity", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
             sk.color = dlg.rgb("stroke_color", [255, 255, 255]);
             st.stroke = Some(sk);
         }
@@ -2770,14 +3181,54 @@ impl RussetSession {
             let mut og = st.outer_glow.unwrap_or_default();
             og.enabled = og_on;
             og.size = dlg.float("og_size", 12.0);
+            og.spread_percent = dlg.float("og_spread", 0.0);
+            og.opacity = (dlg.float("og_opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32;
             og.color = dlg.rgb("og_color", [255, 232, 140]);
             st.outer_glow = Some(og);
+        }
+        let ig_on = dlg.bool("inner_glow", false);
+        if ig_on || st.inner_glow.is_some() {
+            let mut ig = st.inner_glow.unwrap_or_default();
+            ig.enabled = ig_on;
+            ig.source_center = dlg.choice("ig_source", 0) == 1;
+            ig.size = dlg.float("ig_size", 8.0);
+            ig.choke_percent = dlg.float("ig_choke", 0.0);
+            ig.opacity = (dlg.float("ig_opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32;
+            ig.color = dlg.rgb("ig_color", [255, 255, 190]);
+            st.inner_glow = Some(ig);
+        }
+        let sat_on = dlg.bool("satin", false);
+        if sat_on || st.satin.is_some() {
+            let mut sat = st.satin.unwrap_or_default();
+            sat.enabled = sat_on;
+            sat.angle_degrees = dlg.float("satin_angle", 19.0);
+            sat.distance = dlg.float("satin_distance", 11.0);
+            sat.size = dlg.float("satin_size", 14.0);
+            sat.opacity = (dlg.float("satin_opacity", 50.0) / 100.0).clamp(0.0, 1.0) as f32;
+            sat.invert = dlg.bool("satin_invert", true);
+            sat.color = dlg.rgb("satin_color", [0, 0, 0]);
+            st.satin = Some(sat);
         }
         let bv_on = dlg.bool("bevel_emboss", false);
         if bv_on || st.bevel_emboss.is_some() {
             let mut bv = st.bevel_emboss.unwrap_or_default();
             bv.enabled = bv_on;
+            bv.style = match dlg.choice("bevel_style", 1) {
+                0 => russet_core::BevelStyle::OuterBevel,
+                2 => russet_core::BevelStyle::Emboss,
+                3 => russet_core::BevelStyle::PillowEmboss,
+                _ => russet_core::BevelStyle::InnerBevel,
+            };
+            bv.technique = match dlg.choice("bevel_tech", 0) {
+                1 => russet_core::BevelTechnique::ChiselHard,
+                2 => russet_core::BevelTechnique::ChiselSoft,
+                _ => russet_core::BevelTechnique::Smooth,
+            };
+            bv.depth_percent = dlg.float("bevel_depth", 100.0);
             bv.size = dlg.float("bevel_size", 6.0);
+            bv.soften = dlg.float("bevel_soften", 0.0);
+            bv.angle_degrees = st.global_light_angle;
+            bv.altitude_degrees = st.global_light_altitude;
             st.bevel_emboss = Some(bv);
         }
         let co_on = dlg.bool("color_overlay", false);
@@ -2787,6 +3238,52 @@ impl RussetSession {
             co.color = dlg.rgb("co_color", [232, 106, 44]);
             co.opacity = (dlg.float("co_opacity", 50.0) / 100.0).clamp(0.0, 1.0) as f32;
             st.color_overlay = Some(co);
+        }
+        let go_on = dlg.bool("gradient_overlay", false);
+        if go_on || st.gradient_overlay.is_some() {
+            let mut go = st.gradient_overlay.clone().unwrap_or_default();
+            go.enabled = go_on;
+            go.style = match dlg.choice("go_style", 0) {
+                1 => russet_core::GradientOverlayKind::Radial,
+                2 => russet_core::GradientOverlayKind::Angle,
+                3 => russet_core::GradientOverlayKind::Reflected,
+                4 => russet_core::GradientOverlayKind::Diamond,
+                _ => russet_core::GradientOverlayKind::Linear,
+            };
+            go.angle_degrees = dlg.float("go_angle", 90.0);
+            go.scale_percent = dlg.float("go_scale", 100.0);
+            go.opacity = (dlg.float("go_opacity", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
+            go.reverse = dlg.bool("go_reverse", false);
+            let s_rgb = dlg.rgb("go_start", [0, 0, 0]);
+            let e_rgb = dlg.rgb("go_end", [255, 255, 255]);
+            go.stops = vec![
+                (0.0, [s_rgb[0], s_rgb[1], s_rgb[2], 255]),
+                (1.0, [e_rgb[0], e_rgb[1], e_rgb[2], 255]),
+            ];
+            st.gradient_overlay = Some(go);
+        }
+        let po_on = dlg.bool("pattern_overlay", false);
+        if po_on || st.pattern_overlay.is_some() {
+            let mut po = st.pattern_overlay.clone().unwrap_or_default();
+            po.enabled = po_on;
+            po.scale_percent = dlg.float("po_scale", 100.0);
+            po.opacity = (dlg.float("po_opacity", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
+            if po.tile.is_none() {
+                // Default crisp 16x16 subtle diagonal weave pattern tile so Pattern Overlay renders immediately
+                let mut tile = vec![0u8; 16 * 16 * 4];
+                for py in 0..16usize {
+                    for px in 0..16usize {
+                        let v = if ((px + py) % 8) < 4 { 210u8 } else { 145u8 };
+                        let i = (py * 16 + px) * 4;
+                        tile[i] = v;
+                        tile[i + 1] = v;
+                        tile[i + 2] = v;
+                        tile[i + 3] = 255;
+                    }
+                }
+                po.tile = Surface::from_rgba8(16, 16, tile).ok();
+            }
+            st.pattern_overlay = Some(po);
         }
         layer.styles = if st.has_any_enabled() { Some(st) } else { None };
         tab.doc.revision += 1;
@@ -3149,8 +3646,17 @@ impl RussetSession {
                 self.menu_prefs.show_in_app_menu = a;
                 self.menu_prefs.enforce_invariant();
                 self.menu_prefs.save();
-                self.scrubby_zoom = dlg.bool("scrubby_zoom", true);
-                self.open_as_tabs = dlg.bool("open_as_tabs", true);
+                self.scrubby_zoom = dlg.bool("scrubby_zoom", self.scrubby_zoom);
+                self.open_as_tabs = dlg.bool("open_as_tabs", self.open_as_tabs);
+                self.show_contextual_task_bar =
+                    dlg.bool("show_contextual_bar", self.show_contextual_task_bar);
+                if dlg.bool("install_birefnet", false) {
+                    self.status_message =
+                        "Installing BiRefNet-Lite (MIT) model in background…".to_string();
+                    std::thread::spawn(|| {
+                        let _ = russet_ai::install_birefnet_model();
+                    });
+                }
             }
             _ => {
                 self.status_message = format!("Applied {}", dlg.spec.title);

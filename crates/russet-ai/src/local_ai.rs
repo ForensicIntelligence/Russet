@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 extern "C" {
+    pub(crate) fn russet_macos_compile_mlpackage(
+        src_mlpackage: *const std::ffi::c_char,
+        dst_mlmodelc: *const std::ffi::c_char,
+    ) -> std::ffi::c_int;
     fn russet_macos_birefnet_installed() -> std::ffi::c_int;
     fn russet_macos_vision_masks(
         rgba: *const u8,
@@ -102,16 +106,15 @@ impl OnDeviceRuntimeInfo {
     }
 }
 
-/// Returns `true` when the optional local MIT BiRefNet-Lite CoreML model is installed.
+/// Returns `true` when the optional local MIT BiRefNet-Lite model (CoreML on macOS or ONNX on Windows/Linux) is installed.
 pub fn is_birefnet_installed() -> bool {
     #[cfg(target_os = "macos")]
     {
-        unsafe { russet_macos_birefnet_installed() != 0 }
+        if unsafe { russet_macos_birefnet_installed() != 0 } {
+            return true;
+        }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
+    crate::onnx_matting::discover_onnx_model_path().is_some()
 }
 
 struct BorderAnalysis {
@@ -633,6 +636,20 @@ pub fn segment_subject(surface: &Surface, tolerance: f32, edge_feather: f64) -> 
             if biref.iter().any(|&v| v > 0.05) {
                 return floats_to_mask_surface(&biref, w, h, 0.0);
             }
+        }
+    }
+
+    // Route B2: Cross-platform MIT BiRefNet-Lite ONNX runtime fallback (Windows / Linux / macOS)
+    if let Some(mut onnx_mask) = crate::onnx_matting::run_onnx_birefnet_matte(px, w, h) {
+        if person_cov >= 0.02 {
+            for i in 0..n {
+                if vision_pers[i] > 0.72 && onnx_mask[i] < 0.45 {
+                    onnx_mask[i] = onnx_mask[i].max(vision_pers[i] * 0.85);
+                }
+            }
+        }
+        if onnx_mask.iter().any(|&v| v > 0.05) {
+            return floats_to_mask_surface(&onnx_mask, w, h, 0.0);
         }
     }
 

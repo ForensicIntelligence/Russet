@@ -14,6 +14,7 @@ pub mod cloud;
 pub mod credentials;
 pub mod error;
 pub mod local_ai;
+pub mod onnx_matting;
 
 pub use assistant::{plan_edits_offline, EditPlan, PlannedStep};
 pub use cloud::{
@@ -26,6 +27,7 @@ pub use local_ai::{
     is_birefnet_installed, remove_background, segment_sky, segment_subject, super_resolve,
     uniform_backdrop_matte, OnDeviceRuntimeInfo,
 };
+pub use onnx_matting::{discover_onnx_model_path, install_birefnet_model, shared_models_dir};
 
 #[cfg(test)]
 mod tests {

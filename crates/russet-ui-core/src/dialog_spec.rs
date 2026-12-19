@@ -50,6 +50,423 @@ pub const SETTINGS_CATEGORIES: &[&str] = &[
     "Camera Raw",
 ];
 
+/// Returns dedicated Photoshop 27.2.0 controls for each of the 21 Preferences categories.
+pub fn settings_controls_for_category(cat: usize) -> Vec<DialogControl> {
+    use DialogControl::*;
+    let mut controls = vec![
+        dropdown(
+            "category",
+            "Category",
+            SETTINGS_CATEGORIES,
+            cat.min(SETTINGS_CATEGORIES.len() - 1),
+        ),
+        Separator,
+    ];
+    match cat {
+        // 0: General
+        0 => {
+            controls.extend([
+                dropdown(
+                    "color_picker",
+                    "Color Picker",
+                    &["Russet / Adobe Spectrum", "System Color Picker"],
+                    0,
+                ),
+                dropdown(
+                    "interpolation",
+                    "Image Interpolation",
+                    &[
+                        "Bicubic Automatic",
+                        "Bicubic Smoother",
+                        "Bicubic Sharper",
+                        "Bilinear",
+                        "Nearest Neighbor",
+                    ],
+                    0,
+                ),
+                toggle("auto_show_home", "Auto-Show Home Screen", true),
+                toggle("legacy_new_doc", "Use Legacy New Document Interface", false),
+                toggle("export_clipboard", "Export Clipboard", true),
+                toggle("resize_on_place", "Resize Image During Place", true),
+            ]);
+        }
+        // 1: Interface
+        1 => {
+            controls.extend([
+                dropdown(
+                    "ui_theme",
+                    "Color Theme",
+                    &[
+                        "Darkest (Spectrum)",
+                        "Dark Gray",
+                        "Medium Gray",
+                        "Light Gray",
+                    ],
+                    0,
+                ),
+                dropdown(
+                    "highlight_color",
+                    "Highlight Color",
+                    &["Blue (Adobe)", "Default"],
+                    0,
+                ),
+                toggle("show_global_menu", "Show Global OS Menu Bar", true),
+                toggle("show_in_app_menu", "Show In-App Menu Bar", false),
+                toggle("show_tooltips", "Show Tool Tips", true),
+                toggle("show_menu_colors", "Show Menu Colors", true),
+            ]);
+        }
+        // 2: Workspace
+        2 => {
+            controls.extend([
+                toggle("open_as_tabs", "Open Documents as Tabs", true),
+                toggle(
+                    "floating_docking",
+                    "Enable Floating Document Window Docking",
+                    true,
+                ),
+                toggle("auto_collapse_panels", "Auto-Collapse Iconic Panels", false),
+                toggle("large_tabs", "Large Tabs", false),
+                toggle("show_contextual_bar", "Show Contextual Task Bar", true),
+            ]);
+        }
+        // 3: Notifications
+        3 => {
+            controls.extend([
+                toggle(
+                    "desktop_notifications",
+                    "Enable Desktop Notifications",
+                    true,
+                ),
+                toggle(
+                    "notify_export_complete",
+                    "Notify When Batch / Export Completes",
+                    true,
+                ),
+            ]);
+        }
+        // 4: Tools
+        4 => {
+            controls.extend([
+                toggle("scrubby_zoom", "Scrubby Zoom", true),
+                toggle("animated_zoom", "Animated Zoom", true),
+                toggle("zoom_scroll_wheel", "Zoom with Scroll Wheel", false),
+                toggle("spring_loaded_tools", "Spring-Loaded Tool Shortcuts", true),
+                toggle("shift_tool_switch", "Use Shift Key for Tool Switch", true),
+                toggle("overscroll", "Overscroll", false),
+            ]);
+        }
+        // 5: History
+        5 => {
+            controls.extend([
+                int_field("history_states", "History States", 10, 1000, 50, ""),
+                toggle("history_log", "Save History Log", false),
+                dropdown(
+                    "history_detail",
+                    "Edit Log Items",
+                    &["Sessions Only", "Concise", "Detailed"],
+                    1,
+                ),
+            ]);
+        }
+        // 6: File Handling
+        6 => {
+            controls.extend([
+                toggle("save_in_background", "Save in Background", true),
+                toggle(
+                    "auto_recovery",
+                    "Automatically Save Recovery Information",
+                    true,
+                ),
+                dropdown(
+                    "auto_recovery_interval",
+                    "Recovery Interval",
+                    &["5 Minutes", "10 Minutes", "15 Minutes", "30 Minutes"],
+                    1,
+                ),
+                toggle(
+                    "maximize_psd_compat",
+                    "Maximize PSD and PSB File Compatibility",
+                    true,
+                ),
+                int_field(
+                    "recent_files_count",
+                    "Recent File List Contains",
+                    5,
+                    100,
+                    20,
+                    "",
+                ),
+            ]);
+        }
+        // 7: Export
+        7 => {
+            controls.extend([
+                dropdown(
+                    "quick_export_format",
+                    "Quick Export Format",
+                    &["PNG", "JPEG", "WebP", "TIFF"],
+                    0,
+                ),
+                int_field(
+                    "quick_export_quality",
+                    "Quick Export Quality",
+                    1,
+                    100,
+                    92,
+                    "%",
+                ),
+                toggle("quick_export_srgb", "Convert to sRGB on Export", true),
+                toggle(
+                    "quick_export_metadata",
+                    "Include Copyright & Contact Metadata",
+                    false,
+                ),
+            ]);
+        }
+        // 8: Performance
+        8 => {
+            controls.extend([
+                toggle(
+                    "gpu_accel",
+                    "Use Graphics Processor (Metal/Vulkan/DX12)",
+                    true,
+                ),
+                int_field("mem_usage_pct", "Let Russet Use RAM", 20, 90, 70, "%"),
+                int_field("cache_levels", "Cache Levels", 1, 8, 4, ""),
+                dropdown(
+                    "cache_tile_size",
+                    "Cache Tile Size",
+                    &["128K", "256K", "512K", "1024K"],
+                    1,
+                ),
+                toggle(
+                    "paged_canvas_streaming",
+                    "Enable 300k Paged Tile Viewport Streaming",
+                    true,
+                ),
+            ]);
+        }
+        // 9: Image Processing
+        9 => {
+            controls.extend([
+                dropdown(
+                    "engine_mode",
+                    "Imaging Engine Mode",
+                    &["Photoshop 27.2 Calibrated", "Native / Legacy"],
+                    0,
+                ),
+                dropdown(
+                    "select_subject_mode",
+                    "Subject / Remove BG",
+                    &[
+                        "Automatic (Hybrid + Local BiRefNet-Lite)",
+                        "High Precision Local Neural (BiRefNet-Lite MIT)",
+                        "Device Fast (Vision / Uniform Backdrop)",
+                    ],
+                    0,
+                ),
+                toggle(
+                    "install_birefnet",
+                    "Download / Install Local BiRefNet-Lite (MIT) Model on OK",
+                    false,
+                ),
+                InfoText {
+                    text: "Model status is detected automatically from shared Application Support / Models.",
+                },
+            ]);
+        }
+        // 10: Scratch Disks
+        10 => {
+            controls.extend([
+                toggle(
+                    "scratch_primary",
+                    "Use System Startup Volume as Primary Scratch Disk",
+                    true,
+                ),
+                int_field(
+                    "scratch_limit_gb",
+                    "Scratch Disk Soft Cap",
+                    2,
+                    256,
+                    32,
+                    "GB",
+                ),
+            ]);
+        }
+        // 11: Cursors
+        11 => {
+            controls.extend([
+                dropdown(
+                    "painting_cursor",
+                    "Painting Cursors",
+                    &[
+                        "Normal Brush Tip",
+                        "Full Size Brush Tip",
+                        "Standard",
+                        "Precise",
+                    ],
+                    0,
+                ),
+                dropdown("other_cursor", "Other Cursors", &["Standard", "Precise"], 0),
+                toggle("brush_crosshair", "Show Crosshair in Brush Tip", false),
+                toggle("brush_leash", "Show Brush Leash While Smoothing", true),
+            ]);
+        }
+        // 12: Transparency & Gamut
+        12 => {
+            controls.extend([
+                dropdown(
+                    "checker_size",
+                    "Grid Size",
+                    &["None", "Small", "Medium", "Large"],
+                    2,
+                ),
+                dropdown(
+                    "checker_colors",
+                    "Grid Colors",
+                    &["Light", "Medium", "Dark"],
+                    1,
+                ),
+                int_field("gamut_opacity", "Gamut Warning Opacity", 10, 100, 100, "%"),
+            ]);
+        }
+        // 13: Units & Rulers
+        13 => {
+            controls.extend([
+                dropdown(
+                    "ruler_units",
+                    "Ruler Units",
+                    &["Pixels", "Inches", "Centimeters", "Millimeters", "Points"],
+                    0,
+                ),
+                dropdown(
+                    "type_units",
+                    "Type Units",
+                    &["Points", "Pixels", "Millimeters"],
+                    0,
+                ),
+                int_field("print_res", "Print Resolution", 72, 1200, 300, "ppi"),
+                int_field("screen_res", "Screen Resolution", 72, 300, 72, "ppi"),
+            ]);
+        }
+        // 14: Guides, Grid & Slices
+        14 => {
+            controls.extend([
+                dropdown(
+                    "guide_color",
+                    "Canvas Guide Color",
+                    &["Cyan", "Light Blue", "Red", "Green", "Light Gray"],
+                    0,
+                ),
+                int_field("grid_spacing", "Gridline Every", 8, 512, 64, "px"),
+                int_field("grid_subdivisions", "Subdivisions", 1, 16, 4, ""),
+                toggle("show_slice_numbers", "Show Slice Numbers", true),
+            ]);
+        }
+        // 15: Plugins
+        15 => {
+            controls.extend([
+                toggle(
+                    "allow_dev_plugins",
+                    "Enable Developer Mode for Local Plugins",
+                    true,
+                ),
+                toggle(
+                    "enable_remote_api",
+                    "Allow Loopback /v1 & /v2 Automation Connections",
+                    true,
+                ),
+            ]);
+        }
+        // 16: Type
+        16 => {
+            controls.extend([
+                toggle("smart_quotes", "Use Smart Quotes", true),
+                toggle(
+                    "missing_glyph_protect",
+                    "Enable Missing Glyph Protection",
+                    true,
+                ),
+                dropdown(
+                    "text_engine",
+                    "Text Engine Options",
+                    &["Latin and East Asian Layout", "World-Ready Layout"],
+                    1,
+                ),
+            ]);
+        }
+        // 17: Enhanced Controls
+        17 => {
+            controls.extend([
+                toggle("show_contextual_bar", "Show Contextual Task Bar", true),
+                toggle("live_brush_preview", "Live Brush Tip Preview", true),
+                toggle(
+                    "quick_compare_split",
+                    "Enable Quick Compare (\\) Split View",
+                    true,
+                ),
+            ]);
+        }
+        // 18: Technology Previews
+        18 => {
+            controls.extend([
+                toggle(
+                    "gpu_accel",
+                    "Enable Native GPU Compute Previews (Metal/Vulkan/DX12)",
+                    true,
+                ),
+                toggle(
+                    "preserve_details_2",
+                    "Enable Preserve Details 2.0 Upscale",
+                    true,
+                ),
+                toggle(
+                    "precise_color_mgmt",
+                    "Enable Wide-Gamut 16/32-bit HDR Display",
+                    true,
+                ),
+            ]);
+        }
+        // 19: Product Improvement
+        19 => {
+            controls.extend([
+                toggle(
+                    "local_diagnostics",
+                    "Keep Diagnostics Strictly Local (Zero Telemetry)",
+                    true,
+                ),
+                InfoText {
+                    text: "Russet never phones home or uploads user artwork or telemetry.",
+                },
+            ]);
+        }
+        // 20: Camera Raw
+        _ => {
+            controls.extend([
+                dropdown(
+                    "raw_default",
+                    "Global RAW Default",
+                    &["Russet / Adobe Default", "Camera Settings"],
+                    1,
+                ),
+                dropdown(
+                    "raw_bit_depth",
+                    "Default RAW Output Depth",
+                    &["8 Bits/Channel", "16 Bits/Channel"],
+                    1,
+                ),
+                toggle(
+                    "raw_lens_profile",
+                    "Enable Lens Profile Corrections Automatically",
+                    true,
+                ),
+            ]);
+        }
+    }
+    controls
+}
+
 /// Photoshop Photo Filter preset names & RGB values (matches PS 27.2.0 Photo Filter list).
 pub const PHOTO_FILTER_PRESETS: &[(&str, [u8; 3])] = &[
     ("Warming Filter (85)", [236, 138, 0]),
@@ -1393,51 +1810,9 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Settings",
             ok_label: "OK",
-            width: 520.0,
+            width: 560.0,
             previewable: false,
-            controls: vec![
-                dropdown("category", "Category", SETTINGS_CATEGORIES, 0),
-                Separator,
-                dropdown(
-                    "engine_mode",
-                    "Imaging Engine Mode",
-                    &["Photoshop 27.2 Calibrated", "Native / Legacy"],
-                    0,
-                ),
-                dropdown(
-                    "color_picker",
-                    "Color Picker",
-                    &["Russet / Adobe Spectrum", "System Color Picker"],
-                    0,
-                ),
-                dropdown(
-                    "interpolation",
-                    "Image Interpolation",
-                    &[
-                        "Bicubic Automatic",
-                        "Bicubic Smoother",
-                        "Bicubic Sharper",
-                        "Bilinear",
-                        "Nearest Neighbor",
-                    ],
-                    0,
-                ),
-                toggle("show_global_menu", "Show Global OS Menu Bar", true),
-                toggle("show_in_app_menu", "Show In-App Menu Bar", false),
-                toggle("scrubby_zoom", "Scrubby Zoom", true),
-                toggle("open_as_tabs", "Open Documents as Tabs", true),
-                toggle("auto_show_home", "Auto-Show Home Screen", true),
-                toggle("legacy_new_doc", "Use Legacy New Document Interface", false),
-                toggle("gpu_accel", "Use Graphics Processor (Metal/Vulkan/DX12)", true),
-                int_field("history_states", "History States", 10, 1000, 50, ""),
-                int_field("grid_spacing", "Gridline Every", 8, 512, 64, "px"),
-                dropdown(
-                    "ruler_units",
-                    "Ruler Units",
-                    &["Pixels", "Inches", "Centimeters", "Millimeters", "Points"],
-                    0,
-                ),
-            ],
+            controls: settings_controls_for_category(0),
         },
         DialogKind::ExportAs => DialogSpec {
             kind,
@@ -1802,7 +2177,7 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Layer Style",
             ok_label: "OK",
-            width: 460.0,
+            width: 490.0,
             previewable: true,
             controls: vec![
                 toggle("enable_effects", "Enable Layer Effects (fx)", true),
@@ -1843,35 +2218,85 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 slider("opacity", "Opacity", 0.0, 100.0, 100.0, "%", 0),
                 slider("fill_opacity", "Fill Opacity", 0.0, 100.0, 100.0, "%", 0),
                 dropdown("knockout", "Knockout", &["None", "Shallow", "Deep"], 0),
+                toggle("blend_interior", "Blend Interior Effects as Group", false),
+                toggle("blend_clipped", "Blend Clipped Layers as Group", true),
+                toggle("ch_r", "Channel R", true),
+                toggle("ch_g", "Channel G", true),
+                toggle("ch_b", "Channel B", true),
+                slider("global_light_angle", "Global Light Angle", -180.0, 180.0, 120.0, "°", 0),
+                slider("global_light_alt", "Global Light Altitude", 0.0, 90.0, 30.0, "°", 0),
+                slider("bif_this_black", "This Layer Black", 0.0, 255.0, 0.0, "", 0),
+                slider("bif_this_white", "This Layer White", 0.0, 255.0, 255.0, "", 0),
+                slider("bif_under_black", "Underlying Black", 0.0, 255.0, 0.0, "", 0),
+                slider("bif_under_white", "Underlying White", 0.0, 255.0, 255.0, "", 0),
                 Separator,
-                toggle("drop_shadow", "Drop Shadow", false),
-                slider("ds_distance", "Shadow Distance", 0.0, 120.0, 8.0, "px", 0),
-                slider("ds_size", "Shadow Size", 0.0, 120.0, 10.0, "px", 0),
-                slider("ds_opacity", "Shadow Opacity", 0.0, 100.0, 75.0, "%", 0),
-                ColorRgb {
-                    key: "ds_color",
-                    label: "Shadow Color",
-                    default: [0, 0, 0],
-                },
+                // 1. Bevel & Emboss
+                toggle("bevel_emboss", "Bevel & Emboss", false),
+                dropdown(
+                    "bevel_style",
+                    "Bevel Style",
+                    &["Outer Bevel", "Inner Bevel", "Emboss", "Pillow Emboss"],
+                    1,
+                ),
+                dropdown(
+                    "bevel_tech",
+                    "Bevel Technique",
+                    &["Smooth", "Chisel Hard", "Chisel Soft"],
+                    0,
+                ),
+                slider("bevel_depth", "Bevel Depth", 1.0, 1000.0, 100.0, "%", 0),
+                slider("bevel_size", "Bevel Size", 0.0, 120.0, 6.0, "px", 0),
+                slider("bevel_soften", "Bevel Soften", 0.0, 32.0, 0.0, "px", 0),
                 Separator,
+                // 2. Stroke
                 toggle("stroke", "Stroke", false),
-                int_field("stroke_size", "Stroke Size", 1, 100, 4, "px"),
+                int_field("stroke_size", "Stroke Size", 1, 250, 4, "px"),
                 dropdown("stroke_pos", "Stroke Position", &["Outside", "Inside", "Center"], 0),
+                slider("stroke_opacity", "Stroke Opacity", 0.0, 100.0, 100.0, "%", 0),
                 ColorRgb {
                     key: "stroke_color",
                     label: "Stroke Color",
                     default: [255, 255, 255],
                 },
                 Separator,
-                toggle("outer_glow", "Outer Glow", false),
-                slider("og_size", "Glow Size", 0.0, 120.0, 12.0, "px", 0),
+                // 3. Inner Shadow
+                toggle("inner_shadow", "Inner Shadow", false),
+                slider("is_distance", "Inner Shadow Distance", 0.0, 120.0, 5.0, "px", 0),
+                slider("is_choke", "Inner Shadow Choke", 0.0, 100.0, 0.0, "%", 0),
+                slider("is_size", "Inner Shadow Size", 0.0, 120.0, 5.0, "px", 0),
+                slider("is_opacity", "Inner Shadow Opacity", 0.0, 100.0, 75.0, "%", 0),
                 ColorRgb {
-                    key: "og_color",
-                    label: "Glow Color",
-                    default: [255, 232, 140],
+                    key: "is_color",
+                    label: "Inner Shadow Color",
+                    default: [0, 0, 0],
                 },
-                toggle("bevel_emboss", "Bevel & Emboss", false),
-                slider("bevel_size", "Bevel Size", 1.0, 80.0, 6.0, "px", 0),
+                Separator,
+                // 4. Inner Glow
+                toggle("inner_glow", "Inner Glow", false),
+                dropdown("ig_source", "Inner Glow Source", &["Edge", "Center"], 0),
+                slider("ig_size", "Inner Glow Size", 0.0, 120.0, 8.0, "px", 0),
+                slider("ig_choke", "Inner Glow Choke", 0.0, 100.0, 0.0, "%", 0),
+                slider("ig_opacity", "Inner Glow Opacity", 0.0, 100.0, 75.0, "%", 0),
+                ColorRgb {
+                    key: "ig_color",
+                    label: "Inner Glow Color",
+                    default: [255, 255, 190],
+                },
+                Separator,
+                // 5. Satin
+                toggle("satin", "Satin", false),
+                slider("satin_angle", "Satin Angle", -180.0, 180.0, 19.0, "°", 0),
+                slider("satin_distance", "Satin Distance", 0.0, 120.0, 11.0, "px", 0),
+                slider("satin_size", "Satin Size", 0.0, 120.0, 14.0, "px", 0),
+                slider("satin_opacity", "Satin Opacity", 0.0, 100.0, 50.0, "%", 0),
+                toggle("satin_invert", "Satin Invert", true),
+                ColorRgb {
+                    key: "satin_color",
+                    label: "Satin Color",
+                    default: [0, 0, 0],
+                },
+                Separator,
+                // 6. Color Overlay
                 toggle("color_overlay", "Color Overlay", false),
                 ColorRgb {
                     key: "co_color",
@@ -1879,6 +2304,58 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                     default: [232, 106, 44],
                 },
                 slider("co_opacity", "Overlay Opacity", 0.0, 100.0, 50.0, "%", 0),
+                Separator,
+                // 7. Gradient Overlay
+                toggle("gradient_overlay", "Gradient Overlay", false),
+                dropdown(
+                    "go_style",
+                    "Gradient Style",
+                    &["Linear", "Radial", "Angle", "Reflected", "Diamond"],
+                    0,
+                ),
+                slider("go_angle", "Gradient Angle", -180.0, 180.0, 90.0, "°", 0),
+                slider("go_scale", "Gradient Scale", 10.0, 150.0, 100.0, "%", 0),
+                slider("go_opacity", "Gradient Opacity", 0.0, 100.0, 100.0, "%", 0),
+                toggle("go_reverse", "Gradient Reverse", false),
+                ColorRgb {
+                    key: "go_start",
+                    label: "Gradient Start Color",
+                    default: [0, 0, 0],
+                },
+                ColorRgb {
+                    key: "go_end",
+                    label: "Gradient End Color",
+                    default: [255, 255, 255],
+                },
+                Separator,
+                // 8. Pattern Overlay
+                toggle("pattern_overlay", "Pattern Overlay", false),
+                slider("po_scale", "Pattern Scale", 10.0, 400.0, 100.0, "%", 0),
+                slider("po_opacity", "Pattern Opacity", 0.0, 100.0, 100.0, "%", 0),
+                Separator,
+                // 9. Outer Glow
+                toggle("outer_glow", "Outer Glow", false),
+                slider("og_size", "Outer Glow Size", 0.0, 120.0, 12.0, "px", 0),
+                slider("og_spread", "Outer Glow Spread", 0.0, 100.0, 0.0, "%", 0),
+                slider("og_opacity", "Outer Glow Opacity", 0.0, 100.0, 75.0, "%", 0),
+                ColorRgb {
+                    key: "og_color",
+                    label: "Outer Glow Color",
+                    default: [255, 232, 140],
+                },
+                Separator,
+                // 10. Drop Shadow
+                toggle("drop_shadow", "Drop Shadow", false),
+                slider("ds_angle", "Shadow Angle", -180.0, 180.0, 120.0, "°", 0),
+                slider("ds_distance", "Shadow Distance", 0.0, 120.0, 8.0, "px", 0),
+                slider("ds_spread", "Shadow Spread", 0.0, 100.0, 0.0, "%", 0),
+                slider("ds_size", "Shadow Size", 0.0, 120.0, 10.0, "px", 0),
+                slider("ds_opacity", "Shadow Opacity", 0.0, 100.0, 75.0, "%", 0),
+                ColorRgb {
+                    key: "ds_color",
+                    label: "Shadow Color",
+                    default: [0, 0, 0],
+                },
             ],
         },
         DialogKind::CameraRaw => DialogSpec {

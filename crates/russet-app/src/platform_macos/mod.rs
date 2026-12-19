@@ -1955,6 +1955,17 @@ define_class!(
             });
         }
 
+        #[unsafe(method(ctxBarClicked:))]
+        fn ctx_bar_clicked(&self, sender: &NSButton) {
+            let idx = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                if let Some(cmd) = app.ctx_bar_cmds.get(idx).cloned() {
+                    let (outcome, hints) = app.session.execute_command(&cmd);
+                    app.handle_command_outcome(outcome, hints);
+                }
+            });
+        }
+
         #[unsafe(method(antsTick:))]
         fn ants_tick(&self, _timer: &NSTimer) {
             let finished_splash = with_mac_app(|app| {
@@ -1993,6 +2004,8 @@ pub struct MacAppState {
     pub main_v_scroller: Retained<NSScroller>,
     pub main_h_scroller: Retained<NSScroller>,
     pub main_scroll_corner: Retained<NSBox>,
+    pub ctx_task_bar: Retained<RussetFlippedView>,
+    pub ctx_bar_cmds: Vec<String>,
     pub dock_container: Retained<RussetFlippedView>,
     pub dock_top_seg: Retained<NSSegmentedControl>,
     pub dock_top_body: Retained<RussetFlippedView>,
@@ -3688,6 +3701,7 @@ impl MacAppState {
         self.main_v_scroller.setHidden(show_home);
         self.main_h_scroller.setHidden(show_home);
         self.main_scroll_corner.setHidden(show_home);
+        self.layout_contextual_task_bar(rail_w, body_y + tab_h, canvas_w, canvas_h, show_home);
         self.home_view.setFrame(NSRect::new(
             NSPoint::new(0.0, menu_h),
             NSSize::new(w, (h - menu_h).max(100.0)),
@@ -3698,12 +3712,96 @@ impl MacAppState {
         }
     }
 
+    pub fn layout_contextual_task_bar(
+        &self,
+        canvas_x: f64,
+        canvas_y: f64,
+        canvas_w: f64,
+        canvas_h: f64,
+        show_home: bool,
+    ) {
+        let items = self.session.contextual_task_bar_items();
+        if show_home || items.is_empty() || canvas_w < 260.0 || canvas_h < 120.0 {
+            self.ctx_task_bar.setHidden(true);
+            return;
+        }
+        let pill_w: f64 = (items
+            .iter()
+            .map(|it| (it.label.len() as f64 * 6.8 + 26.0).max(76.0))
+            .sum::<f64>()
+            + 16.0
+            + (items.len().saturating_sub(1) as f64) * 6.0)
+            .min(canvas_w - 24.0);
+        let pill_h = 34.0;
+        let px = canvas_x + (canvas_w - pill_w) * 0.5;
+        let py = canvas_y + canvas_h - pill_h - 16.0;
+        self.ctx_task_bar.setFrame(NSRect::new(
+            NSPoint::new(px, py),
+            NSSize::new(pill_w, pill_h),
+        ));
+        self.ctx_task_bar.setHidden(false);
+    }
+
+    pub fn rebuild_contextual_task_bar(&mut self) {
+        clear_subviews(&self.ctx_task_bar);
+        self.ctx_bar_cmds.clear();
+        let items = self.session.contextual_task_bar_items();
+        if self.session.is_home_visible() || items.is_empty() {
+            self.ctx_task_bar.setHidden(true);
+            return;
+        }
+        let b = self.ctx_task_bar.bounds();
+        let bg = NSBox::initWithFrame(
+            NSBox::alloc(self.mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), b.size),
+        );
+        bg.setBoxType(NSBoxType::Custom);
+        bg.setCornerRadius(8.0);
+        bg.setBorderWidth(1.0);
+        bg.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.13, 0.14, 0.16, 0.94,
+        ));
+        bg.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.30, 0.32, 0.36, 0.90,
+        ));
+        self.ctx_task_bar.addSubview(&bg);
+
+        let mut x = 8.0;
+        for (i, item) in items.iter().enumerate() {
+            let bw = (item.label.len() as f64 * 6.8 + 26.0).max(76.0);
+            if x + bw > b.size.width - 4.0 {
+                break;
+            }
+            self.ctx_bar_cmds.push(item.command_id.to_string());
+            let btn = NSButton::initWithFrame(
+                NSButton::alloc(self.mtm),
+                NSRect::new(NSPoint::new(x, 5.0), NSSize::new(bw, 24.0)),
+            );
+            btn.setBezelStyle(NSBezelStyle::Push);
+            btn.setTitle(&NSString::from_str(item.label));
+            btn.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            if item.primary {
+                btn.setBezelColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.16, 0.50, 0.96, 1.0,
+                )));
+            }
+            btn.setTag(i as isize);
+            unsafe {
+                btn.setTarget(Some(&*self.target));
+                btn.setAction(Some(sel!(ctxBarClicked:)));
+            }
+            self.ctx_task_bar.addSubview(&btn);
+            x += bw + 6.0;
+        }
+    }
+
     pub fn refresh_chrome(&mut self) {
         self.layout_all();
         self.refresh_tool_rail();
         self.refresh_options_labels();
         self.rebuild_tab_bar();
         self.rebuild_dock_body();
+        self.rebuild_contextual_task_bar();
         self.refresh_status_bar();
         self.refresh_dynamic_menus();
     }
@@ -6834,6 +6932,14 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     );
     root_view.addSubview(&main_scroll_corner);
 
+    // 5a-bis. Floating Contextual Task Bar (Photoshop 27.2.0 / Photato)
+    let ctx_task_bar = new_flipped_view(
+        mtm,
+        NSRect::new(NSPoint::new(160.0, wh - 90.0), NSSize::new(420.0, 34.0)),
+    );
+    ctx_task_bar.setHidden(true);
+    root_view.addSubview(&ctx_task_bar);
+
     // 5b. Collapsible Bottom Timeline Dock (toggled by Window > Timeline)
     let timeline_dock = new_flipped_view(
         mtm,
@@ -6976,6 +7082,8 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         main_v_scroller,
         main_h_scroller,
         main_scroll_corner,
+        ctx_task_bar,
+        ctx_bar_cmds: Vec::new(),
         dock_container,
         dock_top_seg,
         dock_top_body,

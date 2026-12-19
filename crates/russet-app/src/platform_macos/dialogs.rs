@@ -1088,6 +1088,19 @@ fn build_settings_studio(
                     content.addSubview(&ul);
                 }
             }
+            DialogControl::InfoText { text } => {
+                let info_lbl = make_label(
+                    mtm,
+                    text,
+                    NSRect::new(NSPoint::new(rx, y + 4.0), NSSize::new(rw, 20.0)),
+                    11.0,
+                    false,
+                );
+                info_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.66, 0.70, 0.76, 1.0,
+                )));
+                content.addSubview(&info_lbl);
+            }
             _ => {}
         }
     }
