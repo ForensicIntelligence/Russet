@@ -585,23 +585,23 @@ pub fn segment_subject(surface: &Surface, tolerance: f32, edge_feather: f64) -> 
     let border = analyze_border(px, w, h);
 
     // Step 2: On macOS, run native Apple Vision Instance + Person Segmentation (~0.15s)
-    let mut vision_inst = vec![0.0f32; n];
-    let mut vision_pers = vec![0.0f32; n];
     #[cfg(target_os = "macos")]
-    let has_vision_inst = {
+    let (vision_inst, vision_pers, has_vision_inst) = {
+        let mut inst = vec![0.0f32; n];
+        let mut pers = vec![0.0f32; n];
         let flags = unsafe {
             russet_macos_vision_masks(
                 px.as_ptr(),
                 w as u32,
                 h as u32,
-                vision_inst.as_mut_ptr(),
-                vision_pers.as_mut_ptr(),
+                inst.as_mut_ptr(),
+                pers.as_mut_ptr(),
             )
         };
-        (flags & 1) != 0
+        (inst, pers, (flags & 1) != 0)
     };
     #[cfg(not(target_os = "macos"))]
-    let has_vision_inst = false;
+    let (vision_inst, vision_pers, has_vision_inst) = (vec![0.0f32; n], vec![0.0f32; n], false);
 
     let person_pixels = vision_pers.iter().filter(|&&v| v > 0.5).count();
     let person_cov = person_pixels as f32 / n.max(1) as f32;
