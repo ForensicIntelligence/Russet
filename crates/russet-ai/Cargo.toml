@@ -24,3 +24,6 @@ keyring = { version = "3", optional = true }
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 axum = { version = "0.8", features = ["json"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

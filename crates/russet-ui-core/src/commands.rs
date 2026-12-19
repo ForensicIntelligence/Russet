@@ -1003,6 +1003,30 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             let hints = session.open_layer_style_dialog(effect);
             return (CommandOutcome::Handled, hints);
         }
+        "ps.layer.remove_background" | "ai.remove_background" => {
+            let mut applied = false;
+            if let Some(tab) = session.active_tab_mut() {
+                if let Ok(comp) = composite_document(&tab.doc) {
+                    let mask_surf = russet_ai::segment_subject(&comp, 24.0, 0.0);
+                    let active_id = tab.doc.active_layer_id;
+                    if let Some(layer) = active_id.and_then(|lid| tab.doc.layer_mut(lid)) {
+                        layer.is_background = false;
+                        layer.locks = Default::default();
+                        layer.mask = Some(Arc::new(mask_surf));
+                        layer.mask_properties.enabled = true;
+                        tab.editing_mask = true;
+                        tab.commit_state("Remove Background");
+                        applied = true;
+                    }
+                }
+            }
+            session.status_message = if applied {
+                "Removed Background (Layer Mask created)".to_string()
+            } else {
+                "Remove Background requires an active pixel layer".to_string()
+            };
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
         _ if id.starts_with("ps.layer.") => {
             session.status_message = format!("Executed {id}");
             return (CommandOutcome::Handled, UpdateHints::all());
@@ -1063,7 +1087,7 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "ps.select.subject" => {
             if let Some(tab) = session.active_tab_mut() {
                 if let Ok(comp) = composite_document(&tab.doc) {
-                    let mask = russet_ai::segment_subject(&comp, 0.25, 1.0);
+                    let mask = russet_ai::segment_subject(&comp, 24.0, 0.0);
                     tab.doc.selection = Some(Arc::new(surface_to_mask(&mask)));
                     tab.ensure_selection_contour();
                 }

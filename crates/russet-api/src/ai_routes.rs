@@ -200,6 +200,9 @@ pub async fn post_document_ai(
                 req.tolerance.unwrap_or(28.0),
                 req.feather.unwrap_or(0.0),
             );
+            for existing in &mut m.doc.layers {
+                existing.visible = false;
+            }
             let lid = m.doc.add_raster_layer("Subject Cutout", cut, None);
             m.doc.revision += 1;
             m.history.push("AI Remove Background", m.doc.clone());

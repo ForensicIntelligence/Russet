@@ -861,6 +861,7 @@ pub fn build_full_menu_tree() -> Vec<MenuNode> {
                         MenuNode::item("ps.layer.layer_mask.unlink", "Unlink", ""),
                     ],
                 ),
+                MenuNode::item("ps.layer.remove_background", "Remove Background", ""),
                 MenuNode::submenu(
                     "Vector Mask",
                     vec![
@@ -1412,6 +1413,7 @@ pub fn build_full_menu_tree() -> Vec<MenuNode> {
                 MenuNode::item("sel.color_range", "Color Range…", ""),
                 MenuNode::item("ps.select.focus_area", "Focus Area…", ""),
                 MenuNode::item("ps.select.subject", "Subject", ""),
+                MenuNode::item("ps.layer.remove_background", "Remove Background", ""),
                 MenuNode::item("ps.select.sky", "Sky", ""),
                 MenuNode::item("sel.select_and_mask", "Select and Mask…", "R"),
                 MenuNode::Separator,

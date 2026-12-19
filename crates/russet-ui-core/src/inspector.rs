@@ -849,12 +849,28 @@ impl RussetSession {
             }
             LayerContent::Raster(_) => {
                 controls.push(PropertyControl::Action {
+                    key: "quick.remove_background",
+                    label: "Remove Background",
+                });
+                controls.push(PropertyControl::Action {
+                    key: "quick.select_subject",
+                    label: "Select Subject",
+                });
+                controls.push(PropertyControl::Action {
                     key: "storage.to_paged",
                     label: "Convert to Paged Tiles (256×256 CoW)",
                 });
                 "Dense Pixel Layer"
             }
             LayerContent::PagedRaster(_) => {
+                controls.push(PropertyControl::Action {
+                    key: "quick.remove_background",
+                    label: "Remove Background",
+                });
+                controls.push(PropertyControl::Action {
+                    key: "quick.select_subject",
+                    label: "Select Subject",
+                });
                 controls.push(PropertyControl::Action {
                     key: "storage.to_dense",
                     label: "Materialize Dense Buffer",
@@ -942,6 +958,14 @@ impl RussetSession {
                     return self.apply_smart_object_stack_mode(mode);
                 }
                 return false;
+            }
+            "quick.remove_background" => {
+                self.execute_command("ps.layer.remove_background");
+                return true;
+            }
+            "quick.select_subject" => {
+                self.execute_command("ps.select.subject");
+                return true;
             }
             "storage.to_paged" => return self.convert_active_layer_to_paged(),
             "storage.to_dense" => return self.materialize_active_layer_dense(),

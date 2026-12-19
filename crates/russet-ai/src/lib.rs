@@ -23,7 +23,8 @@ pub use cloud::{
 pub use credentials::{CredentialStore, DefaultCredentialStore, KEYRING_SERVICE};
 pub use error::{AiError, AiResult};
 pub use local_ai::{
-    remove_background, segment_sky, segment_subject, super_resolve, OnDeviceRuntimeInfo,
+    is_birefnet_installed, remove_background, segment_sky, segment_subject, super_resolve,
+    uniform_backdrop_matte, OnDeviceRuntimeInfo,
 };
 
 #[cfg(test)]

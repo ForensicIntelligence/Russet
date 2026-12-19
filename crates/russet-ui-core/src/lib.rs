@@ -1278,4 +1278,64 @@ mod tests {
         assert_eq!(s.tabs[0].uid, uid1);
         assert_eq!(s.tabs[1].uid, uid0);
     }
+
+    #[test]
+    fn remove_background_creates_nondestructive_mask_and_quick_actions_work() {
+        // 120x80 white canvas with a blue "O" containing a white counter hole
+        let w = 120u32;
+        let h = 80u32;
+        let mut s = test_session();
+        s.new_document("Logo", w, h, PixelDepth::U8, [255, 255, 255, 255]);
+        let tab_idx = s.active_tab;
+        let lid = s.tabs[tab_idx].doc.active_layer_id.unwrap();
+        {
+            let surf = s.tabs[tab_idx]
+                .doc
+                .layer_mut(lid)
+                .unwrap()
+                .raster_surface_mut()
+                .unwrap();
+            let rgba = surf.bytes_mut();
+            for y in 15..65 {
+                for x in 20..100 {
+                    let in_hole = (30..50).contains(&y) && (45..75).contains(&x);
+                    if !in_hole {
+                        let i = ((y * w + x) * 4) as usize;
+                        rgba[i] = 24;
+                        rgba[i + 1] = 48;
+                        rgba[i + 2] = 128;
+                        rgba[i + 3] = 255;
+                    }
+                }
+            }
+        }
+        s.tabs[tab_idx].doc.revision += 1;
+
+        // Properties Quick Actions must expose Remove Background & Select Subject
+        let props = s.active_layer_properties();
+        assert!(props.controls.iter().any(|c| matches!(
+            c,
+            PropertyControl::Action {
+                key: "quick.remove_background",
+                ..
+            }
+        )));
+        assert!(props.controls.iter().any(|c| matches!(
+            c,
+            PropertyControl::Action {
+                key: "quick.select_subject",
+                ..
+            }
+        )));
+
+        // Execute Remove Background via Quick Action -> creates non-destructive Layer Mask
+        assert!(s.set_active_layer_property("quick.remove_background", PropertyValue::Trigger));
+        let layer = s.tabs[tab_idx].doc.layer(lid).unwrap();
+        assert!(!layer.is_background);
+        let mask = layer.mask.as_ref().expect("Layer Mask must be created");
+        // Outer white corner removed, blue stroke kept, interior counter hole punched out
+        assert_eq!(mask.bytes()[(2 * w + 2) as usize * 4], 0);
+        assert_eq!(mask.bytes()[(20 * w + 25) as usize * 4], 255);
+        assert_eq!(mask.bytes()[(40 * w + 60) as usize * 4], 0);
+    }
 }
