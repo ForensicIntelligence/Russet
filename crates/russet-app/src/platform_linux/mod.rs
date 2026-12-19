@@ -1680,7 +1680,7 @@ impl LinuxAppState {
     fn build_color_dock(&self, container: &GtkBox) {
         let fg = self.session.fg_color;
         let bg = self.session.bg_color;
-        let (h0, s0, v0) = rgb_to_hsv(fg[0], fg[1], fg[2]);
+        let (h0, s0, v0) = rgb_to_hsv(fg);
 
         // Interactive 2D HSB Color Square + Rainbow Hue Bar (matches macOS & Photato)
         let hsb_area = DrawingArea::new();
@@ -1712,7 +1712,7 @@ impl LinuxAppState {
             let hw = (wf - hx).max(12.0);
             let hsteps = 36;
             for hy in 0..hsteps {
-                let hue = (hy as f32 / hsteps as f32) * 360.0;
+                let hue = hy as f32 / hsteps as f32;
                 let [r, g, b] = hsv_to_rgb(hue, 1.0, 1.0);
                 cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
                 cr.rectangle(
@@ -1731,7 +1731,7 @@ impl LinuxAppState {
             cr.arc(cx, cy, 4.5, 0.0, std::f64::consts::TAU);
             let _ = cr.stroke();
             // Active Hue indicator line
-            let hy_pos = (h0 as f64 / 360.0) * hf;
+            let hy_pos = (h0 as f64) * hf;
             cr.rectangle(hx - 1.0, hy_pos - 1.5, hw + 2.0, 3.0);
             let _ = cr.stroke();
         });
@@ -1742,16 +1742,12 @@ impl LinuxAppState {
             let hf = hsb_ref.height().max(1) as f64;
             let sq_w = (wf - 22.0).max(40.0);
             with_linux_app(|app| {
-                let (mut ch, mut cs, mut cv) = rgb_to_hsv(
-                    app.session.fg_color[0],
-                    app.session.fg_color[1],
-                    app.session.fg_color[2],
-                );
+                let (mut ch, mut cs, mut cv) = rgb_to_hsv(app.session.fg_color);
                 if x <= sq_w {
                     cs = (x / sq_w).clamp(0.0, 1.0) as f32;
                     cv = (1.0 - y / hf).clamp(0.0, 1.0) as f32;
                 } else {
-                    ch = ((y / hf).clamp(0.0, 0.999) * 360.0) as f32;
+                    ch = (y / hf).clamp(0.0, 0.999) as f32;
                 }
                 app.session.fg_color = hsv_to_rgb(ch, cs, cv);
                 app.refresh_chrome();

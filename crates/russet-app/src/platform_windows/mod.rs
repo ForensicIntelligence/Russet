@@ -1560,10 +1560,10 @@ impl WinAppState {
                             self.dock_children.push(b);
                         }
                     }
-                    let (h0, s0, v0) = rgb_to_hsv(fg[0], fg[1], fg[2]);
+                    let (h0, s0, v0) = rgb_to_hsv(fg);
                     let track_cls = utf16_null("msctls_trackbar32");
                     for (row_idx, (lbl, id, max_v, cur_v)) in [
-                        ("H", ID_COLOR_HUE, 360, h0.round() as i32),
+                        ("H", ID_COLOR_HUE, 360, (h0 * 360.0).round() as i32),
                         ("S", ID_COLOR_SAT, 100, (s0 * 100.0).round() as i32),
                         ("B", ID_COLOR_VAL, 100, (v0 * 100.0).round() as i32),
                     ]
@@ -2842,13 +2842,9 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
                 ID_COLOR_HUE | ID_COLOR_SAT | ID_COLOR_VAL => {
-                    let (mut ch, mut cs, mut cv) = rgb_to_hsv(
-                        app.session.fg_color[0],
-                        app.session.fg_color[1],
-                        app.session.fg_color[2],
-                    );
+                    let (mut ch, mut cs, mut cv) = rgb_to_hsv(app.session.fg_color);
                     match id {
-                        ID_COLOR_HUE => ch = pos.clamp(0.0, 359.9),
+                        ID_COLOR_HUE => ch = (pos / 360.0).clamp(0.0, 0.999),
                         ID_COLOR_SAT => cs = (pos / 100.0).clamp(0.0, 1.0),
                         _ => cv = (pos / 100.0).clamp(0.0, 1.0),
                     }
