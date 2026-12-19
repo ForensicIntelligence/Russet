@@ -15,7 +15,7 @@ use russet_imaging::{
     black_and_white_calibrated, blur_3x3, box_blur, brightness_contrast, build_levels_lut8,
     channel_mixer, color_balance, composite_document, curves, desaturate, dust_and_scratches,
     emboss, equalize, exposure, feather_mask, find_edges, gradient_map, hue_saturation, levels,
-    median, polar_coordinates, radial_blur_zoom, render_layer_style, resize, ripple,
+    median, polar_coordinates, radial_blur_zoom_with_quality, render_layer_style, resize, ripple,
     selective_color, sharpen_3x3, sharpen_more_3x3, solarize, zigzag, BlackWhiteWeights,
     ColorBalanceParams, ColorBalanceTriplet, ColorOverlayStyle, CurveChannel, CurvePoint,
     CurvesParams, DropShadowStyle, GradientStop, HueSatValues, HueSaturationParams,
@@ -1161,7 +1161,20 @@ pub fn execute_single_mutation(
             let amt = p.get("amount").and_then(|v| v.as_f64()).unwrap_or(20.0);
             let cx = p.get("centerX").and_then(|v| v.as_f64()).unwrap_or(0.5);
             let cy = p.get("centerY").and_then(|v| v.as_f64()).unwrap_or(0.5);
-            mutate_target_raster(doc, req.layer_id, |s| *s = radial_blur_zoom(s, amt, cx, cy))?;
+            let quality = match p
+                .get("quality")
+                .and_then(|v| v.as_str())
+                .unwrap_or("good")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "draft" => russet_imaging::RadialBlurQuality::Draft,
+                "best" => russet_imaging::RadialBlurQuality::Best,
+                _ => russet_imaging::RadialBlurQuality::Good,
+            };
+            mutate_target_raster(doc, req.layer_id, |s| {
+                *s = radial_blur_zoom_with_quality(s, amt, cx, cy, quality)
+            })?;
         }
 
         // ---- Layer Styles (`lfx2`) & Color Management ----

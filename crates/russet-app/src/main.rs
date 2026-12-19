@@ -104,6 +104,13 @@ fn print_usage() {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some(russet_scripting::NATIVE_8BF_WORKER_ARG) {
+        if let Err(e) = russet_scripting::run_native_8bf_worker_cli(&args[2..]) {
+            eprintln!("Russet .8bf worker failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
         return;

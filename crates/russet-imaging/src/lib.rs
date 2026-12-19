@@ -63,8 +63,9 @@ pub use camera_raw::*;
 pub use color_modes_matting::*;
 pub use compositor::composite_document;
 pub use distort::{
-    pinch, polar_coordinates, ps_distort_radius_q, radial_blur_zoom, render_distort, ripple,
-    spherize, twirl, zigzag, DistortEdge, PolarMode, RippleSize, SphereMode, ZigZagStyle,
+    pinch, polar_coordinates, ps_distort_radius_q, radial_blur_zoom, radial_blur_zoom_with_quality,
+    render_distort, ripple, spherize, twirl, zigzag, DistortEdge, PolarMode, RadialBlurQuality,
+    RippleSize, SphereMode, ZigZagStyle,
 };
 pub use filter_gallery::*;
 pub use filters::{

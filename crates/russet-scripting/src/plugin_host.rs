@@ -611,12 +611,24 @@ pub fn execute_filter_entrypoint_in_process(
     Ok(())
 }
 
-/// Loads a native-architecture Adobe `.8bf` / `.plugin` binary from disk and runs it on `doc`.
-pub fn execute_native_8bf_file(path: &Path, doc: &mut Document) -> Result<String, String> {
-    // On macOS, `.plugin` bundles contain `Contents/MacOS/<binary>`
-    let lib_path = resolve_8bf_binary_path(path)?;
+/// CLI flag used when spawning an out-of-process `.8bf` / `.plugin` worker (e.g. under Rosetta 2 `arch -x86_64` on Apple Silicon).
+pub const NATIVE_8BF_WORKER_ARG: &str = "--run-8bf-worker";
+
+fn is_arch_mismatch_load_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("incompatible architecture")
+        || lower.contains("have 'x86_64'")
+        || lower.contains("no suitable image")
+        || lower.contains("mach-o file, but is an incompatible architecture")
+}
+
+/// Executes a native-architecture Adobe `.8bf` / `.plugin` binary in-process ONLY (never spawns a child worker).
+fn execute_native_8bf_in_process_only(
+    lib_path: &Path,
+    doc: &mut Document,
+) -> Result<String, String> {
     unsafe {
-        let lib = libloading::Library::new(&lib_path).map_err(|e| {
+        let lib = libloading::Library::new(lib_path).map_err(|e| {
             format!(
                 "Failed to load native .8bf plugin '{}' (host arch: {}): {e}",
                 lib_path.display(),
@@ -645,7 +657,224 @@ pub fn execute_native_8bf_file(path: &Path, doc: &mut Document) -> Result<String
         })?;
         execute_filter_entrypoint_in_process(doc, entry)?;
     }
-    Ok(format!("Executed .8bf plugin '{}'", path.display()))
+    Ok(format!("Executed .8bf plugin '{}'", lib_path.display()))
+}
+
+/// Out-of-process worker CLI entrypoint invoked via:
+/// `<exe> --run-8bf-worker <plugin_binary_path> <in_rgba8.raw> <out_rgba8.raw> <width> <height> <dpi>`
+pub fn run_native_8bf_worker_cli(args: &[String]) -> Result<(), String> {
+    if args.len() != 6 {
+        return Err(format!(
+            "Usage: {NATIVE_8BF_WORKER_ARG} <plugin_path> <in.raw> <out.raw> <width> <height> <dpi> (got {} args)",
+            args.len()
+        ));
+    }
+    let plugin_path = Path::new(&args[0]);
+    let in_path = Path::new(&args[1]);
+    let out_path = Path::new(&args[2]);
+    let width: u32 = args[3]
+        .parse()
+        .map_err(|_| format!("Invalid worker width '{}'", args[3]))?;
+    let height: u32 = args[4]
+        .parse()
+        .map_err(|_| format!("Invalid worker height '{}'", args[4]))?;
+    let dpi: f32 = args[5]
+        .parse()
+        .map_err(|_| format!("Invalid worker dpi '{}'", args[5]))?;
+
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Worker image dimensions overflowed".to_string())?;
+    let raw_in = std::fs::read(in_path)
+        .map_err(|e| format!("Failed to read worker input '{}': {e}", in_path.display()))?;
+    if raw_in.len() != expected {
+        return Err(format!(
+            "Worker input byte length mismatch: expected {expected}, got {}",
+            raw_in.len()
+        ));
+    }
+    let surf = Surface::from_rgba8(width, height, raw_in).map_err(|e| e.to_string())?;
+    let mut doc = Document::new("8bf-worker", width, height);
+    doc.dpi = dpi;
+    if let Some(lid) = doc
+        .active_layer_id
+        .or_else(|| doc.layers.first().map(|l| l.id))
+    {
+        if let Some(layer) = doc.layer_mut(lid) {
+            layer.content = LayerContent::Raster(Arc::new(surf));
+        }
+    }
+    let lib_path = resolve_8bf_binary_path(plugin_path)?;
+    execute_native_8bf_in_process_only(&lib_path, &mut doc)?;
+
+    let out_bytes = doc
+        .active_layer_id
+        .or_else(|| doc.layers.last().map(|l| l.id))
+        .and_then(|lid| doc.layer(lid))
+        .and_then(|l| l.raster_surface())
+        .ok_or_else(|| "Worker output layer missing".to_string())?
+        .to_rgba8_vec();
+    if out_bytes.len() != expected {
+        return Err(format!(
+            "Worker output byte length mismatch: expected {expected}, got {}",
+            out_bytes.len()
+        ));
+    }
+    std::fs::write(out_path, &out_bytes).map_err(|e| {
+        format!(
+            "Failed to write worker output '{}': {e}",
+            out_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn candidate_rosetta_x86_64_workers() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(env_path) = std::env::var("RUSSET_8BF_WORKER_X86_64") {
+        let p = PathBuf::from(env_path.trim());
+        if p.is_file() {
+            out.push(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("russet-8bf-worker-x86_64");
+            if sibling.is_file() {
+                out.push(sibling);
+            }
+        }
+        if exe.is_file() {
+            out.push(exe);
+        }
+    }
+    for app_path in [
+        "/Applications/Russet.app/Contents/MacOS/russet-app",
+        "/Applications/Photato.app/Contents/MacOS/Photato",
+    ] {
+        let p = PathBuf::from(app_path);
+        if p.is_file() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn execute_native_8bf_via_rosetta_x86_64(
+    lib_path: &Path,
+    doc: &mut Document,
+) -> Result<String, String> {
+    let lid = doc
+        .active_layer_id
+        .or_else(|| doc.layers.last().map(|l| l.id))
+        .ok_or_else(|| "No active layer to filter".to_string())?;
+    let surf = doc
+        .layer(lid)
+        .and_then(|l| l.raster_surface())
+        .ok_or_else(|| "Active layer is not a raster layer".to_string())?
+        .clone();
+    let w = surf.width();
+    let h = surf.height();
+    let expected = (w as usize) * (h as usize) * 4;
+    let in_bytes = surf.to_rgba8_vec();
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+    let in_file = tmp.join(format!("russet_8bf_in_{pid}_{stamp}.raw"));
+    let out_file = tmp.join(format!("russet_8bf_out_{pid}_{stamp}.raw"));
+    std::fs::write(&in_file, &in_bytes)
+        .map_err(|e| format!("Failed to stage .8bf Rosetta input: {e}"))?;
+
+    let mut errors = Vec::new();
+    let workers = candidate_rosetta_x86_64_workers();
+    let mut succeeded = false;
+    for worker in &workers {
+        let output = std::process::Command::new("/usr/bin/arch")
+            .arg("-x86_64")
+            .arg(worker)
+            .arg(NATIVE_8BF_WORKER_ARG)
+            .arg(lib_path)
+            .arg(&in_file)
+            .arg(&out_file)
+            .arg(w.to_string())
+            .arg(h.to_string())
+            .arg(format!("{:.3}", doc.dpi))
+            .output();
+        match output {
+            Ok(res) if res.status.success() => {
+                succeeded = true;
+                break;
+            }
+            Ok(res) => {
+                let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&res.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                errors.push(format!(
+                    "{} -> exit {:?}: {}",
+                    worker.display(),
+                    res.status.code(),
+                    detail
+                ));
+            }
+            Err(e) => {
+                errors.push(format!("{} -> spawn failed: {e}", worker.display()));
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&in_file);
+    if !succeeded {
+        let _ = std::fs::remove_file(&out_file);
+        return Err(format!(
+            "Failed to bridge x86_64 .8bf plugin '{}' via Rosetta 2 (ensure Rosetta 2 is installed and a Universal arm64+x86_64 Russet/Photato bundle or RUSSET_8BF_WORKER_X86_64 worker is available). Attempts: {}",
+            lib_path.display(),
+            errors.join(" | ")
+        ));
+    }
+
+    let out_bytes =
+        std::fs::read(&out_file).map_err(|e| format!("Failed to read Rosetta .8bf output: {e}"))?;
+    let _ = std::fs::remove_file(&out_file);
+    if out_bytes.len() != expected {
+        return Err(format!(
+            "Rosetta .8bf output length mismatch: expected {expected}, got {}",
+            out_bytes.len()
+        ));
+    }
+    let out_surf = Surface::from_rgba8(w, h, out_bytes).map_err(|e| e.to_string())?;
+    if let Some(layer) = doc.layer_mut(lid) {
+        layer.content = LayerContent::Raster(Arc::new(out_surf));
+        doc.revision += 1;
+    }
+    Ok(format!(
+        "Executed .8bf plugin '{}' via Rosetta 2 x86_64 bridge",
+        lib_path.display()
+    ))
+}
+
+/// Loads a native-architecture Adobe `.8bf` / `.plugin` binary from disk and runs it on `doc`.
+/// On macOS Apple Silicon (`aarch64`), automatically falls back to an out-of-process Rosetta 2
+/// `arch -x86_64` worker when loading Intel-only (`x86_64`) `.8bf` / `.plugin` binaries.
+pub fn execute_native_8bf_file(path: &Path, doc: &mut Document) -> Result<String, String> {
+    let lib_path = resolve_8bf_binary_path(path)?;
+    match execute_native_8bf_in_process_only(&lib_path, doc) {
+        Ok(msg) => Ok(msg),
+        Err(err) => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if is_arch_mismatch_load_error(&err) {
+                return execute_native_8bf_via_rosetta_x86_64(&lib_path, doc);
+            }
+            let _ = is_arch_mismatch_load_error(&err);
+            Err(err)
+        }
+    }
 }
 
 fn resolve_8bf_binary_path(path: &Path) -> Result<PathBuf, String> {
@@ -1111,5 +1340,15 @@ mod tests {
             assert_eq!(a[3], b[3]);
         }
         assert_eq!(char_id_to_type_id("GsnB"), 0x4773_6E42);
+    }
+
+    #[test]
+    fn native_8bf_worker_cli_validates_arguments_and_arch_mismatch_detector() {
+        assert!(is_arch_mismatch_load_error(
+            "dlopen(foo.plugin, 0x0005): tried: 'foo.plugin' (mach-o file, but is an incompatible architecture (have 'x86_64', need 'arm64'))"
+        ));
+        assert!(!is_arch_mismatch_load_error("No such file or directory"));
+        let err = run_native_8bf_worker_cli(&[]).unwrap_err();
+        assert!(err.contains(NATIVE_8BF_WORKER_ARG));
     }
 }

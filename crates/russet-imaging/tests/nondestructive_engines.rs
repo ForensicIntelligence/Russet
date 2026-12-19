@@ -480,9 +480,33 @@ fn calibrated_color_halftone_oil_paint_and_smart_blur_build_1089() {
             step.set_pixel(x, y, [200, 200, 200, 255]);
         }
     }
-    for qual in [SmartBlurQuality::Low, SmartBlurQuality::High] {
+    for qual in [
+        SmartBlurQuality::Low,
+        SmartBlurQuality::Medium,
+        SmartBlurQuality::High,
+    ] {
         let sb = smart_blur(&step, 3.0, 25.0, qual, SmartBlurMode::Normal);
         assert_eq!(sb.get_pixel(16, 15), [200, 200, 200, 255]);
         assert_eq!(sb.get_pixel(16, 16), [60, 60, 60, 255]);
+        // Verify 1..W-2, 1..H-2 Neumann border parity with PS 27.2.0
+        assert_eq!(sb.get_pixel(0, 10), sb.get_pixel(1, 10));
+        assert_eq!(sb.get_pixel(31, 10), sb.get_pixel(30, 10));
+    }
+
+    // 4. Radial Blur Zoom & Spin (Draft / Good / Best) enforce PS 27.2.0 [0, w-2] boundary clamp
+    let mut rb_probe = Surface::filled(32, 32, [100, 100, 100, 255]);
+    for y in 0..32 {
+        rb_probe.set_pixel(31, y, [250, 250, 250, 255]);
+    }
+    for qual in [
+        russet_imaging::RadialBlurQuality::Draft,
+        russet_imaging::RadialBlurQuality::Good,
+        russet_imaging::RadialBlurQuality::Best,
+    ] {
+        let z = russet_imaging::radial_blur_zoom_with_quality(&rb_probe, 10.0, 0.5, 0.5, qual);
+        let s = russet_imaging::radial_blur_spin_with_quality(&rb_probe, 10.0, 0.5, 0.5, qual);
+        // Rightmost border column x = w-1 must clamp to x <= w-2 (100), never pulling 250!
+        assert_eq!(z.get_pixel(31, 16)[0], 100);
+        assert_eq!(s.get_pixel(31, 16)[0], 100);
     }
 }

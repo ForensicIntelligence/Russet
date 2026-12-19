@@ -17,14 +17,14 @@ use russet_imaging::{
     blur_gallery, box_blur, brightness_contrast, build_levels_lut8, channel_mixer, color_balance,
     color_halftone, crystallize, curves, develop_camera_raw, dust_and_scratches, emboss, exposure,
     find_edges, gradient_map, hue_saturation, lens_blur, levels, median, oil_paint, pointillize,
-    polar_coordinates, radial_blur_spin, radial_blur_zoom, reduce_noise, render_flame,
-    render_picture_frame, render_tree, ripple, selective_color, shadows_highlights, smart_blur,
-    smart_sharpen, wave, zigzag, BlackWhiteWeights, BlurGalleryParams, CalcChannel,
-    CalculationsParams, CameraRawParams, ColorBalanceParams, ColorBalanceTriplet, FlameParams,
-    HueSatRange, HueSatValues, HueSaturationParams, LensBlurParams, LevelsChannel, OilPaintParams,
-    PictureFrameParams, PolarMode, ReduceNoiseParams, RippleSize, ShadowsHighlightsParams,
-    SmartBlurMode, SmartBlurQuality, SmartSharpenParams, SphereMode, TreeParams,
-    VanishingPointParams, WaveParams, WaveType, ZigZagStyle,
+    polar_coordinates, reduce_noise, render_flame, render_picture_frame, render_tree, ripple,
+    selective_color, shadows_highlights, smart_blur, smart_sharpen, wave, zigzag,
+    BlackWhiteWeights, BlurGalleryParams, CalcChannel, CalculationsParams, CameraRawParams,
+    ColorBalanceParams, ColorBalanceTriplet, FlameParams, HueSatRange, HueSatValues,
+    HueSaturationParams, LensBlurParams, LevelsChannel, OilPaintParams, PictureFrameParams,
+    PolarMode, ReduceNoiseParams, RippleSize, ShadowsHighlightsParams, SmartBlurMode,
+    SmartBlurQuality, SmartSharpenParams, SphereMode, TreeParams, VanishingPointParams, WaveParams,
+    WaveType, ZigZagStyle,
 };
 
 /// All 21 Photoshop 27.2.0 Settings / Preferences categories.
@@ -3123,10 +3123,17 @@ pub fn apply_dialog_surface_op(
             let amt = dlg.int("amount", 15).clamp(1, 100) as f64;
             let cx = (dlg.float("center_x", 50.0) / 100.0).clamp(0.0, 1.0);
             let cy = (dlg.float("center_y", 50.0) / 100.0).clamp(0.0, 1.0);
+            let quality = match dlg.choice("quality", 2) {
+                0 => russet_imaging::RadialBlurQuality::Draft,
+                1 => russet_imaging::RadialBlurQuality::Good,
+                _ => russet_imaging::RadialBlurQuality::Best,
+            };
             if dlg.choice("method", 1) == 0 {
-                *surface = radial_blur_spin(surface, amt, cx, cy);
+                *surface =
+                    russet_imaging::radial_blur_spin_with_quality(surface, amt, cx, cy, quality);
             } else {
-                *surface = radial_blur_zoom(surface, amt, cx, cy);
+                *surface =
+                    russet_imaging::radial_blur_zoom_with_quality(surface, amt, cx, cy, quality);
             }
             true
         }

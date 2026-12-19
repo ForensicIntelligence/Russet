@@ -13,6 +13,7 @@ russet-core = { path = "../russet-core" }
 russet-gpu = { path = "../russet-gpu" }
 russet-imaging = { path = "../russet-imaging" }
 russet-io = { path = "../russet-io" }
+russet-scripting = { path = "../russet-scripting" }
 russet-ui-core = { path = "../russet-ui-core" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 

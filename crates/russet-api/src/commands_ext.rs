@@ -21,10 +21,10 @@ use russet_imaging::{
     distort::DistortEdge,
     filter_gallery::{apply_gallery_effect, GalleryEffect, GalleryFilterKind},
     filters_detail::{
-        blur_more, despeckle, hdr_toning, lens_blur, match_color, radial_blur_spin, reduce_noise,
-        replace_color, shadows_highlights, shape_blur, sharpen_edges, smart_blur, smart_sharpen,
-        BlurShape, HdrToningParams, LensBlurParams, ReduceNoiseParams, ShadowsHighlightsParams,
-        SmartBlurMode, SmartBlurQuality, SmartSharpenParams,
+        blur_more, despeckle, hdr_toning, lens_blur, match_color, radial_blur_spin_with_quality,
+        reduce_noise, replace_color, shadows_highlights, shape_blur, sharpen_edges, smart_blur,
+        smart_sharpen, BlurShape, HdrToningParams, LensBlurParams, ReduceNoiseParams,
+        ShadowsHighlightsParams, SmartBlurMode, SmartBlurQuality, SmartSharpenParams,
     },
     filters_distort_ext::{
         adaptive_wide_angle, displace, lens_correction, shear, wave, LensCorrectionParams,
@@ -203,7 +203,14 @@ pub fn try_execute_extended(
             let amt = p_f64(p, "amount", 10.0);
             let cx = p_f64(p, "centerX", 0.5);
             let cy = p_f64(p, "centerY", 0.5);
-            mutate_raster(doc, layer_id, |s| *s = radial_blur_spin(s, amt, cx, cy))?;
+            let quality = match p_str(p, "quality", "good").to_ascii_lowercase().as_str() {
+                "draft" => russet_imaging::RadialBlurQuality::Draft,
+                "best" => russet_imaging::RadialBlurQuality::Best,
+                _ => russet_imaging::RadialBlurQuality::Good,
+            };
+            mutate_raster(doc, layer_id, |s| {
+                *s = radial_blur_spin_with_quality(s, amt, cx, cy, quality)
+            })?;
         }
         "shape_blur" => {
             let rad = p_i32(p, "radius", 8);

@@ -12,6 +12,7 @@ pub use extendscript::{
     type_id_to_char_id, type_id_to_string_id, ScriptContext, ScriptExecutionReport,
 };
 pub use plugin_host::{
-    execute_filter_entrypoint_in_process, FilterEntrypointFn, FilterRecord, PluginKind,
-    PluginManager, PluginMetadata, PluginRunReport, UxpManifest, VPoint, VRect,
+    execute_filter_entrypoint_in_process, execute_native_8bf_file, run_native_8bf_worker_cli,
+    FilterEntrypointFn, FilterRecord, PluginKind, PluginManager, PluginMetadata, PluginRunReport,
+    UxpManifest, VPoint, VRect, NATIVE_8BF_WORKER_ARG,
 };
