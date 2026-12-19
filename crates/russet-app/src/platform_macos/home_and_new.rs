@@ -10,7 +10,7 @@ use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DeclaredClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
-    NSBezierPath, NSButton, NSButtonType, NSColor, NSColorSpace, NSColorWell,
+    NSBezierPath, NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSColorSpace, NSColorWell,
     NSControlStateValueOff, NSControlStateValueOn, NSDragOperation, NSDraggingDestination,
     NSDraggingInfo, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
     NSPanel, NSPasteboard, NSPasteboardTypeFileURL, NSPopUpButton, NSScrollView, NSTextAlignment,
@@ -808,6 +808,15 @@ define_class!(
             with_mac_app(|app| app.new_doc_custom_color_picked());
         }
 
+        #[unsafe(method(bgSwatchClicked:))]
+        fn bg_swatch_clicked(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                if let Some(nd) = app.new_doc_panel.as_ref() {
+                    nd.bg_color_well.activate(true);
+                }
+            });
+        }
+
         #[unsafe(method(advancedToggled:))]
         fn advanced_toggled(&self, _sender: &AnyObject) {
             with_mac_app(|app| app.new_doc_toggle_advanced());
@@ -853,6 +862,7 @@ pub struct NativeNewDocPanel {
     pub depth_popup: Retained<NSPopUpButton>,
     pub bg_popup: Retained<NSPopUpButton>,
     pub bg_color_well: Retained<NSColorWell>,
+    pub bg_swatch_box: Retained<NSBox>,
     pub adv_toggle_btn: Retained<NSButton>,
     pub adv_container: Retained<NSView>,
     pub profile_popup: Retained<NSPopUpButton>,
@@ -1223,17 +1233,41 @@ pub fn build_native_new_doc_panel(
 
     let bg_color_well = NSColorWell::initWithFrame(
         NSColorWell::alloc(mtm),
-        NSRect::new(
-            NSPoint::new(right_w - 50.0, y - 1.0),
-            NSSize::new(32.0, 24.0),
-        ),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
     );
     bg_color_well.setColor(&NSColor::whiteColor());
+    bg_color_well.setHidden(true);
     unsafe {
         bg_color_well.setTarget(Some(&*target));
         bg_color_well.setAction(Some(sel!(bgColorChanged:)));
     }
     right_bg.addSubview(&bg_color_well);
+
+    let bg_swatch_box = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(right_w - 46.0, y), NSSize::new(26.0, 22.0)),
+    );
+    bg_swatch_box.setBoxType(NSBoxType::Custom);
+    bg_swatch_box.setCornerRadius(2.0);
+    bg_swatch_box.setBorderWidth(1.0);
+    bg_swatch_box.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.55, 0.56, 0.60, 0.95,
+    ));
+    bg_swatch_box.setFillColor(&NSColor::whiteColor());
+    right_bg.addSubview(&bg_swatch_box);
+
+    let bg_swatch_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(right_w - 46.0, y), NSSize::new(26.0, 22.0)),
+    );
+    bg_swatch_btn.setBordered(false);
+    bg_swatch_btn.setTitle(&NSString::from_str(""));
+    bg_swatch_btn.setToolTip(Some(&NSString::from_str("Choose Background Color")));
+    unsafe {
+        bg_swatch_btn.setTarget(Some(&*target));
+        bg_swatch_btn.setAction(Some(sel!(bgSwatchClicked:)));
+    }
+    right_bg.addSubview(&bg_swatch_btn);
 
     // Collapsible Advanced Options
     y -= 30.0;
@@ -1353,6 +1387,7 @@ pub fn build_native_new_doc_panel(
         depth_popup,
         bg_popup,
         bg_color_well,
+        bg_swatch_box,
         adv_toggle_btn,
         adv_container,
         profile_popup,
@@ -1414,13 +1449,14 @@ impl NativeNewDocPanel {
             self.bg_popup.selectItemAtIndex(idx as isize);
         }
         let c = self.draft.custom_bg;
-        self.bg_color_well
-            .setColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
-                c[0] as f64 / 255.0,
-                c[1] as f64 / 255.0,
-                c[2] as f64 / 255.0,
-                1.0,
-            ));
+        let col = NSColor::colorWithSRGBRed_green_blue_alpha(
+            c[0] as f64 / 255.0,
+            c[1] as f64 / 255.0,
+            c[2] as f64 / 255.0,
+            1.0,
+        );
+        self.bg_color_well.setColor(&col);
+        self.bg_swatch_box.setFillColor(&col);
         self.adv_container.setHidden(!self.draft.advanced_expanded);
         self.adv_toggle_btn
             .setTitle(&NSString::from_str(if self.draft.advanced_expanded {
