@@ -12,6 +12,7 @@ use std::path::Path;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use rayon::prelude::*;
 use russet_core::{
     ColorEncoding, ColorMode, NativeChannelPlanes, Pixel, PixelDepth, PixelStorage, Surface,
 };
@@ -255,35 +256,44 @@ pub fn decode_png(bytes: &[u8]) -> IoResult<DecodedRaster> {
             Surface::from_rgba16(w, h, out).map_err(|e| IoError::InvalidFormat(e.into()))?
         }
         _ => {
-            let mut out = vec![0u8; px_count * 4];
-            match frame.color_type {
-                png::ColorType::Rgba => out.copy_from_slice(data),
+            let out = match frame.color_type {
+                png::ColorType::Rgba => {
+                    buf.truncate(px_count * 4);
+                    buf
+                }
                 png::ColorType::Rgb => {
-                    for p in 0..px_count {
-                        out[p * 4] = data[p * 3];
-                        out[p * 4 + 1] = data[p * 3 + 1];
-                        out[p * 4 + 2] = data[p * 3 + 2];
-                        out[p * 4 + 3] = 255;
-                    }
+                    let mut out = vec![255u8; px_count * 4];
+                    out.par_chunks_exact_mut(4)
+                        .zip(data.par_chunks_exact(3))
+                        .for_each(|(dst, src)| {
+                            dst[0] = src[0];
+                            dst[1] = src[1];
+                            dst[2] = src[2];
+                        });
+                    out
                 }
                 png::ColorType::GrayscaleAlpha => {
-                    for p in 0..px_count {
-                        let g = data[p * 2];
-                        let a = data[p * 2 + 1];
-                        out[p * 4] = g;
-                        out[p * 4 + 1] = g;
-                        out[p * 4 + 2] = g;
-                        out[p * 4 + 3] = a;
-                    }
+                    let mut out = vec![0u8; px_count * 4];
+                    out.par_chunks_exact_mut(4)
+                        .zip(data.par_chunks_exact(2))
+                        .for_each(|(dst, src)| {
+                            dst[0] = src[0];
+                            dst[1] = src[0];
+                            dst[2] = src[0];
+                            dst[3] = src[1];
+                        });
+                    out
                 }
                 png::ColorType::Grayscale => {
-                    for p in 0..px_count {
-                        let g = data[p];
-                        out[p * 4] = g;
-                        out[p * 4 + 1] = g;
-                        out[p * 4 + 2] = g;
-                        out[p * 4 + 3] = 255;
-                    }
+                    let mut out = vec![255u8; px_count * 4];
+                    out.par_chunks_exact_mut(4)
+                        .zip(data.par_iter())
+                        .for_each(|(dst, &g)| {
+                            dst[0] = g;
+                            dst[1] = g;
+                            dst[2] = g;
+                        });
+                    out
                 }
                 _ => {
                     return Err(IoError::Unsupported(format!(
@@ -291,7 +301,7 @@ pub fn decode_png(bytes: &[u8]) -> IoResult<DecodedRaster> {
                         frame.color_type
                     )))
                 }
-            }
+            };
             Surface::from_rgba8(w, h, out).map_err(|e| IoError::InvalidFormat(e.into()))?
         }
     };
@@ -622,9 +632,27 @@ pub fn decode_standard(bytes: &[u8], fmt: ImageFormat) -> IoResult<DecodedRaster
     };
     let dyn_img = image::load_from_memory_with_format(bytes, img_fmt)
         .map_err(|e| IoError::InvalidFormat(format!("{fmt:?} decode failed: {e}")))?;
-    let rgba = dyn_img.to_rgba8();
-    let surface = Surface::from_rgba8(rgba.width(), rgba.height(), rgba.into_raw())
-        .map_err(|e| IoError::InvalidFormat(e.into()))?;
+    let (w, h, raw) = match dyn_img {
+        image::DynamicImage::ImageRgba8(img) => (img.width(), img.height(), img.into_raw()),
+        image::DynamicImage::ImageRgb8(img) => {
+            let (w, h) = (img.width(), img.height());
+            let src = img.into_raw();
+            let mut out = vec![255u8; (w as usize) * (h as usize) * 4];
+            out.par_chunks_exact_mut(4)
+                .zip(src.par_chunks_exact(3))
+                .for_each(|(dst, s)| {
+                    dst[0] = s[0];
+                    dst[1] = s[1];
+                    dst[2] = s[2];
+                });
+            (w, h, out)
+        }
+        other => {
+            let rgba = other.to_rgba8();
+            (rgba.width(), rgba.height(), rgba.into_raw())
+        }
+    };
+    let surface = Surface::from_rgba8(w, h, raw).map_err(|e| IoError::InvalidFormat(e.into()))?;
     Ok(DecodedRaster {
         surface,
         dpi: 72.0,

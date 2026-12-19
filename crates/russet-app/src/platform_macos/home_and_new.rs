@@ -13,13 +13,16 @@ use objc2_app_kit::{
     NSBezierPath, NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSColorSpace, NSColorWell,
     NSControlStateValueOff, NSControlStateValueOn, NSDragOperation, NSDraggingDestination,
     NSDraggingInfo, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
-    NSPanel, NSPasteboard, NSPasteboardTypeFileURL, NSPopUpButton, NSScrollView, NSTextAlignment,
-    NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSPanel, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF,
+    NSPopUpButton, NSScrollView, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString, NSURL,
+    MainThreadMarker, NSArray, NSData, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSSize, NSString, NSURL,
 };
+
+use russet_core::{ColorEncoding, PixelDepth, Surface};
+use russet_io::{decode_png, decode_tiff, encode_png, RasterEncodeOptions};
 
 use russet_ui_core::{
     format_dim, BackgroundChoice, BitDepthChoice, ClipboardImageProbe, ColorModeChoice,
@@ -30,9 +33,83 @@ use russet_ui_core::{
 use super::dialogs::make_label;
 use super::with_mac_app;
 
+/// Writes an RGBA8 `Surface` to the macOS general pasteboard as lossless PNG at exact pixel dimensions & DPI.
+/// Returns the resulting `NSPasteboard.changeCount`.
+pub fn write_macos_clipboard(surface: &Surface, dpi: f32) -> isize {
+    let pb = NSPasteboard::generalPasteboard();
+    let opts = RasterEncodeOptions {
+        dpi: if dpi.is_finite() && dpi > 0.0 {
+            dpi
+        } else {
+            72.0
+        },
+        ..Default::default()
+    };
+    if let Ok(png_bytes) = encode_png(surface, &opts) {
+        let ns_data = NSData::with_bytes(&png_bytes);
+        pb.clearContents();
+        unsafe {
+            let _ = pb.setData_forType(Some(&ns_data), NSPasteboardTypePNG);
+        }
+    }
+    pb.changeCount()
+}
+
+/// Decodes an image from the macOS general pasteboard at its exact raw pixel dimensions (immune to Retina point scaling).
+pub fn read_macos_clipboard() -> Option<(Surface, f32)> {
+    let pb = NSPasteboard::generalPasteboard();
+    if let Some(png_data) = unsafe { pb.dataForType(NSPasteboardTypePNG) } {
+        let bytes = unsafe { png_data.as_bytes_unchecked() };
+        if let Ok(decoded) = decode_png(bytes) {
+            let s8 = if decoded.surface.depth() == PixelDepth::U8 {
+                decoded.surface
+            } else {
+                decoded
+                    .surface
+                    .converted(PixelDepth::U8, ColorEncoding::SRgb)
+            };
+            return Some((s8, decoded.dpi));
+        }
+    }
+    if let Some(tiff_data) = unsafe { pb.dataForType(NSPasteboardTypeTIFF) } {
+        let bytes = unsafe { tiff_data.as_bytes_unchecked() };
+        if let Ok(decoded) = decode_tiff(bytes) {
+            let s8 = if decoded.surface.depth() == PixelDepth::U8 {
+                decoded.surface
+            } else {
+                decoded
+                    .surface
+                    .converted(PixelDepth::U8, ColorEncoding::SRgb)
+            };
+            return Some((s8, decoded.dpi));
+        }
+    }
+    None
+}
+
 /// Probes the macOS system pasteboard for an image and returns its exact pixel dimensions.
 pub fn probe_macos_clipboard() -> Option<ClipboardImageProbe> {
     let pb = NSPasteboard::generalPasteboard();
+    if let Some(png_data) = unsafe { pb.dataForType(NSPasteboardTypePNG) } {
+        let bytes = unsafe { png_data.as_bytes_unchecked() };
+        if let Ok(decoded) = decode_png(bytes) {
+            return Some(ClipboardImageProbe {
+                width: decoded.surface.width(),
+                height: decoded.surface.height(),
+                ppi: decoded.dpi as f64,
+            });
+        }
+    }
+    if let Some(tiff_data) = unsafe { pb.dataForType(NSPasteboardTypeTIFF) } {
+        let bytes = unsafe { tiff_data.as_bytes_unchecked() };
+        if let Ok(decoded) = decode_tiff(bytes) {
+            return Some(ClipboardImageProbe {
+                width: decoded.surface.width(),
+                height: decoded.surface.height(),
+                ppi: decoded.dpi as f64,
+            });
+        }
+    }
     let img = NSImage::initWithPasteboard(NSImage::alloc(), &pb)?;
     let reps = img.representations();
     for i in 0..reps.count() {

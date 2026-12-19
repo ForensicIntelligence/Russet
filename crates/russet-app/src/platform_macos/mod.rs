@@ -21,13 +21,14 @@ use objc2::{define_class, msg_send, sel, AnyThread, DeclaredClass, MainThreadOnl
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox,
-    NSBoxType, NSButton, NSColor, NSColorSpace, NSColorWell, NSControl, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSFont, NSImage,
-    NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel,
-    NSPopUpButton, NSSavePanel, NSScreen, NSScrollView, NSSegmentedControl, NSSlider,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
+    NSBezierPath, NSBox, NSBoxType, NSButton, NSColor, NSColorSpace, NSColorWell, NSControl,
+    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel, NSPanel, NSPasteboard, NSPopUpButton, NSSavePanel, NSScreen,
+    NSScrollView, NSScroller, NSScrollerKnobStyle, NSScrollerPart, NSScrollerStyle,
+    NSSegmentedControl, NSSlider, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
@@ -43,6 +44,7 @@ use russet_ui_core::{
     build_full_menu_tree, ActiveTool, BackgroundChoice, CommandOutcome, ControlValue, DialogKind,
     DimensionUnit, GradientStyleUi, InteractiveCanvasKind, MenuBarPrefs, MenuNode, NewDocCategory,
     NewDocPreset, ResolutionUnit, RussetSession, SelectionCombineMode, SpectrumDark, UpdateHints,
+    Vec2,
 };
 
 use crate::launch::LaunchConfig;
@@ -54,8 +56,8 @@ use self::dialogs::{
     NativeDialogPanel, RussetAboutPanel,
 };
 use self::home_and_new::{
-    build_native_new_doc_panel, create_home_view, probe_macos_clipboard, NativeNewDocPanel,
-    RussetHomeView,
+    build_native_new_doc_panel, create_home_view, probe_macos_clipboard, read_macos_clipboard,
+    write_macos_clipboard, NativeNewDocPanel, RussetHomeView,
 };
 
 thread_local! {
@@ -158,6 +160,7 @@ pub fn close_floating_tab_safe(uid: u64) {
 pub struct FloatingDocWindowIvars {
     pub tab_uid: u64,
     pub is_closing: Cell<bool>,
+    pub last_frame: Cell<NSRect>,
 }
 
 define_class!(
@@ -568,9 +571,13 @@ define_class!(
     }
 );
 
-/// Custom Adobe document tab button supporting right-click tab context menus and middle-click close.
+/// Custom Adobe document tab button supporting drag tear-off to floating window, horizontal
+/// tab reordering, right-click tab context menus, and middle-click close.
 pub struct TabButtonIvars {
     pub tab_uid: u64,
+    pub drag_origin: Cell<Option<NSPoint>>,
+    pub torn_off: Cell<bool>,
+    pub reordered: Cell<bool>,
 }
 
 define_class!(
@@ -581,6 +588,73 @@ define_class!(
     pub struct RussetTabButton;
 
     impl RussetTabButton {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.ivars().drag_origin.set(Some(event.locationInWindow()));
+            self.ivars().torn_off.set(false);
+            self.ivars().reordered.set(false);
+            let uid = self.ivars().tab_uid;
+            with_mac_app(|app| {
+                if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
+                    if app.session.active_tab != idx {
+                        app.session.active_tab = idx;
+                        app.sync_floating_windows();
+                        app.refresh_chrome();
+                        app.invalidate_all_canvases();
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            if self.ivars().torn_off.get() {
+                return;
+            }
+            let Some(origin) = self.ivars().drag_origin.get() else {
+                return;
+            };
+            let cur = event.locationInWindow();
+            let dx = cur.x - origin.x;
+            let dy = (cur.y - origin.y).abs();
+            // Dragging a tab vertically out of the tab strip immediately tears it off into a floating window!
+            if dy >= 22.0 {
+                self.ivars().torn_off.set(true);
+                self.ivars().drag_origin.set(None);
+                let uid = self.ivars().tab_uid;
+                let screen_pt = NSEvent::mouseLocation();
+                with_mac_app(|app| {
+                    app.float_tab_at_screen_point(uid, screen_pt);
+                });
+                return;
+            }
+            // Horizontal drag along the tab bar reorders docked tabs smoothly.
+            if dx.abs() >= 48.0 {
+                let step = if dx > 0.0 { 1 } else { -1 };
+                let uid = self.ivars().tab_uid;
+                self.ivars().drag_origin.set(Some(cur));
+                self.ivars().reordered.set(true);
+                with_mac_app(|app| {
+                    if app.session.shift_docked_tab(uid, step) {
+                        app.refresh_chrome();
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            let torn = self.ivars().torn_off.get();
+            self.ivars().drag_origin.set(None);
+            self.ivars().torn_off.set(false);
+            self.ivars().reordered.set(false);
+            if !torn {
+                with_mac_app(|app| {
+                    app.restore_active_canvas_focus();
+                });
+            }
+        }
+
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, _event: &NSEvent) {
             let uid = self.ivars().tab_uid;
@@ -1865,6 +1939,22 @@ define_class!(
             });
         }
 
+        #[unsafe(method(canvasVScrollerChanged:))]
+        fn canvas_v_scroller_changed(&self, sender: &NSScroller) {
+            let uid = sender.tag().max(0) as u64;
+            with_mac_app(|app| {
+                app.on_canvas_scroller_changed(uid, true, sender);
+            });
+        }
+
+        #[unsafe(method(canvasHScrollerChanged:))]
+        fn canvas_h_scroller_changed(&self, sender: &NSScroller) {
+            let uid = sender.tag().max(0) as u64;
+            with_mac_app(|app| {
+                app.on_canvas_scroller_changed(uid, false, sender);
+            });
+        }
+
         #[unsafe(method(antsTick:))]
         fn ants_tick(&self, _timer: &NSTimer) {
             let finished_splash = with_mac_app(|app| {
@@ -1884,6 +1974,8 @@ define_class!(
 pub struct FloatingWindowEntry {
     pub window: Retained<RussetFloatingDocWindow>,
     pub canvas: Retained<RussetCanvasView>,
+    pub v_scroller: Retained<NSScroller>,
+    pub h_scroller: Retained<NSScroller>,
 }
 
 pub struct MacAppState {
@@ -1896,7 +1988,11 @@ pub struct MacAppState {
     pub options_bar: Retained<RussetFlippedView>,
     pub tool_rail: Retained<RussetFlippedView>,
     pub tab_bar: Retained<RussetFlippedView>,
+    pub dock_drop_bar: Retained<NSBox>,
     pub main_canvas: Retained<RussetCanvasView>,
+    pub main_v_scroller: Retained<NSScroller>,
+    pub main_h_scroller: Retained<NSScroller>,
+    pub main_scroll_corner: Retained<NSBox>,
     pub dock_container: Retained<RussetFlippedView>,
     pub dock_top_seg: Retained<NSSegmentedControl>,
     pub dock_top_body: Retained<RussetFlippedView>,
@@ -1957,6 +2053,11 @@ pub struct MacAppState {
     pub bot_dock_tab: usize,
     pub move_auto_select: bool,
     pub move_show_transform: bool,
+    pub last_synced_clipboard_rev: u64,
+    pub last_pasteboard_change_count: isize,
+    pub dragging_float_uid: Option<u64>,
+    pub pending_dock_uid: Option<u64>,
+    pub pending_float_origin: HashMap<u64, NSPoint>,
     pub start_time: Instant,
     #[allow(dead_code)]
     pub ants_timer: Option<Retained<NSTimer>>,
@@ -1983,9 +2084,91 @@ impl MacAppState {
         (self.start_time.elapsed().as_secs_f64() * 14.0) % 8.0
     }
 
+    pub fn master_dock_zone_screen_rect(&self) -> NSRect {
+        let mf = self.main_window.frame();
+        let content = self.main_window.contentRectForFrameRect(mf);
+        let zone_h = 92.0;
+        let top_y = content.origin.y + content.size.height - 24.0;
+        NSRect::new(
+            NSPoint::new(content.origin.x + 36.0, top_y - zone_h),
+            NSSize::new((content.size.width - 72.0).max(120.0), zone_h + 24.0),
+        )
+    }
+
+    pub fn float_tab_at_screen_point(&mut self, uid: u64, screen_pt: NSPoint) {
+        if let Some(idx) = self.session.tabs.iter().position(|t| t.uid == uid) {
+            self.session.tabs[idx].floating = true;
+            self.session.active_tab = idx;
+            self.pending_float_origin.insert(uid, screen_pt);
+            self.sync_floating_windows();
+            self.refresh_chrome();
+            self.invalidate_all_canvases();
+        }
+    }
+
+    pub fn dock_tab_by_uid(&mut self, uid: u64) {
+        self.dock_drop_bar.setHidden(true);
+        self.pending_dock_uid = None;
+        self.dragging_float_uid = None;
+        if let Some(idx) = self.session.tabs.iter().position(|t| t.uid == uid) {
+            self.session.tabs[idx].floating = false;
+            self.session.active_tab = idx;
+            self.sync_floating_windows();
+            self.refresh_chrome();
+            self.invalidate_all_canvases();
+            self.main_window.makeKeyAndOrderFront(None);
+            self.restore_active_canvas_focus();
+        }
+    }
+
     pub fn tick_ants(&mut self) {
         if self.session.has_live_ants() {
             self.invalidate_all_canvases();
+        }
+        // Poll floating-window titlebar drag over the master window's tab bar to redock on release.
+        if !self.floating_windows.is_empty() {
+            let left_down = (NSEvent::pressedMouseButtons() & 1) != 0;
+            if left_down {
+                for (&uid, entry) in &self.floating_windows {
+                    let cur = entry.window.frame();
+                    let prev = entry.window.ivars().last_frame.get();
+                    if (cur.origin.x - prev.origin.x).abs() > 1.0
+                        || (cur.origin.y - prev.origin.y).abs() > 1.0
+                    {
+                        entry.window.ivars().last_frame.set(cur);
+                        self.dragging_float_uid = Some(uid);
+                    }
+                }
+                if let Some(drag_uid) = self.dragging_float_uid {
+                    let mouse = NSEvent::mouseLocation();
+                    let zone = self.master_dock_zone_screen_rect();
+                    let in_zone = mouse.x >= zone.origin.x
+                        && mouse.x <= zone.origin.x + zone.size.width
+                        && mouse.y >= zone.origin.y
+                        && mouse.y <= zone.origin.y + zone.size.height;
+                    if in_zone {
+                        self.pending_dock_uid = Some(drag_uid);
+                        self.dock_drop_bar.setHidden(false);
+                    } else {
+                        self.pending_dock_uid = None;
+                        self.dock_drop_bar.setHidden(true);
+                    }
+                }
+            } else {
+                for entry in self.floating_windows.values() {
+                    entry.window.ivars().last_frame.set(entry.window.frame());
+                }
+                self.dragging_float_uid = None;
+                if let Some(dock_uid) = self.pending_dock_uid.take() {
+                    self.dock_tab_by_uid(dock_uid);
+                } else {
+                    self.dock_drop_bar.setHidden(true);
+                }
+            }
+        } else if self.pending_dock_uid.is_some() || self.dragging_float_uid.is_some() {
+            self.pending_dock_uid = None;
+            self.dragging_float_uid = None;
+            self.dock_drop_bar.setHidden(true);
         }
     }
 
@@ -2019,6 +2202,103 @@ impl MacAppState {
         for entry in self.floating_windows.values() {
             entry.canvas.setNeedsDisplay(true);
         }
+        self.sync_scrollbars();
+    }
+
+    pub fn sync_scrollbars(&self) {
+        let sync_pair = |tab_idx: Option<usize>, vp: Vec2, v_sc: &NSScroller, h_sc: &NSScroller| {
+            if let Some(tab) = tab_idx.and_then(|i| self.session.tabs.get(i)) {
+                let vm = tab.scroll_metrics(vp, true);
+                let hm = tab.scroll_metrics(vp, false);
+                v_sc.setEnabled(vm.can_scroll);
+                v_sc.setKnobProportion(vm.knob_proportion as f64);
+                v_sc.setDoubleValue(vm.fraction as f64);
+                h_sc.setEnabled(hm.can_scroll);
+                h_sc.setKnobProportion(hm.knob_proportion as f64);
+                h_sc.setDoubleValue(hm.fraction as f64);
+            } else {
+                v_sc.setEnabled(false);
+                v_sc.setKnobProportion(1.0);
+                v_sc.setDoubleValue(0.5);
+                h_sc.setEnabled(false);
+                h_sc.setKnobProportion(1.0);
+                h_sc.setDoubleValue(0.5);
+            }
+        };
+        let mb = self.main_canvas.bounds();
+        let mvp = Vec2::new(mb.size.width as f32, mb.size.height as f32);
+        sync_pair(
+            self.resolve_tab_index(0),
+            mvp,
+            &self.main_v_scroller,
+            &self.main_h_scroller,
+        );
+        for (&uid, entry) in &self.floating_windows {
+            let fb = entry.canvas.bounds();
+            let fvp = Vec2::new(fb.size.width as f32, fb.size.height as f32);
+            sync_pair(
+                self.resolve_tab_index(uid),
+                fvp,
+                &entry.v_scroller,
+                &entry.h_scroller,
+            );
+        }
+    }
+
+    pub fn on_canvas_scroller_changed(&mut self, uid: u64, vertical: bool, sender: &NSScroller) {
+        let Some(tab_idx) = self.resolve_tab_index(uid) else {
+            return;
+        };
+        let b = if uid == 0 {
+            self.main_canvas.bounds()
+        } else if let Some(entry) = self.floating_windows.get(&uid) {
+            entry.canvas.bounds()
+        } else {
+            return;
+        };
+        let vp = Vec2::new(b.size.width as f32, b.size.height as f32);
+        if let Some(tab) = self.session.tabs.get_mut(tab_idx) {
+            let m = tab.scroll_metrics(vp, vertical);
+            if !m.can_scroll || m.max_pan <= 0.001 {
+                tab.clamp_pan(vp);
+            } else {
+                let vp_dim = if vertical { vp.y } else { vp.x };
+                let part = sender.hitPart();
+                #[allow(deprecated)]
+                if part == NSScrollerPart::DecrementPage {
+                    if vertical {
+                        tab.pan.y += vp_dim * 0.85;
+                    } else {
+                        tab.pan.x += vp_dim * 0.85;
+                    }
+                    tab.clamp_pan(vp);
+                } else if part == NSScrollerPart::IncrementPage {
+                    if vertical {
+                        tab.pan.y -= vp_dim * 0.85;
+                    } else {
+                        tab.pan.x -= vp_dim * 0.85;
+                    }
+                    tab.clamp_pan(vp);
+                } else if part == NSScrollerPart::DecrementLine {
+                    if vertical {
+                        tab.pan.y += 40.0;
+                    } else {
+                        tab.pan.x += 40.0;
+                    }
+                    tab.clamp_pan(vp);
+                } else if part == NSScrollerPart::IncrementLine {
+                    if vertical {
+                        tab.pan.y -= 40.0;
+                    } else {
+                        tab.pan.x -= 40.0;
+                    }
+                    tab.clamp_pan(vp);
+                } else {
+                    tab.set_scroll_fraction(vp, vertical, sender.doubleValue() as f32);
+                }
+            }
+        }
+        self.invalidate_all_canvases();
     }
 
     /// Restores keyboard & window focus to the active document's canvas (docked OR floating)
@@ -2043,7 +2323,28 @@ impl MacAppState {
         let _ = self.main_window.makeFirstResponder(Some(&self.main_canvas));
     }
 
+    pub fn sync_clipboard_to_macos(&mut self) {
+        if self.session.clipboard_revision != self.last_synced_clipboard_rev {
+            self.last_synced_clipboard_rev = self.session.clipboard_revision;
+            if let Some(cb) = self.session.clipboard.as_ref() {
+                self.last_pasteboard_change_count = write_macos_clipboard(&cb.surface, cb.dpi);
+            }
+        }
+    }
+
+    pub fn pull_macos_clipboard_if_changed(&mut self) {
+        let pb = NSPasteboard::generalPasteboard();
+        let cc = pb.changeCount();
+        if cc != self.last_pasteboard_change_count || self.session.clipboard.is_none() {
+            if let Some((surf, dpi)) = read_macos_clipboard() {
+                self.session.set_external_clipboard(surf, dpi);
+            }
+            self.last_pasteboard_change_count = cc;
+        }
+    }
+
     pub fn apply_hints(&mut self, hints: UpdateHints) {
+        self.sync_clipboard_to_macos();
         if hints.redraw_canvas || hints.update_cursor {
             self.invalidate_all_canvases();
         }
@@ -2707,7 +3008,31 @@ impl MacAppState {
     }
 
     pub fn dispatch_command(&mut self, id: &str) {
+        if matches!(
+            id,
+            "edit.paste"
+                | "ps.edit.paste"
+                | "ps.edit.paste_special.paste_in_place"
+                | "ps.edit.paste_special.paste_into"
+                | "ps.edit.paste_special.paste_outside"
+                | "ps.edit.paste_special.paste_without_formatting"
+                | "file.new_clipboard"
+        ) {
+            self.sync_clipboard_to_macos();
+            self.pull_macos_clipboard_if_changed();
+        }
         let (out, hints) = self.session.execute_command(id);
+        self.sync_clipboard_to_macos();
+        if id == "file.new_clipboard" {
+            let b = self.main_canvas.bounds();
+            let vp = Vec2::new(b.size.width as f32, b.size.height as f32);
+            let idx = self.session.active_tab;
+            if let Some(tab) = self.session.tabs.get(idx) {
+                if tab.doc.width as f32 > vp.x - 48.0 || tab.doc.height as f32 > vp.y - 48.0 {
+                    self.session.fit_tab_to_viewport(idx, vp);
+                }
+            }
+        }
         self.handle_command_outcome(out, hints);
     }
 
@@ -2715,7 +3040,18 @@ impl MacAppState {
         if let Some(old) = self.new_doc_panel.take() {
             old.panel.orderOut(None);
         }
-        let cb = probe_macos_clipboard();
+        self.sync_clipboard_to_macos();
+        self.pull_macos_clipboard_if_changed();
+        let cb = self
+            .session
+            .clipboard
+            .as_ref()
+            .map(|c| russet_ui_core::ClipboardImageProbe {
+                width: c.surface.width(),
+                height: c.surface.height(),
+                ppi: c.dpi as f64,
+            })
+            .or_else(probe_macos_clipboard);
         let default_name = self.session.next_untitled_name();
         let nd = build_native_new_doc_panel(self.mtm, &self.main_window, default_name, cb);
         let presets = self
@@ -2962,10 +3298,28 @@ impl MacAppState {
             let w = 840.0;
             let h = 600.0;
             let offset = (i as f64) * 26.0;
-            let rect = NSRect::new(
-                NSPoint::new(pf.origin.x + 110.0 + offset, pf.origin.y + 90.0 - offset),
-                NSSize::new(w, h),
-            );
+            let rect = if let Some(pt) = self.pending_float_origin.remove(&uid) {
+                let vis = NSScreen::mainScreen(self.mtm)
+                    .map(|s| s.visibleFrame())
+                    .unwrap_or(NSRect::new(
+                        NSPoint::new(0.0, 0.0),
+                        NSSize::new(1440.0, 900.0),
+                    ));
+                let ox = (pt.x - w * 0.5).clamp(
+                    vis.origin.x,
+                    (vis.origin.x + vis.size.width - w).max(vis.origin.x),
+                );
+                let oy = (pt.y - h + 14.0).clamp(
+                    vis.origin.y,
+                    (vis.origin.y + vis.size.height - h).max(vis.origin.y),
+                );
+                NSRect::new(NSPoint::new(ox, oy), NSSize::new(w, h))
+            } else {
+                NSRect::new(
+                    NSPoint::new(pf.origin.x + 110.0 + offset, pf.origin.y + 90.0 - offset),
+                    NSSize::new(w, h),
+                )
+            };
             let style = NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Resizable
@@ -2976,6 +3330,7 @@ impl MacAppState {
                     .set_ivars(FloatingDocWindowIvars {
                         tab_uid: uid,
                         is_closing: Cell::new(false),
+                        last_frame: Cell::new(rect),
                     });
             let win: Retained<RussetFloatingDocWindow> = unsafe {
                 msg_send![
@@ -2997,19 +3352,66 @@ impl MacAppState {
             unsafe {
                 win.setReleasedWhenClosed(false);
             }
-            let canvas = RussetCanvasView::new(
+            let sb = 14.0;
+            let float_root = new_flipped_view(
                 self.mtm,
                 NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)),
+            );
+            let canvas = RussetCanvasView::new(
+                self.mtm,
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w - sb, h - sb)),
                 uid,
             );
-            win.setContentView(Some(&canvas));
+            canvas.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            let v_scroller = make_canvas_scroller(
+                self.mtm,
+                NSRect::new(NSPoint::new(w - sb, 0.0), NSSize::new(sb, h - sb)),
+                uid,
+                true,
+                &self.target,
+            );
+            v_scroller.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewMinXMargin
+                    | NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            let h_scroller = make_canvas_scroller(
+                self.mtm,
+                NSRect::new(NSPoint::new(0.0, h - sb), NSSize::new(w - sb, sb)),
+                uid,
+                false,
+                &self.target,
+            );
+            h_scroller.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewMinYMargin,
+            );
+            let corner = make_bg_box(
+                self.mtm,
+                NSRect::new(NSPoint::new(w - sb, h - sb), NSSize::new(sb, sb)),
+                SpectrumDark::TAB,
+            );
+            corner.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewMinXMargin
+                    | NSAutoresizingMaskOptions::ViewMinYMargin,
+            );
+            float_root.addSubview(&canvas);
+            float_root.addSubview(&v_scroller);
+            float_root.addSubview(&h_scroller);
+            float_root.addSubview(&corner);
+            win.setContentView(Some(&float_root));
             win.makeKeyAndOrderFront(None);
+            win.ivars().last_frame.set(win.frame());
             let _ = win.makeFirstResponder(Some(&canvas));
             self.floating_windows.insert(
                 uid,
                 FloatingWindowEntry {
                     window: win,
                     canvas,
+                    v_scroller,
+                    h_scroller,
                 },
             );
         }
@@ -3030,11 +3432,25 @@ impl MacAppState {
                     paths.push(PathBuf::from(p.to_string()));
                 }
             }
+            let b = self.main_canvas.bounds();
+            let vp = Vec2::new(b.size.width as f32, b.size.height as f32);
             for p in paths {
-                if let Err(e) = self.session.open_file(&p) {
-                    self.session.status_message = format!("Open failed: {e}");
+                match self.session.open_file(&p) {
+                    Ok(idx) => {
+                        if let Some(tab) = self.session.tabs.get(idx) {
+                            if tab.doc.width as f32 > vp.x - 48.0
+                                || tab.doc.height as f32 > vp.y - 48.0
+                            {
+                                self.session.fit_tab_to_viewport(idx, vp);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.session.status_message = format!("Open failed: {e}");
+                    }
                 }
             }
+            self.sync_floating_windows();
             self.refresh_chrome();
             self.invalidate_all_canvases();
         }
@@ -3189,10 +3605,30 @@ impl MacAppState {
             NSPoint::new(rail_w, body_y),
             NSSize::new(center_w, tab_h),
         ));
+        self.dock_drop_bar.setFrame(NSRect::new(
+            NSPoint::new(rail_w, body_y),
+            NSSize::new(center_w, tab_h),
+        ));
+        let sb = 14.0;
+        let canvas_w = (center_w - sb).max(80.0);
+        let canvas_h = (body_h - tab_h - timeline_h - sb).max(80.0);
         self.main_canvas.setFrame(NSRect::new(
             NSPoint::new(rail_w, body_y + tab_h),
-            NSSize::new(center_w, (body_h - tab_h - timeline_h).max(80.0)),
+            NSSize::new(canvas_w, canvas_h),
         ));
+        self.main_v_scroller.setFrame(NSRect::new(
+            NSPoint::new(rail_w + canvas_w, body_y + tab_h),
+            NSSize::new(sb, canvas_h),
+        ));
+        self.main_h_scroller.setFrame(NSRect::new(
+            NSPoint::new(rail_w, body_y + tab_h + canvas_h),
+            NSSize::new(canvas_w, sb),
+        ));
+        self.main_scroll_corner.setFrame(NSRect::new(
+            NSPoint::new(rail_w + canvas_w, body_y + tab_h + canvas_h),
+            NSSize::new(sb, sb),
+        ));
+        self.sync_scrollbars();
         self.timeline_dock.setFrame(NSRect::new(
             NSPoint::new(rail_w, body_y + body_h - timeline_h),
             NSSize::new(center_w, timeline_h),
@@ -3249,6 +3685,9 @@ impl MacAppState {
         ));
 
         let show_home = self.session.is_home_visible();
+        self.main_v_scroller.setHidden(show_home);
+        self.main_h_scroller.setHidden(show_home);
+        self.main_scroll_corner.setHidden(show_home);
         self.home_view.setFrame(NSRect::new(
             NSPoint::new(0.0, menu_h),
             NSSize::new(w, (h - menu_h).max(100.0)),
@@ -4165,7 +4604,12 @@ impl MacAppState {
                 let this = self
                     .mtm
                     .alloc::<RussetTabButton>()
-                    .set_ivars(TabButtonIvars { tab_uid: tab.uid });
+                    .set_ivars(TabButtonIvars {
+                        tab_uid: tab.uid,
+                        drag_origin: Cell::new(None),
+                        torn_off: Cell::new(false),
+                        reordered: Cell::new(false),
+                    });
                 unsafe {
                     msg_send![
                         super(this),
@@ -6324,23 +6768,71 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     tool_rail.addSubview(&screen_mode_btn);
     root_view.addSubview(&tool_rail);
 
-    // 4. Document Tab Bar
+    // 4. Document Tab Bar + Blue Redock Drop Highlight Overlay
     let tab_bar = new_flipped_view(
         mtm,
         NSRect::new(NSPoint::new(46.0, 60.0), NSSize::new(ww - 316.0, 28.0)),
     );
     root_view.addSubview(&tab_bar);
 
-    // 5. Main Native Canvas View
+    let dock_drop_bar = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(46.0, 60.0), NSSize::new(ww - 316.0, 28.0)),
+    );
+    dock_drop_bar.setBoxType(NSBoxType::Custom);
+    dock_drop_bar.setCornerRadius(2.0);
+    dock_drop_bar.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.15, 0.50, 0.95, 0.28,
+    ));
+    dock_drop_bar.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.22, 0.62, 1.0, 0.98,
+    ));
+    dock_drop_bar.setBorderWidth(2.5);
+    dock_drop_bar.setHidden(true);
+    root_view.addSubview(&dock_drop_bar);
+
+    // 5. Main Native Canvas View + Calibrated Horizontal & Vertical NSScrollers
+    let sb = 14.0;
     let main_canvas = RussetCanvasView::new(
         mtm,
         NSRect::new(
             NSPoint::new(46.0, 88.0),
-            NSSize::new(ww - 316.0, wh - 112.0),
+            NSSize::new(ww - 316.0 - sb, wh - 112.0 - sb),
         ),
         0,
     );
     root_view.addSubview(&main_canvas);
+    let main_v_scroller = make_canvas_scroller(
+        mtm,
+        NSRect::new(
+            NSPoint::new(ww - 270.0 - sb, 88.0),
+            NSSize::new(sb, wh - 112.0 - sb),
+        ),
+        0,
+        true,
+        &target,
+    );
+    root_view.addSubview(&main_v_scroller);
+    let main_h_scroller = make_canvas_scroller(
+        mtm,
+        NSRect::new(
+            NSPoint::new(46.0, wh - 24.0 - sb),
+            NSSize::new(ww - 316.0 - sb, sb),
+        ),
+        0,
+        false,
+        &target,
+    );
+    root_view.addSubview(&main_h_scroller);
+    let main_scroll_corner = make_bg_box(
+        mtm,
+        NSRect::new(
+            NSPoint::new(ww - 270.0 - sb, wh - 24.0 - sb),
+            NSSize::new(sb, sb),
+        ),
+        SpectrumDark::TAB,
+    );
+    root_view.addSubview(&main_scroll_corner);
 
     // 5b. Collapsible Bottom Timeline Dock (toggled by Window > Timeline)
     let timeline_dock = new_flipped_view(
@@ -6479,7 +6971,11 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         options_bar,
         tool_rail,
         tab_bar,
+        dock_drop_bar,
         main_canvas: main_canvas.clone(),
+        main_v_scroller,
+        main_h_scroller,
+        main_scroll_corner,
         dock_container,
         dock_top_seg,
         dock_top_body,
@@ -6540,6 +7036,11 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         bot_dock_tab: 0,
         move_auto_select: true,
         move_show_transform: false,
+        last_synced_clipboard_rev: 0,
+        last_pasteboard_change_count: -1,
+        dragging_float_uid: None,
+        pending_dock_uid: None,
+        pending_float_origin: HashMap::new(),
         start_time: Instant::now(),
         ants_timer: Some(ants_timer),
     };
@@ -7253,6 +7754,32 @@ fn make_layer_thumbnail_image(
         &cg,
         NSSize::new(32.0, 24.0),
     ))
+}
+
+fn make_canvas_scroller(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    uid: u64,
+    vertical: bool,
+    target: &MacActionTarget,
+) -> Retained<NSScroller> {
+    let sc = NSScroller::initWithFrame(NSScroller::alloc(mtm), frame);
+    sc.setScrollerStyle(NSScrollerStyle::Legacy);
+    sc.setKnobStyle(NSScrollerKnobStyle::Light);
+    sc.setControlSize(NSControlSize::Small);
+    sc.setEnabled(false);
+    sc.setKnobProportion(1.0);
+    sc.setDoubleValue(0.5);
+    sc.setTag(uid as isize);
+    unsafe {
+        sc.setTarget(Some(target));
+        sc.setAction(Some(if vertical {
+            sel!(canvasVScrollerChanged:)
+        } else {
+            sel!(canvasHScrollerChanged:)
+        }));
+    }
+    sc
 }
 
 #[allow(dead_code)]

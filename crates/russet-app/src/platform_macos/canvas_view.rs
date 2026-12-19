@@ -33,11 +33,19 @@ use russet_ui_core::{
 
 use super::{with_mac_app, MacAppState};
 
+pub struct CachedCgImage {
+    pub doc_uid: u64,
+    pub revision: u64,
+    pub channel_sig: u64,
+    pub image: objc2_core_foundation::CFRetained<CGImage>,
+}
+
 pub struct CanvasViewIvars {
     /// `0` means this canvas displays the active docked tab; non-zero is a specific floating `DocTab.uid`.
     pub tab_uid: Cell<u64>,
     pub tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     pub space_held: Cell<bool>,
+    pub cached_image: RefCell<Option<CachedCgImage>>,
 }
 
 define_class!(
@@ -283,7 +291,12 @@ define_class!(
                 let mods = self.modifiers_from_event(event);
                 let vp = self.viewport_size();
                 with_mac_app(|app| {
+                    if mods.cmd && matches!(kc, KeyCode::Char('v') | KeyCode::Char('V')) {
+                        app.sync_clipboard_to_macos();
+                        app.pull_macos_clipboard_if_changed();
+                    }
                     let (outcome, hints) = app.session.on_key_down(kc, mods, vp);
+                    app.sync_clipboard_to_macos();
                     app.handle_command_outcome(outcome, hints);
                 });
             }
@@ -315,6 +328,7 @@ impl RussetCanvasView {
             tab_uid: Cell::new(tab_uid),
             tracking_area: RefCell::new(None),
             space_held: Cell::new(false),
+            cached_image: RefCell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
@@ -397,9 +411,46 @@ impl RussetCanvasView {
             // Subtle dark studio border + 8px transparency checkerboard
             draw_checkerboard(dest);
 
-            // Blit live GPU/CPU composite (respecting Channels panel solo/visibility) via CoreGraphics CGImage
-            if let Some(surf) = app.session.ensure_display_rgba8_for_tab(tab_idx) {
-                draw_rgba8_surface(surf.bytes(), surf.width(), surf.height(), dest);
+            // Blit cached CoreGraphics CGImage (only rebuilt when doc revision or channel state changes!)
+            let (doc_uid, doc_rev, channel_sig) = {
+                let t = &app.session.tabs[tab_idx];
+                let ch = &app.session.channels_panel;
+                let mut sig: u64 = (ch.show_red as u64)
+                    | ((ch.show_green as u64) << 1)
+                    | ((ch.show_blue as u64) << 2)
+                    | ((ch.quick_mask_visible as u64) << 3)
+                    | ((ch.solo_rgb.map(|s| s as u64 + 1).unwrap_or(0)) << 4)
+                    | ((ch.active_alpha.map(|a| a as u64 + 1).unwrap_or(0)) << 8);
+                for &idx in &ch.visible_alphas {
+                    sig ^= 1u64.wrapping_shl((24 + (idx % 38)) as u32);
+                }
+                (t.uid, t.doc.revision, sig)
+            };
+            let cache_hit = {
+                let guard = self.ivars().cached_image.borrow();
+                guard.as_ref().and_then(|c| {
+                    if c.doc_uid == doc_uid && c.revision == doc_rev && c.channel_sig == channel_sig
+                    {
+                        Some(c.image.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(img) = cache_hit {
+                draw_cg_image(&img, dest);
+            } else if let Some(surf) = app.session.ensure_display_rgba8_for_tab(tab_idx) {
+                if let Some(img) =
+                    build_cg_image_from_rgba8(surf.bytes(), surf.width(), surf.height())
+                {
+                    draw_cg_image(&img, dest);
+                    *self.ivars().cached_image.borrow_mut() = Some(CachedCgImage {
+                        doc_uid,
+                        revision: doc_rev,
+                        channel_sig,
+                        image: img,
+                    });
+                }
             }
 
             // Crisp 1px dark frame hairline around document
@@ -951,23 +1002,19 @@ fn draw_checkerboard(rect: NSRect) {
     path.fill();
 }
 
-pub(super) fn draw_rgba8_surface(bytes: &[u8], width: u32, height: u32, dest: NSRect) {
+fn build_cg_image_from_rgba8(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<objc2_core_foundation::CFRetained<CGImage>> {
     if width == 0 || height == 0 || bytes.len() < (width as usize * height as usize * 4) {
-        return;
+        return None;
     }
-    let Some(gc) = NSGraphicsContext::currentContext() else {
-        return;
-    };
-    let cg_ctx = gc.CGContext();
-    let Some(cs) = CGColorSpace::new_device_rgb() else {
-        return;
-    };
+    let cs = CGColorSpace::new_device_rgb()?;
     let data = objc2_core_foundation::CFData::from_bytes(bytes);
-    let Some(provider) = CGDataProvider::with_cf_data(Some(&data)) else {
-        return;
-    };
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
     let bitmap_info = CGBitmapInfo(CGImageAlphaInfo::Last.0);
-    let img = unsafe {
+    unsafe {
         CGImage::new(
             width as usize,
             height as usize,
@@ -981,10 +1028,14 @@ pub(super) fn draw_rgba8_surface(bytes: &[u8], width: u32, height: u32, dest: NS
             false,
             CGColorRenderingIntent::RenderingIntentDefault,
         )
-    };
-    let Some(img) = img else {
+    }
+}
+
+fn draw_cg_image(img: &CGImage, dest: NSRect) {
+    let Some(gc) = NSGraphicsContext::currentContext() else {
         return;
     };
+    let cg_ctx = gc.CGContext();
     // Compensate for flipped NSView coordinate space when blitting CGImage
     objc2_core_graphics::CGContext::save_g_state(Some(&cg_ctx));
     objc2_core_graphics::CGContext::translate_ctm(
@@ -997,8 +1048,14 @@ pub(super) fn draw_rgba8_surface(bytes: &[u8], width: u32, height: u32, dest: NS
         CGPoint::new(0.0, 0.0),
         CGSize::new(dest.size.width, dest.size.height),
     );
-    objc2_core_graphics::CGContext::draw_image(Some(&cg_ctx), local_rect, Some(&img));
+    objc2_core_graphics::CGContext::draw_image(Some(&cg_ctx), local_rect, Some(img));
     objc2_core_graphics::CGContext::restore_g_state(Some(&cg_ctx));
+}
+
+pub(super) fn draw_rgba8_surface(bytes: &[u8], width: u32, height: u32, dest: NSRect) {
+    if let Some(img) = build_cg_image_from_rgba8(bytes, width, height) {
+        draw_cg_image(&img, dest);
+    }
 }
 
 fn draw_empty_workspace_welcome(bounds: NSRect) {

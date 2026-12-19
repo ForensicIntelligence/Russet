@@ -109,7 +109,90 @@ pub struct DocTab {
     contour_ptr: usize,
 }
 
+/// Calibrated scrollbar metrics for a single axis, matching Photoshop & Photato overscroll bounds
+/// so the document can never scroll off-screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollAxisMetrics {
+    pub can_scroll: bool,
+    pub max_pan: f32,
+    pub scrollable_span: f32,
+    pub knob_proportion: f32,
+    pub fraction: f32,
+}
+
 impl DocTab {
+    /// Computes calibrated scrollbar proportion, thumb position, and max pan for `viewport`.
+    pub fn scroll_metrics(&self, viewport: Vec2, vertical: bool) -> ScrollAxisMetrics {
+        let vp = if vertical { viewport.y } else { viewport.x };
+        let dim = if vertical {
+            self.doc.height as f32
+        } else {
+            self.doc.width as f32
+        };
+        let content = dim * self.zoom;
+        let current_pan = if vertical { self.pan.y } else { self.pan.x };
+        if vp <= 1.0 || content <= vp + 0.5 {
+            return ScrollAxisMetrics {
+                can_scroll: false,
+                max_pan: 0.0,
+                scrollable_span: vp.max(1.0),
+                knob_proportion: 1.0,
+                fraction: 0.5,
+            };
+        }
+        let margin = (vp * 0.10).min(48.0);
+        let span = content + 2.0 * margin;
+        let max_pan = ((span - vp) * 0.5).max(0.0);
+        let knob_proportion = (vp / span).clamp(0.06, 1.0);
+        let clamped = current_pan.clamp(-max_pan, max_pan);
+        let fraction = if max_pan > 0.001 {
+            (0.5 - clamped / (2.0 * max_pan)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        ScrollAxisMetrics {
+            can_scroll: true,
+            max_pan,
+            scrollable_span: span,
+            knob_proportion,
+            fraction,
+        }
+    }
+
+    /// Clamps `self.pan` strictly inside the calibrated scrollable range for `viewport`.
+    pub fn clamp_pan(&mut self, viewport: Vec2) {
+        if viewport.x <= 1.0 || viewport.y <= 1.0 {
+            return;
+        }
+        let hx = self.scroll_metrics(viewport, false);
+        let vy = self.scroll_metrics(viewport, true);
+        self.pan.x = if hx.can_scroll {
+            self.pan.x.clamp(-hx.max_pan, hx.max_pan)
+        } else {
+            0.0
+        };
+        self.pan.y = if vy.can_scroll {
+            self.pan.y.clamp(-vy.max_pan, vy.max_pan)
+        } else {
+            0.0
+        };
+    }
+
+    /// Sets `self.pan` from a normalized scrollbar thumb value (`0.0..=1.0`).
+    pub fn set_scroll_fraction(&mut self, viewport: Vec2, vertical: bool, fraction: f32) {
+        let m = self.scroll_metrics(viewport, vertical);
+        let target = if m.can_scroll && m.max_pan > 0.001 {
+            ((0.5 - fraction.clamp(0.0, 1.0)) * (2.0 * m.max_pan)).clamp(-m.max_pan, m.max_pan)
+        } else {
+            0.0
+        };
+        if vertical {
+            self.pan.y = target;
+        } else {
+            self.pan.x = target;
+        }
+    }
+
     pub fn from_document(doc: Document, path: Option<PathBuf>) -> Self {
         let mut selected = HashSet::new();
         if let Some(id) = doc.active_layer_id {
@@ -191,6 +274,31 @@ impl DocTab {
         if self.cached_rgba8.is_some() && self.cached_revision == self.doc.revision {
             return self.cached_rgba8.as_ref();
         }
+        // Zero-compositing fast path for a single visible normal 100% opaque U8 raster layer matching canvas bounds.
+        if self.doc.layers.len() == 1 {
+            let l = &self.doc.layers[0];
+            if l.visible
+                && l.blend_mode == BlendMode::Normal
+                && (l.opacity - 1.0).abs() < 1e-5
+                && (l.blending.fill_opacity - 1.0).abs() < 1e-5
+                && l.offset_x == 0
+                && l.offset_y == 0
+                && l.mask.is_none()
+                && l.vector_mask.is_none()
+                && l.styles.is_none()
+            {
+                if let Some(surf) = l.raster_surface() {
+                    if surf.depth() == PixelDepth::U8
+                        && surf.width() == self.doc.width
+                        && surf.height() == self.doc.height
+                    {
+                        self.cached_revision = self.doc.revision;
+                        self.cached_rgba8 = Some(surf.clone());
+                        return self.cached_rgba8.as_ref();
+                    }
+                }
+            }
+        }
         let comp = composite_document(&self.doc).ok()?;
         let s8 = if comp.depth() == PixelDepth::U8 {
             comp
@@ -242,6 +350,7 @@ pub struct ClipboardLayer {
     pub offset_y: i32,
     pub src_doc_w: u32,
     pub src_doc_h: u32,
+    pub dpi: f32,
     pub name: String,
 }
 
@@ -317,6 +426,7 @@ pub struct RussetSession {
     pub custom_gradient: Option<GradientDefinition>,
     pub plugin_manager: russet_scripting::PluginManager,
     pub clipboard: Option<ClipboardLayer>,
+    pub clipboard_revision: u64,
     pub style_clipboard: Option<russet_core::LayerStyleSpec>,
     pub engine_mode: russet_core::EngineMode,
     pub cursor_doc: Option<Point2>,
@@ -424,6 +534,7 @@ impl RussetSession {
             custom_gradient: None,
             plugin_manager: russet_scripting::PluginManager::new(),
             clipboard: None,
+            clipboard_revision: 0,
             style_clipboard: None,
             engine_mode: russet_core::EngineMode::Photoshop2026Calibrated,
             cursor_doc: None,
@@ -619,6 +730,37 @@ impl RussetSession {
         self.recent_files.record(path, w, h);
         self.status_message = format!("Saved {}", path.display());
         Ok(())
+    }
+
+    /// Moves docked tab `uid` by `step` (`-1` = left, `+1` = right) among docked tabs.
+    pub fn shift_docked_tab(&mut self, uid: u64, step: isize) -> bool {
+        let Some(pos) = self.tabs.iter().position(|t| t.uid == uid && !t.floating) else {
+            return false;
+        };
+        let docked_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.floating)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(dpos) = docked_indices.iter().position(|&i| i == pos) else {
+            return false;
+        };
+        let next_dpos = (dpos as isize + step).clamp(0, docked_indices.len() as isize - 1) as usize;
+        if next_dpos == dpos {
+            return false;
+        }
+        let target = docked_indices[next_dpos];
+        let active_uid = self.tabs.get(self.active_tab).map(|t| t.uid);
+        let tab = self.tabs.remove(pos);
+        self.tabs.insert(target, tab);
+        if let Some(auid) = active_uid {
+            if let Some(new_active) = self.tabs.iter().position(|t| t.uid == auid) {
+                self.active_tab = new_active;
+            }
+        }
+        true
     }
 
     pub fn close_tab_force(&mut self, idx: usize) {
@@ -905,6 +1047,11 @@ impl RussetSession {
         };
         let doc_w = tab.doc.width;
         let doc_h = tab.doc.height;
+        let doc_dpi = if tab.doc.dpi.is_finite() && tab.doc.dpi > 0.0 {
+            tab.doc.dpi
+        } else {
+            72.0
+        };
         let sel = tab.doc.selection.clone();
 
         let (src_surf, src_ox, src_oy, base_name) = if merged {
@@ -963,6 +1110,11 @@ impl RussetSession {
             let bw = max_x - min_x + 1;
             let bh = max_y - min_y + 1;
             let mut out = vec![0u8; (bw as usize) * (bh as usize) * 4];
+            let mut trim_min_x = bw;
+            let mut trim_min_y = bh;
+            let mut trim_max_x = 0u32;
+            let mut trim_max_y = 0u32;
+            let mut any_opaque = false;
             for dy in 0..bh {
                 let doc_y = min_y + dy;
                 let sy = doc_y as i32 - src_oy;
@@ -980,25 +1132,54 @@ impl RussetSession {
                         continue;
                     }
                     let sp = ((sy as u32 * sw + sx as u32) as usize) * 4;
+                    let a = ((src_bytes[sp + 3] as u16 * cov + 127) / 255) as u8;
+                    if a == 0 {
+                        continue;
+                    }
                     let dp = ((dy * bw + dx) as usize) * 4;
                     out[dp] = src_bytes[sp];
                     out[dp + 1] = src_bytes[sp + 1];
                     out[dp + 2] = src_bytes[sp + 2];
-                    out[dp + 3] = ((src_bytes[sp + 3] as u16 * cov + 127) / 255) as u8;
+                    out[dp + 3] = a;
+                    any_opaque = true;
+                    trim_min_x = trim_min_x.min(dx);
+                    trim_min_y = trim_min_y.min(dy);
+                    trim_max_x = trim_max_x.max(dx);
+                    trim_max_y = trim_max_y.max(dy);
                 }
             }
-            let Ok(crop) = Surface::from_rgba8(bw, bh, out) else {
+            if !any_opaque {
+                self.status_message = "Selected area is empty".into();
+                return false;
+            }
+            let tw = trim_max_x - trim_min_x + 1;
+            let th = trim_max_y - trim_min_y + 1;
+            let final_bytes = if trim_min_x == 0 && trim_min_y == 0 && tw == bw && th == bh {
+                out
+            } else {
+                let mut trimmed = vec![0u8; (tw as usize) * (th as usize) * 4];
+                for y in 0..th {
+                    let src_off = (((trim_min_y + y) * bw + trim_min_x) as usize) * 4;
+                    let dst_off = ((y * tw) as usize) * 4;
+                    trimmed[dst_off..dst_off + (tw as usize) * 4]
+                        .copy_from_slice(&out[src_off..src_off + (tw as usize) * 4]);
+                }
+                trimmed
+            };
+            let Ok(crop) = Surface::from_rgba8(tw, th, final_bytes) else {
                 return false;
             };
             self.clipboard = Some(ClipboardLayer {
                 surface: crop,
-                offset_x: min_x as i32,
-                offset_y: min_y as i32,
+                offset_x: (min_x + trim_min_x) as i32,
+                offset_y: (min_y + trim_min_y) as i32,
                 src_doc_w: doc_w,
                 src_doc_h: doc_h,
+                dpi: doc_dpi,
                 name: base_name,
             });
-            self.status_message = format!("Copied {bw}×{bh} px selection to clipboard");
+            self.clipboard_revision = self.clipboard_revision.wrapping_add(1);
+            self.status_message = format!("Copied {tw}×{th} px selection to clipboard");
             true
         } else {
             self.clipboard = Some(ClipboardLayer {
@@ -1007,8 +1188,10 @@ impl RussetSession {
                 offset_y: src_oy,
                 src_doc_w: doc_w,
                 src_doc_h: doc_h,
+                dpi: doc_dpi,
                 name: base_name,
             });
+            self.clipboard_revision = self.clipboard_revision.wrapping_add(1);
             self.status_message = format!("Copied {sw}×{sh} px layer to clipboard");
             true
         }
@@ -1022,6 +1205,63 @@ impl RussetSession {
         self.clear_selection_pixels();
         self.status_message = "Cut selection to clipboard".into();
         true
+    }
+
+    /// Injects an image decoded from the OS system clipboard (exact pixel dimensions & DPI).
+    pub fn set_external_clipboard(&mut self, surface: Surface, dpi: f32) {
+        let w = surface.width();
+        let h = surface.height();
+        self.clipboard = Some(ClipboardLayer {
+            surface,
+            offset_x: 0,
+            offset_y: 0,
+            src_doc_w: w,
+            src_doc_h: h,
+            dpi: if dpi.is_finite() && dpi > 0.0 {
+                dpi
+            } else {
+                72.0
+            },
+            name: "Clipboard".to_string(),
+        });
+    }
+
+    /// Creates a new document sized to the exact pixel dimensions and DPI of the current clipboard,
+    /// placing the copied pixels directly on Layer 1 (exact Photoshop / Photato `New from Clipboard`).
+    pub fn new_document_from_clipboard(&mut self) -> Option<usize> {
+        let cb = self.clipboard.clone()?;
+        let w = cb.surface.width().max(1);
+        let h = cb.surface.height().max(1);
+        let dpi = if cb.dpi.is_finite() && cb.dpi > 0.0 {
+            cb.dpi
+        } else {
+            72.0
+        };
+        let name = self.next_untitled_name();
+        let mut doc = Document::new_with_format(
+            name,
+            w,
+            h,
+            russet_core::ColorMode::Rgb,
+            PixelDepth::U8,
+            ColorEncoding::SRgb,
+        );
+        doc.dpi = dpi;
+        let surf = if cb.surface.depth() == PixelDepth::U8 {
+            cb.surface
+        } else {
+            cb.surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+        };
+        let lid = doc.add_raster_layer("Layer 1", surf, None);
+        doc.active_layer_id = Some(lid);
+        let mut tab = DocTab::from_document(doc, None);
+        tab.floating = !self.open_as_tabs;
+        tab.dirty = true;
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.show_home_screen = false;
+        self.status_message = format!("Created {w}×{h} px document from clipboard");
+        Some(self.active_tab)
     }
 
     /// Pastes `self.clipboard` onto a brand-new raster layer directly above the active layer
@@ -3624,6 +3864,7 @@ impl RussetSession {
                 let tab = &mut self.tabs[tab_idx];
                 tab.pan.x += screen_pos.x - prev.x;
                 tab.pan.y += screen_pos.y - prev.y;
+                tab.clamp_pan(viewport);
                 hints.redraw_canvas = true;
             }
             return hints;
@@ -4005,6 +4246,7 @@ impl RussetSession {
             let tab = &mut self.tabs[tab_idx];
             tab.pan.x += delta.x;
             tab.pan.y += delta.y;
+            tab.clamp_pan(viewport);
             UpdateHints {
                 redraw_canvas: true,
                 ..Default::default()
@@ -4483,6 +4725,7 @@ impl RussetSession {
         let Some(tab) = self.tabs.get_mut(tab_idx) else {
             return frame;
         };
+        tab.clamp_pan(viewport);
         tab.ensure_selection_contour();
         let tab_uid = tab.uid;
         let doc_w = tab.doc.width as f32;
@@ -4982,6 +5225,7 @@ impl RussetSession {
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
             let vc = Point2::new(viewport.x * 0.5, viewport.y * 0.5);
             apply_anchored_zoom(&mut tab.zoom, &mut tab.pan, vc, anchor, factor);
+            tab.clamp_pan(viewport);
         }
     }
 

@@ -132,8 +132,9 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         // ── 3. File Operations ──────────────────────────────────────────────────────────────
         "file.new" | "ps.file.new" => return open_dlg(session, DialogKind::NewDocument),
         "file.new_clipboard" => {
-            session.new_document("Clipboard", 1200, 800, PixelDepth::U8, [0, 0, 0, 0]);
-            session.status_message = "Created new document from clipboard".to_string();
+            if session.new_document_from_clipboard().is_none() {
+                session.status_message = "Clipboard does not contain an image".to_string();
+            }
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "file.open"

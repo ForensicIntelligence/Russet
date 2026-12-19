@@ -8,6 +8,7 @@ description = "File format interchange, Camera RAW, JPEG XL, Adobe presets, 3D L
 [dependencies]
 russet-core = { path = "../russet-core" }
 russet-imaging = { path = "../russet-imaging" }
+rayon = "1.10"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

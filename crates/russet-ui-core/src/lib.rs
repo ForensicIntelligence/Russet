@@ -1208,4 +1208,74 @@ mod tests {
             "vertical symmetry must mirror paint to opposite side (L={px_left}, R={px_right})"
         );
     }
+
+    #[test]
+    fn clipboard_exact_sizing_calibrated_scrollbars_and_tab_reorder() {
+        let mut s = test_session();
+        s.new_document("Photo", 1000, 700, PixelDepth::U8, [40, 110, 210, 255]);
+        let photo_idx = s.active_tab;
+        s.tabs[photo_idx].doc.dpi = 300.0;
+
+        // 1. Select an exact 317x213 rectangle -> Copy -> File > New from Clipboard
+        let mask = russet_core::SelectionMask::rect(1000, 700, 200, 120, 317, 213);
+        s.tabs[photo_idx].doc.selection = Some(Arc::new(mask));
+        assert!(s.copy_selection(false));
+        let (out, _) = s.execute_command("file.new_clipboard");
+        assert!(matches!(out, CommandOutcome::Handled));
+        let clip_tab = s.active_tab_ref().unwrap();
+        assert_eq!(clip_tab.doc.width, 317);
+        assert_eq!(clip_tab.doc.height, 213);
+        assert!((clip_tab.doc.dpi - 300.0).abs() < 0.01);
+        let clip_px = clip_tab.doc.layers[0].raster_surface().unwrap().bytes();
+        assert_eq!(&clip_px[0..4], &[40, 110, 210, 255]);
+
+        // 2. Scrollbar calibration & pan clamping (cannot scroll off-screen!)
+        let vp = Vec2::new(800.0, 600.0);
+        s.active_tab = photo_idx;
+        s.tabs[photo_idx].zoom = 0.5; // 500x350 fits inside 800x600
+        let hm_fit = s.tabs[photo_idx].scroll_metrics(vp, false);
+        assert!(!hm_fit.can_scroll);
+        assert_eq!(hm_fit.max_pan, 0.0);
+        assert!((hm_fit.knob_proportion - 1.0).abs() < 1e-5);
+        let _ = s.on_scroll(
+            photo_idx,
+            Vec2::new(500.0, -500.0),
+            Point2::new(400.0, 300.0),
+            vp,
+            Modifiers::default(),
+            true,
+        );
+        assert_eq!(
+            s.tabs[photo_idx].pan,
+            Vec2::ZERO,
+            "Fitted document must never scroll off-screen"
+        );
+
+        // Zoom in to 200% (2000x1400 in 800x600 viewport)
+        s.tabs[photo_idx].zoom = 2.0;
+        let hm_zoom = s.tabs[photo_idx].scroll_metrics(vp, false);
+        assert!(hm_zoom.can_scroll);
+        assert!(hm_zoom.knob_proportion > 0.25 && hm_zoom.knob_proportion < 0.50);
+        let _ = s.on_scroll(
+            photo_idx,
+            Vec2::new(99_999.0, -99_999.0),
+            Point2::new(400.0, 300.0),
+            vp,
+            Modifiers::default(),
+            true,
+        );
+        assert!(
+            (s.tabs[photo_idx].pan.x - hm_zoom.max_pan).abs() < 0.01,
+            "Pan must clamp tightly to calibrated max_pan"
+        );
+        s.tabs[photo_idx].set_scroll_fraction(vp, false, 1.0);
+        assert!((s.tabs[photo_idx].pan.x + hm_zoom.max_pan).abs() < 0.01);
+
+        // 3. Reorder docked tabs cleanly
+        let uid0 = s.tabs[0].uid;
+        let uid1 = s.tabs[1].uid;
+        assert!(s.shift_docked_tab(uid0, 1));
+        assert_eq!(s.tabs[0].uid, uid1);
+        assert_eq!(s.tabs[1].uid, uid0);
+    }
 }
