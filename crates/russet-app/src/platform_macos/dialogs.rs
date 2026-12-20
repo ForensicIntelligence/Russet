@@ -17,7 +17,7 @@ use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSStri
 
 use russet_ui_core::{
     build_full_menu_tree, ActiveDialogState, ActiveTool, ControlValue, DialogControl, DialogKind,
-    InteractiveCanvasKind, MenuNode, SpectrumDark, SETTINGS_CATEGORIES,
+    InteractiveCanvasKind, MenuNode, SpectrumDark, ONBOARDING_STEPS, SETTINGS_CATEGORIES,
 };
 
 use super::canvas_view::draw_rgba8_surface;
@@ -28,6 +28,7 @@ use super::{
 };
 
 const SPLASH_JPG: &[u8] = include_bytes!("../../assets/russet_splash.jpg");
+const TOUR_JPG: &[u8] = include_bytes!("../../assets/russet_tour.jpg");
 const ICON_PNG: &[u8] = include_bytes!("../../assets/russet_icon_256.png");
 
 pub struct AboutPanelIvars {
@@ -436,6 +437,8 @@ pub struct NativeDialogPanel {
     pub settings_cat: usize,
     pub shortcuts_query: String,
     pub shortcuts_scope: usize,
+    pub tour_route: usize,
+    pub tour_step: usize,
 }
 
 fn make_flipped(mtm: MainThreadMarker, frame: NSRect) -> Retained<RussetFlippedView> {
@@ -798,6 +801,8 @@ fn build_keyboard_shortcuts_studio(
         settings_cat: 0,
         shortcuts_query: query,
         shortcuts_scope: scope,
+        tour_route: 0,
+        tour_step: 0,
     }
 }
 
@@ -1193,6 +1198,781 @@ fn build_settings_studio(
         settings_cat: cat,
         shortcuts_query: String::new(),
         shortcuts_scope: 0,
+        tour_route: 0,
+        tour_step: 0,
+    }
+}
+
+fn make_wrapped_label(
+    mtm: MainThreadMarker,
+    text: &str,
+    frame: NSRect,
+    size: f64,
+    bold: bool,
+    rgba: (f64, f64, f64, f64),
+) -> Retained<NSTextField> {
+    let tf = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    tf.setFrame(frame);
+    let font = if bold {
+        NSFont::boldSystemFontOfSize(size)
+    } else {
+        NSFont::systemFontOfSize(size)
+    };
+    tf.setFont(Some(&font));
+    tf.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        rgba.0, rgba.1, rgba.2, rgba.3,
+    )));
+    tf
+}
+
+/// Builds the bespoke warm-obsidian-and-copper `Welcome to Russet` interactive studio tour window.
+fn build_welcome_tour_studio(
+    mtm: MainThreadMarker,
+    parent: &NSWindow,
+    dlg: &ActiveDialogState,
+    target: &MacActionTarget,
+) -> NativeDialogPanel {
+    let width = 720.0;
+    let height = 580.0;
+    let tour_route = dlg.choice("tour_route", 0).min(2);
+    let route_key = match tour_route {
+        1 => Some("switching"),
+        2 => Some("beginner"),
+        _ => None,
+    };
+    let steps: Vec<_> = route_key
+        .map(|rk| {
+            ONBOARDING_STEPS
+                .iter()
+                .filter(|s| s.route == rk)
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+    let tour_step = if steps.is_empty() {
+        0
+    } else {
+        dlg.choice("tour_step", 0).min(steps.len() - 1)
+    };
+    let current = steps.get(tour_step).copied();
+
+    let (panel, content) = create_base_dialog_panel(
+        mtm,
+        parent,
+        "Welcome to Russet",
+        width,
+        height,
+    );
+    // Center gracefully over parent window
+    let pf = parent.frame();
+    let cx = pf.origin.x + (pf.size.width - width) * 0.5;
+    let cy = pf.origin.y + (pf.size.height - height) * 0.5;
+    panel.setFrameOrigin(NSPoint::new(cx, cy));
+    panel.setMovableByWindowBackground(true);
+    panel.setHidesOnDeactivate(false);
+
+    // Rich dark obsidian-espresso studio background (#16110F)
+    let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.086, 0.067, 0.059, 1.0);
+    panel.setBackgroundColor(Some(&bg_color));
+    let bg_box = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
+    );
+    bg_box.setBoxType(NSBoxType::Custom);
+    bg_box.setBorderWidth(0.0);
+    bg_box.setFillColor(&bg_color);
+    content.addSubview(&bg_box);
+
+    // Hero banner stage (top 244px) with true 16:9 aspect-fill (zero vertical squashing!)
+    let hero_h = 244.0;
+    let hero_y = height - hero_h;
+    let hero_clip = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, hero_y), NSSize::new(width, hero_h)),
+    );
+    hero_clip.setWantsLayer(true);
+    unsafe {
+        let _: () = msg_send![&*hero_clip, setClipsToBounds: true];
+    }
+    let data = NSData::with_bytes(TOUR_JPG);
+    if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {
+        // 16:9 natural height at width=720 is 405px; center vertically with goggles comfortably inside top edge
+        let nat_h = width * (9.0 / 16.0);
+        let y_off = (hero_h - nat_h) * 0.5 - 32.0;
+        let iv = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, y_off), NSSize::new(width, nat_h)),
+        );
+        iv.setImage(Some(&img));
+        iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        hero_clip.addSubview(&iv);
+    }
+    content.addSubview(&hero_clip);
+
+    // Pixel-exact non-overlapping 68-step smooth gradient scrim over lower 136px (zero overlap lines!)
+    let scrim_total = 136i32;
+    let slice = 2i32;
+    let count = scrim_total / slice;
+    for i in 0..count {
+        let t = 1.0 - (i as f64 / (count - 1) as f64); // 1.0 at bottom, 0.0 at top
+        let alpha = t * t * 0.99;
+        let scrim = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(0.0, hero_y + (i * slice) as f64),
+                NSSize::new(width, slice as f64),
+            ),
+        );
+        scrim.setBoxType(NSBoxType::Custom);
+        scrim.setBorderWidth(0.0);
+        scrim.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.086, 0.067, 0.059, alpha,
+        ));
+        content.addSubview(&scrim);
+    }
+
+    // Burnished copper 3px top accent hairline (#E86A2C)
+    let copper_bar = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, height - 3.0), NSSize::new(width, 3.0)),
+    );
+    copper_bar.setBoxType(NSBoxType::Custom);
+    copper_bar.setBorderWidth(0.0);
+    copper_bar.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.910, 0.416, 0.173, 1.0,
+    ));
+    content.addSubview(&copper_bar);
+
+    // Top-right branded version/step pill
+    let badge_text = if tour_route == 1 {
+        format!(
+            "Rs  ·  Switching from Photoshop  ·  Step {} of {}",
+            tour_step + 1,
+            steps.len()
+        )
+    } else if tour_route == 2 {
+        format!(
+            "Rs  ·  Guided First Edit  ·  Step {} of {}",
+            tour_step + 1,
+            steps.len()
+        )
+    } else {
+        format!(
+            "Rs  ·  Russet v{}  ·  Welcome Tour",
+            env!("CARGO_PKG_VERSION")
+        )
+    };
+    let pill_w = if tour_route == 0 { 226.0 } else { 296.0 };
+    let pill_box = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(width - pill_w - 16.0, height - 38.0),
+            NSSize::new(pill_w, 24.0),
+        ),
+    );
+    pill_box.setBoxType(NSBoxType::Custom);
+    pill_box.setCornerRadius(12.0);
+    pill_box.setBorderWidth(1.0);
+    pill_box.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.910, 0.416, 0.173, 0.45,
+    ));
+    pill_box.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.09, 0.07, 0.06, 0.82,
+    ));
+    content.addSubview(&pill_box);
+
+    let pill_lbl = make_label(
+        mtm,
+        &badge_text,
+        NSRect::new(
+            NSPoint::new(width - pill_w - 10.0, height - 35.0),
+            NSSize::new(pill_w - 12.0, 18.0),
+        ),
+        11.0,
+        true,
+    );
+    pill_lbl.setAlignment(NSTextAlignment::Center);
+    pill_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.98, 0.90, 0.84, 1.0,
+    )));
+    content.addSubview(&pill_lbl);
+
+    // Hero bottom-left eyebrow + bold title + subtitle
+    if let Some(step) = current {
+        let eyebrow = make_label(
+            mtm,
+            step.eyebrow,
+            NSRect::new(NSPoint::new(24.0, hero_y + 44.0), NSSize::new(660.0, 16.0)),
+            10.5,
+            true,
+        );
+        eyebrow.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.95, 0.52, 0.27, 1.0,
+        )));
+        content.addSubview(&eyebrow);
+
+        let title = make_label(
+            mtm,
+            step.title,
+            NSRect::new(NSPoint::new(24.0, hero_y + 12.0), NSSize::new(672.0, 30.0)),
+            22.0,
+            true,
+        );
+        title.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.99, 0.96, 0.93, 1.0,
+        )));
+        content.addSubview(&title);
+    } else {
+        let eyebrow = make_label(
+            mtm,
+            "WELCOME TO RUSSET  ·  PHOTATO ON RUST",
+            NSRect::new(NSPoint::new(24.0, hero_y + 62.0), NSSize::new(660.0, 16.0)),
+            10.5,
+            true,
+        );
+        eyebrow.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.95, 0.52, 0.27, 1.0,
+        )));
+        content.addSubview(&eyebrow);
+
+        let title = make_label(
+            mtm,
+            "Your Cross-Platform Rust Studio Awaits",
+            NSRect::new(NSPoint::new(24.0, hero_y + 30.0), NSSize::new(672.0, 30.0)),
+            23.0,
+            true,
+        );
+        title.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.99, 0.96, 0.93, 1.0,
+        )));
+        content.addSubview(&title);
+
+        let sub = make_label(
+            mtm,
+            "Pick a quick track below: switch seamlessly from Photoshop 27.2 or walk through your first edit.",
+            NSRect::new(NSPoint::new(24.0, hero_y + 10.0), NSSize::new(672.0, 18.0)),
+            12.0,
+            false,
+        );
+        sub.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.84, 0.79, 0.75, 1.0,
+        )));
+        content.addSubview(&sub);
+    }
+
+    // Body area: y in [54.0 .. hero_y]
+    let footer_h = 52.0;
+
+    if let Some(step) = current {
+        // 1. Clickable Step Progress Bar
+        let mut sx = 24.0;
+        let bar_y = hero_y - 36.0;
+        for (i, st) in steps.iter().enumerate() {
+            let active = i == tour_step;
+            let done = i < tour_step;
+            let pill_title = if active {
+                format!("{}. {}", i + 1, st.title)
+            } else {
+                format!("{}", i + 1)
+            };
+            let pw = if active {
+                (pill_title.len() as f64 * 6.5 + 24.0).clamp(150.0, 310.0)
+            } else {
+                30.0
+            };
+            let pbox = NSBox::initWithFrame(
+                NSBox::alloc(mtm),
+                NSRect::new(NSPoint::new(sx, bar_y), NSSize::new(pw, 24.0)),
+            );
+            pbox.setBoxType(NSBoxType::Custom);
+            pbox.setCornerRadius(12.0);
+            pbox.setBorderWidth(1.0);
+            if active {
+                pbox.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.910, 0.416, 0.173, 0.25,
+                ));
+                pbox.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.910, 0.416, 0.173, 0.75,
+                ));
+            } else if done {
+                pbox.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.910, 0.416, 0.173, 0.12,
+                ));
+                pbox.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.910, 0.416, 0.173, 0.32,
+                ));
+            } else {
+                pbox.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    1.0, 1.0, 1.0, 0.05,
+                ));
+                pbox.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    1.0, 1.0, 1.0, 0.10,
+                ));
+            }
+            content.addSubview(&pbox);
+
+            let pbtn = NSButton::initWithFrame(
+                NSButton::alloc(mtm),
+                NSRect::new(NSPoint::new(sx + 2.0, bar_y + 1.0), NSSize::new(pw - 4.0, 22.0)),
+            );
+            pbtn.setBordered(false);
+            pbtn.setTitle(&NSString::from_str(&pill_title));
+            let pf = if active {
+                NSFont::boldSystemFontOfSize(11.0)
+            } else {
+                NSFont::systemFontOfSize(11.0)
+            };
+            pbtn.setFont(Some(&pf));
+            pbtn.setTag(i as isize);
+            unsafe {
+                pbtn.setTarget(Some(target));
+                pbtn.setAction(Some(sel!(dialogTourSelectStep:)));
+            }
+            content.addSubview(&pbtn);
+
+            sx += pw + 8.0;
+        }
+
+        // 2. Numbered dark-espresso instruction cards
+        let mut cy_card = bar_y - 10.0;
+        let card_h = 60.0;
+        for (idx, instr) in step.instructions.iter().enumerate() {
+            cy_card -= card_h;
+            let card = NSBox::initWithFrame(
+                NSBox::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(24.0, cy_card),
+                    NSSize::new(width - 48.0, card_h),
+                ),
+            );
+            card.setBoxType(NSBoxType::Custom);
+            card.setCornerRadius(10.0);
+            card.setBorderWidth(1.0);
+            card.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.133, 0.102, 0.090, 1.0,
+            ));
+            card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                1.0, 0.90, 0.82, 0.10,
+            ));
+            content.addSubview(&card);
+
+            // Numbered copper circle badge
+            let badge = NSBox::initWithFrame(
+                NSBox::alloc(mtm),
+                NSRect::new(NSPoint::new(36.0, cy_card + card_h - 32.0), NSSize::new(22.0, 22.0)),
+            );
+            badge.setBoxType(NSBoxType::Custom);
+            badge.setCornerRadius(11.0);
+            badge.setBorderWidth(1.0);
+            badge.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.910, 0.416, 0.173, 0.20,
+            ));
+            badge.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.910, 0.416, 0.173, 0.50,
+            ));
+            content.addSubview(&badge);
+
+            let num_lbl = make_label(
+                mtm,
+                &format!("{}", idx + 1),
+                NSRect::new(NSPoint::new(36.0, cy_card + card_h - 30.0), NSSize::new(22.0, 18.0)),
+                11.0,
+                true,
+            );
+            num_lbl.setAlignment(NSTextAlignment::Center);
+            num_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.96, 0.55, 0.30, 1.0,
+            )));
+            content.addSubview(&num_lbl);
+
+            let body_lbl = make_wrapped_label(
+                mtm,
+                instr,
+                NSRect::new(
+                    NSPoint::new(68.0, cy_card + 8.0),
+                    NSSize::new(width - 104.0, card_h - 16.0),
+                ),
+                12.0,
+                false,
+                (0.91, 0.88, 0.85, 1.0),
+            );
+            content.addSubview(&body_lbl);
+            cy_card -= 10.0;
+        }
+
+        // 3. Keycap Shortcuts Strip
+        if !step.shortcuts.is_empty() {
+            let hdr_y = cy_card - 14.0;
+            let sh_lbl = make_label(
+                mtm,
+                "KEY SHORTCUTS FOR THIS STEP",
+                NSRect::new(NSPoint::new(24.0, hdr_y), NSSize::new(300.0, 14.0)),
+                9.5,
+                true,
+            );
+            sh_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.66, 0.60, 0.56, 1.0,
+            )));
+            content.addSubview(&sh_lbl);
+
+            let row_y = hdr_y - 28.0;
+            let mut kx = 24.0;
+            for &(key, label) in step.shortcuts {
+                let kw = (key.len() as f64 * 6.8 + 14.0).max(32.0);
+                let lw = (label.len() as f64 * 6.2 + 10.0).max(40.0);
+                if kx + kw + lw > width - 24.0 {
+                    break;
+                }
+                let kbox = NSBox::initWithFrame(
+                    NSBox::alloc(mtm),
+                    NSRect::new(NSPoint::new(kx, row_y), NSSize::new(kw, 22.0)),
+                );
+                kbox.setBoxType(NSBoxType::Custom);
+                kbox.setCornerRadius(5.0);
+                kbox.setBorderWidth(1.0);
+                kbox.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.18, 0.14, 0.125, 1.0,
+                ));
+                kbox.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    1.0, 0.88, 0.78, 0.22,
+                ));
+                content.addSubview(&kbox);
+
+                let klbl = make_label(
+                    mtm,
+                    key,
+                    NSRect::new(NSPoint::new(kx + 2.0, row_y + 2.0), NSSize::new(kw - 4.0, 17.0)),
+                    10.5,
+                    true,
+                );
+                klbl.setAlignment(NSTextAlignment::Center);
+                klbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.98, 0.94, 0.90, 1.0,
+                )));
+                content.addSubview(&klbl);
+
+                let desc = make_label(
+                    mtm,
+                    label,
+                    NSRect::new(NSPoint::new(kx + kw + 5.0, row_y + 3.0), NSSize::new(lw, 16.0)),
+                    11.0,
+                    false,
+                );
+                desc.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.78, 0.73, 0.69, 1.0,
+                )));
+                content.addSubview(&desc);
+
+                kx += kw + lw + 6.0;
+            }
+        }
+
+        // 4. Contextual quick action buttons (Open Practice Canvas + Read Help)
+        let act_y = footer_h + 14.0;
+        let mut ax = 24.0;
+        if tour_route == 2 && tour_step == 0 {
+            let pbtn = NSButton::initWithFrame(
+                NSButton::alloc(mtm),
+                NSRect::new(NSPoint::new(ax, act_y), NSSize::new(164.0, 28.0)),
+            );
+            pbtn.setBezelStyle(NSBezelStyle::Push);
+            pbtn.setTitle(&NSString::from_str("Open Practice Canvas"));
+            unsafe {
+                pbtn.setTarget(Some(target));
+                pbtn.setAction(Some(sel!(dialogTourPractice:)));
+            }
+            content.addSubview(&pbtn);
+            ax += 174.0;
+        }
+        let hbtn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(ax, act_y), NSSize::new(166.0, 28.0)),
+        );
+        hbtn.setBezelStyle(NSBezelStyle::Push);
+        hbtn.setTitle(&NSString::from_str("Read Help for This Step"));
+        unsafe {
+            hbtn.setTarget(Some(target));
+            hbtn.setAction(Some(sel!(dialogTourHelp:)));
+        }
+        content.addSubview(&hbtn);
+    } else {
+        // Chooser view: two bespoke interactive Track Cards side-by-side
+        let card_w = (width - 62.0) * 0.5;
+        let card_h = 178.0;
+        let card_y = hero_y - card_h - 18.0;
+
+        let tracks = [
+            (
+                1isize,
+                "3 STEPS",
+                "Coming from Photoshop 27.2",
+                "Jump straight to familiar tools, Adobe modifier keys, 60 fps marching ants, PSD/PSB files, and native .atn Actions.",
+                "Start Photoshop Track  →",
+                (0.910, 0.416, 0.173), // Burnished Copper
+            ),
+            (
+                2isize,
+                "5 STEPS",
+                "Guide Me Through an Edit",
+                "Walk step-by-step through a complete first project: open a practice canvas, paint on layers, mask, adjust tone, and export.",
+                "Start Guided Edit  →",
+                (0.165, 0.720, 0.640), // Iridescent Teal
+            ),
+        ];
+
+        for (i, (tag, badge_str, title_str, desc_str, cta_str, accent)) in tracks.iter().enumerate() {
+            let cx_card = 24.0 + i as f64 * (card_w + 14.0);
+            let card = NSBox::initWithFrame(
+                NSBox::alloc(mtm),
+                NSRect::new(NSPoint::new(cx_card, card_y), NSSize::new(card_w, card_h)),
+            );
+            card.setBoxType(NSBoxType::Custom);
+            card.setCornerRadius(12.0);
+            card.setBorderWidth(1.2);
+            card.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.133, 0.102, 0.090, 1.0,
+            ));
+            card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                accent.0, accent.1, accent.2, 0.55,
+            ));
+            content.addSubview(&card);
+
+            // Top accent strip inside card
+            let strip = NSBox::initWithFrame(
+                NSBox::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(cx_card + 16.0, card_y + card_h - 32.0),
+                    NSSize::new(72.0, 20.0),
+                ),
+            );
+            strip.setBoxType(NSBoxType::Custom);
+            strip.setCornerRadius(10.0);
+            strip.setBorderWidth(0.8);
+            strip.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                accent.0, accent.1, accent.2, 0.18,
+            ));
+            strip.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                accent.0, accent.1, accent.2, 0.45,
+            ));
+            content.addSubview(&strip);
+
+            let blbl = make_label(
+                mtm,
+                badge_str,
+                NSRect::new(
+                    NSPoint::new(cx_card + 18.0, card_y + card_h - 30.0),
+                    NSSize::new(68.0, 16.0),
+                ),
+                10.0,
+                true,
+            );
+            blbl.setAlignment(NSTextAlignment::Center);
+            blbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                accent.0, accent.1, accent.2, 1.0,
+            )));
+            content.addSubview(&blbl);
+
+            let tlbl = make_label(
+                mtm,
+                title_str,
+                NSRect::new(
+                    NSPoint::new(cx_card + 16.0, card_y + card_h - 62.0),
+                    NSSize::new(card_w - 32.0, 22.0),
+                ),
+                15.0,
+                true,
+            );
+            tlbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.98, 0.95, 0.92, 1.0,
+            )));
+            content.addSubview(&tlbl);
+
+            let dlbl = make_wrapped_label(
+                mtm,
+                desc_str,
+                NSRect::new(
+                    NSPoint::new(cx_card + 16.0, card_y + 44.0),
+                    NSSize::new(card_w - 32.0, 68.0),
+                ),
+                11.8,
+                false,
+                (0.79, 0.74, 0.70, 1.0),
+            );
+            content.addSubview(&dlbl);
+
+            let cta_btn = NSButton::initWithFrame(
+                NSButton::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(cx_card + 16.0, card_y + 12.0),
+                    NSSize::new(card_w - 32.0, 28.0),
+                ),
+            );
+            cta_btn.setBezelStyle(NSBezelStyle::Push);
+            cta_btn.setTitle(&NSString::from_str(cta_str));
+            cta_btn.setTag(*tag);
+            unsafe {
+                cta_btn.setTarget(Some(target));
+                cta_btn.setAction(Some(sel!(dialogTourSelectTrack:)));
+            }
+            content.addSubview(&cta_btn);
+        }
+
+        // Bottom highlight pills strip
+        let pills = [
+            "Native AppKit · Win32 · GTK4",
+            "100% Pure Rust + Multi-GPU",
+            "Free & Open Source · MIT/Apache-2.0",
+        ];
+        let pill_w_item = (width - 48.0 - 20.0) / 3.0;
+        let py = card_y - 44.0;
+        for (i, text) in pills.iter().enumerate() {
+            let px = 24.0 + i as f64 * (pill_w_item + 10.0);
+            let hbox = NSBox::initWithFrame(
+                NSBox::alloc(mtm),
+                NSRect::new(NSPoint::new(px, py), NSSize::new(pill_w_item, 28.0)),
+            );
+            hbox.setBoxType(NSBoxType::Custom);
+            hbox.setCornerRadius(8.0);
+            hbox.setBorderWidth(1.0);
+            hbox.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                1.0, 0.95, 0.90, 0.04,
+            ));
+            hbox.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                1.0, 0.90, 0.82, 0.09,
+            ));
+            content.addSubview(&hbox);
+
+            let hlbl = make_label(
+                mtm,
+                text,
+                NSRect::new(NSPoint::new(px + 6.0, py + 6.0), NSSize::new(pill_w_item - 12.0, 16.0)),
+                10.5,
+                false,
+            );
+            hlbl.setAlignment(NSTextAlignment::Center);
+            hlbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.82, 0.77, 0.73, 1.0,
+            )));
+            content.addSubview(&hlbl);
+        }
+    }
+
+    // Footer bar (#110D0C)
+    let footer_bg = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, footer_h)),
+    );
+    footer_bg.setBoxType(NSBoxType::Custom);
+    footer_bg.setBorderWidth(0.0);
+    footer_bg.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.067, 0.051, 0.047, 1.0,
+    ));
+    content.addSubview(&footer_bg);
+
+    let fsep = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, footer_h), NSSize::new(width, 1.0)),
+    );
+    fsep.setBoxType(NSBoxType::Custom);
+    fsep.setBorderWidth(0.0);
+    fsep.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        1.0, 0.92, 0.85, 0.10,
+    ));
+    content.addSubview(&fsep);
+
+    let skip_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(18.0, 12.0), NSSize::new(92.0, 28.0)),
+    );
+    skip_btn.setBezelStyle(NSBezelStyle::Push);
+    skip_btn.setTitle(&NSString::from_str("Skip Tour"));
+    skip_btn.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+    unsafe {
+        skip_btn.setTarget(Some(target));
+        skip_btn.setAction(Some(sel!(dialogCancelClicked:)));
+    }
+    content.addSubview(&skip_btn);
+
+    if tour_route != 0 {
+        let track_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(118.0, 12.0), NSSize::new(110.0, 28.0)),
+        );
+        track_btn.setBezelStyle(NSBezelStyle::Push);
+        track_btn.setTitle(&NSString::from_str("Choose Track"));
+        track_btn.setTag(0);
+        unsafe {
+            track_btn.setTarget(Some(target));
+            track_btn.setAction(Some(sel!(dialogTourSelectTrack:)));
+        }
+        content.addSubview(&track_btn);
+
+        let back_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(width - 210.0, 12.0), NSSize::new(78.0, 28.0)),
+        );
+        back_btn.setBezelStyle(NSBezelStyle::Push);
+        back_btn.setTitle(&NSString::from_str("Back"));
+        unsafe {
+            back_btn.setTarget(Some(target));
+            back_btn.setAction(Some(sel!(dialogTourBack:)));
+        }
+        content.addSubview(&back_btn);
+
+        let is_last = tour_step + 1 >= steps.len();
+        let next_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(width - 124.0, 12.0), NSSize::new(106.0, 28.0)),
+        );
+        next_btn.setBezelStyle(NSBezelStyle::Push);
+        next_btn.setTitle(&NSString::from_str(if is_last {
+            "Start Editing"
+        } else {
+            "Next  →"
+        }));
+        next_btn.setKeyEquivalent(&NSString::from_str("\r"));
+        unsafe {
+            next_btn.setTarget(Some(target));
+            if is_last {
+                next_btn.setAction(Some(sel!(dialogOkClicked:)));
+            } else {
+                next_btn.setAction(Some(sel!(dialogTourNext:)));
+            }
+        }
+        content.addSubview(&next_btn);
+    } else {
+        let start_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(width - 134.0, 12.0), NSSize::new(116.0, 28.0)),
+        );
+        start_btn.setBezelStyle(NSBezelStyle::Push);
+        start_btn.setTitle(&NSString::from_str("Start Editing"));
+        start_btn.setKeyEquivalent(&NSString::from_str("\r"));
+        unsafe {
+            start_btn.setTarget(Some(target));
+            start_btn.setAction(Some(sel!(dialogOkClicked:)));
+        }
+        content.addSubview(&start_btn);
+    }
+
+    panel.setContentView(Some(&content));
+    panel.makeKeyAndOrderFront(None);
+
+    NativeDialogPanel {
+        kind: dlg.spec.kind,
+        panel,
+        value_labels: Vec::new(),
+        sliders: Vec::new(),
+        toggles: Vec::new(),
+        dropdowns: Vec::new(),
+        color_wells: Vec::new(),
+        control_keys: Vec::new(),
+        interactive_canvases: Vec::new(),
+        settings_cat: 0,
+        shortcuts_query: String::new(),
+        shortcuts_scope: 0,
+        tour_route,
+        tour_step,
     }
 }
 
@@ -1208,6 +1988,9 @@ pub fn build_native_dialog_panel(
     }
     if dlg.spec.kind == DialogKind::Settings {
         return build_settings_studio(mtm, parent, dlg, target);
+    }
+    if dlg.spec.kind == DialogKind::WelcomeTour {
+        return build_welcome_tour_studio(mtm, parent, dlg, target);
     }
 
     let width = dlg.spec.width.max(380.0) as f64;
@@ -1719,6 +2502,8 @@ pub fn build_native_dialog_panel(
         settings_cat: 0,
         shortcuts_query: String::new(),
         shortcuts_scope: 0,
+        tour_route: 0,
+        tour_step: 0,
     }
 }
 

@@ -14,11 +14,12 @@ use gtk4::{
     GestureDrag, Label, Orientation, Picture, Scale, Separator, SpinButton, StringList, Window,
 };
 
-use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl};
+use russet_ui_core::{ActiveDialogState, ControlValue, DialogControl, DialogKind};
 
 use super::{close_about_window_safe, with_linux_app};
 
 const SPLASH_JPG: &[u8] = include_bytes!("../../assets/russet_splash.jpg");
+const TOUR_JPG: &[u8] = include_bytes!("../../assets/russet_tour.jpg");
 const ICON_PNG: &[u8] = include_bytes!("../../assets/russet_icon_256.png");
 
 pub struct GtkDialogHandle {
@@ -264,6 +265,16 @@ pub fn build_gtk_dialog_window(
     root.set_margin_bottom(12);
     root.set_margin_start(14);
     root.set_margin_end(14);
+
+    if dlg.spec.kind == DialogKind::WelcomeTour {
+        let bytes = gtk4::glib::Bytes::from_static(TOUR_JPG);
+        if let Ok(tex) = gdk::Texture::from_bytes(&bytes) {
+            let pic = Picture::for_paintable(&tex);
+            pic.set_size_request(560, 210);
+            pic.set_can_shrink(true);
+            root.append(&pic);
+        }
+    }
 
     let mut interactive_areas: Vec<DrawingArea> = Vec::new();
 

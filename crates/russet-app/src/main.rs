@@ -200,6 +200,11 @@ fn main() {
                 cfg.no_splash = true;
                 i += 1;
             }
+            "--show-tour" => {
+                cfg.show_tour = true;
+                cfg.no_splash = true;
+                i += 1;
+            }
             "--global-menu" => {
                 cfg.global_menu = Some(true);
                 i += 1;

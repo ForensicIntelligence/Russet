@@ -1857,6 +1857,107 @@ define_class!(
             });
         }
 
+        #[unsafe(method(dialogTourSelectTrack:))]
+        fn dialog_tour_select_track(&self, sender: &NSButton) {
+            let route = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                let _ = app
+                    .session
+                    .set_dialog_value("tour_route", ControlValue::Choice(route));
+                let hints = app
+                    .session
+                    .set_dialog_value("tour_step", ControlValue::Choice(0));
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..hints
+                });
+            });
+        }
+
+        #[unsafe(method(dialogTourSelectStep:))]
+        fn dialog_tour_select_step(&self, sender: &NSButton) {
+            let step = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                let hints = app
+                    .session
+                    .set_dialog_value("tour_step", ControlValue::Choice(step));
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..hints
+                });
+            });
+        }
+
+        #[unsafe(method(dialogTourBack:))]
+        fn dialog_tour_back(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let step = app
+                    .session
+                    .active_dialog
+                    .as_ref()
+                    .map(|d| d.choice("tour_step", 0))
+                    .unwrap_or(0);
+                let hints = if step == 0 {
+                    app.session
+                        .set_dialog_value("tour_route", ControlValue::Choice(0))
+                } else {
+                    app.session
+                        .set_dialog_value("tour_step", ControlValue::Choice(step - 1))
+                };
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..hints
+                });
+            });
+        }
+
+        #[unsafe(method(dialogTourNext:))]
+        fn dialog_tour_next(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let step = app
+                    .session
+                    .active_dialog
+                    .as_ref()
+                    .map(|d| d.choice("tour_step", 0))
+                    .unwrap_or(0);
+                let hints = app
+                    .session
+                    .set_dialog_value("tour_step", ControlValue::Choice(step + 1));
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..hints
+                });
+            });
+        }
+
+        #[unsafe(method(dialogTourPractice:))]
+        fn dialog_tour_practice(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let _ = app.session.new_document(
+                    "Practice Studio",
+                    1200,
+                    800,
+                    russet_core::PixelDepth::U8,
+                    [28, 36, 52, 255],
+                );
+                app.apply_hints(UpdateHints {
+                    redraw_canvas: true,
+                    update_cursor: true,
+                    sync_panels: true,
+                    sync_tabs: true,
+                    sync_menus: true,
+                    sync_dialogs: false,
+                });
+            });
+        }
+
+        #[unsafe(method(dialogTourHelp:))]
+        fn dialog_tour_help(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.dispatch_command("ps.help.photoshop_help");
+            });
+        }
+
         #[unsafe(method(dialogToggleChanged:))]
         fn dialog_toggle_changed(&self, sender: &NSButton) {
             let idx = sender.tag() as usize;
@@ -3209,6 +3310,9 @@ impl MacAppState {
                         || (dlg.spec.kind == DialogKind::KeyboardShortcuts
                             && (existing.shortcuts_query != dlg.text("search", "")
                                 || existing.shortcuts_scope != dlg.choice("scope", 0)))
+                        || (dlg.spec.kind == DialogKind::WelcomeTour
+                            && (existing.tour_route != dlg.choice("tour_route", 0)
+                                || existing.tour_step != dlg.choice("tour_step", 0)))
                 }
             };
             if needs_rebuild {
@@ -7168,10 +7272,14 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     app.activate();
 
     // Application is now ready: keep splash floating on top for a brief settle frame, then fade out.
+    let show_tour_on_launch = cfg.show_tour;
     with_mac_app(|st| {
         if let Some(splash) = st.splash_panel.as_ref() {
             splash.orderFrontRegardless();
             st.splash_ready_at = Some(Instant::now());
+        }
+        if show_tour_on_launch {
+            st.dispatch_command("ps.help.welcome_tour");
         }
     });
 

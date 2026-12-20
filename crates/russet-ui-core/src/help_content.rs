@@ -15,8 +15,11 @@ pub struct HelpTopic {
 #[derive(Debug, Clone, Copy)]
 pub struct OnboardingStep {
     pub route: &'static str, // "switching" or "beginner"
+    pub eyebrow: &'static str,
     pub title: &'static str,
     pub body: &'static str,
+    pub instructions: &'static [&'static str],
+    pub shortcuts: &'static [(&'static str, &'static str)],
     pub help_topic_id: &'static str,
 }
 
@@ -32,38 +35,137 @@ pub struct WorkflowLesson {
 pub const ONBOARDING_STEPS: &[OnboardingStep] = &[
     OnboardingStep {
         route: "switching",
-        title: "1. Find the Adobe Photoshop controls you know",
-        body: "Tools sit on the left rail (21 groups, 65 tools; right-click any tool for sub-tools). Tool Options span the top, and Layers, Color, Adjustments, and History dock on the right. Use Window > Menu Bars to toggle the Native OS Global Menu Bar and/or In-App Menu Bar.",
+        eyebrow: "WORKSPACE & NATIVE CHROME",
+        title: "Find the Photoshop controls you know",
+        body: "Tools sit on the left rail (21 groups, 65 tools; right-click or Option-click any tool to cycle its group). Tool Options span the top, and Layers, Color, Adjustments, and History dock on the right.",
+        instructions: &[
+            "Tools sit on the left rail (21 groups, 65 tools; right-click or Option-click any tool to cycle its group). Tool Options span the top, and Layers, Color, Adjustments, and History dock on the right.",
+            "Drag any document tab out to float it above the workspace, drag it back onto the blue dock bar to redock, or toggle Native OS and In-App menu bars under Window > Menu Bars.",
+        ],
+        shortcuts: &[
+            ("Tab", "Toggle Panels"),
+            ("F", "Screen Mode"),
+            ("Cmd/Ctrl+0", "Fit Canvas"),
+            ("Cmd/Ctrl+1", "100% Pixels"),
+        ],
         help_topic_id: "workspace",
     },
     OnboardingStep {
         route: "switching",
-        title: "2. Familiar Adobe shortcuts, modifiers & marching ants",
-        body: "Use V (Move), M (Marquee), L (Lasso), W (Wand/Quick Select), B (Brush), G (Gradient), C (Crop), T (Type), H (Hand), Z (Zoom). Hold Space to pan, Space+Cmd/Ctrl for Scrubby Zoom, Option/Alt while painting for Eyedropper, [ / ] for brush size, Shift+[ / ] for hardness, Option+Delete / Cmd+Delete to fill. Every tool fires on the first click with instant hover cursors and 60fps marching ants.",
+        eyebrow: "SHORTCUTS & ADOBE FEEL",
+        title: "Familiar shortcuts, modifiers & marching ants",
+        body: "Use V (Move), M (Marquee), L (Lasso), W (Wand), B (Brush), G (Gradient), C (Crop), T (Type), H (Hand), and Z (Zoom). Every tool fires on the first click with live hover cursors and 60 fps marching ants.",
+        instructions: &[
+            "Use V (Move), M (Marquee), L (Lasso), W (Wand), B (Brush), G (Gradient), C (Crop), T (Type), H (Hand), and Z (Zoom). Hover cursors update immediately and every tool fires on the very first click.",
+            "Hold Space to pan, Space+Cmd/Ctrl for Scrubby Zoom, Option/Alt while painting for Eyedropper, [ / ] for brush size, Shift+[ / ] for hardness, and Option/Alt+Delete or Cmd/Ctrl+Delete to fill.",
+        ],
+        shortcuts: &[
+            ("Space", "Pan"),
+            ("Space+Cmd", "Scrubby Zoom"),
+            ("[ / ]", "Brush Size"),
+            ("Opt+Del", "Fill FG"),
+            ("Cmd+T", "Transform"),
+        ],
         help_topic_id: "photoshop-feel",
     },
     OnboardingStep {
         route: "switching",
-        title: "3. Open PSD, PSB, Camera RAW & Adobe .atn Actions",
-        body: "Open layered PSD, PSB, Camera RAW (DNG/CR3/NEF/ARW), JPEG XL, EXR, PNG, TIFF, or .photato files with Cmd/Ctrl+O. Run Adobe Photoshop .atn action files natively, or automate with the local /v1 and Adobe /v2 HTTP APIs.",
+        eyebrow: "FILES, RAW & .ATN ACTIONS",
+        title: "Open PSD, PSB, Camera RAW & .atn Actions",
+        body: "Open layered PSD, PSB, Camera RAW (DNG/CR3/NEF/ARW), JPEG XL, EXR, PNG, TIFF, or .photato files with Cmd/Ctrl+O. Play Photoshop .atn actions natively or automate via /v1 and Adobe /v2 HTTP APIs.",
+        instructions: &[
+            "Open layered PSD, PSB, Camera RAW (DNG/CR3/NEF/ARW), JPEG XL, EXR, PNG, TIFF, or .photato files with Cmd/Ctrl+O.",
+            "Run Adobe binary .atn actions natively from Window > Actions, execute ExtendScript (.jsx) / UXP scripts, or drive edits over the local /v1 and Adobe /v2 HTTP APIs.",
+        ],
+        shortcuts: &[
+            ("Cmd/Ctrl+O", "Open"),
+            ("Shift+Cmd+S", "Save As"),
+            ("Opt+Shift+Cmd+W", "Export As"),
+            ("Alt+F9", "Actions"),
+        ],
         help_topic_id: "adobe-atn",
     },
     OnboardingStep {
         route: "beginner",
-        title: "1. Open or create your first document",
-        body: "Press Cmd/Ctrl+N to create a new blank, white, black, or custom-color canvas, or Cmd/Ctrl+O to open an existing photo.",
+        eyebrow: "STEP 1 · START A CANVAS",
+        title: "Open or create your first document",
+        body: "Click Open Practice Canvas below, press Cmd/Ctrl+N for a custom canvas, or press Cmd/Ctrl+O to open any photo from disk.",
+        instructions: &[
+            "Click Open Practice Canvas below to start immediately with a colorful studio canvas, or press Cmd/Ctrl+O to open one of your own photos.",
+            "Press Cmd/Ctrl+0 anytime to fit the whole canvas into view, and use the tabs along the top to switch between open documents.",
+        ],
+        shortcuts: &[
+            ("Cmd/Ctrl+N", "New File"),
+            ("Cmd/Ctrl+O", "Open File"),
+            ("Cmd/Ctrl+0", "Fit Screen"),
+        ],
         help_topic_id: "start",
     },
     OnboardingStep {
         route: "beginner",
-        title: "2. Edit non-destructively with layers & adjustments",
-        body: "Click + in the Layers panel to add a transparent layer before painting with Brush (B), or open Levels, Curves, Hue/Saturation, or Reduce Noise from the Adjustments tab with live canvas preview.",
+        eyebrow: "STEP 2 · NON-DESTRUCTIVE LAYERS",
+        title: "Paint & edit on a separate layer",
+        body: "Click + in the Layers panel to add a transparent layer before painting with Brush (B), so your original photo always stays untouched.",
+        instructions: &[
+            "Layers stack from bottom to top in the right dock. Click the eye icon to toggle visibility, or double-click any layer name to rename it inline.",
+            "Click + (or Shift+Cmd/Ctrl+N) to create a transparent layer, pick Brush (B), and paint a few strokes. Hide that layer anytime to compare with the original.",
+        ],
+        shortcuts: &[
+            ("Shift+Cmd+N", "New Layer"),
+            ("Cmd/Ctrl+J", "Duplicate"),
+            ("B", "Brush"),
+            ("[ / ]", "Brush Size"),
+        ],
         help_topic_id: "layers",
     },
     OnboardingStep {
         route: "beginner",
-        title: "3. Select, crop, transform & export",
-        body: "Drag with Marquee (M) or Lasso (L) to see live 60fps marching ants, Crop (C) with Rule-of-Thirds, Free Transform with Cmd/Ctrl+T, and Save (.photato / .psd) or Export As (PNG/JPEG/WebP/TIFF/EXR).",
+        eyebrow: "STEP 3 · CROP & SELECTIONS",
+        title: "Frame the image and isolate areas",
+        body: "Drag with Crop (C) for Rule-of-Thirds framing, or drag with Marquee (M) and Lasso (L) for live 60 fps marching ants.",
+        instructions: &[
+            "Press C for Crop and drag any edge handle, then press Return to commit or Esc to cancel. Use Cmd/Ctrl+Z to step backward through History.",
+            "Press M for Marquee or L for Lasso to draw live 60 fps marching ants. Hold Shift to add, Option/Alt to subtract, and press Cmd/Ctrl+D to deselect.",
+        ],
+        shortcuts: &[
+            ("C", "Crop"),
+            ("M", "Marquee"),
+            ("Cmd/Ctrl+D", "Deselect"),
+            ("Cmd/Ctrl+Z", "Undo"),
+        ],
+        help_topic_id: "selection",
+    },
+    OnboardingStep {
+        route: "beginner",
+        eyebrow: "STEP 4 · TONE, COLOR & DENOISE",
+        title: "Refine tone with live GPU previews",
+        body: "Open Levels, Curves, Hue/Saturation, or calibrated Reduce Noise from Image > Adjustments or Filter with instant GPU canvas preview.",
+        instructions: &[
+            "Open Levels (Cmd/Ctrl+L), Curves (Cmd/Ctrl+M), or Hue/Saturation (Cmd/Ctrl+U) to tune contrast and color with live GPU preview right on the canvas.",
+            "Use Filter > Noise > Reduce Noise for calibrated luminance & chroma denoising, or attach a layer mask where black hides and white reveals.",
+        ],
+        shortcuts: &[
+            ("Cmd/Ctrl+L", "Levels"),
+            ("Cmd/Ctrl+M", "Curves"),
+            ("Cmd/Ctrl+U", "Hue/Sat"),
+            ("X / D", "Swap / Default B&W"),
+        ],
+        help_topic_id: "reduce-noise-gradients",
+    },
+    OnboardingStep {
+        route: "beginner",
+        eyebrow: "STEP 5 · SAVE & EXPORT",
+        title: "Save layered masters & share copies",
+        body: "Save as .photato or .psd to keep every layer, mask, and style intact across Photato and Russet, or Export As PNG, JPEG, WebP, TIFF, or EXR.",
+        instructions: &[
+            "Choose File > Save As to store a full layered .photato or .psd master document that opens identically in both Russet and Photato.",
+            "Choose File > Export > Export As when you are ready to share a crisp PNG, JPEG, WebP, TIFF, or 32-bit OpenEXR copy.",
+        ],
+        shortcuts: &[
+            ("Cmd/Ctrl+S", "Save"),
+            ("Shift+Cmd+S", "Save As"),
+            ("Opt+Shift+Cmd+W", "Export As"),
+        ],
         help_topic_id: "save",
     },
 ];
