@@ -1,25 +1,27 @@
 # Russet — Photato on Rust: Development Diary
 
-Complete engineering record of rebuilding **Photato Build 1089** in **100% pure Rust + WGSL** (zero Electron, zero WebView) across macOS, Windows, and Linux (`x86_64` & `ARM64`).
+Complete engineering record of rebuilding **Photato (`v0.8.1`, Build `1095`)** in **100% pure Rust + WGSL** (zero `egui`, zero Electron, zero WebView) across macOS, Windows, and Linux (`x86_64` & `ARM64`).
 
 - **Repository:** `https://github.com/ForensicIntelligence/Russet`
-- **Upstream Reference Baseline:** `Photato Build 1089` (`410 / 415` = `98.8%` deterministic live Adobe Photoshop `27.2.0` pixel-oracle parity, `411 / 417` at `<= 1` step)
-- **Current Codebase (`v0.2.1`):** **86** automated workspace tests + **4** CPU-only `russet-gpu` tests (**90 total**) passing, **0** Clippy warnings (`-D warnings`).
+- **Unified Release Baseline:** **`v0.8.1`** (version-unified with **Photato `v0.8.1`**, Build `1095`: **`411 / 415` = `99.0%`** deterministic live Adobe Photoshop `27.2.0` pixel-oracle parity, **`374 / 417`** literal bit-exact, **`412 / 417`** `<= 1` step, Waves 10–13 **`144 / 144` = `100.0%`**)
+- **Current Codebase (`v0.8.1`):** **`118,402` lines of pure Rust + WGSL** across **9 crates**, **`132`** automated workspace tests + **`4`** CPU-only `russet-gpu` fallback tests (**`136` total**) passing, **`130 / 130`** live PS `27.2.0` PSD oracles passing (**`113 / 130`** literal bit-exact), **`0`** Clippy warnings (`-D warnings`), **6 / 6** OS/CPU release matrix targets green.
 
 ---
 
-## Crate Inventory
+## Crate Inventory (`v0.8.1`)
 
 | Crate | Lines (Rust + WGSL) | Role |
 |---|---:|---|
-| `crates/russet-core` | `4,147` | Multi-depth `Surface` (`U8`/`U16`/`F32`), sparse tiled `PagedSurface`, nested Layer Tree, live Editable Text, Vector Shapes & Masks, nested Smart Objects & Smart Filters, live `lfx2` Layer Styles, Layer Comps, Animation Frames, Brush Dynamics, History + Snapshots |
-| `crates/russet-imaging` | `21,942` | 27 PS `27.2.0` blend modes, live non-destructive compositor, Text Engine (`ttf-parser`), 4x4 AA Vector Engine, Smart Object/Filter Engine, Deep Brush Dynamics, Pro Workflows (Select & Mask, Photomerge, HDR Pro, Focus Stack, Contact Sheet II), all 69 Raster Filters, 47 Filter Gallery, 5 Blur Gallery, 10 Layer Styles, Liquify, 19 Warps, Camera Raw, 8 Color Modes & 6 Neural Filters |
-| `crates/russet-gpu` | `3,752` | 22 universal WGSL compute pipelines (`wgpu`), CPU/SIMD platform telemetry, vendor probes & bit-exact CPU fallback |
-| `crates/russet-io` | `9,451` | Full layered PSD/PSB (`TySh`, `vmsk`/`vstk`, `SoLd`/`PlLd`, `lfx2`, `lsct`, `lyid`, `lclr`, `clbl`, `infx`, Saved Paths, all adjustments), bit-exact `.photato`/`.russet`, Animated GIF89a, RAW, JXL, PNG 8/16, JPEG, TIFF, WebP, OpenEXR HDR, PDF 1.4, ICC CMS, `.cube`/`.3dl`, `.aco`/`.ase`/`.abr`/`.grd`/`.pat` |
-| `crates/russet-api` | `5,870` | Authenticated loopback `/v1/*` (171 commands) + drop-in Adobe `/v2/*` server, live GUI sync, Actions & strict-CSP Web Studios |
-| `crates/russet-ai` | `1,310` | BYOK OpenRouter / OpenUncensored / Custom OpenAI client, on-device Subject/Sky segmentation, 2× Super-Res & Offline Helper |
-| `crates/russet-app` | `22,227` | Native `eframe`+`wgpu` desktop suite, Dual Global/In-App 12-menu system, 65/65 Retina tools, live Text/Vector/SmartObject/Group/Style Docks, Deep Brush Dynamics, Frame Timeline + Animated GIF export & 9 Workspaces |
-| **Total** | **`68,699`** | **100% Pure Rust + WGSL · Zero Electron · Zero WebView** |
+| `crates/russet-core` | `5,213` | Multi-depth `Surface` (`U8`/`U16`/`F32`), sparse tiled `PagedSurface` (`300k×300k`), 8 native Color Modes, nested Layer Tree, live Editable Text, Vector Shapes & Masks, nested Smart Objects & Smart Filters, live `lfx2` Layer Styles, Layer Comps, Keyframed Video Timeline, Brush Dynamics, Adobe `.atn` Action AST, History + Snapshots |
+| `crates/russet-imaging` | `33,440` | 27 PS `27.2.0` blend modes, live non-destructive compositor, Text Engine (`ttf-parser`, OpenType/Glyphs/Match Font), 4x4 AA Vector Engine, Smart Object/Filter Engine, Deep Brush Dynamics, Pro Workflows (Select & Mask, Photomerge, HDR Pro, Focus Stack, Contact Sheet II, Vanishing Point, Trap, Calculations, Flame/Tree/Picture Frame), all 69 Raster Filters, 47 Filter Gallery, 5 Blur Gallery, 10 Layer Styles, Liquify, 19 Warps, Camera Raw, Live CMYK Soft Proofing & Gamut Warning, Radial Blur `[0, w-2]`, Perona-Malik Smart Blur, calibrated Reduce Noise, 8 Color Modes & 6 Neural Filters |
+| `crates/russet-gpu` | `3,753` | 22 universal WGSL compute pipelines (`wgpu`), CPU/SIMD platform telemetry, vendor probes & bit-exact CPU fallback |
+| `crates/russet-io` | `9,957` | Full layered PSD/PSB (`TySh`, `vmsk`/`vstk`, `SoLd`/`PlLd`, `lfx2`, `lsct`, `lyid`, `lclr`, `clbl`, `infx`, Saved Paths, all adjustments), bit-exact `.photato`/`.russet`, Animated GIF89a, RAW, JXL, PNG 8/16, JPEG, TIFF, WebP, OpenEXR HDR, PDF 1.4, ICC CMS, `.cube`/`.3dl`, `.aco`/`.ase`/`.abr`/`.grd`/`.pat`/`.atn`, and 130-capture live PS `27.2.0` oracle suite |
+| `crates/russet-scripting` | `4,723` | Photoshop ExtendScript (`.jsx`) runtime, UXP (`batchPlay` + HTML `<script src>` / inline scripts + shared Photato/Russet plugin discovery), and native Adobe `.8bf` FilterRecord C-ABI plugin host + out-of-process Rosetta 2 `x86_64` `.8bf` worker bridge (`--run-8bf-worker`) |
+| `crates/russet-api` | `7,370` | Authenticated loopback `/v1/*` (`369` commands) + drop-in Adobe `/v2/*` server, live GUI sync, Actions & strict-CSP Web Studios |
+| `crates/russet-ai` | `2,111` | BYOK OpenRouter / OpenUncensored / Custom OpenAI client, Hybrid BiRefNet-Lite CoreML + Apple Vision + Uniform Backdrop Counter Punch-Out Remove Background/Select Subject, Select Sky, 2× Super-Res & Offline Helper |
+| `crates/russet-ui-core` | `25,426` | Toolkit-independent pure-Rust application controller (`RussetSession`), 65/65 exhaustive tools, 732-command `menu_catalog`, 80+ declarative `DialogSpec` live-preview specs, stroke-level Brush/Eraser opacity ceiling, Background-layer eraser, single-snapshot bilinear Clone Stamp + live `+` tracking crosshair, 60fps marching ants & HUD overlays, Adobe modifier matrix, Help Center & Workflow Guide |
+| `crates/russet-app` | `26,409` | Three genuine OS-native pure-Rust UI shells: macOS AppKit + Metal (`objc2-app-kit`), Windows Win32 + DX12 (`windows-rs`), and Linux GTK4 + libadwaita + Vulkan (`gtk4-rs`) with Dual Global/In-App 12-menu bars, 3-pane stacked Right Dock, flush Spectrum Blue tabs with tear-off/redock, floating windows, Photoshop 2026 Home & New Document screens & multitouch gestures |
+| **Total** | **`118,402`** | **100% Pure Rust + WGSL · 9 Crates · Zero `egui` · Zero Electron · Zero WebView** |
 
 ---
 
@@ -259,14 +261,59 @@ Following a brutally honest audit comparing Russet `v0.1.4` against Photato (Swi
 
 ---
 
-## Verification Summary (Current `main` - `v0.3.3`)
+### 2026-12-18 — `v0.3.4` through `v0.5.6`: Home & New Document Screens, Window-by-Window Visual Audit, Fast Parallel I/O, Tab Tear-Off & Hybrid BiRefNet-Lite Remove Background
+
+- **`v0.3.4` – `v0.5.1` — Splash Lifecycle, Home & New Document Mirror, Unique Russet Branding, and Beta Round Fixes:**
+  - Added prompt fade-out startup splash screen, Photoshop 2026 Home Screen (drag-and-drop, recent files) and 4-column New Document preset window, unique Russet character logo/icon/splash/About card, fixed macOS 28 compatibility flag, eliminated duplicate app menu, fixed focus preservation on right-dock clicks, batch multi-layer deletion + contextual menu, live Levels preview, floating window z-order & dock/float exclusivity, tool flyouts, per-window canvas cursors, selection dismissal, copy/paste onto new layer, and Shift/Option selection add/subtract/intersect modifiers.
+- **`v0.5.2` – `v0.5.3` (`6e263b3`, `296db4c`, `c4a9442`, `6d6f745`, `c4da7cf`) — Full P0+P1+P2 Window-by-Window Visual Parity Audit:**
+  - Audited every menu, window, dialog, control array, and layout live against Photato and Photoshop `27.2.0` across Waves A–C: fixed all 8 dialogs, Layer Style live preview, Shortcuts Studio, 21-category Settings, full Photoshop menu separators, 75+ shortcuts, Open Recent, dynamic Window document list, contextual menu enabling, 3-pane stacked Right Dock, 2D HSB Color square + fixed Hue rainbow scale, 4×4 Adjustments grid, Layers Kind/Lock/Fill controls, Timeline dock, and Options polish.
+- **`v0.5.4` (`7ee3b3e`) — Exact Clipboard Sizing, Fast Parallel File Opening, Tab Tear-Off & Zoom-Calibrated Scrollbars:**
+  - Synced exact selection bounds to `NSPasteboard` for `New from Clipboard`, parallelized file opening + `CGImage` cache, added drag tear-off/redocking between master and floating windows, and calibrated scrollbars and pan bounds to exact document size and zoom level.
+- **`v0.5.5` – `v0.5.6` (`868e055`, `c464b1c`) — Hybrid Remove Background & Select Subject:**
+  - Implemented hybrid segmentation combining MIT **BiRefNet-Lite CoreML**, Apple Vision, and **Uniform Backdrop Counter Punch-Out** so enclosed cutouts and complex subjects extract cleanly without over-removing foreground detail.
+
+---
+
+### 2026-12-18 — `v0.6.0` through `v0.7.0`: Cross-Platform Photato Parity & Final PS `27.2.0` Feature Closing Waves
+
+- **`v0.6.0` – `v0.6.1` (`c007627`, `ad0355c`) — Full Cross-Platform Parity Across macOS, Windows & Linux:**
+  - Aligned Windows Win32 (`x64`/`ARM64`) and Linux GTK4 (`x64`/`ARM64`) shells to match macOS AppKit feature depth and verified all 6 targets green in CI.
+- **`v0.7.0` (`e16134b`) — Final Photoshop `27.2.0` Parity Closing Waves:**
+  - Shipped OpenType features, Glyphs panel & Match Font; Render filters (`Flame`, `Tree`, `Picture Frame`), `Vanishing Point`, `Trap`, and `Calculations`; Live CMYK Soft Proofing & Gamut Warning; Keyframed Video Timeline; and full **UXP HTML `<script src>` / inline script + `batchPlay` Plugin Host** (`russet-scripting`) with shared Photato/Russet plugin discovery.
+
+---
+
+### 2026-12-18 — `v0.8.0` (`4dd961d`): Cracking the Final Holdouts & Out-of-Process Rosetta 2 `x86_64` `.8bf` Bridge
+
+- **Radial Blur `Draft` / `Good` / `Best` (`russet-imaging`):** Implemented Photoshop `27.2.0`'s exact `[0, w-2] x [0, h-2]` bilinear clamp across all 3 quality modes (`Zoom` max error vs PS `Good` mean dropped `29.28 -> 2.24`, **`98.76% <= 1`**).
+- **Per-Channel Perona-Malik Smart Blur (`russet-imaging`):** Upgraded Smart Blur across `Low`/`Medium`/`High` with `1..W-2, 1..H-2` Neumann border copy (`w5/smart_blur_r3_t25_rgb8` rose to **`94.78% <= 1`**, MAE halved `0.688 -> 0.337`).
+- **Out-of-Process Rosetta 2 `x86_64` `.8bf` Plugin Bridge (`russet-scripting`, `russet-app`):** Added `--run-8bf-worker` so ARM64 Apple Silicon builds seamlessly execute legacy Intel `x86_64`-only Adobe `.8bf` FilterRecord plugins out-of-process via Rosetta 2 (live-verified `64 / 64` bit-exact pixels).
+- **Zero-Regression Oracle Check:** All **`130 / 130`** live Photoshop `27.2.0` PSD oracle checks passing (**`113 / 130`** literal bit-exact) + all 6 OS/CPU release matrix targets green.
+
+---
+
+### 2026-12-20 — `v0.8.1` (`a56996d`, `c523838`): Unified Version with Photato `v0.8.1` & Interactive Tool-Feel Parity Polish
+
+- **Interactive Brush, Eraser & Clone Stamp Parity (`a56996d`):**
+  - Added stroke-level Brush & Eraser opacity ceiling (`stroke_base_snapshot` + `stroke_alpha_accum`) in `russet-ui-core/src/session.rs` so continuous drags at `50%` opacity never over-accumulate mid-stroke.
+  - Implemented Background-layer Eraser parity (paints background color on bottom Background layer while preserving alpha `255`; reduces alpha on normal layers).
+  - Upgraded Clone Stamp to single pre-stroke snapshot + smooth bilinear sampling + live black-and-white `+` source tracking crosshair rendered in `platform_macos/canvas_view.rs`.
+  - Added permanent regression test `photoshop_brush_opacity_ceiling_eraser_and_clone_crosshair_parity` (`32 / 32` tests in `russet-ui-core`, `0` Clippy warnings).
+- **Unified `v0.8.1` Release (`c523838`) & 4-Minute 3-Way Synchronized Glory Shot Verification:**
+  - Unified Russet (`v0.8.1`) and Photato (`v0.8.1`, Build `1095`) onto a single shared version line, verified live simultaneously alongside Adobe Photoshop `27.2.0` across Drawing, Erasing, Optical Blending, Clone Stamping, and Live Hue/Saturation + Levels Adjustments, and published all 6 OS/CPU targets + macOS Universal `.app` via CI Run `50660741295` (100% green).
+
+---
+
+## Verification & Parity Summary (`v0.8.1`)
 
 | Check | Status | Details |
 |---|---|---|
-| `cargo fmt --all -- --check` | PASS | 100% formatted across all 8 crates |
-| `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** across all 8 crates & all targets |
-| `cargo test --workspace` | PASS | **100% passing** across all 8 crates (`russet-ui-core` 12/12 with 732/732 zero-unhandled commands, live PS 27.2.0 oracles 130/130, 11-pack PanosFX `.atn` audit, `.atn` DarkHaunted oracle, calibrated `reduce_noise` oracle) |
-| `cargo test -p russet-gpu --no-default-features` | PASS | **4 tests** passing (deterministic CPU fallback parity) |
-| Native macOS AppKit Launch (`russet-app`) | PASS | Boots cleanly on Apple M3 Ultra Metal with zero `egui`/`eframe`/WebView |
-| Combined Live Pixel-Oracle Parity Audit (Photato 1089 vs. Russet) | PASS | **83 / 83 PASS (`100.00% <= 2 LSB`)**, **78 / 83 at `MAXERR 0`**, + **67 / 67 Extended `/v1` API E2E** |
-| 3-Way Showdown (Photoshop 2026 vs. Photato 1089 vs. Russet) | PASS | **Russet `16.01×` faster than PS** (`14-1-0`) · **Photato `2.67×`** · **`99.80%-100.00% <= 2 LSB`** |
+| `cargo fmt --all -- --check` | PASS | 100% formatted across all 9 crates (`118,402` LOC) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** across all 9 crates & all targets |
+| `cargo test --workspace` | PASS | **`132` tests passing** across all 9 crates (`russet-ui-core` `32/32` with `732/732` zero-unhandled commands, `65/65` tools, brush/eraser/clone parity; `11/11` PanosFX `.atn` packs; DarkHaunted `.atn`; calibrated `reduce_noise`; ExtendScript/UXP/`.8bf` suites) |
+| `cargo test -p russet-gpu --no-default-features` | PASS | **`4` tests passing** (deterministic CPU fallback parity, **`136` total tests**) |
+| Live Photoshop `27.2.0` Automated PSD Oracle Suite | PASS | **`130 / 130` (`100.0%`) PASSING** (**`113 / 130` = `86.9%` literal `100.000%` bit-exact**) in `0.24 s` |
+| Shared Photato `v0.8.1` 417-Capture PS `27.2.0` Corpus | PASS | **`411 / 417` (`98.6%` raw) · `411 / 415` (`99.0%` deterministic)** · **`374 / 417` bit-exact** · **`412 / 417` `<= 1` LSB** · Waves 10–13 **`144 / 144` (`100%`)** |
+| Combined Photato-vs-Russet Pixel-Oracle Audit | PASS | **`83 / 83` PASS (`100.00% <= 2 LSB`, `78 / 83` at `MAXERR 0`)** + **`30 / 30` 0-bit SHA-256** optimization matches + **`67 / 67`** Extended `/v1` API E2E |
+| 6-Target Cross-Platform CI/CD Release Matrix (`v0.8.1`) | PASS | Run `50660741295`: macOS ARM64/x64/Universal, Windows x64/ARM64, Linux x64/ARM64 — **100% green** |
+| 3-Way Showdown (Photoshop `27.2.0` vs. Photato vs. Russet) | PASS | **Russet `16.01×` faster than PS** (`14–1–0`) · **Photato `2.67×`** · **`99.80%–100.00% <= 2 LSB`** |
