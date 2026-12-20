@@ -39,7 +39,7 @@ fn build_separable_taps(
             (base_scale * 1.05, if scale > 1.0 { -1.80 } else { -1.00 })
         }
         ResamplingMethod::BicubicSmoother => (base_scale * 1.15, -0.625),
-        ResamplingMethod::Bilinear => (base_scale, 0.0),
+        ResamplingMethod::Bilinear => (1.0, 0.0),
         ResamplingMethod::Nearest => (1.0, 0.0),
     };
     let radius = match method {

@@ -1256,13 +1256,8 @@ fn build_welcome_tour_studio(
     };
     let current = steps.get(tour_step).copied();
 
-    let (panel, content) = create_base_dialog_panel(
-        mtm,
-        parent,
-        "Welcome to Russet",
-        width,
-        height,
-    );
+    let (panel, content) =
+        create_base_dialog_panel(mtm, parent, "Welcome to Russet", width, height);
     // Center gracefully over parent window
     let pf = parent.frame();
     let cx = pf.origin.x + (pf.size.width - width) * 0.5;
@@ -1513,7 +1508,10 @@ fn build_welcome_tour_studio(
 
             let pbtn = NSButton::initWithFrame(
                 NSButton::alloc(mtm),
-                NSRect::new(NSPoint::new(sx + 2.0, bar_y + 1.0), NSSize::new(pw - 4.0, 22.0)),
+                NSRect::new(
+                    NSPoint::new(sx + 2.0, bar_y + 1.0),
+                    NSSize::new(pw - 4.0, 22.0),
+                ),
             );
             pbtn.setBordered(false);
             pbtn.setTitle(&NSString::from_str(&pill_title));
@@ -1559,7 +1557,10 @@ fn build_welcome_tour_studio(
             // Numbered copper circle badge
             let badge = NSBox::initWithFrame(
                 NSBox::alloc(mtm),
-                NSRect::new(NSPoint::new(36.0, cy_card + card_h - 32.0), NSSize::new(22.0, 22.0)),
+                NSRect::new(
+                    NSPoint::new(36.0, cy_card + card_h - 32.0),
+                    NSSize::new(22.0, 22.0),
+                ),
             );
             badge.setBoxType(NSBoxType::Custom);
             badge.setCornerRadius(11.0);
@@ -1575,7 +1576,10 @@ fn build_welcome_tour_studio(
             let num_lbl = make_label(
                 mtm,
                 &format!("{}", idx + 1),
-                NSRect::new(NSPoint::new(36.0, cy_card + card_h - 30.0), NSSize::new(22.0, 18.0)),
+                NSRect::new(
+                    NSPoint::new(36.0, cy_card + card_h - 30.0),
+                    NSSize::new(22.0, 18.0),
+                ),
                 11.0,
                 true,
             );
@@ -1641,7 +1645,10 @@ fn build_welcome_tour_studio(
                 let klbl = make_label(
                     mtm,
                     key,
-                    NSRect::new(NSPoint::new(kx + 2.0, row_y + 2.0), NSSize::new(kw - 4.0, 17.0)),
+                    NSRect::new(
+                        NSPoint::new(kx + 2.0, row_y + 2.0),
+                        NSSize::new(kw - 4.0, 17.0),
+                    ),
                     10.5,
                     true,
                 );
@@ -1654,7 +1661,10 @@ fn build_welcome_tour_studio(
                 let desc = make_label(
                     mtm,
                     label,
-                    NSRect::new(NSPoint::new(kx + kw + 5.0, row_y + 3.0), NSSize::new(lw, 16.0)),
+                    NSRect::new(
+                        NSPoint::new(kx + kw + 5.0, row_y + 3.0),
+                        NSSize::new(lw, 16.0),
+                    ),
                     11.0,
                     false,
                 );
@@ -1720,7 +1730,8 @@ fn build_welcome_tour_studio(
             ),
         ];
 
-        for (i, (tag, badge_str, title_str, desc_str, cta_str, accent)) in tracks.iter().enumerate() {
+        for (i, (tag, badge_str, title_str, desc_str, cta_str, accent)) in tracks.iter().enumerate()
+        {
             let cx_card = 24.0 + i as f64 * (card_w + 14.0);
             let card = NSBox::initWithFrame(
                 NSBox::alloc(mtm),
@@ -1845,7 +1856,10 @@ fn build_welcome_tour_studio(
             let hlbl = make_label(
                 mtm,
                 text,
-                NSRect::new(NSPoint::new(px + 6.0, py + 6.0), NSSize::new(pill_w_item - 12.0, 16.0)),
+                NSRect::new(
+                    NSPoint::new(px + 6.0, py + 6.0),
+                    NSSize::new(pill_w_item - 12.0, 16.0),
+                ),
                 10.5,
                 false,
             );

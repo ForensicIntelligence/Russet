@@ -116,6 +116,7 @@ pub async fn post_ai_assistant(
                 command: step.command.clone(),
                 layer_id: None,
                 params: step.params.clone(),
+                revision: None,
             };
             if let Err(e) = execute_single_mutation(&mut managed.doc, &cmd, &state.engine) {
                 return (

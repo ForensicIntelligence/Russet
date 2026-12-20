@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use russet_ai::{CloudAiClient, DefaultCredentialStore};
-use russet_core::{Document, EngineMode, HistoryStack};
+use russet_core::{Document, EngineMode, HistoryStack, Surface};
 use russet_gpu::ComputeEngine;
 use russet_io::ColorLut;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,14 @@ pub struct ManagedDocument {
     pub shared: bool,
     pub recording_action: Option<String>,
     pub recorded_steps: Vec<CommandRequest>,
+    /// Live per-document clipboard surface for `clipboard.copy` / `cut` / `paste` / `newDocument`.
+    pub clipboard: Option<Surface>,
+    /// Most recent `.photato` recovery snapshot written by `document.autosave`.
+    pub autosave_snapshot: Option<Vec<u8>>,
+    /// Real per-document state bag for Photato `/v1` metadata namespaces (proof, print, raw,
+    /// variables, data sets, layer comps, video/audio timeline, file info, indexed color table,
+    /// vanishing point planes, slices, notes, view overlays).
+    pub metadata: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ManagedDocument {
@@ -37,6 +45,9 @@ impl ManagedDocument {
             shared,
             recording_action: None,
             recorded_steps: Vec::new(),
+            clipboard: None,
+            autosave_snapshot: None,
+            metadata: serde_json::Map::new(),
         }
     }
 }
@@ -121,6 +132,9 @@ pub struct ApiState {
     pub camera_raw_prefs: RwLock<serde_json::Value>,
     pub shortcuts_prefs: RwLock<serde_json::Value>,
     pub menus_prefs: RwLock<serde_json::Value>,
+    pub recovery_prefs: RwLock<serde_json::Value>,
+    pub placement_prefs: RwLock<serde_json::Value>,
+    pub recent_documents: RwLock<Vec<serde_json::Value>>,
     pub jobs: RwLock<HashMap<String, StoredV2Job>>,
     pub credentials: DefaultCredentialStore,
     pub ai_client: CloudAiClient,
@@ -183,6 +197,17 @@ impl ApiState {
                 "showInAppMenu": true,
                 "preset": "Photoshop Defaults"
             })),
+            recovery_prefs: RwLock::new(serde_json::json!({
+                "enabled": true,
+                "intervalMinutes": 10,
+                "recentFileLimit": 20
+            })),
+            placement_prefs: RwLock::new(serde_json::json!({
+                "alwaysCreateSmartObjectWhenPlacing": true,
+                "resizeImageDuringPlace": true,
+                "skipTransformWhenPlacing": false
+            })),
+            recent_documents: RwLock::new(Vec::new()),
             jobs: RwLock::new(HashMap::new()),
             credentials: DefaultCredentialStore::new(),
             ai_client: CloudAiClient::new(),

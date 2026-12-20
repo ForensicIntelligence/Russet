@@ -6,6 +6,7 @@
 pub mod ai_routes;
 pub mod commands;
 pub mod commands_ext;
+pub mod commands_photato_v1;
 pub mod commands_wave_p1;
 pub mod server;
 pub mod state;
@@ -14,13 +15,14 @@ pub mod v2;
 pub mod web_studios;
 
 pub use commands::{CommandRequest, CommandResponse, IMPLEMENTED_V1_COMMANDS};
+pub use commands_photato_v1::PHOTATO_V1_DOT_COMMANDS;
 pub use server::{bind_loopback, build_router};
 pub use state::{ApiState, ManagedDocument, V2JobSnapshot, V2JobStatus};
 pub use web_studios::STRICT_CSP;
 
 pub const ENGINE_MODE_HEADER: &str = "X-Photato-Engine-Mode";
-pub const PHOTATO_REFERENCE_BUILD: u32 = 1091;
-pub const PHOTATO_V1_TARGET_COMMANDS: usize = 353;
+pub const PHOTATO_REFERENCE_BUILD: u32 = 1095;
+pub const PHOTATO_V1_TARGET_COMMANDS: usize = 348;
 
 /// Core route groups mirrored from Photato's local automation server.
 pub const V1_ROUTES: &[&str] = &[
@@ -32,9 +34,23 @@ pub const V1_ROUTES: &[&str] = &[
     "DELETE /v1/documents/{id}",
     "POST /v1/documents/{id}/commands",
     "GET /v1/documents/{id}/file.{ext}",
+    "GET /v1/documents/{id}/proof-preview.png",
+    "GET /v1/documents/{id}/color-lookup.cube",
+    "GET /v1/documents/{id}/print.pdf",
     "GET /v1/actions",
     "POST /v1/actions",
+    "GET /v1/action-jobs",
     "POST /v1/batch-process",
+    "GET /v1/recovery",
+    "GET /v1/recovery/backups",
+    "POST /v1/recovery/retry",
+    "POST /v1/recovery/cancel",
+    "GET /v1/recent-documents",
+    "POST /v1/recent-documents/clear",
+    "GET /v1/preferences/recovery",
+    "PUT /v1/preferences/recovery",
+    "GET /v1/preferences/placement",
+    "PUT /v1/preferences/placement",
     "GET /v1/ai/providers",
     "POST /v1/ai/providers/key",
     "POST /v1/ai/assistant",
@@ -111,8 +127,11 @@ mod tests {
 
     #[test]
     fn route_tables_non_empty() {
-        assert_eq!(PHOTATO_REFERENCE_BUILD, 1091);
+        assert_eq!(PHOTATO_REFERENCE_BUILD, 1095);
+        assert_eq!(PHOTATO_V1_DOT_COMMANDS.len(), 348);
         assert!(V1_ROUTES.contains(&"GET /v1/capabilities"));
+        assert!(V1_ROUTES.contains(&"GET /v1/recovery"));
+        assert!(V1_ROUTES.contains(&"GET /v1/documents/{id}/proof-preview.png"));
         assert!(ADOBE_V2_ROUTES.contains(&"POST /v2/remove-background"));
     }
 

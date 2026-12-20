@@ -130,15 +130,18 @@ pub fn invert_selection(sel: &SelectionMask) -> SelectionMask {
     }
 }
 
-/// Expands (dilates) a selection mask by `radius` pixels (circular Euclidean kernel).
+/// Expands (dilates, `radius > 0`) or contracts (erodes, `radius < 0`) a selection mask using
+/// Photoshop 27.2.0's calibrated `(radius + 0.5)` circular Euclidean disc kernel.
 pub fn expand_selection(sel: &SelectionMask, radius: f64) -> SelectionMask {
-    let r = radius.round().max(0.0) as i32;
+    let contract = radius < 0.0;
+    let abs_r = radius.abs();
+    let r = abs_r.round() as i32;
     if r == 0 {
         return sel.clone();
     }
     let w = sel.width as i32;
     let h = sel.height as i32;
-    let r2 = (radius + 0.5) * (radius + 0.5);
+    let r2 = (abs_r + 0.5) * (abs_r + 0.5);
     let mut offsets = Vec::new();
     for dy in -r..=r {
         for dx in -r..=r {
@@ -154,25 +157,146 @@ pub fn expand_selection(sel: &SelectionMask, radius: f64) -> SelectionMask {
         .for_each(|(yu, row)| {
             let y = yu as i32;
             for x in 0..w {
-                let mut mx = 0u8;
-                for &(dx, dy) in &offsets {
-                    let sx = (x + dx).clamp(0, w - 1);
-                    let sy = (y + dy).clamp(0, h - 1);
-                    let v = src[(sy * w + sx) as usize];
-                    if v > mx {
-                        mx = v;
-                        if mx == 255 {
-                            break;
+                if contract {
+                    let mut mn = 255u8;
+                    for &(dx, dy) in &offsets {
+                        let sx = (x + dx).clamp(0, w - 1);
+                        let sy = (y + dy).clamp(0, h - 1);
+                        let v = src[(sy * w + sx) as usize];
+                        if v < mn {
+                            mn = v;
+                            if mn == 0 {
+                                break;
+                            }
                         }
                     }
+                    row[x as usize] = mn;
+                } else {
+                    let mut mx = 0u8;
+                    for &(dx, dy) in &offsets {
+                        let sx = (x + dx).clamp(0, w - 1);
+                        let sy = (y + dy).clamp(0, h - 1);
+                        let v = src[(sy * w + sx) as usize];
+                        if v > mx {
+                            mx = v;
+                            if mx == 255 {
+                                break;
+                            }
+                        }
+                    }
+                    row[x as usize] = mx;
                 }
-                row[x as usize] = mx;
             }
         });
     SelectionMask {
         width: sel.width,
         height: sel.height,
         coverage: dst,
+    }
+}
+
+/// Photoshop 27.2.0 calibrated `Select > Modify > Border`:
+/// 4-connected L1 distance outside and 8-connected L-infinity distance inside,
+/// with linear falloff `max(0, 255 - d * ceil(255 / amount))`.
+pub fn border_selection(sel: &SelectionMask, amount: usize) -> SelectionMask {
+    let w = sel.width as usize;
+    let h = sel.height as usize;
+    let n = w * h;
+    if amount == 0 || n == 0 {
+        return SelectionMask {
+            width: sel.width,
+            height: sel.height,
+            coverage: vec![0u8; n],
+        };
+    }
+    let inf = amount + 2;
+    let mut dist_out = vec![inf; n];
+    let mut dist_in = vec![inf; n];
+    let mut q_out = Vec::with_capacity(n);
+    let mut q_in = Vec::with_capacity(n);
+    for i in 0..n {
+        if sel.coverage[i] >= 128 {
+            dist_out[i] = 0;
+            q_out.push(i);
+        } else {
+            dist_in[i] = 0;
+            q_in.push(i);
+        }
+    }
+    let mut head = 0usize;
+    while head < q_out.len() {
+        let cur = q_out[head];
+        head += 1;
+        let nd = dist_out[cur] + 1;
+        if nd > amount {
+            continue;
+        }
+        let cx = cur % w;
+        let cy = cur / w;
+        if cx > 0 && dist_out[cur - 1] > nd {
+            dist_out[cur - 1] = nd;
+            q_out.push(cur - 1);
+        }
+        if cx + 1 < w && dist_out[cur + 1] > nd {
+            dist_out[cur + 1] = nd;
+            q_out.push(cur + 1);
+        }
+        if cy > 0 && dist_out[cur - w] > nd {
+            dist_out[cur - w] = nd;
+            q_out.push(cur - w);
+        }
+        if cy + 1 < h && dist_out[cur + w] > nd {
+            dist_out[cur + w] = nd;
+            q_out.push(cur + w);
+        }
+    }
+    head = 0;
+    while head < q_in.len() {
+        let cur = q_in[head];
+        head += 1;
+        let nd = dist_in[cur] + 1;
+        if nd > amount {
+            continue;
+        }
+        let cx = (cur % w) as isize;
+        let cy = (cur / w) as isize;
+        for dy in -1isize..=1 {
+            let ny = cy + dy;
+            if ny < 0 || ny >= h as isize {
+                continue;
+            }
+            for dx in -1isize..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = cx + dx;
+                if nx < 0 || nx >= w as isize {
+                    continue;
+                }
+                let ni = ny as usize * w + nx as usize;
+                if dist_in[ni] > nd {
+                    dist_in[ni] = nd;
+                    q_in.push(ni);
+                }
+            }
+        }
+    }
+    let step = 255usize.div_ceil(amount);
+    let mut out = vec![0u8; n];
+    for i in 0..n {
+        let d = if sel.coverage[i] >= 128 {
+            dist_in[i]
+        } else {
+            dist_out[i]
+        };
+        if d >= 1 && d <= amount {
+            out[i] = 255usize.saturating_sub((d - 1) * step) as u8;
+        }
+    }
+    SelectionMask {
+        width: sel.width,
+        height: sel.height,
+        coverage: out,
     }
 }
 
@@ -442,6 +566,75 @@ pub fn fill_surface(
 ) {
     let op = opacity.clamp(0.0, 1.0);
     if op <= 0.0 || surface.width() == 0 || surface.height() == 0 {
+        return;
+    }
+    if surface.depth() == PixelDepth::U16 {
+        let w = surface.width() as usize;
+        let op15 = russet_core::ps_opacity_working(op, PixelDepth::U16);
+        let sr15 = ((color[0] as i32) * 32_768 + 127) / 255;
+        let sg15 = ((color[1] as i32) * 32_768 + 127) / 255;
+        let sb15 = ((color[2] as i32) * 32_768 + 127) / 255;
+        let sel_cov = selection.map(|s| s.coverage.as_slice());
+        let stride = w * 4;
+        let to15 = |v: u16| -> i32 { ((v as i32) * 32_768 + 32_767) / 65_535 };
+        let from15 = |v: i32| -> u16 { ((v.clamp(0, 32_768) * 65_535 + 16_384) / 32_768) as u16 };
+        surface
+            .u16_slice_mut()
+            .unwrap()
+            .par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(y, row)| {
+                for x in 0..w {
+                    let scov =
+                        sel_cov.map_or(255i32, |c| c.get(y * w + x).copied().unwrap_or(0) as i32);
+                    if scov <= 0 {
+                        continue;
+                    }
+                    let o = x * 4;
+                    let da = to15(row[o + 3]);
+                    if preserve_transparency && da == 0 {
+                        continue;
+                    }
+                    let sa = if scov == 255 {
+                        op15
+                    } else {
+                        ((op15 as i64 * ((scov as i64 * 32_768 + 127) / 255) + 16_384) / 32_768)
+                            as i32
+                    };
+                    if sa <= 0 {
+                        continue;
+                    }
+                    if blend_mode == BlendMode::Normal && sa == 32_768 && !preserve_transparency {
+                        row[o] = from15(sr15);
+                        row[o + 1] = from15(sg15);
+                        row[o + 2] = from15(sb15);
+                        row[o + 3] = 65_535;
+                    } else {
+                        let dr = to15(row[o]);
+                        let dg = to15(row[o + 1]);
+                        let db = to15(row[o + 2]);
+                        let bl = if da > 0 {
+                            blend_integer_rgb(blend_mode, (dr, dg, db), (sr15, sg15, sb15), 32_768)
+                        } else {
+                            (sr15, sg15, sb15)
+                        };
+                        let inv = 32_768 - sa;
+                        let nr = ((bl.0 as i64 * sa as i64 + dr as i64 * inv as i64 + 16_384)
+                            / 32_768) as i32;
+                        let ng = ((bl.1 as i64 * sa as i64 + dg as i64 * inv as i64 + 16_384)
+                            / 32_768) as i32;
+                        let nb = ((bl.2 as i64 * sa as i64 + db as i64 * inv as i64 + 16_384)
+                            / 32_768) as i32;
+                        row[o] = from15(nr);
+                        row[o + 1] = from15(ng);
+                        row[o + 2] = from15(nb);
+                        if !preserve_transparency {
+                            let na = sa + ((da as i64 * inv as i64 + 16_384) / 32_768) as i32;
+                            row[o + 3] = from15(na);
+                        }
+                    }
+                }
+            });
         return;
     }
     if surface.depth() != PixelDepth::U8 {
@@ -1285,14 +1478,37 @@ pub fn rotate_document(doc: &mut Document, angle_deg: f64) {
 
 /// Flips a `Surface` horizontally or vertically.
 pub fn flip_surface(s: &Surface, horizontal: bool) -> Surface {
-    let u8_s = if s.depth() == PixelDepth::U8 {
-        s.clone()
-    } else {
-        s.converted(PixelDepth::U8, ColorEncoding::SRgb)
-    };
-    let w = u8_s.width() as usize;
-    let h = u8_s.height() as usize;
-    let src = u8_s.bytes();
+    let w = s.width() as usize;
+    let h = s.height() as usize;
+    if s.depth() == PixelDepth::U16 {
+        let src = s.u16_slice().unwrap();
+        let mut out =
+            Surface::new_with_depth(s.width(), s.height(), PixelDepth::U16, s.color_encoding());
+        let dst = out.u16_slice_mut().unwrap();
+        for y in 0..h {
+            let ny = if horizontal { y } else { h - 1 - y };
+            for x in 0..w {
+                let nx = if horizontal { w - 1 - x } else { x };
+                let so = (y * w + x) * 4;
+                let doff = (ny * w + nx) * 4;
+                dst[doff..doff + 4].copy_from_slice(&src[so..so + 4]);
+            }
+        }
+        return out;
+    }
+    if s.depth() == PixelDepth::F32 {
+        let mut out =
+            Surface::new_with_depth(s.width(), s.height(), PixelDepth::F32, s.color_encoding());
+        for y in 0..h {
+            let ny = if horizontal { y } else { h - 1 - y };
+            for x in 0..w {
+                let nx = if horizontal { w - 1 - x } else { x };
+                out.set_pixel_f32(nx as u32, ny as u32, s.get_pixel_f32(x as u32, y as u32));
+            }
+        }
+        return out;
+    }
+    let src = s.bytes();
     let mut dst = vec![0u8; src.len()];
     for y in 0..h {
         let ny = if horizontal { y } else { h - 1 - y };
@@ -1303,12 +1519,7 @@ pub fn flip_surface(s: &Surface, horizontal: bool) -> Surface {
             dst[doff..doff + 4].copy_from_slice(&src[so..so + 4]);
         }
     }
-    let out = Surface::from_rgba8(u8_s.width(), u8_s.height(), dst).unwrap_or(u8_s);
-    if s.depth() == PixelDepth::U8 {
-        out
-    } else {
-        out.converted(s.depth(), s.color_encoding())
-    }
+    Surface::from_rgba8(s.width(), s.height(), dst).unwrap_or_else(|_| s.clone())
 }
 
 /// Flips the entire `Document` horizontally or vertically.
@@ -1397,6 +1608,45 @@ pub fn reframe_surface(
     oy: i32,
     bg: [u8; 4],
 ) -> Surface {
+    if src.width() == new_w && src.height() == new_h && ox == 0 && oy == 0 {
+        return src.clone();
+    }
+    if src.depth() == PixelDepth::U16 {
+        let sw = src.width() as i32;
+        let sh = src.height() as i32;
+        let nw = new_w as i32;
+        let nh = new_h as i32;
+        let mut out = Surface::new_with_depth(new_w, new_h, PixelDepth::U16, src.color_encoding());
+        let sb = src.u16_slice().unwrap();
+        let dst = out.u16_slice_mut().unwrap();
+        if bg != [0, 0, 0, 0] {
+            let bg16 = [
+                (bg[0] as u16) * 257,
+                (bg[1] as u16) * 257,
+                (bg[2] as u16) * 257,
+                (bg[3] as u16) * 257,
+            ];
+            for px in dst.chunks_exact_mut(4) {
+                px.copy_from_slice(&bg16);
+            }
+        }
+        let y0 = 0.max(oy);
+        let y1 = nh.min(oy + sh);
+        let x0 = 0.max(ox);
+        let x1 = nw.min(ox + sw);
+        for y in y0..y1 {
+            let sy = (y - oy) as usize;
+            let dy = y as usize;
+            for x in x0..x1 {
+                let sx = (x - ox) as usize;
+                let dx = x as usize;
+                let so = (sy * sw as usize + sx) * 4;
+                let doff = (dy * nw as usize + dx) * 4;
+                dst[doff..doff + 4].copy_from_slice(&sb[so..so + 4]);
+            }
+        }
+        return out;
+    }
     let u8_s = if src.depth() == PixelDepth::U8 {
         src.clone()
     } else {

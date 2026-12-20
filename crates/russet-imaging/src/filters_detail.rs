@@ -719,6 +719,69 @@ pub fn despeckle(surface: &Surface) -> Surface {
     if w == 0 || h == 0 {
         return surface.clone();
     }
+    if surface.depth() == PixelDepth::U16 {
+        let src_u16 = surface.u16_slice().unwrap();
+        let stride = w * 4;
+        // Convert to Photoshop 15-bit working grid 0..=32768
+        let src: Vec<i32> = src_u16
+            .iter()
+            .map(|&v| ((v as i32) * 32_768 + 32_767) / 65_535)
+            .collect();
+        let mut out_s = Surface::new_with_depth(
+            surface.width(),
+            surface.height(),
+            PixelDepth::U16,
+            surface.color_encoding(),
+        );
+        let dst = out_s.u16_slice_mut().unwrap();
+        let lo = 8_255i32;
+        let hi = 32_768i32;
+        let span = hi - lo;
+        dst.par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(y, out_row)| {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(h - 1);
+                let r_up = &src[ym * stride..(ym + 1) * stride];
+                let r_mid = &src[y * stride..(y + 1) * stride];
+                let r_dn = &src[yp * stride..(yp + 1) * stride];
+                for x in 0..w {
+                    let xm = x.saturating_sub(1) * 4;
+                    let xc = x * 4;
+                    let xp = (x + 1).min(w - 1) * 4;
+                    for c in 0..3 {
+                        let tl = r_up[xm + c];
+                        let tc = r_up[xc + c];
+                        let tr = r_up[xp + c];
+                        let ml = r_mid[xm + c];
+                        let mc = r_mid[xc + c];
+                        let mr = r_mid[xp + c];
+                        let bl = r_dn[xm + c];
+                        let bc = r_dn[xc + c];
+                        let br = r_dn[xp + c];
+                        let blr =
+                            (tl + 2 * tc + tr + 2 * ml + 2 * mc + 2 * mr + bl + 2 * bc + br + 7)
+                                / 14;
+                        let gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+                        let gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+                        let s2 = (gx.wrapping_mul(gx)).wrapping_add(gy.wrapping_mul(gy)) as u32;
+                        let mag = ((s2 as f64).sqrt() as i32).min(32_760);
+                        let v15 = if mag <= lo {
+                            blr
+                        } else if mag >= hi {
+                            mc
+                        } else {
+                            let t15 = ((mag - lo) * 32_768 + span / 2) / span;
+                            (blr * (32_768 - t15) + mc * t15 + 16_384) >> 15
+                        };
+                        out_row[xc + c] =
+                            ((v15.clamp(0, 32_768) * 65_535 + 16_384) / 32_768) as u16;
+                    }
+                    out_row[xc + 3] = src_u16[y * stride + xc + 3];
+                }
+            });
+        return out_s;
+    }
     if surface.depth() != PixelDepth::U8 {
         let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
         return despeckle(&u8_in).converted(surface.depth(), surface.color_encoding());

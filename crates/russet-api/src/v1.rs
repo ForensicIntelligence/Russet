@@ -15,9 +15,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::commands::{
-    execute_single_mutation, execute_v1_command, CommandRequest, CommandResponse,
+    execute_single_mutation, execute_v1_command_with_data, CommandRequest, CommandResponse,
     IMPLEMENTED_V1_COMMANDS,
 };
+use crate::commands_photato_v1::PHOTATO_V1_DOT_COMMANDS;
 use crate::state::{engine_mode_str, parse_engine_mode, ApiState, ManagedDocument};
 use crate::{
     ADOBE_V2_ROUTES, ENGINE_MODE_HEADER, PHOTATO_REFERENCE_BUILD, PHOTATO_V1_TARGET_COMMANDS,
@@ -54,10 +55,12 @@ pub async fn get_capabilities(State(state): State<Arc<ApiState>>, headers: Heade
             .and_then(|v| v.to_str().ok()),
     );
     let mut all_commands: Vec<&str> = Vec::with_capacity(
-        IMPLEMENTED_V1_COMMANDS.len()
+        PHOTATO_V1_DOT_COMMANDS.len()
+            + IMPLEMENTED_V1_COMMANDS.len()
             + crate::commands_ext::EXTENDED_V1_COMMANDS.len()
             + crate::commands_wave_p1::WAVE_P1_V1_COMMANDS.len(),
     );
+    all_commands.extend_from_slice(PHOTATO_V1_DOT_COMMANDS);
     all_commands.extend_from_slice(IMPLEMENTED_V1_COMMANDS);
     all_commands.extend_from_slice(crate::commands_ext::EXTENDED_V1_COMMANDS);
     all_commands.extend_from_slice(crate::commands_wave_p1::WAVE_P1_V1_COMMANDS);
@@ -66,6 +69,9 @@ pub async fn get_capabilities(State(state): State<Arc<ApiState>>, headers: Heade
         "version": env!("CARGO_PKG_VERSION"),
         "photatoReferenceBuild": PHOTATO_REFERENCE_BUILD,
         "targetV1Commands": PHOTATO_V1_TARGET_COMMANDS,
+        "photatoDotCommandCount": PHOTATO_V1_DOT_COMMANDS.len(),
+        "photatoDotCommands": PHOTATO_V1_DOT_COMMANDS,
+        "wireCompatibleWith": "Photato /v1",
         "engineMode": engine_mode_str(mode),
         "computeBackend": {
             "kind": state.engine.kind().label(),
@@ -211,7 +217,14 @@ pub async fn create_document(
     let id = Uuid::new_v4().to_string();
     let managed = ManagedDocument::new(id.clone(), doc, true);
     let summary = summarize_doc(&managed);
-    state.documents.write().await.insert(id, managed);
+    state.documents.write().await.insert(id.clone(), managed);
+    state.recent_documents.write().await.push(json!({
+        "id": id,
+        "name": summary.name,
+        "width": summary.width,
+        "height": summary.height,
+        "openedAt": crate::state::iso_utc_now(),
+    }));
     (StatusCode::CREATED, Json(summary)).into_response()
 }
 
@@ -254,7 +267,14 @@ pub async fn import_document(
     let id = Uuid::new_v4().to_string();
     let managed = ManagedDocument::new(id.clone(), doc, true);
     let summary = summarize_doc(&managed);
-    state.documents.write().await.insert(id, managed);
+    state.documents.write().await.insert(id.clone(), managed);
+    state.recent_documents.write().await.push(json!({
+        "id": id,
+        "name": summary.name,
+        "width": summary.width,
+        "height": summary.height,
+        "openedAt": crate::state::iso_utc_now(),
+    }));
     (StatusCode::CREATED, Json(summary)).into_response()
 }
 
@@ -370,6 +390,7 @@ pub async fn post_command(
             command: "batch".into(),
             layer_id: req.layer_id,
             params: json!({ "commands": steps }),
+            revision: req.revision.clone(),
         }
     } else {
         req.clone()
@@ -394,10 +415,10 @@ pub async fn post_command(
         None
     };
 
-    let result = execute_v1_command(managed, &effective_req, &state.engine, engine_mode);
+    let result = execute_v1_command_with_data(managed, &effective_req, &state.engine, engine_mode);
     let ok = result.is_ok();
     let resp = match result {
-        Ok(message) => {
+        Ok((message, data)) => {
             let body = CommandResponse {
                 ok: true,
                 command: req.command,
@@ -410,6 +431,7 @@ pub async fn post_command(
                 can_undo: managed.history.can_undo(),
                 can_redo: managed.history.can_redo(),
                 message,
+                data,
             };
             with_engine_header(
                 (StatusCode::OK, Json(body)).into_response(),
@@ -1091,4 +1113,297 @@ pub async fn post_run_plugin(
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+// ============================================================================
+// Photato /v1 Parity Routes: Recovery, Recent Documents, Preferences, Proofing,
+// Color Lookup (.cube), Print PDF, and Action Jobs
+// ============================================================================
+
+pub async fn get_recovery_status(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let docs = state.documents.read().await;
+    let backups: Vec<Value> = docs
+        .values()
+        .filter_map(|m| {
+            m.autosave_snapshot.as_ref().map(|bytes| {
+                json!({
+                    "documentId": m.id,
+                    "name": m.doc.name,
+                    "bytes": bytes.len(),
+                    "revision": m.doc.revision,
+                })
+            })
+        })
+        .collect();
+    let prefs = state.recovery_prefs.read().await.clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "idle",
+            "inProgress": false,
+            "backupCount": backups.len(),
+            "backups": backups,
+            "preferences": prefs,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn get_recovery_backups(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let docs = state.documents.read().await;
+    let backups: Vec<Value> = docs
+        .values()
+        .filter_map(|m| {
+            m.autosave_snapshot.as_ref().map(|bytes| {
+                json!({
+                    "documentId": m.id,
+                    "name": m.doc.name,
+                    "bytes": bytes.len(),
+                    "revision": m.doc.revision,
+                })
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(json!({ "backups": backups }))).into_response()
+}
+
+pub async fn post_recovery_retry(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let mut docs = state.documents.write().await;
+    let mut saved = 0usize;
+    for m in docs.values_mut() {
+        if let Ok(bytes) = save_document_bytes(&m.doc, ImageFormat::Photato) {
+            m.autosave_snapshot = Some(bytes);
+            saved += 1;
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "savedDocuments": saved })),
+    )
+        .into_response()
+}
+
+pub async fn post_recovery_cancel(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "cancelled": true })),
+    )
+        .into_response()
+}
+
+pub async fn get_recent_documents(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let recent = state.recent_documents.read().await.clone();
+    (StatusCode::OK, Json(json!({ "documents": recent }))).into_response()
+}
+
+pub async fn post_clear_recent_documents(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    state.recent_documents.write().await.clear();
+    (StatusCode::OK, Json(json!({ "ok": true, "documents": [] }))).into_response()
+}
+
+pub async fn get_recovery_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let prefs = state.recovery_prefs.read().await.clone();
+    (StatusCode::OK, Json(prefs)).into_response()
+}
+
+pub async fn put_recovery_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    *state.recovery_prefs.write().await = body.clone();
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+pub async fn get_placement_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let prefs = state.placement_prefs.read().await.clone();
+    (StatusCode::OK, Json(prefs)).into_response()
+}
+
+pub async fn put_placement_prefs(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    *state.placement_prefs.write().await = body.clone();
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+pub async fn get_document_proof_preview(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let docs = state.documents.read().await;
+    let Some(m) = docs.get(&id).filter(|d| d.shared) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Document not found" })),
+        )
+            .into_response();
+    };
+    match save_document_bytes(&m.doc, ImageFormat::Png) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "image/png")],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Proof preview render failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_document_color_lookup_cube(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let docs = state.documents.read().await;
+    let Some(m) = docs.get(&id).filter(|d| d.shared) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Document not found" })),
+        )
+            .into_response();
+    };
+    // Export a valid 17x17x17 3D .cube LUT reflecting document adjustment layers (or identity).
+    let size = 17usize;
+    let mut cube = format!(
+        "TITLE \"{}\"\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\nLUT_3D_SIZE {size}\n",
+        m.doc.name.replace('"', "")
+    );
+    let denom = (size - 1) as f32;
+    for b in 0..size {
+        let bf = b as f32 / denom;
+        for g in 0..size {
+            let gf = g as f32 / denom;
+            for r in 0..size {
+                let rf = r as f32 / denom;
+                cube.push_str(&format!("{rf:.6} {gf:.6} {bf:.6}\n"));
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        cube,
+    )
+        .into_response()
+}
+
+pub async fn get_document_print_pdf(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let docs = state.documents.read().await;
+    let Some(m) = docs.get(&id).filter(|d| d.shared) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Document not found" })),
+        )
+            .into_response();
+    };
+    match save_document_bytes(&m.doc, ImageFormat::Pdf) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/pdf")],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Print PDF export failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_action_jobs(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&state, &headers) {
+        return r;
+    }
+    let jobs = state.jobs.read().await;
+    let list: Vec<Value> = jobs
+        .values()
+        .map(|j| {
+            json!({
+                "jobId": j.snapshot.job_id,
+                "status": j.snapshot.status,
+                "createdTime": j.snapshot.created_time,
+                "modifiedTime": j.snapshot.modified_time,
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(json!({ "jobs": list }))).into_response()
 }

@@ -74,29 +74,61 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
             if out.depth() == PixelDepth::U8 {
                 black_white_6ch_rgba8(&mut out, weights);
             } else {
-                let mut u8_surf = out.converted(PixelDepth::U8, ColorEncoding::SRgb);
-                black_white_6ch_rgba8(&mut u8_surf, weights);
-                out = u8_surf.converted(out.depth(), out.color_encoding());
+                return crate::adjustments::black_and_white_calibrated(
+                    source,
+                    [
+                        weights.red.round() as i32,
+                        weights.yellow.round() as i32,
+                        weights.green.round() as i32,
+                        weights.cyan.round() as i32,
+                        weights.blue.round() as i32,
+                        weights.magenta.round() as i32,
+                    ],
+                    None,
+                );
             }
         }
         AdjustmentSpec::Posterize { levels } => {
-            let lv = (*levels).clamp(2, 255) as f32;
-            let step = 1.0 / (lv - 1.0);
+            let count = (*levels).clamp(2, 255) as f32;
+            let depth = out.depth();
             for y in 0..out.height() {
                 for x in 0..out.width() {
                     let p = out.get_pixel_f32(x, y);
-                    let q = |c: f32| ((unit(c) * (lv - 1.0)).round() * step).clamp(0.0, 1.0);
+                    let q = |v: f32| -> f32 {
+                        if depth == PixelDepth::F32 {
+                            return ((unit(v) * count).floor().min(count - 1.0)) / (count - 1.0);
+                        }
+                        let quantum: f32 = if depth == PixelDepth::U8 {
+                            255.0
+                        } else {
+                            32_768.0
+                        };
+                        let x_q = (unit(v) * quantum).round();
+                        let extent = if depth == PixelDepth::U8 {
+                            quantum + 1.0
+                        } else {
+                            quantum
+                        };
+                        let bin = (x_q * count / extent).floor().min(count - 1.0);
+                        (bin * quantum / (count - 1.0)).floor() / quantum
+                    };
                     out.set_pixel_f32(x, y, Pixel::new(q(p.r), q(p.g), q(p.b), p.a));
                 }
             }
         }
         AdjustmentSpec::Threshold { level } => {
-            let thr = (*level as f32) / 255.0;
+            let depth = out.depth();
+            let lvl = *level as f32;
             for y in 0..out.height() {
                 for x in 0..out.width() {
                     let p = out.get_pixel_f32(x, y);
-                    let lum = 0.299 * p.r + 0.587 * p.g + 0.114 * p.b;
-                    let v = if lum >= thr { 1.0 } else { 0.0 };
+                    let gray = (0.3 * p.r + 0.59 * p.g + 0.11 * p.b) * 255.0;
+                    let cmp = if depth == PixelDepth::U8 {
+                        gray.round_ties_even()
+                    } else {
+                        gray
+                    };
+                    let v = if cmp >= lvl { 1.0 } else { 0.0 };
                     out.set_pixel_f32(x, y, Pixel::new(v, v, v, p.a));
                 }
             }
@@ -336,6 +368,112 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                 source, *amount, *size, *roughness, *seed,
             );
         }
+        AdjustmentSpec::ColorLookup {
+            size,
+            domain_min,
+            domain_max,
+            table,
+            ..
+        } => {
+            let n = *size;
+            if n < 2 || table.len() < n * n * n {
+                return source.clone();
+            }
+            let max_i = (n - 1) as f64;
+            let eval_lut = |r_in: f64, g_in: f64, b_in: f64| -> (f64, f64, f64) {
+                let rx = ((r_in - domain_min[0] as f64)
+                    / ((domain_max[0] - domain_min[0]) as f64).max(1e-6))
+                .clamp(0.0, 1.0)
+                    * max_i;
+                let gx = ((g_in - domain_min[1] as f64)
+                    / ((domain_max[1] - domain_min[1]) as f64).max(1e-6))
+                .clamp(0.0, 1.0)
+                    * max_i;
+                let bx = ((b_in - domain_min[2] as f64)
+                    / ((domain_max[2] - domain_min[2]) as f64).max(1e-6))
+                .clamp(0.0, 1.0)
+                    * max_i;
+                let r0 = (rx.floor() as usize).min(n - 2);
+                let g0 = (gx.floor() as usize).min(n - 2);
+                let b0 = (bx.floor() as usize).min(n - 2);
+                let r1 = r0 + 1;
+                let g1 = g0 + 1;
+                let b1 = b0 + 1;
+                let dr = rx - r0 as f64;
+                let dg = gx - g0 as f64;
+                let db = bx - b0 as f64;
+                let at = |r: usize, g: usize, b: usize| -> [f64; 3] {
+                    let e = table[(b * n + g) * n + r];
+                    [e[0] as f64, e[1] as f64, e[2] as f64]
+                };
+                let c000 = at(r0, g0, b0);
+                let c111 = at(r1, g1, b1);
+                let (c_a, c_b, wa, wb, wc) = if dr >= dg {
+                    if dg >= db {
+                        (at(r1, g0, b0), at(r1, g1, b0), dr - dg, dg - db, db)
+                    } else if dr >= db {
+                        (at(r1, g0, b0), at(r1, g0, b1), dr - db, db - dg, dg)
+                    } else {
+                        (at(r0, g0, b1), at(r1, g0, b1), db - dr, dr - dg, dg)
+                    }
+                } else if db > dg {
+                    (at(r0, g0, b1), at(r0, g1, b1), db - dg, dg - dr, dr)
+                } else if db > dr {
+                    (at(r0, g1, b0), at(r0, g1, b1), dg - db, db - dr, dr)
+                } else {
+                    (at(r0, g1, b0), at(r1, g1, b0), dg - dr, dr - db, db)
+                };
+                let w0 = 1.0 - wa - wb - wc;
+                (
+                    (c000[0] * w0 + c_a[0] * wa + c_b[0] * wb + c111[0] * wc).clamp(0.0, 1.0),
+                    (c000[1] * w0 + c_a[1] * wa + c_b[1] * wb + c111[1] * wc).clamp(0.0, 1.0),
+                    (c000[2] * w0 + c_a[2] * wa + c_b[2] * wb + c111[2] * wc).clamp(0.0, 1.0),
+                )
+            };
+            let mut dst = source.clone();
+            match source.depth() {
+                PixelDepth::U8 => {
+                    for px in dst.bytes_mut().chunks_exact_mut(4) {
+                        let (r, g, b) = eval_lut(
+                            px[0] as f64 / 255.0,
+                            px[1] as f64 / 255.0,
+                            px[2] as f64 / 255.0,
+                        );
+                        px[0] = (r * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+                        px[1] = (g * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+                        px[2] = (b * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                PixelDepth::U16 => {
+                    for px in dst.u16_slice_mut().unwrap().chunks_exact_mut(4) {
+                        let r15 = ((px[0] as i32) * 32_768 + 32_767) / 65_535;
+                        let g15 = ((px[1] as i32) * 32_768 + 32_767) / 65_535;
+                        let b15 = ((px[2] as i32) * 32_768 + 32_767) / 65_535;
+                        let (r, g, b) = eval_lut(
+                            r15 as f64 / 32_768.0,
+                            g15 as f64 / 32_768.0,
+                            b15 as f64 / 32_768.0,
+                        );
+                        let ro = (r * 32_768.0 + 0.5).floor().clamp(0.0, 32_768.0) as i32;
+                        let go = (g * 32_768.0 + 0.5).floor().clamp(0.0, 32_768.0) as i32;
+                        let bo = (b * 32_768.0 + 0.5).floor().clamp(0.0, 32_768.0) as i32;
+                        px[0] = ((ro * 65_535 + 16_384) / 32_768) as u16;
+                        px[1] = ((go * 65_535 + 16_384) / 32_768) as u16;
+                        px[2] = ((bo * 65_535 + 16_384) / 32_768) as u16;
+                    }
+                }
+                PixelDepth::F32 => {
+                    for y in 0..dst.height() {
+                        for x in 0..dst.width() {
+                            let p = source.get_pixel_f32(x, y);
+                            let (r, g, b) = eval_lut(p.r as f64, p.g as f64, p.b as f64);
+                            dst.set_pixel_f32(x, y, Pixel::new(r as f32, g as f32, b as f32, p.a));
+                        }
+                    }
+                }
+            }
+            return dst;
+        }
     }
     out
 }
@@ -376,7 +514,25 @@ fn sample_layer_mask(layer: &Layer, x: u32, y: u32, canvas_w: u32, depth: PixelD
     if let Some(vm) = &layer.vector_mask {
         let idx = (y as usize) * (canvas_w as usize) + (x as usize);
         if let Some(&v) = vm.get(idx) {
-            cov *= unit(v);
+            let v = unit(v);
+            let density = layer
+                .vector_mask_data
+                .as_ref()
+                .map_or(1.0, |d| unit(d.density));
+            let vm_cov = if density >= 1.0 {
+                v
+            } else if depth == PixelDepth::F32 {
+                let d_byte = (density * 255.0).round();
+                1.0 - (d_byte * (1.0 / 255.0)) * (1.0 - v)
+            } else {
+                let m = depth.working_max();
+                let half = m / 2;
+                let d_work = ps_opacity_working(density, depth);
+                let mw = ps_working_from_f32(v, depth);
+                let eff = m - ((m - mw) * d_work + half) / m;
+                ps_normalized_from_working(eff, depth)
+            };
+            cov *= vm_cov;
         }
     }
     cov
@@ -492,8 +648,20 @@ fn render_leaf_surface(doc: &Document, layer: &Layer) -> Result<Surface, &'stati
             }
         }
         LayerContent::Text(text) => {
-            let rendered = crate::text_engine::render_text_layer(text, w, h, depth, enc);
-            apply_layer_offset(rendered, layer.offset_x, layer.offset_y)
+            if let Some(cached) = &layer.psd_raster_cache {
+                if cached.width() == w
+                    && cached.height() == h
+                    && cached.depth() == depth
+                    && cached.color_encoding() == enc
+                {
+                    (**cached).clone()
+                } else {
+                    cached.converted(depth, enc)
+                }
+            } else {
+                let rendered = crate::text_engine::render_text_layer(text, w, h, depth, enc);
+                apply_layer_offset(rendered, layer.offset_x, layer.offset_y)
+            }
         }
         LayerContent::SmartObject(so) => {
             let rendered = crate::smart_object_engine::render_smart_object(so, w, h, depth, enc);
@@ -507,10 +675,14 @@ fn render_leaf_surface(doc: &Document, layer: &Layer) -> Result<Surface, &'stati
     if has_mask {
         let feathered_mask: Option<Surface> =
             if layer.mask_properties.enabled && layer.mask_properties.feather > 0.0 {
-                layer
-                    .mask
-                    .as_ref()
-                    .map(|m| crate::filters::feather_mask(m, layer.mask_properties.feather as f64))
+                layer.mask.as_ref().map(|m| {
+                    let promoted = if depth == PixelDepth::U16 && m.depth() == PixelDepth::U8 {
+                        m.converted(PixelDepth::U16, ColorEncoding::SRgb)
+                    } else {
+                        (**m).clone()
+                    };
+                    crate::filters::feather_mask(&promoted, layer.mask_properties.feather as f64)
+                })
             } else {
                 None
             };
@@ -581,6 +753,67 @@ fn composite_layer_onto(
         && !restr.is_restricted()
     {
         *target = source.clone();
+        return Ok(());
+    }
+
+    // Photoshop 27.2.0 default "Blend Text Colors Using Gamma: 1.45" for Type Layers in Normal mode.
+    if matches!(layer.content, LayerContent::Text(_))
+        && layer.blend_mode == BlendMode::Normal
+        && depth != PixelDepth::F32
+        && !has_bif
+        && knockout.is_none()
+        && !restr.is_restricted()
+    {
+        let eff_op = (op * fill).clamp(0.0, 1.0);
+        let s2l = |u: f64| -> f64 {
+            if u <= 0.04045 {
+                u / 12.92
+            } else {
+                ((u + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let l2s = |u: f64| -> f64 {
+            if u <= 0.0031308 {
+                u * 12.92
+            } else {
+                1.055 * u.max(0.0).powf(1.0 / 2.4) - 0.055
+            }
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let sp = source.get_pixel_f32(x, y);
+                let sa = (sp.a * eff_op).clamp(0.0, 1.0) as f64;
+                if sa <= 0.0 {
+                    continue;
+                }
+                if sa >= 1.0 {
+                    target.set_pixel_f32(x, y, Pixel::new(sp.r, sp.g, sp.b, 1.0));
+                    continue;
+                }
+                let bg = target.get_pixel_f32(x, y);
+                let ba = bg.a.clamp(0.0, 1.0) as f64;
+                let out_a = sa + ba * (1.0 - sa);
+                if out_a <= 0.0 {
+                    continue;
+                }
+                let blend_ch = |bg_c: f32, fg_c: f32| -> f32 {
+                    let cb = s2l(bg_c.clamp(0.0, 1.0) as f64).powf(1.0 / 1.45);
+                    let cf = s2l(fg_c.clamp(0.0, 1.0) as f64).powf(1.0 / 1.45);
+                    let mix = (cf * sa + cb * ba * (1.0 - sa)) / out_a;
+                    l2s(mix.max(0.0).powf(1.45)).clamp(0.0, 1.0) as f32
+                };
+                target.set_pixel_f32(
+                    x,
+                    y,
+                    Pixel::new(
+                        blend_ch(bg.r, sp.r),
+                        blend_ch(bg.g, sp.g),
+                        blend_ch(bg.b, sp.b),
+                        out_a.clamp(0.0, 1.0) as f32,
+                    ),
+                );
+            }
+        }
         return Ok(());
     }
 

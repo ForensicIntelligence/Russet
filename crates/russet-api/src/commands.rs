@@ -28,14 +28,19 @@ use serde::{Deserialize, Serialize};
 use crate::state::ManagedDocument;
 
 /// Typed `/v1/documents/{id}/commands` request envelope.
+///
+/// Accepts both Photato's `"parameters"` key and Russet's `"params"` key, plus optional
+/// `"revision"` for optimistic concurrency / wire parity with Photato clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandRequest {
     pub command: String,
     #[serde(default)]
     pub layer_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "parameters")]
     pub params: serde_json::Value,
+    #[serde(default)]
+    pub revision: Option<serde_json::Value>,
 }
 
 /// Response returned after executing a `/v1` command.
@@ -54,6 +59,8 @@ pub struct CommandResponse {
     pub can_redo: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 /// Canonical list of implemented interactive `/v1` command names.
@@ -281,12 +288,37 @@ where
 }
 
 /// Applies a `/v1` command to `managed` using `engine` and pushes an Undo history entry.
+/// Returns `(message, optional_data)` where `optional_data` carries structured JSON results for
+/// Photato query commands (such as `tone.statistics`, `color.sample`, `layer.info`, etc.).
+pub fn execute_v1_command_with_data(
+    managed: &mut ManagedDocument,
+    req: &CommandRequest,
+    engine: &ComputeEngine,
+    engine_mode: EngineMode,
+) -> Result<(Option<String>, Option<serde_json::Value>), String> {
+    if let Some(res) =
+        crate::commands_photato_v1::try_execute_photato_v1(managed, req, engine, engine_mode)?
+    {
+        return Ok(res);
+    }
+    let msg = execute_v1_command(managed, req, engine, engine_mode)?;
+    Ok((msg, None))
+}
+
+/// Applies a `/v1` command to `managed` using `engine` and pushes an Undo history entry.
 pub fn execute_v1_command(
     managed: &mut ManagedDocument,
     req: &CommandRequest,
     engine: &ComputeEngine,
     engine_mode: EngineMode,
 ) -> Result<Option<String>, String> {
+    if req.command.trim().contains('.') {
+        if let Some((msg, _)) =
+            crate::commands_photato_v1::try_execute_photato_v1(managed, req, engine, engine_mode)?
+        {
+            return Ok(msg);
+        }
+    }
     managed.doc.engine_mode = engine_mode;
     let cmd = req.command.trim();
     let p = &req.params;

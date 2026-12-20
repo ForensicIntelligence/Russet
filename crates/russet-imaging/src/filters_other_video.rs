@@ -231,6 +231,106 @@ fn extrema_filter(
     if w == 0 || h == 0 || r == 0 {
         return surface.clone();
     }
+    if surface.depth() == PixelDepth::U16 {
+        let src = surface.u16_slice().unwrap();
+        let pix: Vec<[u16; 4]> = src
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect();
+        let pick4_u16 = |a: [u16; 4], b: [u16; 4]| -> [u16; 4] {
+            if max_mode {
+                [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2]), a[3]]
+            } else {
+                [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2]), a[3]]
+            }
+        };
+        let running_u16 = |input: &[[u16; 4]], k: usize| -> Vec<[u16; 4]> {
+            let n = input.len();
+            if n < k {
+                return Vec::new();
+            }
+            let mut pre = input.to_vec();
+            let mut suf = input.to_vec();
+            for i in 1..n {
+                if i % k != 0 {
+                    pre[i] = pick4_u16(pre[i - 1], input[i]);
+                }
+            }
+            for i in (0..n.saturating_sub(1)).rev() {
+                if (i + 1) % k != 0 {
+                    suf[i] = pick4_u16(suf[i + 1], input[i]);
+                }
+            }
+            (0..=(n - k))
+                .map(|i| pick4_u16(suf[i], pre[i + k - 1]))
+                .collect()
+        };
+        let out_pix = if preserve == PreserveShape::Squareness {
+            let win = 2 * r + 1;
+            let mut tmp = vec![[0u16; 4]; w * h];
+            tmp.par_chunks_exact_mut(w)
+                .enumerate()
+                .for_each(|(y, row_out)| {
+                    let mut line = Vec::with_capacity(w + 2 * r);
+                    for dx in -(r as i32)..(w as i32 + r as i32) {
+                        line.push(pix[y * w + dx.clamp(0, w as i32 - 1) as usize]);
+                    }
+                    let res = running_u16(&line, win);
+                    row_out.copy_from_slice(&res);
+                });
+            let mut out = vec![[0u16; 4]; w * h];
+            for x in 0..w {
+                let mut col = Vec::with_capacity(h + 2 * r);
+                for dy in -(r as i32)..(h as i32 + r as i32) {
+                    col.push(tmp[dy.clamp(0, h as i32 - 1) as usize * w + x]);
+                }
+                let res = running_u16(&col, win);
+                for y in 0..h {
+                    out[y * w + x] = res[y];
+                    out[y * w + x][3] = pix[y * w + x][3];
+                }
+            }
+            out
+        } else {
+            let r_f = (radius + 0.5) * (radius + 0.5);
+            let ri = r as i32;
+            let mut offs = Vec::new();
+            for dy in -ri..=ri {
+                for dx in -ri..=ri {
+                    if ((dx * dx + dy * dy) as f64) <= r_f {
+                        offs.push((dx, dy));
+                    }
+                }
+            }
+            let mut out = vec![[0u16; 4]; w * h];
+            out.par_chunks_exact_mut(w)
+                .enumerate()
+                .for_each(|(y, row_out)| {
+                    for x in 0..w {
+                        let mut best = pix[y * w + x];
+                        for &(dx, dy) in &offs {
+                            let sx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                            let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                            best = pick4_u16(best, pix[sy * w + sx]);
+                        }
+                        best[3] = pix[y * w + x][3];
+                        row_out[x] = best;
+                    }
+                });
+            out
+        };
+        let mut out_s = Surface::new_with_depth(
+            surface.width(),
+            surface.height(),
+            PixelDepth::U16,
+            surface.color_encoding(),
+        );
+        let dst = out_s.u16_slice_mut().unwrap();
+        for (i, p) in out_pix.iter().enumerate() {
+            dst[i * 4..i * 4 + 4].copy_from_slice(p);
+        }
+        return out_s;
+    }
     if surface.depth() != PixelDepth::U8 {
         let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
         return extrema_filter(&u8_in, radius, preserve, max_mode)
@@ -320,6 +420,46 @@ pub fn offset(surface: &Surface, horizontal: i32, vertical: i32, edge: OffsetUnd
     let h = surface.height() as usize;
     if w == 0 || h == 0 || (horizontal == 0 && vertical == 0) {
         return surface.clone();
+    }
+    if surface.depth() == PixelDepth::U16 {
+        let src = surface.u16_slice().unwrap();
+        let mut out_s = Surface::new_with_depth(
+            surface.width(),
+            surface.height(),
+            PixelDepth::U16,
+            surface.color_encoding(),
+        );
+        let dst = out_s.u16_slice_mut().unwrap();
+        dst.par_chunks_exact_mut(w * 4)
+            .enumerate()
+            .for_each(|(y, out_row)| {
+                for x in 0..w {
+                    let sx = x as i32 - horizontal;
+                    let sy = y as i32 - vertical;
+                    let o = x * 4;
+                    if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                        match edge {
+                            OffsetUndefined::Transparent => out_row[o..o + 4].fill(0),
+                            OffsetUndefined::WrapAround => {
+                                let wx = positive_mod(sx, w as i32);
+                                let wy = positive_mod(sy, h as i32);
+                                let si = (wy * w + wx) * 4;
+                                out_row[o..o + 4].copy_from_slice(&src[si..si + 4]);
+                            }
+                            OffsetUndefined::RepeatEdge => {
+                                let rx = sx.clamp(0, w as i32 - 1) as usize;
+                                let ry = sy.clamp(0, h as i32 - 1) as usize;
+                                let si = (ry * w + rx) * 4;
+                                out_row[o..o + 4].copy_from_slice(&src[si..si + 4]);
+                            }
+                        }
+                    } else {
+                        let si = (sy as usize * w + sx as usize) * 4;
+                        out_row[o..o + 4].copy_from_slice(&src[si..si + 4]);
+                    }
+                }
+            });
+        return out_s;
     }
     if surface.depth() != PixelDepth::U8 {
         let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);

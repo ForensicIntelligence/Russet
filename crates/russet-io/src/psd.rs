@@ -20,9 +20,10 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use russet_core::{
     AdjustmentSpec, BlendIfBand, BlendIfChannel, BlendIfRange, BlendIfSettings, BlendMode,
-    ColorEncoding, ColorMode, Document, Guide, Layer, LayerContent, LayerId, LayerKnockout,
-    LayerLocks, LayerStyleSpec, NativeChannelPlanes, Pixel, PixelDepth, PixelStorage, Surface,
-    TextLayerData, VectorFill, VectorMaskData, VectorPath, VectorShapeData, VectorStroke,
+    ChannelRestrictions, ColorEncoding, ColorMode, Document, Guide, Layer, LayerContent, LayerId,
+    LayerKnockout, LayerLocks, LayerStyleSpec, NativeChannelPlanes, Pixel, PixelDepth,
+    PixelStorage, Surface, TextLayerData, VectorFill, VectorMaskData, VectorPath, VectorShapeData,
+    VectorStroke,
 };
 
 use crate::error::{IoError, IoResult};
@@ -1093,7 +1094,8 @@ fn encode_adjustment_tag(spec: &AdjustmentSpec) -> (&'static [u8; 4], Vec<u8>) {
         AdjustmentSpec::ModernColorVibrance { .. }
         | AdjustmentSpec::ModernLight { .. }
         | AdjustmentSpec::ModernClarityDehaze { .. }
-        | AdjustmentSpec::ModernGrain { .. } => (b"vibA", vec![0, 0, 0, 0]),
+        | AdjustmentSpec::ModernGrain { .. }
+        | AdjustmentSpec::ColorLookup { .. } => (b"vibA", vec![0, 0, 0, 0]),
     }
 }
 
@@ -1137,14 +1139,90 @@ fn decode_adjustment_tag(key: &[u8; 4], data: &[u8]) -> Option<AdjustmentSpec> {
         b"thrs" if data.len() >= 2 => Some(AdjustmentSpec::Threshold {
             level: u16::from_be_bytes([data[0], data[1]]).min(255) as u8,
         }),
-        b"levl" if data.len() >= 20 => Some(AdjustmentSpec::Levels {
-            in_black: f32_at(0)?,
-            in_white: f32_at(4)?,
-            gamma: f32_at(8)?,
-            out_black: f32_at(12)?,
-            out_white: f32_at(16)?,
-        }),
+        b"levl" => {
+            // Official Adobe Photoshop `levl` version-2 binary format (29 × 10-byte u16 records)
+            if data.len() >= 292 && u16::from_be_bytes([data[0], data[1]]) == 2 {
+                let u16_at = |o: usize| u16::from_be_bytes([data[o], data[o + 1]]);
+                let in_black = u16_at(2) as f32;
+                let in_white = u16_at(4) as f32;
+                let out_black = u16_at(6) as f32;
+                let out_white = u16_at(8) as f32;
+                let gamma = (u16_at(10) as f32) / 100.0;
+                return Some(AdjustmentSpec::Levels {
+                    in_black,
+                    in_white,
+                    gamma,
+                    out_black,
+                    out_white,
+                });
+            }
+            if data.len() >= 20 {
+                return Some(AdjustmentSpec::Levels {
+                    in_black: f32_at(0)?,
+                    in_white: f32_at(4)?,
+                    gamma: f32_at(8)?,
+                    out_black: f32_at(12)?,
+                    out_white: f32_at(16)?,
+                });
+            }
+            None
+        }
         b"curv" if data.len() >= 2 => {
+            // Official Adobe Photoshop `curv` version 1 or 4 binary format:
+            // [mapFlag=0:u8][version=1|4:u16][channelBitmap:u32][per-channel: count:u16, (out:u16, in:u16)*]
+            if data.len() >= 7 && data[0] == 0 {
+                let ver = u16::from_be_bytes([data[1], data[2]]);
+                if ver == 1 || ver == 4 {
+                    let bitmap = u32::from_be_bytes([data[3], data[4], data[5], data[6]]);
+                    let mut pos = 7usize;
+                    let mut rgb = Vec::new();
+                    let mut red = Vec::new();
+                    let mut green = Vec::new();
+                    let mut blue = Vec::new();
+                    let mut ok = true;
+                    for ch_idx in 0..32u32 {
+                        if (bitmap & (1u32 << ch_idx)) == 0 {
+                            continue;
+                        }
+                        if pos + 2 > data.len() {
+                            ok = false;
+                            break;
+                        }
+                        let cnt = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+                        pos += 2;
+                        if !(2..=32).contains(&cnt) || pos + cnt * 4 > data.len() {
+                            ok = false;
+                            break;
+                        }
+                        let mut pts = Vec::with_capacity(cnt);
+                        for _ in 0..cnt {
+                            let out_v = u16::from_be_bytes([data[pos], data[pos + 1]]) as f32;
+                            let in_v = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as f32;
+                            pos += 4;
+                            pts.push((in_v, out_v));
+                        }
+                        match ch_idx {
+                            0 => rgb = pts,
+                            1 => red = pts,
+                            2 => green = pts,
+                            3 => blue = pts,
+                            _ => {}
+                        }
+                    }
+                    if ok {
+                        if red.is_empty() && green.is_empty() && blue.is_empty() && !rgb.is_empty()
+                        {
+                            return Some(AdjustmentSpec::Curves { points: rgb });
+                        }
+                        return Some(AdjustmentSpec::CurvesMulti {
+                            rgb,
+                            red,
+                            green,
+                            blue,
+                        });
+                    }
+                }
+            }
             let n = u16::from_be_bytes([data[0], data[1]]) as usize;
             let mut pts = Vec::with_capacity(n);
             for i in 0..n {
@@ -1156,12 +1234,35 @@ fn decode_adjustment_tag(key: &[u8; 4], data: &[u8]) -> Option<AdjustmentSpec> {
             }
             Some(AdjustmentSpec::Curves { points: pts })
         }
-        b"hue2" if data.len() >= 13 => Some(AdjustmentSpec::HueSaturation {
-            hue: f32_at(0)?,
-            saturation: f32_at(4)?,
-            lightness: f32_at(8)?,
-            colorize: data[12] != 0,
-        }),
+        b"hue2" => {
+            // Official Adobe Photoshop `hue2` version-2 binary format (100 or 136 bytes)
+            if (data.len() == 100 || data.len() == 136)
+                && u16::from_be_bytes([data[0], data[1]]) == 2
+            {
+                let colorize = data[2] != 0;
+                let i16_at = |o: usize| i16::from_be_bytes([data[o], data[o + 1]]) as f32;
+                let (h, s, l) = if colorize {
+                    (i16_at(4), i16_at(6), i16_at(8))
+                } else {
+                    (i16_at(10), i16_at(12), i16_at(14))
+                };
+                return Some(AdjustmentSpec::HueSaturation {
+                    hue: h,
+                    saturation: s,
+                    lightness: l,
+                    colorize,
+                });
+            }
+            if data.len() >= 13 {
+                return Some(AdjustmentSpec::HueSaturation {
+                    hue: f32_at(0)?,
+                    saturation: f32_at(4)?,
+                    lightness: f32_at(8)?,
+                    colorize: data[12] != 0,
+                });
+            }
+            None
+        }
         b"blnc" if data.len() >= 37 => Some(AdjustmentSpec::ColorBalance {
             shadows: [f32_at(0)?, f32_at(4)?, f32_at(8)?],
             midtones: [f32_at(12)?, f32_at(16)?, f32_at(20)?],
@@ -1175,6 +1276,64 @@ fn decode_adjustment_tag(key: &[u8; 4], data: &[u8]) -> Option<AdjustmentSpec> {
             monochrome: data[48] != 0,
         }),
         b"grdm" if data.len() >= 3 => {
+            // Official Adobe Photoshop `grdm` version 1 or 3 binary format
+            let ver = u16::from_be_bytes([data[0], data[1]]);
+            if (ver == 1 || ver == 3) && data.len() >= 20 {
+                let reverse = data[2] != 0;
+                let mut pos = if ver == 3 { 8usize } else { 4usize };
+                if pos + 4 <= data.len() {
+                    let name_chars = u32::from_be_bytes([
+                        data[pos],
+                        data[pos + 1],
+                        data[pos + 2],
+                        data[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    if name_chars <= 4096 && pos + name_chars * 2 + 2 <= data.len() {
+                        pos += name_chars * 2;
+                        let n_stops = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+                        pos += 2;
+                        if (1..=64).contains(&n_stops) && pos + n_stops * 20 <= data.len() {
+                            let mut stops = Vec::with_capacity(n_stops);
+                            for _ in 0..n_stops {
+                                let loc = u32::from_be_bytes([
+                                    data[pos],
+                                    data[pos + 1],
+                                    data[pos + 2],
+                                    data[pos + 3],
+                                ]) as f32
+                                    / 4096.0;
+                                let space = u16::from_be_bytes([data[pos + 8], data[pos + 9]]);
+                                let c0 = u16::from_be_bytes([data[pos + 10], data[pos + 11]]);
+                                let c1 = u16::from_be_bytes([data[pos + 12], data[pos + 13]]);
+                                let c2 = u16::from_be_bytes([data[pos + 14], data[pos + 15]]);
+                                pos += 20;
+                                let rgb = match space {
+                                    0 => [
+                                        ((c0 as u32 * 255 + 32_767) / 65_535) as u8,
+                                        ((c1 as u32 * 255 + 32_767) / 65_535) as u8,
+                                        ((c2 as u32 * 255 + 32_767) / 65_535) as u8,
+                                    ],
+                                    8 => {
+                                        let g = ((10_000u32.saturating_sub(c0 as u32) * 255
+                                            + 5_000)
+                                            / 10_000)
+                                            as u8;
+                                        [g, g, g]
+                                    }
+                                    _ => [
+                                        ((c0 as u32 * 255 + 32_767) / 65_535) as u8,
+                                        ((c1 as u32 * 255 + 32_767) / 65_535) as u8,
+                                        ((c2 as u32 * 255 + 32_767) / 65_535) as u8,
+                                    ],
+                                };
+                                stops.push((loc.clamp(0.0, 1.0), rgb));
+                            }
+                            return Some(AdjustmentSpec::GradientMap { stops, reverse });
+                        }
+                    }
+                }
+            }
             let reverse = data[0] != 0;
             let n = u16::from_be_bytes([data[1], data[2]]) as usize;
             let mut stops = Vec::with_capacity(n);
@@ -1186,6 +1345,45 @@ fn decode_adjustment_tag(key: &[u8; 4], data: &[u8]) -> Option<AdjustmentSpec> {
                 stops.push((f32_at(off)?, [data[off + 4], data[off + 5], data[off + 6]]));
             }
             Some(AdjustmentSpec::GradientMap { stops, reverse })
+        }
+        b"clrL" => {
+            // Extract embedded `.cube` 3D LUT from `LUT3DFileData` -> `tdta` descriptor payload.
+            let needle = b"LUT3DFileData";
+            let pos = data.windows(needle.len()).position(|w| w == needle)?;
+            let after = &data[pos + needle.len()..];
+            let tpos = after.windows(4).position(|w| w == b"tdta")?;
+            let len_off = tpos + 4;
+            if len_off + 4 > after.len() {
+                return None;
+            }
+            let raw_len = u32::from_be_bytes([
+                after[len_off],
+                after[len_off + 1],
+                after[len_off + 2],
+                after[len_off + 3],
+            ]) as usize;
+            let start = len_off + 4;
+            if start + raw_len > after.len() {
+                return None;
+            }
+            let cube_str = std::str::from_utf8(&after[start..start + raw_len]).ok()?;
+            if let Ok(crate::luts::ColorLut::Lut3D {
+                title,
+                domain_min,
+                domain_max,
+                size,
+                table,
+            }) = crate::luts::parse_cube_lut(cube_str)
+            {
+                return Some(AdjustmentSpec::ColorLookup {
+                    name: title,
+                    size,
+                    domain_min,
+                    domain_max,
+                    table,
+                });
+            }
+            None
         }
         b"crvm" if data.len() >= 8 => {
             let mut off = 0usize;
@@ -1848,6 +2046,7 @@ struct RawLayerRecord {
     color_label: u8,
     blend_clipped_as_group: bool,
     blend_interior_as_group: bool,
+    restricted_channels: ChannelRestrictions,
 }
 
 /// Decodes an Adobe Photoshop PSD (v1) or PSB (v2) file into a full layered `Document`.
@@ -2185,6 +2384,7 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 let mut color_label = 0u8;
                 let mut blend_clipped_as_group = true;
                 let mut blend_interior_as_group = false;
+                let mut restricted_channels = ChannelRestrictions::NONE;
 
                 while r.pos + 12 <= extra_end {
                     let sig = r.read_bytes(4)?;
@@ -2261,6 +2461,24 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                         b"infx" if !bdata.is_empty() => {
                             blend_interior_as_group = bdata[0] != 0;
                         }
+                        b"brst" if bdata.len() <= 12 && bdata.len().is_multiple_of(4) => {
+                            let mut has_r = false;
+                            let mut has_g = false;
+                            let mut has_b = false;
+                            for chunk in bdata.chunks_exact(4) {
+                                match u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) {
+                                    0 => has_r = true,
+                                    1 => has_g = true,
+                                    2 => has_b = true,
+                                    _ => {}
+                                }
+                            }
+                            restricted_channels = ChannelRestrictions {
+                                keep_red: has_r,
+                                keep_green: has_g,
+                                keep_blue: has_b,
+                            };
+                        }
                         b"TySh" => {
                             if let Some(t) = decode_tysh(bdata) {
                                 text_data = Some(t);
@@ -2331,6 +2549,7 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                     color_label,
                     blend_clipped_as_group,
                     blend_interior_as_group,
+                    restricted_channels,
                 });
             }
 
@@ -2389,6 +2608,7 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                         layer.blending.blend_if = rec.blend_if;
                         layer.blending.blend_clipped_as_group = rec.blend_clipped_as_group;
                         layer.blending.blend_interior_as_group = rec.blend_interior_as_group;
+                        layer.blending.restricted_channels = rec.restricted_channels;
                         if let Some((vpath, inv, dis)) = rec.vmsk_data {
                             layer.vector_mask_data =
                                 Some(Arc::new(build_vector_mask(vpath, inv, dis)));
@@ -2480,7 +2700,10 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 layer.visible = rec.visible;
                 layer.opacity = rec.opacity;
                 layer.clipped = rec.clipped;
-                let is_vector_shape = matches!(layer.content, LayerContent::VectorShape(_));
+                let is_vector_shape = matches!(
+                    layer.content,
+                    LayerContent::VectorShape(_) | LayerContent::Text(_)
+                );
                 if !is_vector_shape {
                     layer.offset_x = rec.left;
                     layer.offset_y = rec.top;
@@ -2531,6 +2754,7 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 layer.blending.blend_if = rec.blend_if;
                 layer.blending.blend_clipped_as_group = rec.blend_clipped_as_group;
                 layer.blending.blend_interior_as_group = rec.blend_interior_as_group;
+                layer.blending.restricted_channels = rec.restricted_channels;
                 if let Some(bm) = BlendMode::from_psd_key(rec.blend_key) {
                     layer.blend_mode = bm;
                 }

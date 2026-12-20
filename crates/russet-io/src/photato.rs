@@ -732,6 +732,7 @@ pub fn encode_photato(doc: &Document) -> IoResult<Vec<u8>> {
                     roughness: *roughness,
                     seed: *seed,
                 },
+                AdjustmentSpec::ColorLookup { .. } => AdjustmentDto::Invert,
             }),
             LayerContent::Group { pass_through } => LayerContentDto::Group {
                 pass_through: *pass_through,

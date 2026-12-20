@@ -121,6 +121,15 @@ pub enum AdjustmentSpec {
         roughness: f32,
         seed: u32,
     },
+    /// Photoshop 3D Color Lookup Table adjustment layer (`clrL` / `.cube`).
+    ColorLookup {
+        name: String,
+        size: usize,
+        domain_min: [f32; 3],
+        domain_max: [f32; 3],
+        /// Stored in `.cube` order (R fastest, then G, then B): `idx = (b * size + g) * size + r`.
+        table: Vec<[f32; 3]>,
+    },
 }
 
 /// Content carried by a layer node in the document tree.

@@ -35,8 +35,38 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
             "/v1/documents/{id}/file.{ext}",
             get(v1::export_document_file),
         )
+        .route(
+            "/v1/documents/{id}/proof-preview.png",
+            get(v1::get_document_proof_preview),
+        )
+        .route(
+            "/v1/documents/{id}/color-lookup.cube",
+            get(v1::get_document_color_lookup_cube),
+        )
+        .route(
+            "/v1/documents/{id}/print.pdf",
+            get(v1::get_document_print_pdf),
+        )
         .route("/v1/actions", get(v1::list_actions).post(v1::save_action))
+        .route("/v1/action-jobs", get(v1::get_action_jobs))
         .route("/v1/batch-process", post(v1::batch_process))
+        .route("/v1/recovery", get(v1::get_recovery_status))
+        .route("/v1/recovery/backups", get(v1::get_recovery_backups))
+        .route("/v1/recovery/retry", post(v1::post_recovery_retry))
+        .route("/v1/recovery/cancel", post(v1::post_recovery_cancel))
+        .route("/v1/recent-documents", get(v1::get_recent_documents))
+        .route(
+            "/v1/recent-documents/clear",
+            post(v1::post_clear_recent_documents),
+        )
+        .route(
+            "/v1/preferences/recovery",
+            get(v1::get_recovery_prefs).put(v1::put_recovery_prefs),
+        )
+        .route(
+            "/v1/preferences/placement",
+            get(v1::get_placement_prefs).put(v1::put_placement_prefs),
+        )
         .route("/v1/luts", get(v1::list_luts).post(v1::register_lut))
         .route("/v1/luts/clear", post(v1::clear_luts))
         .route("/v1/documents/{id}/apply-lut", post(v1::apply_document_lut))

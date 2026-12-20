@@ -256,19 +256,44 @@ pub fn build_levels_lut8(ch: LevelsChannel) -> [u8; 256] {
     let gamma = (ch.gamma as f64).max(0.01);
     let p = 1.0 / gamma;
     let has_toe = gamma > 1.0;
-    let t0 = 8.5 / 255.0;
+    let s0 = if has_toe { 2.0f64.powf(gamma) } else { 0.0 };
+    let t0_raw = if has_toe {
+        (2.0 * 2.0f64.powf(gamma * gamma / (1.0 - gamma))).min(0.5)
+    } else {
+        0.0
+    };
+    let k0 = if has_toe {
+        (t0_raw * 255.0).round().clamp(1.0, 254.0) as usize
+    } else {
+        0
+    };
+    let t0 = (k0 as f64) / 255.0;
 
     let mut g_lut = [0usize; 256];
-    for (u, slot) in g_lut.iter_mut().enumerate() {
+    for (u, slot) in g_lut.iter_mut().enumerate().skip(k0) {
         let t = (u as f64) / 255.0;
-        let val = if has_toe && t < t0 {
-            (t / t0) * t0.powf(p)
-        } else if t <= 0.0 {
+        let val = if t <= 0.0 {
             0.0
+        } else if t >= 1.0 {
+            1.0
         } else {
             t.powf(p)
         };
         *slot = ((val * 255.0 + 0.5).floor() as i32).clamp(0, 255) as usize;
+    }
+    if has_toe && k0 > 1 {
+        // Exact Photoshop 27.2.0 quantized Hermite join (same algorithm as 16-bit `build_levels_lut4097`
+        // with N=255): `y1 = g_lut[k0] / 255`, `s1 * t0 = p * y1`.
+        let y1 = (g_lut[k0] as f64) / 255.0;
+        let s1_t0 = p * y1;
+        for (u, slot) in g_lut.iter_mut().enumerate().take(k0).skip(1) {
+            let z = (u as f64) / (k0 as f64);
+            let z2 = z * z;
+            let z3 = z2 * z;
+            let val =
+                s0 * t0 * (z3 - 2.0 * z2 + z) + y1 * (-2.0 * z3 + 3.0 * z2) + s1_t0 * (z3 - z2);
+            *slot = ((val * 255.0 + 0.5).floor() as i32).clamp(0, 255) as usize;
+        }
     }
 
     let mut o_lut = [0u8; 256];
@@ -871,11 +896,11 @@ pub fn exposure(surface: &Surface, exposure_ev: f32, offset: f32, gamma: f32) ->
                 }
                 apply_lut_rgb8(surface, &lut, &lut, &lut)
             } else {
-                let mut lut = [0i32; 4097];
-                for (k, slot) in lut.iter_mut().enumerate() {
-                    let working = (k as i32) * 8;
-                    let linear = decode(working).mul_add(gain_f, offset);
-                    *slot = if linear <= 0.0 {
+                // Exact 32,769-entry working-grid LUT (zero 4097-bin interpolation error in RGB16).
+                let mut lut15 = vec![0u16; 32_769];
+                for (w15, slot) in lut15.iter_mut().enumerate() {
+                    let linear = decode(w15 as i32).mul_add(gain_f, offset);
+                    let res15 = if linear <= 0.0 {
                         0
                     } else if linear >= 1.0 {
                         32_768
@@ -883,8 +908,25 @@ pub fn exposure(surface: &Surface, exposure_ev: f32, offset: f32, gamma: f32) ->
                         let encoded = encode(linear.powf(inv_gamma_f));
                         ((encoded * 32_768.0 + 0.5).floor() as i32).clamp(0, 32_768)
                     };
+                    *slot = ((res15 * 65_535 + 16_384) / 32_768) as u16;
                 }
-                apply_lut_rgb16(surface, &lut, &lut, &lut, None)
+                let src = surface.u16_slice().unwrap();
+                let mut out = Surface::new_with_depth(
+                    surface.width(),
+                    surface.height(),
+                    PixelDepth::U16,
+                    surface.color_encoding(),
+                );
+                let dst = out.u16_slice_mut().unwrap();
+                for (dpx, spx) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    for c in 0..3 {
+                        let w15 = (((spx[c] as i32) * 32_768 + 32_767) / 65_535).clamp(0, 32_768)
+                            as usize;
+                        dpx[c] = lut15[w15];
+                    }
+                    dpx[3] = spx[3];
+                }
+                out
             }
         }
         PixelDepth::F32 => {
