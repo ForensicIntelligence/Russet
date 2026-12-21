@@ -16,27 +16,28 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, DeclaredClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
-    NSBezierPath, NSBox, NSBoxType, NSButton, NSColor, NSColorSpace, NSColorWell, NSControl,
-    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPopUpButton, NSSavePanel, NSScreen,
-    NSScrollView, NSScroller, NSScrollerKnobStyle, NSScrollerPart, NSScrollerStyle,
-    NSSegmentedControl, NSSlider, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDidDeminiaturizeNotification,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox, NSBoxType, NSButton, NSColor,
+    NSColorSpace, NSColorWell, NSControl, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
+    NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSPasteboard, NSPopUpButton, NSSavePanel, NSScreen, NSScrollView, NSScroller,
+    NSScrollerKnobStyle, NSScrollerPart, NSScrollerStyle, NSSegmentedControl, NSSlider,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowDidDeminiaturizeNotification, NSWindowDidMoveNotification, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
 };
 use objc2_foundation::{
     MainThreadMarker, NSData, NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter,
-    NSPoint, NSRect, NSSize, NSString, NSTimer,
+    NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 
 use russet_core::{BlendMode, LayerId};
@@ -156,6 +157,57 @@ pub fn close_floating_tab_safe(uid: u64) {
     }
 }
 
+/// Native `NSApplicationDelegate` so clicking the Russet icon in the macOS Dock restores
+/// minimized floating document windows (even when the main workspace window is still visible)
+/// as well as a minimized main workspace window.
+pub struct AppDelegateIvars;
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetMacAppDelegate"]
+    #[ivars = AppDelegateIvars]
+    pub struct RussetAppDelegate;
+
+    unsafe impl NSObjectProtocol for RussetAppDelegate {}
+
+    unsafe impl NSApplicationDelegate for RussetAppDelegate {
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn application_should_handle_reopen(
+            &self,
+            _sender: &NSApplication,
+            _has_visible_windows: bool,
+        ) -> bool {
+            let to_restore = with_mac_app(|app| {
+                let main_min = app
+                    .main_window
+                    .isMiniaturized()
+                    .then(|| app.main_window.clone());
+                let min_floats: Vec<Retained<RussetFloatingDocWindow>> = app
+                    .floating_windows
+                    .values()
+                    .filter(|e| e.window.isMiniaturized())
+                    .map(|e| e.window.clone())
+                    .collect();
+                (main_min, min_floats)
+            });
+            if let Some((main_min, min_floats)) = to_restore {
+                if let Some(mw) = main_min {
+                    mw.deminiaturize(None);
+                }
+                for fw in min_floats {
+                    fw.deminiaturize(None);
+                }
+                with_mac_app(|app| {
+                    app.keep_floating_windows_above_main();
+                    app.restore_active_canvas_focus();
+                });
+            }
+            false
+        }
+    }
+);
+
 /// Native main workspace window (`NSWindow` subclass) so minimizing/restoring the main
 /// workspace cleanly hides/restores attached floating document windows without ever leaving
 /// a floating image stranded on screen.
@@ -208,6 +260,33 @@ define_class!(
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main_window(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            // Detach from `main_window` right BEFORE AppKit begins a titlebar drag so macOS
+            // WindowServer uses its native 60/120fps GPU window-move path instead of the ~12fps
+            // child-window move loop. Re-attaches automatically on mouse-up!
+            if event.r#type() == NSEventType::LeftMouseDown {
+                let loc = event.locationInWindow();
+                let content_h = self
+                    .contentView()
+                    .map(|v| v.frame().size.height)
+                    .unwrap_or(0.0);
+                if loc.y >= content_h {
+                    if let Some(parent) = self.parentWindow() {
+                        parent.removeChildWindow(self);
+                    }
+                    let uid = self.ivars().tab_uid;
+                    with_mac_app(|app| {
+                        app.dragging_float_uid = Some(uid);
+                    });
+                }
+            }
+            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            if event.r#type() == NSEventType::LeftMouseUp {
+                with_mac_app(|app| app.finish_floating_drag_if_needed());
+            }
         }
 
         #[unsafe(method(becomeKeyWindow))]
@@ -667,15 +746,18 @@ define_class!(
             let cur = event.locationInWindow();
             let dx = cur.x - origin.x;
             let dy = (cur.y - origin.y).abs();
-            // Dragging a tab vertically out of the tab strip immediately tears it off into a floating window!
+            // Dragging a tab vertically out of the tab strip immediately tears it off into a
+            // floating window and seamlessly transfers the live mouse drag onto its titlebar!
             if dy >= 22.0 {
                 self.ivars().torn_off.set(true);
                 self.ivars().drag_origin.set(None);
                 let uid = self.ivars().tab_uid;
                 let screen_pt = NSEvent::mouseLocation();
-                with_mac_app(|app| {
-                    app.float_tab_at_screen_point(uid, screen_pt);
-                });
+                let floated_win = with_mac_app(|app| app.float_tab_at_screen_point(uid, screen_pt))
+                    .flatten();
+                if let Some(win) = floated_win {
+                    win.performWindowDragWithEvent(event);
+                }
                 return;
             }
             // Horizontal drag along the tab bar reorders docked tabs smoothly.
@@ -2166,6 +2248,13 @@ define_class!(
             });
         }
 
+        #[unsafe(method(windowDidMoveNotification:))]
+        fn window_did_move_notification(&self, note: &NSNotification) {
+            let Some(obj) = note.object() else { return };
+            let obj_ptr = Retained::as_ptr(&obj) as usize;
+            with_mac_app(|app| app.on_floating_window_did_move(obj_ptr));
+        }
+
         #[unsafe(method(windowDidDeminiaturizeNotification:))]
         fn window_did_deminiaturize_notification(&self, note: &NSNotification) {
             let obj = note.object();
@@ -2340,10 +2429,14 @@ pub struct MacAppState {
     pub last_pasteboard_change_count: isize,
     pub dragging_float_uid: Option<u64>,
     pub pending_dock_uid: Option<u64>,
+    pub dock_drop_bar_visible: bool,
+    pub tear_off_suppress_dock_until_exit: bool,
     pub pending_float_origin: HashMap<u64, NSPoint>,
     pub start_time: Instant,
     #[allow(dead_code)]
     pub ants_timer: Option<Retained<NSTimer>>,
+    #[allow(dead_code)]
+    pub app_delegate: Retained<RussetAppDelegate>,
 }
 
 impl MacAppState {
@@ -2378,21 +2471,72 @@ impl MacAppState {
         )
     }
 
-    pub fn float_tab_at_screen_point(&mut self, uid: u64, screen_pt: NSPoint) {
+    pub fn float_tab_at_screen_point(
+        &mut self,
+        uid: u64,
+        screen_pt: NSPoint,
+    ) -> Option<Retained<RussetFloatingDocWindow>> {
         if let Some(idx) = self.session.tabs.iter().position(|t| t.uid == uid) {
             self.session.tabs[idx].floating = true;
             self.session.active_tab = idx;
             self.pending_float_origin.insert(uid, screen_pt);
+            self.dragging_float_uid = Some(uid);
+            self.pending_dock_uid = None;
+            self.tear_off_suppress_dock_until_exit = true;
             self.sync_floating_windows();
             self.refresh_chrome();
             self.invalidate_all_canvases();
+            return self.floating_windows.get(&uid).map(|e| e.window.clone());
+        }
+        None
+    }
+
+    pub fn on_floating_window_did_move(&mut self, obj_ptr: usize) {
+        let Some(uid) = self
+            .floating_windows
+            .iter()
+            .find(|(_, e)| Retained::as_ptr(&e.window) as usize == obj_ptr)
+            .map(|(&uid, _)| uid)
+        else {
+            return;
+        };
+        if let Some(entry) = self.floating_windows.get(&uid) {
+            entry.window.ivars().last_frame.set(entry.window.frame());
+        }
+        let left_down = (NSEvent::pressedMouseButtons() & 1) != 0;
+        if !left_down {
+            return;
+        }
+        self.dragging_float_uid = Some(uid);
+        let mouse = NSEvent::mouseLocation();
+        let zone = self.master_dock_zone_screen_rect();
+        let in_zone = mouse.x >= zone.origin.x
+            && mouse.x <= zone.origin.x + zone.size.width
+            && mouse.y >= zone.origin.y
+            && mouse.y <= zone.origin.y + zone.size.height;
+        if self.tear_off_suppress_dock_until_exit {
+            if !in_zone {
+                self.tear_off_suppress_dock_until_exit = false;
+            } else {
+                return;
+            }
+        }
+        let next_pending = in_zone.then_some(uid);
+        self.pending_dock_uid = next_pending;
+        if in_zone != self.dock_drop_bar_visible {
+            self.dock_drop_bar_visible = in_zone;
+            self.dock_drop_bar.setHidden(!in_zone);
         }
     }
 
     pub fn dock_tab_by_uid(&mut self, uid: u64) {
-        self.dock_drop_bar.setHidden(true);
+        if self.dock_drop_bar_visible {
+            self.dock_drop_bar_visible = false;
+            self.dock_drop_bar.setHidden(true);
+        }
         self.pending_dock_uid = None;
         self.dragging_float_uid = None;
+        self.tear_off_suppress_dock_until_exit = false;
         if let Some(idx) = self.session.tabs.iter().position(|t| t.uid == uid) {
             self.session.tabs[idx].floating = false;
             self.session.active_tab = idx;
@@ -2404,57 +2548,40 @@ impl MacAppState {
         }
     }
 
+    pub fn finish_floating_drag_if_needed(&mut self) {
+        if self.dragging_float_uid.is_none() && self.pending_dock_uid.is_none() {
+            return;
+        }
+        self.dragging_float_uid = None;
+        self.tear_off_suppress_dock_until_exit = false;
+        if let Some(dock_uid) = self.pending_dock_uid.take() {
+            self.dock_tab_by_uid(dock_uid);
+        } else {
+            if self.dock_drop_bar_visible {
+                self.dock_drop_bar_visible = false;
+                self.dock_drop_bar.setHidden(true);
+            }
+            self.keep_floating_windows_above_main();
+        }
+    }
+
     pub fn tick_ants(&mut self) {
         if self.session.has_live_ants() {
-            self.invalidate_all_canvases();
-        }
-        // Poll floating-window titlebar drag over the master window's tab bar to redock on release.
-        if !self.floating_windows.is_empty() {
-            let left_down = (NSEvent::pressedMouseButtons() & 1) != 0;
-            if left_down {
-                for (&uid, entry) in &self.floating_windows {
-                    if entry.window.isMiniaturized() || !entry.window.isVisible() {
-                        continue;
-                    }
-                    let cur = entry.window.frame();
-                    let prev = entry.window.ivars().last_frame.get();
-                    if (cur.origin.x - prev.origin.x).abs() > 1.0
-                        || (cur.origin.y - prev.origin.y).abs() > 1.0
-                    {
-                        entry.window.ivars().last_frame.set(cur);
-                        self.dragging_float_uid = Some(uid);
-                    }
-                }
-                if let Some(drag_uid) = self.dragging_float_uid {
-                    let mouse = NSEvent::mouseLocation();
-                    let zone = self.master_dock_zone_screen_rect();
-                    let in_zone = mouse.x >= zone.origin.x
-                        && mouse.x <= zone.origin.x + zone.size.width
-                        && mouse.y >= zone.origin.y
-                        && mouse.y <= zone.origin.y + zone.size.height;
-                    if in_zone {
-                        self.pending_dock_uid = Some(drag_uid);
-                        self.dock_drop_bar.setHidden(false);
-                    } else {
-                        self.pending_dock_uid = None;
-                        self.dock_drop_bar.setHidden(true);
-                    }
-                }
-            } else {
-                for entry in self.floating_windows.values() {
-                    entry.window.ivars().last_frame.set(entry.window.frame());
-                }
-                self.dragging_float_uid = None;
-                if let Some(dock_uid) = self.pending_dock_uid.take() {
-                    self.dock_tab_by_uid(dock_uid);
-                } else {
-                    self.dock_drop_bar.setHidden(true);
+            // Only redraw canvases when marching ants actually exist (avoiding 50Hz idle redraws!).
+            self.main_canvas.setNeedsDisplay(true);
+            for entry in self.floating_windows.values() {
+                if entry.window.isVisible() && !entry.window.isMiniaturized() {
+                    entry.canvas.setNeedsDisplay(true);
                 }
             }
-        } else if self.pending_dock_uid.is_some() || self.dragging_float_uid.is_some() {
-            self.pending_dock_uid = None;
-            self.dragging_float_uid = None;
-            self.dock_drop_bar.setHidden(true);
+        }
+        // Complete redocking or re-attaching cleanly once the user releases the mouse button
+        // after a titlebar drag or tab tear-off drag.
+        if self.dragging_float_uid.is_some() || self.pending_dock_uid.is_some() {
+            let left_down = (NSEvent::pressedMouseButtons() & 1) != 0;
+            if !left_down {
+                self.finish_floating_drag_if_needed();
+            }
         }
     }
 
@@ -2688,7 +2815,8 @@ impl MacAppState {
             return;
         }
         for (&uid, entry) in &self.floating_windows {
-            if entry.window.isMiniaturized()
+            if self.dragging_float_uid == Some(uid)
+                || entry.window.isMiniaturized()
                 || self.floating_hidden_with_main.contains(&uid)
                 || !entry.window.isVisible()
             {
@@ -3717,7 +3845,10 @@ impl MacAppState {
                     && !entry.window.isMiniaturized()
                     && !self.floating_hidden_with_main.contains(&uid)
                 {
-                    if entry.window.isVisible() && entry.window.parentWindow().is_none() {
+                    if self.dragging_float_uid != Some(uid)
+                        && entry.window.isVisible()
+                        && entry.window.parentWindow().is_none()
+                    {
                         unsafe {
                             self.main_window
                                 .addChildWindow_ordered(&entry.window, NSWindowOrderingMode::Above);
@@ -3796,6 +3927,7 @@ impl MacAppState {
                 self.mtm,
                 NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)),
             );
+            float_root.setWantsLayer(true);
             let canvas = RussetCanvasView::new(
                 self.mtm,
                 NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w - sb, h - sb)),
@@ -3842,9 +3974,11 @@ impl MacAppState {
             float_root.addSubview(&corner);
             win.setContentView(Some(&float_root));
             if main_ready {
-                unsafe {
-                    self.main_window
-                        .addChildWindow_ordered(&win, NSWindowOrderingMode::Above);
+                if self.dragging_float_uid != Some(uid) {
+                    unsafe {
+                        self.main_window
+                            .addChildWindow_ordered(&win, NSWindowOrderingMode::Above);
+                    }
                 }
                 win.makeKeyAndOrderFront(None);
                 let _ = win.makeFirstResponder(Some(&canvas));
@@ -6827,6 +6961,7 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
             ]
         }
     };
+    root_view.setWantsLayer(true);
 
     // 1. In-app menu bar strip
     let in_app_menu_bar = new_flipped_view(
@@ -7495,6 +7630,12 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
 
     main_window.setContentView(Some(&root_view));
 
+    let app_delegate: Retained<RussetAppDelegate> = {
+        let this = mtm.alloc::<RussetAppDelegate>().set_ivars(AppDelegateIvars);
+        unsafe { msg_send![super(this), init] }
+    };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*app_delegate)));
+
     let ants_timer = unsafe {
         NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
             1.0 / 50.0,
@@ -7505,10 +7646,17 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         )
     };
     unsafe {
-        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+        let nc = NSNotificationCenter::defaultCenter();
+        nc.addObserver_selector_name_object(
             &target,
             sel!(windowDidDeminiaturizeNotification:),
             Some(NSWindowDidDeminiaturizeNotification),
+            None,
+        );
+        nc.addObserver_selector_name_object(
+            &target,
+            sel!(windowDidMoveNotification:),
+            Some(NSWindowDidMoveNotification),
             None,
         );
     }
@@ -7595,9 +7743,12 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         last_pasteboard_change_count: -1,
         dragging_float_uid: None,
         pending_dock_uid: None,
+        dock_drop_bar_visible: false,
+        tear_off_suppress_dock_until_exit: false,
         pending_float_origin: HashMap::new(),
         start_time: Instant::now(),
         ants_timer: Some(ants_timer),
+        app_delegate,
     };
 
     MAC_APP.with(|cell| {
