@@ -131,7 +131,43 @@ jobs:
           <plist version="1.0">
           <dict>
             <key>CFBundleName</key><string>Russet</string>
-            <key>CFBundleDisplayName</key><string>Russet — Photato on Rust</string>
+            <key>CFBundleDisplayName</key><string>Russet - Photato on Rust</string>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key><string>Image Document</string>
+                <key>CFBundleTypeRole</key><string>Editor</string>
+                <key>LSHandlerRank</key><string>Alternate</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>public.image</string>
+                  <string>public.png</string>
+                  <string>public.jpeg</string>
+                  <string>public.tiff</string>
+                  <string>org.webmproject.webp</string>
+                  <string>com.compuserve.gif</string>
+                  <string>com.microsoft.bmp</string>
+                  <string>com.ilm.openexr-image</string>
+                  <string>public.jpeg-xl</string>
+                  <string>public.heic</string>
+                  <string>com.truevision.tga-image</string>
+                  <string>com.adobe.photoshop-image</string>
+                  <string>com.adobe.photoshop-large-document-format</string>
+                  <string>com.adobe.pdf</string>
+                  <string>public.camera-raw-image</string>
+                </array>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>png</string><string>jpg</string><string>jpeg</string>
+                  <string>psd</string><string>psb</string><string>photato</string><string>russet</string>
+                  <string>tif</string><string>tiff</string><string>webp</string><string>gif</string>
+                  <string>bmp</string><string>exr</string><string>jxl</string><string>heic</string>
+                  <string>tga</string><string>qoi</string><string>ico</string><string>hdr</string>
+                  <string>pdf</string><string>dng</string><string>cr2</string><string>cr3</string>
+                  <string>nef</string><string>arw</string><string>raf</string><string>orf</string><string>rw2</string>
+                </array>
+              </dict>
+            </array>
             <key>CFBundleIdentifier</key><string>ca.forensicintelligence.russet</string>
             <key>CFBundleIconFile</key><string>Russet</string>
             <key>CFBundleVersion</key><string>${TAG#v}</string>
@@ -209,6 +245,42 @@ jobs:
           <dict>
             <key>CFBundleName</key><string>Russet</string>
             <key>CFBundleDisplayName</key><string>Russet - Photato on Rust</string>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key><string>Image Document</string>
+                <key>CFBundleTypeRole</key><string>Editor</string>
+                <key>LSHandlerRank</key><string>Alternate</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>public.image</string>
+                  <string>public.png</string>
+                  <string>public.jpeg</string>
+                  <string>public.tiff</string>
+                  <string>org.webmproject.webp</string>
+                  <string>com.compuserve.gif</string>
+                  <string>com.microsoft.bmp</string>
+                  <string>com.ilm.openexr-image</string>
+                  <string>public.jpeg-xl</string>
+                  <string>public.heic</string>
+                  <string>com.truevision.tga-image</string>
+                  <string>com.adobe.photoshop-image</string>
+                  <string>com.adobe.photoshop-large-document-format</string>
+                  <string>com.adobe.pdf</string>
+                  <string>public.camera-raw-image</string>
+                </array>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>png</string><string>jpg</string><string>jpeg</string>
+                  <string>psd</string><string>psb</string><string>photato</string><string>russet</string>
+                  <string>tif</string><string>tiff</string><string>webp</string><string>gif</string>
+                  <string>bmp</string><string>exr</string><string>jxl</string><string>heic</string>
+                  <string>tga</string><string>qoi</string><string>ico</string><string>hdr</string>
+                  <string>pdf</string><string>dng</string><string>cr2</string><string>cr3</string>
+                  <string>nef</string><string>arw</string><string>raf</string><string>orf</string><string>rw2</string>
+                </array>
+              </dict>
+            </array>
             <key>CFBundleIdentifier</key><string>ca.forensicintelligence.russet</string>
             <key>CFBundleIconFile</key><string>Russet</string>
             <key>CFBundleVersion</key><string>${TAG#v}</string>

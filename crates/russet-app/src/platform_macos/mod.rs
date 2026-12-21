@@ -21,9 +21,9 @@ use objc2::{define_class, msg_send, sel, AnyThread, DeclaredClass, MainThreadOnl
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox, NSBoxType, NSButton, NSColor,
-    NSColorSpace, NSColorWell, NSControl, NSControlSize, NSControlStateValueOff,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationDelegateReply,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox, NSBoxType,
+    NSButton, NSColor, NSColorSpace, NSColorWell, NSControl, NSControlSize, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
     NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel,
     NSPasteboard, NSPopUpButton, NSSavePanel, NSScreen, NSScrollView, NSScroller,
@@ -36,8 +36,9 @@ use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSData, NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter,
-    NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    MainThreadMarker, NSArray, NSData, NSDate, NSDefaultRunLoopMode, NSNotification,
+    NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    NSURL,
 };
 
 use russet_core::{BlendMode, LayerId};
@@ -64,6 +65,34 @@ use self::home_and_new::{
 
 thread_local! {
     static MAC_APP: RefCell<Option<MacAppState>> = const { RefCell::new(None) };
+    static PENDING_OPEN_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+fn open_external_files_from_macos(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let handled = with_mac_app(|app| {
+        let mut opened_any = false;
+        for p in &paths {
+            if app.session.open_file(p).is_ok() {
+                opened_any = true;
+            }
+        }
+        if opened_any {
+            app.session.set_home_visible(false);
+            app.sync_floating_windows();
+            app.refresh_chrome();
+            app.invalidate_all_canvases();
+            app.main_window.makeKeyAndOrderFront(None);
+            app.restore_active_canvas_focus();
+        }
+        true
+    })
+    .unwrap_or(false);
+    if !handled {
+        PENDING_OPEN_FILES.with(|q| q.borrow_mut().extend(paths));
+    }
 }
 
 pub fn with_mac_app<R>(f: impl FnOnce(&mut MacAppState) -> R) -> Option<R> {
@@ -172,6 +201,33 @@ define_class!(
     unsafe impl NSObjectProtocol for RussetAppDelegate {}
 
     unsafe impl NSApplicationDelegate for RussetAppDelegate {
+        #[unsafe(method(application:openURLs:))]
+        fn application_open_urls(&self, _sender: &NSApplication, urls: &NSArray<NSURL>) {
+            let mut paths = Vec::new();
+            for url in urls.iter() {
+                if let Some(p) = url.path() {
+                    paths.push(PathBuf::from(p.to_string()));
+                }
+            }
+            open_external_files_from_macos(paths);
+        }
+
+        #[unsafe(method(application:openFiles:))]
+        fn application_open_files(&self, sender: &NSApplication, filenames: &NSArray<NSString>) {
+            let paths: Vec<PathBuf> = filenames
+                .iter()
+                .map(|s| PathBuf::from(s.to_string()))
+                .collect();
+            open_external_files_from_macos(paths);
+            sender.replyToOpenOrPrint(NSApplicationDelegateReply::Success);
+        }
+
+        #[unsafe(method(application:openFile:))]
+        fn application_open_file(&self, _sender: &NSApplication, filename: &NSString) -> bool {
+            open_external_files_from_macos(vec![PathBuf::from(filename.to_string())]);
+            true
+        }
+
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn application_should_handle_reopen(
             &self,
@@ -7754,6 +7810,11 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     MAC_APP.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
+
+    let queued = PENDING_OPEN_FILES.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    if !queued.is_empty() {
+        open_external_files_from_macos(queued);
+    }
 
     with_mac_app(|st| {
         st.apply_menu_bar_prefs();
