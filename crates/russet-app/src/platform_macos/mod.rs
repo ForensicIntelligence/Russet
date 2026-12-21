@@ -25,17 +25,18 @@ use objc2_app_kit::{
     NSBezierPath, NSBox, NSBoxType, NSButton, NSColor, NSColorSpace, NSColorWell, NSControl,
     NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask,
     NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPanel, NSPasteboard, NSPopUpButton, NSSavePanel, NSScreen,
+    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPopUpButton, NSSavePanel, NSScreen,
     NSScrollView, NSScroller, NSScrollerKnobStyle, NSScrollerPart, NSScrollerStyle,
     NSSegmentedControl, NSSlider, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDidDeminiaturizeNotification,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSData, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString,
-    NSTimer,
+    MainThreadMarker, NSData, NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter,
+    NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 
 use russet_core::{BlendMode, LayerId};
@@ -155,8 +156,36 @@ pub fn close_floating_tab_safe(uid: u64) {
     }
 }
 
-/// Native floating document window (`NSPanel` at floating level 3 so it stays above the main
-/// workspace while freely reordering among sibling floating windows on click!).
+/// Native main workspace window (`NSWindow` subclass) so minimizing/restoring the main
+/// workspace cleanly hides/restores attached floating document windows without ever leaving
+/// a floating image stranded on screen.
+pub struct MainWindowIvars;
+
+define_class!(
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetMainWindow"]
+    #[ivars = MainWindowIvars]
+    pub struct RussetMainWindow;
+
+    impl RussetMainWindow {
+        #[unsafe(method(becomeKeyWindow))]
+        fn become_key_window(&self) {
+            let _: () = unsafe { msg_send![super(self), becomeKeyWindow] };
+            with_mac_app(|app| app.keep_floating_windows_above_main());
+        }
+
+        #[unsafe(method(becomeMainWindow))]
+        fn become_main_window(&self) {
+            let _: () = unsafe { msg_send![super(self), becomeMainWindow] };
+            with_mac_app(|app| app.keep_floating_windows_above_main());
+        }
+    }
+);
+
+/// Native floating document window (`NSWindow` subclass attached as a child window of
+/// `main_window` when visible, matching Photato's `DocumentWorkspaceWindow` so clicking panels
+/// never buries the image while individual and workspace minimize/restore both work natively).
 pub struct FloatingDocWindowIvars {
     pub tab_uid: u64,
     pub is_closing: Cell<bool>,
@@ -164,7 +193,7 @@ pub struct FloatingDocWindowIvars {
 }
 
 define_class!(
-    #[unsafe(super(NSPanel))]
+    #[unsafe(super(NSWindow))]
     #[thread_kind = MainThreadOnly]
     #[name = "RussetFloatingDocWindow"]
     #[ivars = FloatingDocWindowIvars]
@@ -193,13 +222,34 @@ define_class!(
                         app.invalidate_all_canvases();
                     }
                 }
+                app.keep_floating_windows_above_main();
             });
+        }
+
+        #[unsafe(method(miniaturize:))]
+        fn handle_miniaturize(&self, sender: Option<&AnyObject>) {
+            // Detach from `main_window` first so minimizing an individual floating image sends
+            // only this floating window to the Dock without affecting the main workspace.
+            if let Some(parent) = self.parentWindow() {
+                parent.removeChildWindow(self);
+            }
+            let _: () = unsafe { msg_send![super(self), miniaturize: sender] };
+        }
+
+        #[unsafe(method(deminiaturize:))]
+        fn handle_deminiaturize(&self, sender: Option<&AnyObject>) {
+            let _: () = unsafe { msg_send![super(self), deminiaturize: sender] };
+            let uid = self.ivars().tab_uid;
+            with_mac_app(|app| app.on_floating_window_did_deminiaturize(uid));
         }
 
         #[unsafe(method(performClose:))]
         fn perform_close(&self, _sender: Option<&AnyObject>) {
             if !self.ivars().is_closing.get() {
                 self.ivars().is_closing.set(true);
+                if let Some(parent) = self.parentWindow() {
+                    parent.removeChildWindow(self);
+                }
                 close_floating_tab_safe(self.ivars().tab_uid);
             }
         }
@@ -755,7 +805,25 @@ define_class!(
         #[unsafe(method(menuCommandTriggered:))]
         fn menu_command_triggered(&self, sender: &NSMenuItem) {
             let tag = sender.tag() as usize;
-            with_mac_app(|app| app.on_menu_tag(tag));
+            let minimize_target = with_mac_app(|app| {
+                if app.menu_id_by_tag.get(tag).map(|s| s.as_str())
+                    == Some("ps.window.arrange.minimize")
+                {
+                    let ns_app = NSApplication::sharedApplication(app.mtm);
+                    return Some(
+                        ns_app
+                            .keyWindow()
+                            .unwrap_or_else(|| app.main_window.clone()),
+                    );
+                }
+                app.on_menu_tag(tag);
+                None
+            })
+            .flatten();
+            // Trigger `performMiniaturize:` outside `MAC_APP`'s `RefCell` borrow!
+            if let Some(win) = minimize_target {
+                win.performMiniaturize(None);
+            }
         }
 
         #[unsafe(method(inAppMenuButtonClicked:))]
@@ -782,24 +850,53 @@ define_class!(
         #[unsafe(method(raiseFloatingWindowClicked:))]
         fn raise_floating_window_clicked(&self, sender: &NSMenuItem) {
             let uid = sender.tag() as u64;
-            with_mac_app(|app| {
+            let to_reveal = with_mac_app(|app| {
                 if uid == 0 {
                     // Consolidate All to Tabs
                     for t in &mut app.session.tabs {
                         t.floating = false;
                     }
+                    app.floating_hidden_with_main.clear();
                     app.sync_floating_windows();
                     app.refresh_chrome();
                     app.invalidate_all_canvases();
                     app.restore_active_canvas_focus();
+                    None
                 } else if let Some(idx) = app.session.tabs.iter().position(|t| t.uid == uid) {
                     app.session.active_tab = idx;
+                    app.session.set_home_visible(false);
+                    app.floating_hidden_with_main.retain(|&u| u != uid);
                     app.sync_floating_windows();
                     app.refresh_chrome();
                     app.invalidate_all_canvases();
-                    app.restore_active_canvas_focus();
+                    let main_win = app
+                        .main_window
+                        .isMiniaturized()
+                        .then(|| app.main_window.clone());
+                    let float_win = app.floating_windows.get(&uid).map(|e| e.window.clone());
+                    Some((main_win, float_win, uid))
+                } else {
+                    None
                 }
-            });
+            })
+            .flatten();
+            if let Some((main_win, float_win, target_uid)) = to_reveal {
+                if let Some(mw) = main_win {
+                    mw.deminiaturize(None);
+                }
+                if let Some(fw) = float_win {
+                    if fw.isMiniaturized() {
+                        fw.deminiaturize(None);
+                    }
+                }
+                with_mac_app(|app| {
+                    app.keep_floating_windows_above_main();
+                    if let Some(entry) = app.floating_windows.get(&target_uid) {
+                        entry.window.makeKeyAndOrderFront(None);
+                        let _ = entry.window.makeFirstResponder(Some(&entry.canvas));
+                    }
+                });
+            }
         }
 
         #[unsafe(method(toolButtonClicked:))]
@@ -2010,13 +2107,50 @@ define_class!(
             let tag = sender.tag();
             if tag >= 90_000 {
                 let idx = (tag - 90_000) as usize;
-                with_mac_app(|app| {
+                let to_reveal = with_mac_app(|app| {
                     if idx < app.session.tabs.len() {
                         app.session.active_tab = idx;
                         app.session.set_home_visible(false);
+                        let uid = app.session.tabs[idx].uid;
+                        let is_floating = app.session.tabs[idx].floating;
+                        app.floating_hidden_with_main.retain(|&u| u != uid);
                         app.apply_hints(UpdateHints::all());
+                        let main_win = app
+                            .main_window
+                            .isMiniaturized()
+                            .then(|| app.main_window.clone());
+                        let float_win = if is_floating {
+                            app.floating_windows.get(&uid).map(|e| e.window.clone())
+                        } else {
+                            None
+                        };
+                        return Some((main_win, float_win, is_floating, uid));
                     }
-                });
+                    None
+                })
+                .flatten();
+                if let Some((main_win, float_win, is_floating, uid)) = to_reveal {
+                    if let Some(mw) = main_win {
+                        mw.deminiaturize(None);
+                    }
+                    if let Some(fw) = float_win {
+                        if fw.isMiniaturized() {
+                            fw.deminiaturize(None);
+                        }
+                    }
+                    with_mac_app(|app| {
+                        app.keep_floating_windows_above_main();
+                        if is_floating {
+                            if let Some(entry) = app.floating_windows.get(&uid) {
+                                entry.window.makeKeyAndOrderFront(None);
+                                let _ = entry.window.makeFirstResponder(Some(&entry.canvas));
+                            }
+                        } else {
+                            app.main_window.makeKeyAndOrderFront(None);
+                            let _ = app.main_window.makeFirstResponder(Some(&app.main_canvas));
+                        }
+                    });
+                }
             }
         }
 
@@ -2032,12 +2166,46 @@ define_class!(
             });
         }
 
+        #[unsafe(method(windowDidDeminiaturizeNotification:))]
+        fn window_did_deminiaturize_notification(&self, note: &NSNotification) {
+            let obj = note.object();
+            with_mac_app(|app| {
+                if let Some(ref obj) = obj {
+                    let obj_ptr = Retained::as_ptr(obj) as usize;
+                    let main_ptr = Retained::as_ptr(&app.main_window) as usize;
+                    if obj_ptr == main_ptr {
+                        app.restore_floating_after_main_deminiaturize();
+                        return;
+                    }
+                    let matched_uid = app
+                        .floating_windows
+                        .iter()
+                        .find(|(_, e)| Retained::as_ptr(&e.window) as usize == obj_ptr)
+                        .map(|(&uid, _)| uid);
+                    if let Some(uid) = matched_uid {
+                        app.on_floating_window_did_deminiaturize(uid);
+                        return;
+                    }
+                }
+                app.keep_floating_windows_above_main();
+            });
+        }
+
         #[unsafe(method(homeClicked:))]
         fn home_clicked(&self, _sender: &AnyObject) {
-            with_mac_app(|app| {
+            let to_hide = with_mac_app(|app| {
                 app.session.set_home_visible(true);
+                let wins = app.collect_floating_to_hide_with_main();
                 app.refresh_chrome();
-            });
+                wins
+            })
+            .unwrap_or_default();
+            for win in to_hide {
+                if let Some(parent) = win.parentWindow() {
+                    parent.removeChildWindow(&win);
+                }
+                win.orderOut(None);
+            }
         }
 
         #[unsafe(method(canvasVScrollerChanged:))]
@@ -2155,6 +2323,7 @@ pub struct MacAppState {
     pub global_main_menu: Retained<NSMenu>,
     pub minimal_main_menu: Retained<NSMenu>,
     pub floating_windows: HashMap<u64, FloatingWindowEntry>,
+    pub floating_hidden_with_main: Vec<u64>,
     pub home_view: Retained<RussetHomeView>,
     pub new_doc_panel: Option<NativeNewDocPanel>,
     pub splash_panel: Option<Retained<RussetAboutPanel>>,
@@ -2244,6 +2413,9 @@ impl MacAppState {
             let left_down = (NSEvent::pressedMouseButtons() & 1) != 0;
             if left_down {
                 for (&uid, entry) in &self.floating_windows {
+                    if entry.window.isMiniaturized() || !entry.window.isVisible() {
+                        continue;
+                    }
                     let cur = entry.window.frame();
                     let prev = entry.window.ivars().last_frame.get();
                     if (cur.origin.x - prev.origin.x).abs() > 1.0
@@ -2416,25 +2588,134 @@ impl MacAppState {
     }
 
     /// Restores keyboard & window focus to the active document's canvas (docked OR floating)
-    /// without stealing focus from any open dialog/modal panel.
+    /// without stealing focus from any open dialog/modal panel or resurrecting a minimized window.
     pub fn restore_active_canvas_focus(&self) {
         if self.active_dialog_panel.is_some()
             || self.new_doc_panel.is_some()
             || self.about_panel.is_some()
             || self.session.show_home_screen
+            || self.main_window.isMiniaturized()
         {
             return;
         }
         if let Some(tab) = self.session.active_tab_ref() {
             if tab.floating {
                 if let Some(entry) = self.floating_windows.get(&tab.uid) {
-                    entry.window.makeKeyAndOrderFront(None);
-                    let _ = entry.window.makeFirstResponder(Some(&entry.canvas));
-                    return;
+                    if !entry.window.isMiniaturized()
+                        && !self.floating_hidden_with_main.contains(&tab.uid)
+                    {
+                        entry.window.makeKeyAndOrderFront(None);
+                        let _ = entry.window.makeFirstResponder(Some(&entry.canvas));
+                        return;
+                    }
                 }
             }
         }
         let _ = self.main_window.makeFirstResponder(Some(&self.main_canvas));
+    }
+
+    /// Collects all currently visible, non-minimized floating document windows to hide alongside
+    /// `main_window` when `main_window` minimizes (or enters the Home screen).
+    pub fn collect_floating_to_hide_with_main(&mut self) -> Vec<Retained<RussetFloatingDocWindow>> {
+        let mut out = Vec::new();
+        for tab in &self.session.tabs {
+            if !tab.floating {
+                continue;
+            }
+            if let Some(entry) = self.floating_windows.get(&tab.uid) {
+                if entry.window.isVisible() && !entry.window.isMiniaturized() {
+                    if !self.floating_hidden_with_main.contains(&tab.uid) {
+                        self.floating_hidden_with_main.push(tab.uid);
+                    }
+                    out.push(entry.window.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Restores every floating document window that was hidden with `main_window` on minimize,
+    /// leaving individually minimized floating windows minimized in the Dock.
+    pub fn restore_floating_after_main_deminiaturize(&mut self) {
+        if self.session.show_home_screen || self.main_window.isMiniaturized() {
+            return;
+        }
+        let uids = std::mem::take(&mut self.floating_hidden_with_main);
+        for uid in uids {
+            if let Some(entry) = self.floating_windows.get(&uid) {
+                if !entry.window.isMiniaturized() {
+                    if entry.window.parentWindow().is_none() {
+                        unsafe {
+                            self.main_window
+                                .addChildWindow_ordered(&entry.window, NSWindowOrderingMode::Above);
+                        }
+                    }
+                    entry.window.orderFront(None);
+                    entry.canvas.setNeedsDisplay(true);
+                }
+            }
+        }
+        self.keep_floating_windows_above_main();
+    }
+
+    /// Re-attaches an individually restored floating document window above `main_window`
+    /// once it finishes deminiaturizing from the Dock.
+    pub fn on_floating_window_did_deminiaturize(&mut self, uid: u64) {
+        self.floating_hidden_with_main.retain(|&u| u != uid);
+        if let Some(idx) = self.session.tabs.iter().position(|t| t.uid == uid) {
+            self.session.active_tab = idx;
+            self.session.set_home_visible(false);
+        }
+        self.keep_floating_windows_above_main();
+        self.refresh_chrome();
+        self.invalidate_all_canvases();
+        if let Some(entry) = self.floating_windows.get(&uid) {
+            if !entry.window.isMiniaturized() {
+                entry.window.makeKeyAndOrderFront(None);
+                let _ = entry.window.makeFirstResponder(Some(&entry.canvas));
+            }
+        }
+    }
+
+    /// Keeps every visible, non-minimized floating document window attached as a child window of
+    /// `main_window` (exact Photato `keepFloatingDocumentAboveFrame` semantics) so clicking
+    /// right-side panels or tools can never bury a floating image behind the workspace.
+    pub fn keep_floating_windows_above_main(&self) {
+        if !self.main_window.isVisible()
+            || self.main_window.isMiniaturized()
+            || self.session.show_home_screen
+        {
+            return;
+        }
+        for (&uid, entry) in &self.floating_windows {
+            if entry.window.isMiniaturized()
+                || self.floating_hidden_with_main.contains(&uid)
+                || !entry.window.isVisible()
+            {
+                continue;
+            }
+            if entry.window.parentWindow().is_none() {
+                unsafe {
+                    self.main_window
+                        .addChildWindow_ordered(&entry.window, NSWindowOrderingMode::Above);
+                }
+            }
+        }
+        if self.active_dialog_panel.is_none() {
+            if let Some(tab) = self.session.active_tab_ref().filter(|t| t.floating) {
+                if let Some(entry) = self.floating_windows.get(&tab.uid) {
+                    if entry.window.isVisible()
+                        && !entry.window.isMiniaturized()
+                        && !self.floating_hidden_with_main.contains(&tab.uid)
+                    {
+                        entry.window.orderWindow_relativeTo(
+                            NSWindowOrderingMode::Above,
+                            self.main_window.windowNumber(),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     pub fn sync_clipboard_to_macos(&mut self) {
@@ -3373,8 +3654,8 @@ impl MacAppState {
         self.layout_all();
     }
 
-    /// Synchronizes floating `DocTab` entries with native floating `RussetFloatingDocWindow`s
-    /// (floating level 3 so they stay above the main workspace while freely reordering on click!).
+    /// Synchronizes floating `DocTab` entries with native child `RussetFloatingDocWindow`s
+    /// (`NSWindow` children attached to `main_window` when visible, matching Photato).
     pub fn sync_floating_windows(&mut self) {
         let floating_uids: Vec<(u64, String)> = self
             .session
@@ -3396,9 +3677,35 @@ impl MacAppState {
             .filter(|uid| !floating_uids.iter().any(|(u, _)| u == uid))
             .collect();
         for uid in stale {
+            self.floating_hidden_with_main.retain(|&u| u != uid);
             if let Some(entry) = self.floating_windows.remove(&uid) {
                 entry.window.ivars().is_closing.set(true);
+                if let Some(parent) = entry.window.parentWindow() {
+                    parent.removeChildWindow(&entry.window);
+                }
                 entry.window.orderOut(None);
+            }
+        }
+
+        let main_ready = self.main_window.isVisible()
+            && !self.main_window.isMiniaturized()
+            && !self.session.show_home_screen;
+        if main_ready && !self.floating_hidden_with_main.is_empty() {
+            let to_show = std::mem::take(&mut self.floating_hidden_with_main);
+            for uid in to_show {
+                if let Some(entry) = self.floating_windows.get(&uid) {
+                    if !entry.window.isMiniaturized() {
+                        if entry.window.parentWindow().is_none() {
+                            unsafe {
+                                self.main_window.addChildWindow_ordered(
+                                    &entry.window,
+                                    NSWindowOrderingMode::Above,
+                                );
+                            }
+                        }
+                        entry.window.orderFront(None);
+                    }
+                }
             }
         }
 
@@ -3406,8 +3713,25 @@ impl MacAppState {
             if let Some(entry) = self.floating_windows.get(&uid) {
                 entry.window.setTitle(&NSString::from_str(&title));
                 entry.canvas.setNeedsDisplay(true);
-                if active_uid == Some(uid) && self.active_dialog_panel.is_none() {
-                    entry.window.orderFront(None);
+                if main_ready
+                    && !entry.window.isMiniaturized()
+                    && !self.floating_hidden_with_main.contains(&uid)
+                {
+                    if entry.window.isVisible() && entry.window.parentWindow().is_none() {
+                        unsafe {
+                            self.main_window
+                                .addChildWindow_ordered(&entry.window, NSWindowOrderingMode::Above);
+                        }
+                    }
+                    if active_uid == Some(uid)
+                        && self.active_dialog_panel.is_none()
+                        && entry.window.isVisible()
+                    {
+                        entry.window.orderWindow_relativeTo(
+                            NSWindowOrderingMode::Above,
+                            self.main_window.windowNumber(),
+                        );
+                    }
                 }
                 continue;
             }
@@ -3459,10 +3783,8 @@ impl MacAppState {
                 ]
             };
             win.setTitle(&NSString::from_str(&title));
-            win.setFloatingPanel(true);
-            win.setLevel(3); // NSFloatingWindowLevel: above main workspace (0), below dialogs (4)
-            win.setHidesOnDeactivate(true);
-            win.setBecomesKeyOnlyIfNeeded(false);
+            win.setMinSize(NSSize::new(160.0, 120.0));
+            win.setBackgroundColor(Some(&rgba8_to_nscolor(SpectrumDark::CANVAS_BG)));
             if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
                 win.setAppearance(Some(&dark));
             }
@@ -3519,9 +3841,17 @@ impl MacAppState {
             float_root.addSubview(&h_scroller);
             float_root.addSubview(&corner);
             win.setContentView(Some(&float_root));
-            win.makeKeyAndOrderFront(None);
+            if main_ready {
+                unsafe {
+                    self.main_window
+                        .addChildWindow_ordered(&win, NSWindowOrderingMode::Above);
+                }
+                win.makeKeyAndOrderFront(None);
+                let _ = win.makeFirstResponder(Some(&canvas));
+            } else if !self.floating_hidden_with_main.contains(&uid) {
+                self.floating_hidden_with_main.push(uid);
+            }
             win.ivars().last_frame.set(win.frame());
-            let _ = win.makeFirstResponder(Some(&canvas));
             self.floating_windows.insert(
                 uid,
                 FloatingWindowEntry {
@@ -6469,15 +6799,19 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
         | NSWindowStyleMask::Resizable;
-    let main_window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            rect,
-            style,
-            NSBackingStoreType::Buffered,
-            false,
-        )
+    let main_window_sub: Retained<RussetMainWindow> = {
+        let this = mtm.alloc::<RussetMainWindow>().set_ivars(MainWindowIvars);
+        unsafe {
+            msg_send![
+                super(this),
+                initWithContentRect: rect,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        }
     };
+    let main_window: Retained<NSWindow> = Retained::into_super(main_window_sub);
     main_window.setTitle(&NSString::from_str("Russet - Photato on Rust"));
     if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
         main_window.setAppearance(Some(&dark));
@@ -7170,6 +7504,14 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
             true,
         )
     };
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+            &target,
+            sel!(windowDidDeminiaturizeNotification:),
+            Some(NSWindowDidDeminiaturizeNotification),
+            None,
+        );
+    }
 
     let state = MacAppState {
         mtm,
@@ -7236,6 +7578,7 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         global_main_menu,
         minimal_main_menu,
         floating_windows: HashMap::new(),
+        floating_hidden_with_main: Vec::new(),
         home_view,
         new_doc_panel: None,
         splash_panel: startup_splash,
