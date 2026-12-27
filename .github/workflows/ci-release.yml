@@ -196,7 +196,7 @@ jobs:
             if [[ "${{ matrix.label }}" == *"arm64"* ]]; then WIN_ARCH="arm64"; fi
             if command -v iscc >/dev/null 2>&1 || [[ -x "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]]; then
               ISCC_BIN="$(command -v iscc || echo '/c/Program Files (x86)/Inno Setup 6/ISCC.exe')"
-              "$ISCC_BIN" "/DAppVersion=${TAG#v}" "/DAppArch=${WIN_ARCH}" "/DBinaryPath=..\\..\\dist\\russet-${{ matrix.label }}.exe" "packaging\\windows\\russet.iss"
+              MSYS_NO_PATHCONV=1 "$ISCC_BIN" "/DAppVersion=${TAG#v}" "/DAppArch=${WIN_ARCH}" "/DBinaryPath=..\\..\\dist\\russet-${{ matrix.label }}.exe" "packaging\\windows\\russet.iss"
             fi
             rm -f "dist/russet.ico"
             (cd dist && sha256sum "Russet-${TAG}-${{ matrix.label }}.zip" "russet-${{ matrix.label }}.exe" Russet-*-setup.exe 2>/dev/null > "SHA256SUMS-${{ matrix.label }}.txt" || sha256sum "Russet-${TAG}-${{ matrix.label }}.zip" "russet-${{ matrix.label }}.exe" > "SHA256SUMS-${{ matrix.label }}.txt")
