@@ -4039,7 +4039,45 @@ impl RussetSession {
                     _ => self.fg_color,
                 };
                 let preserve = dlg.bool("preserve_alpha", false);
-                self.fill_active_layer(rgb, preserve, "Fill");
+                let opacity = (dlg.float("opacity", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
+                let sel = self.active_tab_ref().and_then(|t| t.doc.selection.clone());
+                self.apply_active_layer_op("Fill", move |_, s| {
+                    russet_imaging::atn_geometry::fill_surface(
+                        s,
+                        rgb,
+                        None,
+                        sel.as_deref(),
+                        opacity,
+                        BlendMode::Normal,
+                        preserve,
+                    );
+                });
+            }
+            DialogKind::Stroke => {
+                let width = dlg.int("width", 4).clamp(1, 250) as u32;
+                let rgb = dlg.rgb("color", self.fg_color);
+                let loc = match dlg.choice("location", 1) {
+                    0 => "inside",
+                    2 => "outside",
+                    _ => "center",
+                };
+                let opacity = (dlg.float("opacity", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
+                let sel = self.active_tab_ref().and_then(|t| t.doc.selection.clone());
+                self.apply_active_layer_op("Stroke", move |_, s| {
+                    let mask = sel.as_deref().cloned().unwrap_or_else(|| {
+                        SelectionMask::full(s.width(), s.height())
+                    });
+                    russet_imaging::atn_geometry::stroke_selection_surface(
+                        s,
+                        &mask,
+                        width,
+                        loc,
+                        rgb,
+                        BlendMode::Normal,
+                        opacity,
+                        false,
+                    );
+                });
             }
             DialogKind::Settings => {
                 let mode = if dlg.choice("engine_mode", 0) == 1 {

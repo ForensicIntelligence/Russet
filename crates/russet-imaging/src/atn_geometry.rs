@@ -745,6 +745,166 @@ pub fn fill_surface(
         });
 }
 
+/// Computes Photoshop's calibrated selection-stroke morphological extremum using the exact
+/// Euclidean boundary-to-pixel-center stroke disc:
+/// `(max(0, |dx| - 0.5))^2 + (max(0, |dy| - 0.5))^2 <= radius^2`.
+fn stroke_extremum_u8(src: &[u8], w: usize, h: usize, radius: i32, maximum: bool) -> Vec<u8> {
+    if radius <= 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let r2 = (radius as f64) * (radius as f64);
+    let mut spans: Vec<(i32, i32)> = Vec::with_capacity((2 * radius + 1) as usize);
+    for dy in -radius..=radius {
+        let ey = (dy.abs() as f64 - 0.5).max(0.0);
+        let rem = r2 - ey * ey;
+        let half = if rem >= 0.0 {
+            ((rem.sqrt() + 0.5).floor() as i32).min(radius)
+        } else {
+            0
+        };
+        spans.push((dy, half));
+    }
+    let wi = w as i32;
+    let hi = h as i32;
+    let mut out = vec![0u8; w * h];
+    out.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let yi = y as i32;
+            for (x, dst) in row.iter_mut().enumerate() {
+                let xi = x as i32;
+                let mut acc: u8 = if maximum { 0 } else { 255 };
+                for &(dy, half) in &spans {
+                    let sy = yi + dy;
+                    if sy < 0 || sy >= hi {
+                        if !maximum {
+                            acc = 0;
+                            break;
+                        }
+                        continue;
+                    }
+                    let row_off = (sy as usize) * w;
+                    let x0 = xi - half;
+                    let x1 = xi + half;
+                    if !maximum && (x0 < 0 || x1 >= wi) {
+                        acc = 0;
+                        break;
+                    }
+                    let cx0 = x0.max(0) as usize;
+                    let cx1 = x1.min(wi - 1) as usize;
+                    if maximum {
+                        for sx in cx0..=cx1 {
+                            let v = src[row_off + sx];
+                            if v > acc {
+                                acc = v;
+                                if acc == 255 {
+                                    break;
+                                }
+                            }
+                        }
+                        if acc == 255 {
+                            break;
+                        }
+                    } else {
+                        for sx in cx0..=cx1 {
+                            let v = src[row_off + sx];
+                            if v < acc {
+                                acc = v;
+                                if acc == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        if acc == 0 {
+                            break;
+                        }
+                    }
+                }
+                *dst = acc;
+            }
+        });
+    out
+}
+
+/// Generates a Photoshop-calibrated selection stroke coverage mask (`"inside"`, `"center"`, or `"outside"`).
+pub fn stroke_selection_mask(sel: &SelectionMask, width: u32, location: &str) -> SelectionMask {
+    let w = sel.width as usize;
+    let h = sel.height as usize;
+    let wi = (width.min(250)) as i32;
+    if w == 0 || h == 0 || wi <= 0 {
+        return SelectionMask {
+            width: sel.width,
+            height: sel.height,
+            coverage: vec![0u8; w * h],
+        };
+    }
+    let src = &sel.coverage;
+    let sub = |a: &[u8], b: &[u8]| -> Vec<u8> {
+        a.iter().zip(b.iter()).map(|(&x, &y)| x.saturating_sub(y)).collect()
+    };
+    let coverage = match location.to_ascii_lowercase().as_str() {
+        "inside" => {
+            let eroded = stroke_extremum_u8(src, w, h, wi, false);
+            sub(src, &eroded)
+        }
+        "outside" => {
+            let dilated = stroke_extremum_u8(src, w, h, wi, true);
+            sub(&dilated, src)
+        }
+        _ => {
+            // Center: matches Photoshop's half-width average for odd widths, exact band for even widths.
+            let lower = wi / 2;
+            let upper = (wi + 1) / 2;
+            let band_lo = sub(
+                &stroke_extremum_u8(src, w, h, lower, true),
+                &stroke_extremum_u8(src, w, h, lower, false),
+            );
+            if upper == lower {
+                band_lo
+            } else {
+                let band_hi = sub(
+                    &stroke_extremum_u8(src, w, h, upper, true),
+                    &stroke_extremum_u8(src, w, h, upper, false),
+                );
+                band_lo
+                    .iter()
+                    .zip(band_hi.iter())
+                    .map(|(&a, &b)| ((a as u16 + b as u16 + 1) / 2) as u8)
+                    .collect()
+            }
+        }
+    };
+    SelectionMask {
+        width: sel.width,
+        height: sel.height,
+        coverage,
+    }
+}
+
+/// Strokes a selection outline on a `Surface` using Photoshop's exact boundary-distance stroke disc,
+/// calibrated integer compositing, blend mode, opacity, and preserve-transparency rules.
+pub fn stroke_selection_surface(
+    surface: &mut Surface,
+    selection: &SelectionMask,
+    width: u32,
+    location: &str,
+    color: [u8; 3],
+    blend_mode: BlendMode,
+    opacity: f32,
+    preserve_transparency: bool,
+) {
+    let mask = stroke_selection_mask(selection, width, location);
+    fill_surface(
+        surface,
+        color,
+        None,
+        Some(&mask),
+        opacity,
+        blend_mode,
+        preserve_transparency,
+    );
+}
+
 /// Clears selected pixels of a `Surface` to transparent (or solid background color if `is_bg`).
 pub fn clear_surface_selection(
     surface: &mut Surface,

@@ -487,77 +487,9 @@ fn stroke_selection_surface(
     mode: BlendMode,
     opacity: f32,
 ) {
-    let w = sel.width as i32;
-    let h = sel.height as i32;
-    let mut mask = vec![0u8; (w * h) as usize];
-    // For rectangular axis-aligned selection, compute exact inside/center/outside band
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = -1i32;
-    let mut max_y = -1i32;
-    for y in 0..h {
-        for x in 0..w {
-            if sel.coverage[(y * w + x) as usize] >= 128 {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
-        }
-    }
-    let wi = width as i32;
-    let (ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1) = match loc {
-        "inside" => (
-            min_x,
-            min_y,
-            max_x + 1,
-            max_y + 1,
-            min_x + wi,
-            min_y + wi,
-            max_x + 1 - wi,
-            max_y + 1 - wi,
-        ),
-        "outside" => (
-            min_x - wi,
-            min_y - wi,
-            max_x + 1 + wi,
-            max_y + 1 + wi,
-            min_x,
-            min_y,
-            max_x + 1,
-            max_y + 1,
-        ),
-        _ => {
-            // center
-            let half_out = wi / 2;
-            let half_in = wi - half_out;
-            (
-                min_x - half_out,
-                min_y - half_out,
-                max_x + 1 + half_out,
-                max_y + 1 + half_out,
-                min_x + half_in,
-                min_y + half_in,
-                max_x + 1 - half_in,
-                max_y + 1 - half_in,
-            )
-        }
-    };
-    for y in 0..h {
-        for x in 0..w {
-            let in_outer = x >= ox0 && x < ox1 && y >= oy0 && y < oy1;
-            let in_inner = x >= ix0 && x < ix1 && y >= iy0 && y < iy1;
-            if in_outer && !in_inner {
-                mask[(y * w + x) as usize] = 255;
-            }
-        }
-    }
-    let sm = SelectionMask {
-        width: sel.width,
-        height: sel.height,
-        coverage: mask,
-    };
-    fill_surface(surf, color, None, Some(&sm), opacity, mode, false);
+    russet_imaging::atn_geometry::stroke_selection_surface(
+        surf, sel, width, loc, color, mode, opacity, false,
+    );
 }
 
 fn blend_native_u8(
