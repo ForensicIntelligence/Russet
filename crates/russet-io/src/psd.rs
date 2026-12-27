@@ -19,11 +19,11 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use russet_core::{
-    AdjustmentSpec, BlendIfBand, BlendIfChannel, BlendIfRange, BlendIfSettings, BlendMode,
-    ChannelRestrictions, ColorEncoding, ColorMode, Document, Guide, Layer, LayerContent, LayerId,
-    LayerKnockout, LayerLocks, LayerStyleSpec, NativeChannelPlanes, Pixel, PixelDepth,
-    PixelStorage, Surface, TextLayerData, VectorFill, VectorMaskData, VectorPath, VectorShapeData,
-    VectorStroke,
+    AdjustmentSpec, AlphaChannel, Artboard, BlendIfBand, BlendIfChannel, BlendIfRange,
+    BlendIfSettings, BlendMode, ChannelRestrictions, ColorEncoding, ColorMode, Document, Guide,
+    Layer, LayerContent, LayerId, LayerKnockout, LayerLocks, LayerStyleSpec, NativeChannelPlanes,
+    Pixel, PixelDepth, PixelStorage, Surface, TextLayerData, VectorFill, VectorMaskData,
+    VectorPath, VectorShapeData, VectorStroke,
 };
 
 use crate::error::{IoError, IoResult};
@@ -462,10 +462,156 @@ fn is_psb_64bit_tag(key: &[u8; 4]) -> bool {
             | b"Alph"
             | b"FMsk"
             | b"lnk2"
+            | b"lnkD"
+            | b"lnkE"
             | b"FEid"
             | b"FXid"
             | b"PxSD"
+            | b"PxSc"
     )
+}
+
+/// Extracts a big-endian `f64` following a 4-byte descriptor key + `"doub"` marker inside a raw
+/// Photoshop ActionDescriptor (used for `artb` `artboardRect` `Top `, `Left`, `Btom`, `Rght`).
+fn extract_desc_double(data: &[u8], key: &[u8; 4]) -> Option<f64> {
+    let mut needle = [0u8; 8];
+    needle[0..4].copy_from_slice(key);
+    needle[4..8].copy_from_slice(b"doub");
+    let pos = data.windows(8).position(|w| w == needle)?;
+    let off = pos + 8;
+    if off + 8 <= data.len() {
+        Some(f64::from_be_bytes([
+            data[off],
+            data[off + 1],
+            data[off + 2],
+            data[off + 3],
+            data[off + 4],
+            data[off + 5],
+            data[off + 6],
+            data[off + 7],
+        ]))
+    } else {
+        None
+    }
+}
+
+/// Decodes a Photoshop `artb` (Artboard) tagged block into `(x, y, width, height, background)`.
+fn decode_artb_rect(data: &[u8]) -> Option<(i32, i32, u32, u32, Pixel)> {
+    let top = extract_desc_double(data, b"Top ")?;
+    let left = extract_desc_double(data, b"Left")?;
+    let btom = extract_desc_double(data, b"Btom")?;
+    let rght = extract_desc_double(data, b"Rght")?;
+    let x = left.round() as i32;
+    let y = top.round() as i32;
+    let w = (rght - left).round().max(1.0) as u32;
+    let h = (btom - top).round().max(1.0) as u32;
+    let r = extract_desc_double(data, b"Rd  ").map_or(1.0, |v| (v / 255.0).clamp(0.0, 1.0)) as f32;
+    let g = extract_desc_double(data, b"Grn ").map_or(1.0, |v| (v / 255.0).clamp(0.0, 1.0)) as f32;
+    let b = extract_desc_double(data, b"Bl  ").map_or(1.0, |v| (v / 255.0).clamp(0.0, 1.0)) as f32;
+    Some((x, y, w, h, Pixel::new(r, g, b, 1.0)))
+}
+
+/// Decodes PSD Image Resource `1006` (Pascal alpha channel names).
+fn decode_res_1006_names(data: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let len = data[pos] as usize;
+        pos += 1;
+        if pos + len > data.len() {
+            break;
+        }
+        out.push(String::from_utf8_lossy(&data[pos..pos + len]).into_owned());
+        pos += len;
+    }
+    out
+}
+
+/// Decodes PSD Image Resource `1045` (Unicode UTF-16BE alpha channel names).
+fn decode_res_1045_names(data: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= data.len() {
+        let n_chars =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if pos + n_chars * 2 > data.len() {
+            break;
+        }
+        let mut units: Vec<u16> = data[pos..pos + n_chars * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        out.push(String::from_utf16_lossy(&units));
+        pos += n_chars * 2;
+    }
+    out
+}
+
+/// Decodes PSD Image Resource `1077` (DisplayInfo v2) or `1007` (DisplayInfo v1) channel display
+/// metadata as `(is_spot, color, opacity_0_to_1)`.
+fn decode_display_info(res_id: u16, data: &[u8]) -> Vec<(bool, Pixel, f32)> {
+    let mut out = Vec::new();
+    let (mut pos, rec_len) = if res_id == 1077 && data.len() >= 4 {
+        (4usize, 13usize)
+    } else {
+        (0usize, 14usize)
+    };
+    while pos + rec_len <= data.len() {
+        let cs = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let c0 = u16::from_be_bytes([data[pos + 2], data[pos + 3]]);
+        let c1 = u16::from_be_bytes([data[pos + 4], data[pos + 5]]);
+        let c2 = u16::from_be_bytes([data[pos + 6], data[pos + 7]]);
+        let op_u16 = u16::from_be_bytes([data[pos + 10], data[pos + 11]]);
+        let kind = data[pos + 12];
+        let color = if cs == 0 {
+            Pixel::new(
+                c0 as f32 / 65_535.0,
+                c1 as f32 / 65_535.0,
+                c2 as f32 / 65_535.0,
+                1.0,
+            )
+        } else {
+            Pixel::new(1.0, 0.0, 0.0, 1.0)
+        };
+        let opacity = (op_u16.min(100) as f32) / 100.0;
+        let is_spot = kind == 2;
+        out.push((is_spot, color, opacity));
+        pos += rec_len;
+    }
+    out
+}
+
+/// Decodes a single raw scalar plane into a grayscale RGBA `Surface`.
+fn scalar_plane_to_surface(
+    plane: &[u8],
+    width: u32,
+    height: u32,
+    depth: PixelDepth,
+    encoding: ColorEncoding,
+) -> Surface {
+    let mut surf = Surface::new_with_depth(width, height, depth, encoding);
+    let w = width as usize;
+    let h = height as usize;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let v = match depth {
+                PixelDepth::U8 => plane.get(idx).copied().unwrap_or(255) as f32 / 255.0,
+                PixelDepth::U16 => plane
+                    .get(idx * 2..idx * 2 + 2)
+                    .map_or(1.0, |s| u16::from_be_bytes([s[0], s[1]]) as f32 / 65_535.0),
+                PixelDepth::F32 => plane
+                    .get(idx * 4..idx * 4 + 4)
+                    .map_or(1.0, |s| f32::from_be_bytes([s[0], s[1], s[2], s[3]])),
+            };
+            surf.set_pixel_f32(x as u32, y as u32, Pixel::new(v, v, v, 1.0));
+        }
+    }
+    surf
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,7 +1617,13 @@ pub fn encode_psd(doc: &Document, opts: PsdWriteOptions) -> IoResult<Vec<u8>> {
         PixelDepth::F32 => 32,
     };
     let color_channels = doc.color_mode.color_channels();
-    let merged_channels = (color_channels + 1) as u16; // color planes + alpha
+    let has_opaque_bg = doc
+        .layers
+        .first()
+        .is_some_and(|l| l.is_background || l.name == "Background");
+    let include_merged_alpha = !has_opaque_bg && !doc.layers.is_empty();
+    let merged_channels =
+        (color_channels + usize::from(include_merged_alpha) + doc.alpha_channels.len()) as u16;
 
     let mut out = Vec::new();
 
@@ -1562,6 +1714,64 @@ pub fn encode_psd(doc: &Document, opts: PsdWriteOptions) -> IoResult<Vec<u8>> {
         }
     }
 
+    // 1006 / 1045 / 1077 / 1053: Alpha & Spot Channels
+    if !doc.alpha_channels.is_empty() {
+        let mut r1006 = Vec::new();
+        let mut r1045 = Vec::new();
+        let mut r1077 = Vec::with_capacity(4 + doc.alpha_channels.len() * 13);
+        r1077.extend_from_slice(&1u32.to_be_bytes()); // DisplayInfo v2 version = 1
+        let mut r1053 = Vec::with_capacity(doc.alpha_channels.len() * 4);
+        for (idx, ch) in doc.alpha_channels.iter().enumerate() {
+            // 1006: Pascal name
+            let nb: Vec<u8> = ch.name.bytes().take(255).collect();
+            r1006.push(nb.len() as u8);
+            r1006.extend_from_slice(&nb);
+            // 1045: Unicode name (UTF-16BE + trailing NUL)
+            let mut units: Vec<u16> = ch.name.encode_utf16().collect();
+            units.push(0);
+            r1045.extend_from_slice(&(units.len() as u32).to_be_bytes());
+            for u in units {
+                r1045.extend_from_slice(&u.to_be_bytes());
+            }
+            // 1077: DisplayInfo v2 record (13 bytes)
+            let r16 = (ch.color.r.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+            let g16 = (ch.color.g.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+            let b16 = (ch.color.b.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+            let op16 = (ch.opacity.clamp(0.0, 1.0) * 100.0).round() as u16;
+            let kind: u8 = if ch.is_spot { 2 } else { 0 };
+            r1077.extend_from_slice(&0u16.to_be_bytes()); // RGB colorSpace
+            r1077.extend_from_slice(&r16.to_be_bytes());
+            r1077.extend_from_slice(&g16.to_be_bytes());
+            r1077.extend_from_slice(&b16.to_be_bytes());
+            r1077.extend_from_slice(&0u16.to_be_bytes());
+            r1077.extend_from_slice(&op16.to_be_bytes());
+            r1077.push(kind);
+            // 1053: Unique Alpha ID
+            r1053.extend_from_slice(&((idx as u32) + 6).to_be_bytes());
+        }
+        push_res(&mut resources, 1006, &r1006);
+        push_res(&mut resources, 1045, &r1045);
+        push_res(&mut resources, 1077, &r1077);
+        push_res(&mut resources, 1053, &r1053);
+    }
+
+    // Re-emit preserved native Adobe Image Resource Blocks
+    for (rid, rname, rpayload) in &doc.psd_extra_resources {
+        resources.extend_from_slice(b"8BIM");
+        resources.extend_from_slice(&rid.to_be_bytes());
+        let nb: Vec<u8> = rname.bytes().take(255).collect();
+        resources.push(nb.len() as u8);
+        resources.extend_from_slice(&nb);
+        if !(1 + nb.len()).is_multiple_of(2) {
+            resources.push(0);
+        }
+        resources.extend_from_slice(&(rpayload.len() as u32).to_be_bytes());
+        resources.extend_from_slice(rpayload);
+        if !rpayload.len().is_multiple_of(2) {
+            resources.push(0);
+        }
+    }
+
     out.extend_from_slice(&(resources.len() as u32).to_be_bytes());
     out.extend_from_slice(&resources);
 
@@ -1572,8 +1782,14 @@ pub fn encode_psd(doc: &Document, opts: PsdWriteOptions) -> IoResult<Vec<u8>> {
     let mut layer_info = Vec::new();
     let layer_count = i16::try_from(flat.len())
         .map_err(|_| IoError::Unsupported("PSD layer count exceeds i16::MAX".into()))?;
-    // Negative layer count indicates first alpha channel of merged data contains transparency
-    layer_info.extend_from_slice(&(-layer_count).to_be_bytes());
+    // Negative layer count indicates first alpha channel of merged data contains transparency;
+    // positive layer count when document has an opaque Background layer (no merged transparency).
+    let signed_layer_count = if include_merged_alpha {
+        -layer_count
+    } else {
+        layer_count
+    };
+    layer_info.extend_from_slice(&signed_layer_count.to_be_bytes());
 
     let mut channel_blobs: Vec<Vec<u8>> = Vec::new();
     for entry in &flat {
@@ -1870,34 +2086,55 @@ pub fn encode_psd(doc: &Document, opts: PsdWriteOptions) -> IoResult<Vec<u8>> {
                 if layer.blending.blend_interior_as_group {
                     push_tagged_block(&mut extra, b"infx", &[1, 0, 0, 0], is_psb);
                 }
-                // 11. `TySh`: Editable Typography layer
+                // Helper to check if a preserved native Adobe tag exists on this layer
+                let has_preserved =
+                    |k: &[u8; 4]| layer.psd_source_tags.iter().any(|(tk, _)| tk == k);
+                // 11. `TySh`: Editable Typography layer (prefer preserved native Adobe block if present)
                 if let LayerContent::Text(ref text) = layer.content {
-                    let tysh = encode_tysh(text);
-                    push_tagged_block(&mut extra, b"TySh", &tysh, is_psb);
+                    if !has_preserved(b"TySh") {
+                        let tysh = encode_tysh(text);
+                        push_tagged_block(&mut extra, b"TySh", &tysh, is_psb);
+                    }
                 }
                 // 12. `vmsk` + `vstk`: Editable Vector Shape layer
                 if let LayerContent::VectorShape(ref shape) = layer.content {
-                    let vmsk = encode_vmsk(&shape.path, doc.width, doc.height, false, false);
-                    push_tagged_block(&mut extra, b"vmsk", &vmsk, is_psb);
-                    let vstk = encode_vstk(shape);
-                    push_tagged_block(&mut extra, b"vstk", &vstk, is_psb);
+                    if !has_preserved(b"vmsk") && !has_preserved(b"vsms") {
+                        let vmsk = encode_vmsk(&shape.path, doc.width, doc.height, false, false);
+                        push_tagged_block(&mut extra, b"vmsk", &vmsk, is_psb);
+                    }
+                    if !has_preserved(b"vstk") {
+                        let vstk = encode_vstk(shape);
+                        push_tagged_block(&mut extra, b"vstk", &vstk, is_psb);
+                    }
                 } else if let Some(ref vm) = layer.vector_mask_data {
-                    // Live Vector Mask attached to a non-shape layer
-                    let vmsk =
-                        encode_vmsk(&vm.path, doc.width, doc.height, vm.inverted, !vm.enabled);
-                    push_tagged_block(&mut extra, b"vmsk", &vmsk, is_psb);
+                    if !has_preserved(b"vmsk") && !has_preserved(b"vsms") {
+                        let vmsk =
+                            encode_vmsk(&vm.path, doc.width, doc.height, vm.inverted, !vm.enabled);
+                        push_tagged_block(&mut extra, b"vmsk", &vmsk, is_psb);
+                    }
                 }
                 // 13. `SoLd`: Non-destructive Smart Object + Smart Filter stack
                 if let LayerContent::SmartObject(ref so) = layer.content {
-                    let sold = encode_sold(so);
-                    push_tagged_block(&mut extra, b"SoLd", &sold, is_psb);
+                    if !has_preserved(b"SoLd") && !has_preserved(b"PlLd") {
+                        let sold = encode_sold(so);
+                        push_tagged_block(&mut extra, b"SoLd", &sold, is_psb);
+                    }
                 }
                 // 14. `lfx2`: Object-based Layer Effects (all 10 Layer Styles)
                 if let Some(ref styles) = layer.styles {
-                    if styles.has_any_enabled() {
+                    if styles.has_any_enabled()
+                        && !has_preserved(b"lfx2")
+                        && !has_preserved(b"lmfx")
+                    {
                         let lfx2 = encode_lfx2(styles);
                         push_tagged_block(&mut extra, b"lfx2", &lfx2, is_psb);
                     }
+                }
+                // 15. Re-emit preserved native Adobe per-layer tagged blocks (`TySh`, `SoLd`,
+                //     `PlLd`, `SoLE`, `lfx2`, `lmfx`, `vogk`, `artb`, `vmsk`, `vsms`, `vstk`,
+                //     `vscg`, `SoCo`, `fxrp`, `lyid`, `lnsr`, `shmd`, `GdFl`, `PtFl`, etc.)
+                for (tkey, tdata) in &layer.psd_source_tags {
+                    push_tagged_block(&mut extra, tkey, tdata, is_psb);
                 }
 
                 layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
@@ -1914,29 +2151,49 @@ pub fn encode_psd(doc: &Document, opts: PsdWriteOptions) -> IoResult<Vec<u8>> {
     }
 
     let mut layer_mask_section = Vec::new();
-    if !flat.is_empty() {
-        push_len(&mut layer_mask_section, layer_info.len(), is_psb)?;
-        layer_mask_section.extend_from_slice(&layer_info);
+    if !flat.is_empty() || !doc.psd_global_blocks.is_empty() {
+        if !flat.is_empty() {
+            push_len(&mut layer_mask_section, layer_info.len(), is_psb)?;
+            layer_mask_section.extend_from_slice(&layer_info);
+        } else {
+            push_len(&mut layer_mask_section, 0, is_psb)?;
+        }
         // Global layer mask info (empty = 4 zero bytes)
         layer_mask_section.extend_from_slice(&0u32.to_be_bytes());
+        // Global Additional Layer Information (`lnk2`, `lnkE`, `FEid`, `Txt2`, `artd`, `Patt`, `FMsk`, `cinf`, etc.)
+        for (gkey, gdata) in &doc.psd_global_blocks {
+            push_tagged_block(&mut layer_mask_section, gkey, gdata, is_psb);
+        }
     }
     push_len(&mut out, layer_mask_section.len(), is_psb)?;
     out.extend_from_slice(&layer_mask_section);
 
-    // 5. Merged Image Data Section (composite preview for QuickLook / Photoshop compatibility)
+    // 5. Merged Image Data Section (composite preview + extra Alpha & Spot Channels)
     let merged = russet_imaging::composite_document(doc).unwrap_or_else(|_| {
         Surface::new_with_depth(doc.width, doc.height, doc.depth, doc.color_encoding)
     });
     let merged_planes = extract_surface_planes(&merged, doc.color_mode, doc.depth);
-    // Order merged channels: color planes 0..color_channels, then alpha (-1)
-    let mut ordered_planes = Vec::with_capacity(merged_planes.len());
+    let extra_alpha_planes: Vec<Vec<u8>> = doc
+        .alpha_channels
+        .iter()
+        .map(|ch| extract_mask_plane(&ch.data, doc.depth))
+        .collect();
+    // Order merged channels: color planes 0..color_channels, optional merged alpha (-1), then extra Alpha/Spot planes
+    let mut ordered_planes = Vec::with_capacity(
+        color_channels + usize::from(include_merged_alpha) + extra_alpha_planes.len(),
+    );
     for cid in 0..color_channels as i16 {
         if let Some((_, p)) = merged_planes.iter().find(|(id, _)| *id == cid) {
             ordered_planes.push(p.as_slice());
         }
     }
-    if let Some((_, a)) = merged_planes.iter().find(|(id, _)| *id == -1) {
-        ordered_planes.push(a.as_slice());
+    if include_merged_alpha {
+        if let Some((_, a)) = merged_planes.iter().find(|(id, _)| *id == -1) {
+            ordered_planes.push(a.as_slice());
+        }
+    }
+    for ep in &extra_alpha_planes {
+        ordered_planes.push(ep.as_slice());
     }
     let merged_comp = if doc.depth == PixelDepth::F32 {
         PsdCompression::Raw
@@ -2047,6 +2304,8 @@ struct RawLayerRecord {
     blend_clipped_as_group: bool,
     blend_interior_as_group: bool,
     restricted_channels: ChannelRestrictions,
+    source_tags: Vec<([u8; 4], Vec<u8>)>,
+    artboard_rect: Option<(i32, i32, u32, u32, Pixel)>,
 }
 
 /// Decodes an Adobe Photoshop PSD (v1) or PSB (v2) file into a full layered `Document`.
@@ -2098,6 +2357,9 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
     // 3. Image Resources Section
     let res_len = r.read_u32()? as usize;
     let res_end = r.pos + res_len;
+    let mut alpha_names_1006: Vec<String> = Vec::new();
+    let mut alpha_names_1045: Vec<String> = Vec::new();
+    let mut display_info: Vec<(bool, Pixel, f32)> = Vec::new();
     while r.pos + 12 <= res_end {
         if r.read_bytes(4)? != b"8BIM" {
             break;
@@ -2119,6 +2381,21 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 if fx > 0 {
                     doc.dpi = (fx as f64 / 65_536.0) as f32;
                 }
+            }
+            1006 => {
+                alpha_names_1006 = decode_res_1006_names(data);
+            }
+            1045 => {
+                alpha_names_1045 = decode_res_1045_names(data);
+            }
+            1077 => {
+                display_info = decode_display_info(1077, data);
+            }
+            1007 if display_info.is_empty() => {
+                display_info = decode_display_info(1007, data);
+            }
+            1053 => {
+                // Regenerated from doc.alpha_channels on encode
             }
             1032 if data.len() >= 16 => {
                 let count = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
@@ -2161,7 +2438,12 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                     doc.saved_paths.push((label, vpath));
                 }
             }
-            _ => {}
+            // Skip thumbnail / digest resources that would become stale after edits
+            1033 | 1036 | 1061 => {}
+            _ => {
+                doc.psd_extra_resources
+                    .push((res_id, res_name, data.to_vec()));
+            }
         }
     }
     r.pos = res_end;
@@ -2169,9 +2451,10 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
     // 4. Layer and Mask Information Section
     let lm_len = r.read_len(is_psb)?;
     let lm_end = r.pos + lm_len;
+    let mut merged_has_transparency = false;
     if lm_len > 0 && r.pos < lm_end {
         let mut li_len = r.read_len(is_psb)?;
-        let mut li_end = r.pos + li_len;
+        let orig_li_end = r.pos + li_len;
         // Photoshop stores 16-bit and 32-bit layers inside Global Additional Layer Info
         // blocks (`Lr16` / `Lr32`) with `li_len == 0` in the legacy Layer Info header.
         if li_len == 0 && r.pos + 4 <= lm_end {
@@ -2183,7 +2466,7 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                     break;
                 }
                 let key: [u8; 4] = r.read_bytes(4)?.try_into().unwrap();
-                let blk_len = if is_psb && is_psb_64bit_tag(&key) {
+                let blk_len = if is_psb && (sig == b"8B64" || is_psb_64bit_tag(&key)) {
                     r.read_u64()? as usize
                 } else {
                     r.read_u32()? as usize
@@ -2191,7 +2474,6 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 if (key == *b"Lr16" || key == *b"Lr32") && blk_len >= 2 && r.pos + blk_len <= lm_end
                 {
                     li_len = blk_len;
-                    li_end = r.pos + blk_len;
                     break;
                 }
                 let padded = (blk_len + 3) & !3;
@@ -2200,6 +2482,9 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
         }
         if li_len > 0 {
             let count_raw = r.read_i16()?;
+            if count_raw < 0 {
+                merged_has_transparency = true;
+            }
             let layer_count = count_raw.unsigned_abs() as usize;
             let mut raw_records = Vec::with_capacity(layer_count);
 
@@ -2385,6 +2670,8 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 let mut blend_clipped_as_group = true;
                 let mut blend_interior_as_group = false;
                 let mut restricted_channels = ChannelRestrictions::NONE;
+                let mut source_tags: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+                let mut artboard_rect: Option<(i32, i32, u32, u32, Pixel)> = None;
 
                 while r.pos + 12 <= extra_end {
                     let sig = r.read_bytes(4)?;
@@ -2392,7 +2679,7 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                         break;
                     }
                     let key: [u8; 4] = r.read_bytes(4)?.try_into().unwrap();
-                    let use_64 = is_psb && is_psb_64bit_tag(&key);
+                    let use_64 = is_psb && (sig == b"8B64" || is_psb_64bit_tag(&key));
                     let blen = if use_64 {
                         usize::try_from(r.read_u64()?)
                             .map_err(|_| IoError::CorruptData("tag length overflow".into()))?
@@ -2403,6 +2690,36 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                         break;
                     }
                     let bdata = r.read_bytes(blen)?;
+                    // Preserve native Adobe binary tagged blocks for lossless Photoshop round-trip
+                    let should_preserve = matches!(
+                        &key,
+                        b"TySh"
+                            | b"SoLd"
+                            | b"PlLd"
+                            | b"SoLE"
+                            | b"lfx2"
+                            | b"lmfx"
+                            | b"fxrp"
+                            | b"vogk"
+                            | b"vmsk"
+                            | b"vsms"
+                            | b"vstk"
+                            | b"vscg"
+                            | b"SoCo"
+                            | b"GdFl"
+                            | b"PtFl"
+                            | b"artb"
+                            | b"artd"
+                            | b"abdd"
+                            | b"lyid"
+                            | b"lnsr"
+                            | b"shmd"
+                            | b"fxid"
+                            | b"FEid"
+                    );
+                    if should_preserve {
+                        source_tags.push((key, bdata.to_vec()));
+                    }
                     match &key {
                         b"luni" if bdata.len() >= 4 => {
                             let n_chars =
@@ -2433,7 +2750,7 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                             locks.lock_position |= (bits & (1 << 2)) != 0;
                             locks.lock_all |= (bits & (1 << 31)) != 0;
                         }
-                        b"lsct" if bdata.len() >= 4 => {
+                        b"lsct" | b"lsdk" if bdata.len() >= 4 => {
                             let kind = u32::from_be_bytes([bdata[0], bdata[1], bdata[2], bdata[3]]);
                             let gkey = if bdata.len() >= 12 && &bdata[4..8] == b"8BIM" {
                                 Some([bdata[8], bdata[9], bdata[10], bdata[11]])
@@ -2441,6 +2758,9 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                                 None
                             };
                             section_divider = Some((kind, gkey));
+                        }
+                        b"artb" => {
+                            artboard_rect = decode_artb_rect(bdata);
                         }
                         b"SoCo" => {
                             if let Some(px) = decode_soco_color(bdata) {
@@ -2550,6 +2870,8 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                     blend_clipped_as_group,
                     blend_interior_as_group,
                     restricted_channels,
+                    source_tags,
+                    artboard_rect,
                 });
             }
 
@@ -2609,6 +2931,18 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                         layer.blending.blend_clipped_as_group = rec.blend_clipped_as_group;
                         layer.blending.blend_interior_as_group = rec.blend_interior_as_group;
                         layer.blending.restricted_channels = rec.restricted_channels;
+                        layer.psd_source_tags = rec.source_tags;
+                        if let Some((ax, ay, aw, ah, abg)) = rec.artboard_rect {
+                            doc.artboards.push(Artboard {
+                                id,
+                                name: layer.name.clone(),
+                                x: ax,
+                                y: ay,
+                                width: aw,
+                                height: ah,
+                                background: abg,
+                            });
+                        }
                         if let Some((vpath, inv, dis)) = rec.vmsk_data {
                             layer.vector_mask_data =
                                 Some(Arc::new(build_vector_mask(vpath, inv, dis)));
@@ -2755,6 +3089,10 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 layer.blending.blend_clipped_as_group = rec.blend_clipped_as_group;
                 layer.blending.blend_interior_as_group = rec.blend_interior_as_group;
                 layer.blending.restricted_channels = rec.restricted_channels;
+                layer.psd_source_tags = rec.source_tags;
+                if layer.name == "Background" && built_reversed.is_empty() {
+                    // Track bottom-most Photoshop Background layer (re-checked after reverse below)
+                }
                 if let Some(bm) = BlendMode::from_psd_key(rec.blend_key) {
                     layer.blend_mode = bm;
                 }
@@ -2851,15 +3189,61 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
             }
             // Restore bottom-to-top order
             built_reversed.reverse();
+            if let Some(first) = built_reversed.first_mut() {
+                if first.name == "Background" && !merged_has_transparency {
+                    first.is_background = true;
+                }
+            }
             doc.layers = built_reversed;
             doc.active_layer_id = doc.layers.last().map(|l| l.id);
         }
-        r.pos = li_end.min(lm_end);
+        // Parse trailing Global Additional Layer Information blocks (`lnk2`, `lnkD`, `lnkE`,
+        // `FEid`, `FXid`, `Txt2`, `artd`, `abdd`, `Patt`, `FMsk`, `cinf`, etc.)
+        r.pos = orig_li_end.min(lm_end);
+        if r.pos + 4 <= lm_end {
+            let glm_len = r.read_u32()? as usize;
+            r.pos = (r.pos + glm_len).min(lm_end);
+            while r.pos + 12 <= lm_end {
+                let sig = r.read_bytes(4)?;
+                if sig != b"8BIM" && sig != b"8B64" {
+                    break;
+                }
+                let key: [u8; 4] = r.read_bytes(4)?.try_into().unwrap();
+                let use_64 = is_psb && (sig == b"8B64" || is_psb_64bit_tag(&key));
+                let blen = if use_64 {
+                    usize::try_from(r.read_u64()?)
+                        .map_err(|_| IoError::CorruptData("global tag length overflow".into()))?
+                } else {
+                    r.read_u32()? as usize
+                };
+                if r.pos + blen > lm_end {
+                    break;
+                }
+                let bdata = r.read_bytes(blen)?;
+                // Skip Lr16/Lr32 (already decoded into doc.layers)
+                if &key != b"Lr16" && &key != b"Lr32" {
+                    doc.psd_global_blocks.push((key, bdata.to_vec()));
+                }
+                let rem = blen % 4;
+                if rem != 0 {
+                    let pad = 4 - rem;
+                    if r.pos + pad <= lm_end {
+                        r.skip(pad)?;
+                    }
+                }
+            }
+        }
     }
     r.pos = lm_end;
 
-    // 5. If file had no layers (flat PSD), decode merged image data as Background layer
-    if doc.layers.is_empty() && r.remaining() >= 2 && width > 0 && height > 0 {
+    // 5. Decode Section 5 (Merged Image Data) whenever doc has no layers OR has extra Alpha/Spot channels
+    let base_merged_count = color_mode.color_channels() + usize::from(merged_has_transparency);
+    let extra_channel_count = (_channels as usize).saturating_sub(base_merged_count);
+    let need_merged_decode = (doc.layers.is_empty() || extra_channel_count > 0)
+        && r.remaining() >= 2
+        && width > 0
+        && height > 0;
+    if need_merged_decode {
         let comp = r.read_u16()?;
         let bps = match depth {
             PixelDepth::U8 => 1usize,
@@ -2868,18 +3252,12 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
         };
         let row_bytes = (width as usize) * bps;
         let ch_count = (_channels as usize).max(color_mode.color_channels());
-        let mut ch_map = std::collections::HashMap::new();
+        let mut raw_planes: Vec<Vec<u8>> = Vec::with_capacity(ch_count);
         match comp {
             0 => {
                 let plane_bytes = row_bytes * (height as usize);
-                for c in 0..ch_count {
-                    let data = r.read_bytes(plane_bytes)?.to_vec();
-                    let cid = if c < color_mode.color_channels() {
-                        c as i16
-                    } else {
-                        -1
-                    };
-                    ch_map.insert(cid, data);
+                for _ in 0..ch_count {
+                    raw_planes.push(r.read_bytes(plane_bytes)?.to_vec());
                 }
             }
             1 => {
@@ -2894,19 +3272,14 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                     row_lens.push(len);
                 }
                 let mut row_idx = 0;
-                for c in 0..ch_count {
+                for _ in 0..ch_count {
                     let mut plane = Vec::with_capacity(row_bytes * height as usize);
                     for _ in 0..height as usize {
                         let raw_row = r.read_bytes(row_lens[row_idx])?;
                         row_idx += 1;
                         plane.extend_from_slice(&packbits_decode_row(raw_row, row_bytes)?);
                     }
-                    let cid = if c < color_mode.color_channels() {
-                        c as i16
-                    } else {
-                        -1
-                    };
-                    ch_map.insert(cid, plane);
+                    raw_planes.push(plane);
                 }
             }
             other => {
@@ -2915,8 +3288,48 @@ pub fn decode_psd(bytes: &[u8], name: impl Into<String>) -> IoResult<Document> {
                 )))
             }
         }
-        let bg = assemble_surface_from_planes(width, height, color_mode, depth, &ch_map)?;
-        doc.add_background_layer(bg);
+        if doc.layers.is_empty() {
+            let mut ch_map = std::collections::HashMap::new();
+            for (c, plane) in raw_planes
+                .iter()
+                .enumerate()
+                .take(color_mode.color_channels())
+            {
+                ch_map.insert(c as i16, plane.clone());
+            }
+            if merged_has_transparency && raw_planes.len() > color_mode.color_channels() {
+                ch_map.insert(-1, raw_planes[color_mode.color_channels()].clone());
+            }
+            let bg = assemble_surface_from_planes(width, height, color_mode, depth, &ch_map)?;
+            doc.add_background_layer(bg);
+        }
+        // Extract extra Alpha & Spot Channels beyond base color (+ optional merged transparency)
+        let names = if !alpha_names_1045.is_empty() {
+            &alpha_names_1045
+        } else {
+            &alpha_names_1006
+        };
+        let extra_start = base_merged_count;
+        for (i, plane) in raw_planes.iter().skip(extra_start).enumerate() {
+            let ch_name = names
+                .get(i)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("Alpha {}", i + 1));
+            let (is_spot, color, opacity) = display_info.get(i).copied().unwrap_or((
+                false,
+                Pixel::new(1.0, 0.0, 0.0, 1.0),
+                0.5,
+            ));
+            let data = scalar_plane_to_surface(plane, width, height, depth, color_encoding);
+            doc.alpha_channels.push(AlphaChannel {
+                name: ch_name,
+                is_spot,
+                color,
+                opacity,
+                data: Arc::new(data),
+            });
+        }
     }
 
     doc.sync_next_layer_id();

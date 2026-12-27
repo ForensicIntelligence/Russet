@@ -183,13 +183,23 @@ jobs:
           EOF
             codesign --force --deep --sign - "$APP"
             ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/Russet-${TAG}-${{ matrix.label }}.app.zip"
-            rm -rf "$APP"
-            (cd dist && shasum -a 256 "Russet-${TAG}-${{ matrix.label }}.app.zip" "russet-${{ matrix.label }}" > "SHA256SUMS-${{ matrix.label }}.txt")
+            DMG_STAGE="$(mktemp -d)"
+            cp -R "$APP" "$DMG_STAGE/Russet.app"
+            ln -s /Applications "$DMG_STAGE/Applications"
+            hdiutil create -volname "Russet ${TAG}" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/Russet-${TAG}-${{ matrix.label }}.dmg"
+            rm -rf "$DMG_STAGE" "$APP"
+            (cd dist && shasum -a 256 "Russet-${TAG}-${{ matrix.label }}.dmg" "Russet-${TAG}-${{ matrix.label }}.app.zip" "russet-${{ matrix.label }}" > "SHA256SUMS-${{ matrix.label }}.txt")
           elif [[ "${{ matrix.platform }}" == "windows" ]]; then
             cp "crates/russet-app/assets/russet.ico" "dist/russet.ico"
             pwsh -NoProfile -Command "Compress-Archive -Force -Path 'dist/russet-${{ matrix.label }}.exe','dist/russet.ico' -DestinationPath 'dist/Russet-${TAG}-${{ matrix.label }}.zip'"
+            WIN_ARCH="x64"
+            if [[ "${{ matrix.label }}" == *"arm64"* ]]; then WIN_ARCH="arm64"; fi
+            if command -v iscc >/dev/null 2>&1 || [[ -x "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]]; then
+              ISCC_BIN="$(command -v iscc || echo '/c/Program Files (x86)/Inno Setup 6/ISCC.exe')"
+              "$ISCC_BIN" "/DAppVersion=${TAG#v}" "/DAppArch=${WIN_ARCH}" "/DBinaryPath=..\\..\\dist\\russet-${{ matrix.label }}.exe" "packaging\\windows\\russet.iss"
+            fi
             rm -f "dist/russet.ico"
-            (cd dist && sha256sum "Russet-${TAG}-${{ matrix.label }}.zip" "russet-${{ matrix.label }}.exe" > "SHA256SUMS-${{ matrix.label }}.txt")
+            (cd dist && sha256sum "Russet-${TAG}-${{ matrix.label }}.zip" "russet-${{ matrix.label }}.exe" Russet-*-setup.exe 2>/dev/null > "SHA256SUMS-${{ matrix.label }}.txt" || sha256sum "Russet-${TAG}-${{ matrix.label }}.zip" "russet-${{ matrix.label }}.exe" > "SHA256SUMS-${{ matrix.label }}.txt")
           else
             chmod +x "dist/russet-${{ matrix.label }}"
             cp "crates/russet-app/assets/russet_icon_256.png" "dist/russet.png"
@@ -204,8 +214,10 @@ jobs:
           Terminal=false
           EOF
             tar -C dist -czf "dist/Russet-${TAG}-${{ matrix.label }}.tar.gz" "russet-${{ matrix.label }}" "russet.png" "russet.desktop"
+            chmod +x packaging/linux/build-deb-and-appimage.sh
+            packaging/linux/build-deb-and-appimage.sh "${TAG#v}" "${{ matrix.label }}" "$BIN" dist
             rm -f "dist/russet.png" "dist/russet.desktop"
-            (cd dist && sha256sum "Russet-${TAG}-${{ matrix.label }}.tar.gz" "russet-${{ matrix.label }}" > "SHA256SUMS-${{ matrix.label }}.txt")
+            (cd dist && sha256sum "Russet-${TAG}-${{ matrix.label }}.tar.gz" "russet-${{ matrix.label }}" *.deb *.AppImage 2>/dev/null > "SHA256SUMS-${{ matrix.label }}.txt" || sha256sum "Russet-${TAG}-${{ matrix.label }}.tar.gz" "russet-${{ matrix.label }}" *.deb > "SHA256SUMS-${{ matrix.label }}.txt")
           fi
       - uses: actions/upload-artifact@v4
         with:
@@ -297,8 +309,12 @@ jobs:
           codesign --force --deep --sign - "dist/Russet.app"
           codesign --verify --deep --strict "dist/Russet.app"
           ditto -c -k --sequesterRsrc --keepParent "dist/Russet.app" "dist/Russet-${TAG}-macos-universal.app.zip"
-          rm -rf "dist/Russet.app"
-          (cd dist && shasum -a 256 "Russet-${TAG}-macos-universal.app.zip" > "SHA256SUMS-macos-universal.txt")
+          DMG_STAGE="$(mktemp -d)"
+          cp -R "dist/Russet.app" "$DMG_STAGE/Russet.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "Russet ${TAG}" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/Russet-${TAG}-macos-universal.dmg"
+          rm -rf "$DMG_STAGE" "dist/Russet.app"
+          (cd dist && shasum -a 256 "Russet-${TAG}-macos-universal.dmg" "Russet-${TAG}-macos-universal.app.zip" > "SHA256SUMS-macos-universal.txt")
       - uses: actions/upload-artifact@v4
         with:
           name: russet-macos-universal
@@ -324,7 +340,8 @@ jobs:
           cd release-assets
           cat SHA256SUMS-*.txt | sort -u > SHA256SUMS.txt
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "Russet $TAG — Photato on Rust" --generate-notes
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "Russet $TAG (Photato on Rust)" --generate-notes
           fi
+          shopt -s nullglob
           gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
-            *.zip *.tar.gz russet-macos-* russet-linux-* russet-windows-*.exe SHA256SUMS.txt
+            *.dmg *.zip *.tar.gz *.deb *.AppImage russet-macos-* russet-linux-* russet-windows-*.exe Russet-*-setup.exe SHA256SUMS.txt

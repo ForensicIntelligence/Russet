@@ -25,11 +25,99 @@ use crate::tools::{Modifiers, SelectionCombineMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransformHandle {
-    Corner(usize),        // 0=TL, 1=TR, 2=BR, 3=BL
-    Edge(usize),          // 0=Top, 1=Right, 2=Bottom, 3=Left
-    DistortCorner(usize), // Cmd+Drag corner for skew/distort/perspective
+    Corner(usize),            // 0=TL, 1=TR, 2=BR, 3=BL
+    Edge(usize),              // 0=Top, 1=Right, 2=Bottom, 3=Left
+    DistortCorner(usize),     // Cmd+Drag corner for free Distort
+    PerspectiveCorner(usize), // Cmd+Alt+Shift+Drag corner for symmetric Perspective
+    SkewEdge(usize),          // Cmd+Drag edge midpoint for parallel Skew
+    WarpControl(usize),       // 0..16 4x4 Split-Grid Bicubic Bézier Warp control point
     Rotate,
     Body,
+}
+
+/// 4×4 Bicubic Bézier Warp Grid (16 control points in row-major `[row * 4 + col]`),
+/// matching Photoshop's Free Transform -> Warp mesh & split-grid handles.
+#[derive(Debug, Clone)]
+pub struct WarpGrid4x4 {
+    pub points: [Point2; 16],
+}
+
+impl WarpGrid4x4 {
+    pub fn from_quad(corners: &[Point2; 4]) -> Self {
+        let mut pts = [Point2::default(); 16];
+        for r in 0..4 {
+            let v = r as f32 / 3.0;
+            for c in 0..4 {
+                let u = c as f32 / 3.0;
+                let top_x = corners[0].x * (1.0 - u) + corners[1].x * u;
+                let top_y = corners[0].y * (1.0 - u) + corners[1].y * u;
+                let bot_x = corners[3].x * (1.0 - u) + corners[2].x * u;
+                let bot_y = corners[3].y * (1.0 - u) + corners[2].y * u;
+                pts[r * 4 + c] =
+                    Point2::new(top_x * (1.0 - v) + bot_x * v, top_y * (1.0 - v) + bot_y * v);
+            }
+        }
+        Self { points: pts }
+    }
+
+    #[inline]
+    fn bernstein3(t: f32) -> [f32; 4] {
+        let u = 1.0 - t;
+        [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t]
+    }
+
+    /// Evaluates the bicubic Bézier surface `S(u, v)` for `(u, v) in [0, 1]^2`.
+    pub fn eval(&self, u: f32, v: f32) -> Point2 {
+        let bu = Self::bernstein3(u);
+        let bv = Self::bernstein3(v);
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        for (r, &bvr) in bv.iter().enumerate() {
+            for (c, &buc) in bu.iter().enumerate() {
+                let w = bvr * buc;
+                let p = self.points[r * 4 + c];
+                x += p.x * w;
+                y += p.y * w;
+            }
+        }
+        Point2::new(x, y)
+    }
+
+    /// Inverts `S(u, v) = target` via 5 damped Newton-Raphson iterations for crisp pixel sampling.
+    pub fn invert(&self, target: Point2) -> Option<(f32, f32)> {
+        let mut u = 0.5f32;
+        let mut v = 0.5f32;
+        let eps = 1e-3f32;
+        for _ in 0..6 {
+            let p = self.eval(u, v);
+            let ex = p.x - target.x;
+            let ey = p.y - target.y;
+            if ex * ex + ey * ey < 1e-4 {
+                return Some((u, v));
+            }
+            let pu = self.eval((u + eps).min(1.0), v);
+            let pv = self.eval(u, (v + eps).min(1.0));
+            let j00 = (pu.x - p.x) / eps;
+            let j10 = (pu.y - p.y) / eps;
+            let j01 = (pv.x - p.x) / eps;
+            let j11 = (pv.y - p.y) / eps;
+            let det = j00 * j11 - j01 * j10;
+            if det.abs() < 1e-7 {
+                break;
+            }
+            u = (u - (j11 * ex - j01 * ey) / det).clamp(-0.05, 1.05);
+            v = (v - (-j10 * ex + j00 * ey) / det).clamp(-0.05, 1.05);
+        }
+        let p = self.eval(u, v);
+        if (p.x - target.x).hypot(p.y - target.y) <= 1.5
+            && (0.0..=1.0).contains(&u)
+            && (0.0..=1.0).contains(&v)
+        {
+            Some((u, v))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,9 +130,15 @@ pub struct FreeTransformState {
     pub orig_bounds: Rect2,
     /// Current 4 quad corners in canvas coordinates `[TL, TR, BR, BL]`.
     pub corners: [Point2; 4],
+    /// Optional 4×4 Bicubic Bézier Warp mesh (active when in Warp mode).
+    pub warp_grid: Option<WarpGrid4x4>,
+    /// Active Smart-Guide snap line highlights (horizontal/vertical canvas coords).
+    pub active_snap_x: Option<f32>,
+    pub active_snap_y: Option<f32>,
     pub drag_handle: Option<TransformHandle>,
     pub drag_start_pt: Point2,
     pub drag_start_corners: [Point2; 4],
+    pub drag_start_warp: Option<[Point2; 16]>,
 }
 
 impl FreeTransformState {
@@ -77,11 +171,77 @@ impl FreeTransformState {
         (w, h, deg)
     }
 
+    pub fn toggle_warp_mode(&mut self) {
+        if self.warp_grid.is_some() {
+            self.warp_grid = None;
+        } else {
+            self.warp_grid = Some(WarpGrid4x4::from_quad(&self.corners));
+        }
+    }
+
+    /// Snaps a dragged point to canvas edges, center axes, and user guides within `tol_px`.
+    pub fn snap_point(
+        &mut self,
+        pt: Point2,
+        doc_w: f32,
+        doc_h: f32,
+        guides: &[russet_core::Guide],
+        tol_px: f32,
+    ) -> Point2 {
+        let mut sx = pt.x;
+        let mut sy = pt.y;
+        self.active_snap_x = None;
+        self.active_snap_y = None;
+        let mut x_targets = vec![0.0, doc_w * 0.5, doc_w];
+        let mut y_targets = vec![0.0, doc_h * 0.5, doc_h];
+        for g in guides {
+            match *g {
+                russet_core::Guide::Vertical(gx) => x_targets.push(gx),
+                russet_core::Guide::Horizontal(gy) => y_targets.push(gy),
+            }
+        }
+        for tx in x_targets {
+            if (pt.x - tx).abs() <= tol_px {
+                sx = tx;
+                self.active_snap_x = Some(tx);
+                break;
+            }
+        }
+        for ty in y_targets {
+            if (pt.y - ty).abs() <= tol_px {
+                sy = ty;
+                self.active_snap_y = Some(ty);
+                break;
+            }
+        }
+        Point2::new(sx, sy)
+    }
+
     pub fn hit_test(&self, pt: Point2, zoom: f32, cmd_held: bool) -> TransformHandle {
+        self.hit_test_with_mods(
+            pt,
+            zoom,
+            Modifiers {
+                cmd: cmd_held,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn hit_test_with_mods(&self, pt: Point2, zoom: f32, mods: Modifiers) -> TransformHandle {
         let tol = (10.0 / zoom.max(0.05)).max(4.0);
+        if let Some(ref grid) = self.warp_grid {
+            for (i, &cp) in grid.points.iter().enumerate() {
+                if pt.distance(cp) <= tol {
+                    return TransformHandle::WarpControl(i);
+                }
+            }
+        }
         for (i, &c) in self.corners.iter().enumerate() {
             if pt.distance(c) <= tol {
-                return if cmd_held {
+                return if mods.cmd && mods.alt && mods.shift {
+                    TransformHandle::PerspectiveCorner(i)
+                } else if mods.cmd {
                     TransformHandle::DistortCorner(i)
                 } else {
                     TransformHandle::Corner(i)
@@ -90,7 +250,11 @@ impl FreeTransformState {
         }
         for (i, &m) in self.edge_midpoints().iter().enumerate() {
             if pt.distance(m) <= tol {
-                return TransformHandle::Edge(i);
+                return if mods.cmd {
+                    TransformHandle::SkewEdge(i)
+                } else {
+                    TransformHandle::Edge(i)
+                };
             }
         }
         if point_in_quad(pt, &self.corners) {
@@ -122,6 +286,62 @@ impl FreeTransformState {
             TransformHandle::DistortCorner(idx) => {
                 self.corners = sc;
                 self.corners[idx] = Point2::new(sc[idx].x + dx, sc[idx].y + dy);
+            }
+            TransformHandle::PerspectiveCorner(idx) => {
+                // Symmetric opposite-corner perspective taper along the dominant axis
+                self.corners = sc;
+                if dx.abs() >= dy.abs() {
+                    let paired = match idx {
+                        0 => 1,
+                        1 => 0,
+                        2 => 3,
+                        _ => 2,
+                    };
+                    self.corners[idx] = Point2::new(sc[idx].x + dx, sc[idx].y);
+                    self.corners[paired] = Point2::new(sc[paired].x - dx, sc[paired].y);
+                } else {
+                    let paired = match idx {
+                        0 => 3,
+                        3 => 0,
+                        1 => 2,
+                        _ => 1,
+                    };
+                    self.corners[idx] = Point2::new(sc[idx].x, sc[idx].y + dy);
+                    self.corners[paired] = Point2::new(sc[paired].x, sc[paired].y - dy);
+                }
+            }
+            TransformHandle::SkewEdge(edge_idx) => {
+                // Parallel edge shear (Top=0, Right=1, Bottom=2, Left=3)
+                self.corners = sc;
+                match edge_idx {
+                    0 => {
+                        self.corners[0].x += dx;
+                        self.corners[1].x += dx;
+                    }
+                    2 => {
+                        self.corners[2].x += dx;
+                        self.corners[3].x += dx;
+                    }
+                    1 => {
+                        self.corners[1].y += dy;
+                        self.corners[2].y += dy;
+                    }
+                    _ => {
+                        self.corners[0].y += dy;
+                        self.corners[3].y += dy;
+                    }
+                }
+            }
+            TransformHandle::WarpControl(idx) => {
+                if let (Some(ref mut grid), Some(ref start_pts)) =
+                    (&mut self.warp_grid, &self.drag_start_warp)
+                {
+                    grid.points = *start_pts;
+                    if idx < 16 {
+                        grid.points[idx] =
+                            Point2::new(start_pts[idx].x + dx, start_pts[idx].y + dy);
+                    }
+                }
             }
             TransformHandle::Rotate => {
                 let a0 = (start.y - center.y).atan2(start.x - center.x);
@@ -273,6 +493,64 @@ impl FreeTransformState {
             (self.corners[2].x as f64, self.corners[2].y as f64),
             (self.corners[3].x as f64, self.corners[3].y as f64),
         ];
+        // If 4×4 Split-Grid Bicubic Bézier Warp mode is active, sample via Newton-inverted warp surface!
+        if let Some(ref grid) = self.warp_grid {
+            let mut out = vec![0u8; (doc_w as usize) * (doc_h as usize) * 4];
+            let mut min_x = doc_w as f32;
+            let mut min_y = doc_h as f32;
+            let mut max_x = 0.0f32;
+            let mut max_y = 0.0f32;
+            for p in &grid.points {
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+            let x0 = (min_x.floor() as i32).clamp(0, doc_w as i32) as u32;
+            let y0 = (min_y.floor() as i32).clamp(0, doc_h as i32) as u32;
+            let x1 = (max_x.ceil() as i32).clamp(0, doc_w as i32) as u32;
+            let y1 = (max_y.ceil() as i32).clamp(0, doc_h as i32) as u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if let Some((u, v)) = grid.invert(Point2::new(x as f32 + 0.5, y as f32 + 0.5)) {
+                        let sx = (bx + u * bw - 0.5).clamp(0.0, (sw - 1).max(0) as f32);
+                        let sy = (by + v * bh - 0.5).clamp(0.0, (sh - 1).max(0) as f32);
+                        let ix = sx.floor() as i32;
+                        let iy = sy.floor() as i32;
+                        let fx = sx - ix as f32;
+                        let fy = sy - iy as f32;
+                        let sample = |xx: i32, yy: i32| -> [f32; 4] {
+                            let cx = xx.clamp(0, sw - 1) as u32;
+                            let cy = yy.clamp(0, sh - 1) as u32;
+                            let o = ((cy * sw as u32 + cx) as usize) * 4;
+                            [
+                                sb[o] as f32,
+                                sb[o + 1] as f32,
+                                sb[o + 2] as f32,
+                                sb[o + 3] as f32,
+                            ]
+                        };
+                        let p00 = sample(ix, iy);
+                        let p10 = sample(ix + 1, iy);
+                        let p01 = sample(ix, iy + 1);
+                        let p11 = sample(ix + 1, iy + 1);
+                        let w00 = (1.0 - fx) * (1.0 - fy);
+                        let w10 = fx * (1.0 - fy);
+                        let w01 = (1.0 - fx) * fy;
+                        let w11 = fx * fy;
+                        let dp = ((y * doc_w + x) as usize) * 4;
+                        for ch in 0..4 {
+                            out[dp + ch] =
+                                (p00[ch] * w00 + p10[ch] * w10 + p01[ch] * w01 + p11[ch] * w11)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            return Surface::from_rgba8(doc_w, doc_h, out).unwrap_or(src);
+        }
+
         let Some(inv_h) = solve_homography(dst_quad, src_quad) else {
             return src;
         };
@@ -351,6 +629,19 @@ pub struct TypeEditState {
     pub tab_idx: usize,
     pub layer_id: LayerId,
     pub cursor_char: usize,
+    /// Optional selection anchor char index (when `Some(a)` and `a != cursor_char`, range is selected).
+    pub selection_anchor: Option<usize>,
+}
+
+impl TypeEditState {
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        let a = self.selection_anchor?;
+        if a == self.cursor_char {
+            None
+        } else {
+            Some((a.min(self.cursor_char), a.max(self.cursor_char)))
+        }
+    }
 }
 
 // ============================================================================
@@ -373,6 +664,8 @@ pub struct PenPathState {
     pub selected_knot: Option<usize>,
     pub drag: Option<PenDragKind>,
     pub drag_prev: Point2,
+    /// Live cursor position for Photoshop's Pen Tool Rubber-Band cubic Bézier preview.
+    pub hover_pt: Option<Point2>,
 }
 
 impl PenPathState {
@@ -382,6 +675,24 @@ impl PenPathState {
         }
         let sp = SubPath::new(self.knots.clone(), self.closed);
         flatten_subpath(&sp, 1.5)
+            .into_iter()
+            .map(|p| Point2::new(p[0], p[1]))
+            .collect()
+    }
+
+    /// Computes live rubber-band cubic Bézier preview curve from the last anchor + outgoing handle
+    /// to the current hovered cursor position (matching Photoshop's Pen "Rubber Band" option).
+    pub fn rubber_band_preview_points(&self) -> Vec<Point2> {
+        if self.closed || self.knots.is_empty() {
+            return Vec::new();
+        }
+        let Some(hpt) = self.hover_pt else {
+            return Vec::new();
+        };
+        let last = *self.knots.last().unwrap();
+        let preview_end = BezierKnot::corner(hpt.x, hpt.y);
+        let sp = SubPath::new(vec![last, preview_end], false);
+        flatten_subpath(&sp, 2.0)
             .into_iter()
             .map(|p| Point2::new(p[0], p[1]))
             .collect()
@@ -440,9 +751,13 @@ impl RussetSession {
             orig_offset: (ox, oy),
             orig_bounds: bounds,
             corners,
+            warp_grid: None,
+            active_snap_x: None,
+            active_snap_y: None,
             drag_handle: None,
             drag_start_pt: Point2::default(),
             drag_start_corners: corners,
+            drag_start_warp: None,
         });
         self.free_transform_active = true;
         self.status_message =
@@ -540,6 +855,7 @@ impl RussetSession {
                         tab_idx,
                         layer_id: lid,
                         cursor_char: len,
+                        selection_anchor: None,
                     });
                     self.status_message =
                         "Editing Type layer (type directly, Esc or ⌘Enter to commit)".into();
@@ -582,6 +898,7 @@ impl RussetSession {
             tab_idx,
             layer_id: new_id,
             cursor_char: 0,
+            selection_anchor: None,
         });
         self.status_message = "Type directly on canvas (Esc or ⌘Enter to commit)".into();
     }
@@ -635,6 +952,10 @@ impl RussetSession {
     }
 
     pub fn type_edit_move_cursor(&mut self, delta: isize) -> bool {
+        self.type_edit_move_cursor_ext(delta, false)
+    }
+
+    pub fn type_edit_move_cursor_ext(&mut self, delta: isize, extend_selection: bool) -> bool {
         let Some(te) = self.type_edit.as_mut() else {
             return false;
         };
@@ -642,7 +963,79 @@ impl RussetSession {
             if let Some(LayerContent::Text(ref td)) = tab.doc.layer(te.layer_id).map(|l| &l.content)
             {
                 let max_c = td.text.chars().count() as isize;
+                if extend_selection {
+                    if te.selection_anchor.is_none() {
+                        te.selection_anchor = Some(te.cursor_char);
+                    }
+                } else {
+                    te.selection_anchor = None;
+                }
                 te.cursor_char = (te.cursor_char as isize + delta).clamp(0, max_c) as usize;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn type_edit_select_all(&mut self) -> bool {
+        let Some(te) = self.type_edit.as_mut() else {
+            return false;
+        };
+        if let Some(tab) = self.tabs.get(te.tab_idx) {
+            if let Some(LayerContent::Text(ref td)) = tab.doc.layer(te.layer_id).map(|l| &l.content)
+            {
+                te.selection_anchor = Some(0);
+                te.cursor_char = td.text.chars().count();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Photoshop `Option+Left` / `Option+Right` live kerning/tracking adjustment (`±20` em units).
+    pub fn type_edit_adjust_tracking(&mut self, delta_em: f32) -> bool {
+        let Some(te) = self.type_edit.as_ref() else {
+            return false;
+        };
+        let (tab_idx, lid) = (te.tab_idx, te.layer_id);
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            let mut updated = None;
+            if let Some(layer) = tab.doc.layer_mut(lid) {
+                if let LayerContent::Text(ref mut td) = layer.content {
+                    td.tracking = (td.tracking + delta_em).clamp(-1000.0, 1000.0);
+                    updated = Some(td.tracking);
+                }
+            }
+            if let Some(val) = updated {
+                tab.doc.revision += 1;
+                tab.dirty = true;
+                self.status_message = format!("Type Tracking: {:+.0}", val);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Photoshop `Option+Up` / `Option+Down` live leading adjustment (`±2` pt).
+    pub fn type_edit_adjust_leading(&mut self, delta_pt: f32) -> bool {
+        let Some(te) = self.type_edit.as_ref() else {
+            return false;
+        };
+        let (tab_idx, lid) = (te.tab_idx, te.layer_id);
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            let mut updated = None;
+            if let Some(layer) = tab.doc.layer_mut(lid) {
+                if let LayerContent::Text(ref mut td) = layer.content {
+                    let cur = td.leading.unwrap_or(td.font_size_pt * 1.2);
+                    let next = (cur + delta_pt).clamp(4.0, 2000.0);
+                    td.leading = Some(next);
+                    updated = Some(next);
+                }
+            }
+            if let Some(val) = updated {
+                tab.doc.revision += 1;
+                tab.dirty = true;
+                self.status_message = format!("Type Leading: {:.1} pt", val);
                 return true;
             }
         }
@@ -1082,4 +1475,72 @@ fn solve_homography(src: [(f64, f64); 4], dst: [(f64, f64); 4]) -> Option<[f64; 
     Some([
         a[0][8], a[1][8], a[2][8], a[3][8], a[4][8], a[5][8], a[6][8], a[7][8], 1.0,
     ])
+}
+
+#[cfg(test)]
+mod wave3_gizmo_tests {
+    use super::*;
+
+    #[test]
+    fn free_transform_perspective_skew_warp_grid_snap_and_pen_rubber_band() {
+        let surf = Surface::filled(64, 64, [200, 80, 40, 255]);
+        let corners = [
+            Point2::new(16.0, 16.0),
+            Point2::new(48.0, 16.0),
+            Point2::new(48.0, 48.0),
+            Point2::new(16.0, 48.0),
+        ];
+        let mut ft = FreeTransformState {
+            tab_idx: 0,
+            layer_id: LayerId(1),
+            orig_surface: surf,
+            orig_offset: (0, 0),
+            orig_bounds: Rect2::new(16.0, 16.0, 32.0, 32.0),
+            corners,
+            warp_grid: None,
+            active_snap_x: None,
+            active_snap_y: None,
+            drag_handle: Some(TransformHandle::PerspectiveCorner(0)),
+            drag_start_pt: corners[0],
+            drag_start_corners: corners,
+            drag_start_warp: None,
+        };
+        // Perspective drag moves TL right by +6 and TR symmetrically left by -6
+        ft.update_drag(Point2::new(22.0, 16.0), Modifiers::default());
+        assert!((ft.corners[0].x - 22.0).abs() < 0.01);
+        assert!((ft.corners[1].x - 42.0).abs() < 0.01);
+
+        // Skew edge 0 shifts top edge horizontally
+        ft.drag_start_corners = corners;
+        ft.drag_handle = Some(TransformHandle::SkewEdge(0));
+        ft.drag_start_pt = Point2::new(32.0, 16.0);
+        ft.update_drag(Point2::new(40.0, 16.0), Modifiers::default());
+        assert!((ft.corners[0].x - 24.0).abs() < 0.01);
+        assert!((ft.corners[1].x - 56.0).abs() < 0.01);
+
+        // Smart guide / canvas center snapping
+        let snapped = ft.snap_point(Point2::new(30.5, 62.0), 64.0, 64.0, &[], 4.0);
+        assert!((snapped.x - 32.0).abs() < 0.01);
+        assert!((snapped.y - 64.0).abs() < 0.01);
+        assert_eq!(ft.active_snap_x, Some(32.0));
+        assert_eq!(ft.active_snap_y, Some(64.0));
+
+        // 4x4 Split-Grid Bicubic Bézier Warp mode renders cleanly
+        ft.corners = corners;
+        ft.toggle_warp_mode();
+        assert!(ft.warp_grid.is_some());
+        ft.warp_grid.as_mut().unwrap().points[5] = Point2::new(26.0, 22.0);
+        let warped = ft.render_preview(64, 64);
+        assert_eq!(warped.width(), 64);
+        assert!(warped.bytes().chunks_exact(4).any(|p| p[3] > 200));
+
+        // Pen tool rubber-band Bezier preview
+        let mut pen = PenPathState::default();
+        let mut k0 = BezierKnot::corner(10.0, 10.0);
+        k0.handle_out = [30.0, 10.0];
+        pen.knots.push(k0);
+        pen.hover_pt = Some(Point2::new(50.0, 40.0));
+        let rb = pen.rubber_band_preview_points();
+        assert!(rb.len() >= 2);
+    }
 }

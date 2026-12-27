@@ -1618,6 +1618,7 @@ pub fn decode_photato(bytes: &[u8]) -> IoResult<Document> {
             styles,
             color_label: l.color_label,
             group_expanded: l.group_expanded,
+            psd_source_tags: Vec::new(),
             psd_raster_cache: None,
             blending: LayerBlendingOptions {
                 fill_opacity: l.fill_opacity,

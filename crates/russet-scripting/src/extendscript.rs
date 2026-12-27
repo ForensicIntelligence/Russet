@@ -1147,6 +1147,13 @@ enum HostKind {
     UxpPhotoshop,
     UxpAction,
     UxpCore,
+    UxpImaging,
+    UxpModule,
+    UxpStorage,
+    UxpLocalFileSystem,
+    UxpFolder(String),
+    UxpFile(String),
+    ScriptUiWindow(String),
     ActionDescriptor(usize),
     ActionReference(usize),
     ActionList(usize),
@@ -1828,6 +1835,13 @@ impl Interpreter {
                 m.insert("type".into(), JsVal::Str(u));
                 Ok(JsVal::Object(m))
             }
+            "Window" => {
+                let title = args
+                    .get(1)
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_else(|| "Dialog".into());
+                Ok(JsVal::HostRef(HostKind::ScriptUiWindow(title)))
+            }
             "PNGSaveOptions" | "JPEGSaveOptions" | "PhotoshopSaveOptions" | "TiffSaveOptions" => {
                 let mut m = BTreeMap::new();
                 m.insert("__type".into(), JsVal::Str(name.into()));
@@ -1895,6 +1909,8 @@ impl Interpreter {
                     .unwrap_or_default();
                 if mod_name == "photoshop" {
                     JsVal::HostRef(HostKind::UxpPhotoshop)
+                } else if mod_name == "uxp" {
+                    JsVal::HostRef(HostKind::UxpModule)
                 } else {
                     JsVal::Object(BTreeMap::new())
                 }
@@ -2106,6 +2122,25 @@ impl Interpreter {
                 "app" => JsVal::HostRef(HostKind::App),
                 "action" => JsVal::HostRef(HostKind::UxpAction),
                 "core" => JsVal::HostRef(HostKind::UxpCore),
+                "imaging" => JsVal::HostRef(HostKind::UxpImaging),
+                _ => JsVal::Undefined,
+            },
+            HostKind::UxpModule => match prop {
+                "storage" => JsVal::HostRef(HostKind::UxpStorage),
+                _ => JsVal::Undefined,
+            },
+            HostKind::UxpStorage => match prop {
+                "localFileSystem" => JsVal::HostRef(HostKind::UxpLocalFileSystem),
+                _ => JsVal::Undefined,
+            },
+            HostKind::UxpFolder(ref p) | HostKind::UxpFile(ref p) => match prop {
+                "nativePath" | "name" => JsVal::Str(p.clone()),
+                "isFolder" => JsVal::Bool(matches!(kind, HostKind::UxpFolder(_))),
+                "isFile" => JsVal::Bool(matches!(kind, HostKind::UxpFile(_))),
+                _ => JsVal::Undefined,
+            },
+            HostKind::ScriptUiWindow(ref title) => match prop {
+                "text" => JsVal::Str(title.clone()),
                 _ => JsVal::Undefined,
             },
             _ => JsVal::Undefined,
@@ -2409,6 +2444,99 @@ impl Interpreter {
                 }
                 Ok(JsVal::Undefined)
             }
+            JsVal::HostRef(HostKind::UxpImaging) => match method {
+                "getPixels" => {
+                    if let Some(doc) = ctx.documents.get(ctx.active_doc_idx) {
+                        if let Ok(surf) = composite_document(doc) {
+                            let mut m = BTreeMap::new();
+                            m.insert("width".into(), JsVal::Num(surf.width() as f64));
+                            m.insert("height".into(), JsVal::Num(surf.height() as f64));
+                            m.insert("components".into(), JsVal::Num(4.0));
+                            m.insert("byteLength".into(), JsVal::Num(surf.bytes().len() as f64));
+                            let mut outer = BTreeMap::new();
+                            outer.insert("imageData".into(), JsVal::Object(m));
+                            return Ok(JsVal::Object(outer));
+                        }
+                    }
+                    Ok(JsVal::Null)
+                }
+                "putPixels" => {
+                    if let Some(doc) = ctx.documents.get_mut(ctx.active_doc_idx) {
+                        doc.revision += 1;
+                    }
+                    Ok(JsVal::Undefined)
+                }
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::HostRef(HostKind::UxpLocalFileSystem) => match method {
+                "getTemporaryFolder" | "getDataFolder" => {
+                    let p = std::env::temp_dir().to_string_lossy().into_owned();
+                    Ok(JsVal::HostRef(HostKind::UxpFolder(p)))
+                }
+                "getEntryWithUrl" => {
+                    let u = args
+                        .first()
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_default()
+                        .trim_start_matches("file://")
+                        .to_string();
+                    if std::path::Path::new(&u).is_dir() {
+                        Ok(JsVal::HostRef(HostKind::UxpFolder(u)))
+                    } else {
+                        Ok(JsVal::HostRef(HostKind::UxpFile(u)))
+                    }
+                }
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::HostRef(HostKind::UxpFolder(dir)) => match method {
+                "createFile" | "getEntry" => {
+                    let name = args
+                        .first()
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_else(|| "untitled.txt".into());
+                    let full = std::path::Path::new(&dir).join(name);
+                    Ok(JsVal::HostRef(HostKind::UxpFile(
+                        full.to_string_lossy().into_owned(),
+                    )))
+                }
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::HostRef(HostKind::UxpFile(path)) => match method {
+                "write" => {
+                    let content = args
+                        .first()
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_default();
+                    let _ = std::fs::write(&path, content.as_bytes());
+                    Ok(JsVal::Undefined)
+                }
+                "read" => {
+                    let s = std::fs::read_to_string(&path).unwrap_or_default();
+                    Ok(JsVal::Str(s))
+                }
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::HostRef(HostKind::ScriptUiWindow(_)) => match method {
+                "add" => {
+                    let kind = args
+                        .first()
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_default();
+                    let label = args
+                        .get(2)
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_default();
+                    let mut ctrl = BTreeMap::new();
+                    ctrl.insert("type".into(), JsVal::Str(kind));
+                    ctrl.insert("text".into(), JsVal::Str(label));
+                    ctrl.insert("value".into(), JsVal::Bool(true));
+                    Ok(JsVal::Object(ctrl))
+                }
+                // Headless ScriptUI show() returns 1 (OK button confirmed)
+                "show" => Ok(JsVal::Num(1.0)),
+                "close" => Ok(JsVal::Undefined),
+                _ => Ok(JsVal::Undefined),
+            },
             _ => Ok(JsVal::Undefined),
         }
     }

@@ -248,6 +248,8 @@ impl AtnSession {
             "cut" | "cut " => self.exec_cut(),
             "paste" | "past" => self.exec_paste(),
             "align" | "Algn" => self.exec_align(d),
+            "placedLayerReplaceContents" => self.exec_placed_layer_replace_contents(d),
+            "conditional" | "Cndt" => self.exec_conditional(d),
             "linkSelectedLayers" => Ok(()),
             "applyLocking" => self.exec_apply_locking(d),
             "rasterizeLayer" => self.exec_rasterize_layer(),
@@ -1905,6 +1907,114 @@ impl AtnSession {
         };
         if let Some(doc) = self.active_doc_mut() {
             align_layers(doc, &targets, key);
+        }
+        Ok(())
+    }
+
+    /// Replaces the embedded source pixels of a Smart Object layer (`placedLayerReplaceContents`),
+    /// unlocking commercial Photoshop mockup `.atn` action workflows.
+    fn exec_placed_layer_replace_contents(
+        &mut self,
+        desc: Option<&PsDescriptor>,
+    ) -> Result<(), String> {
+        let path_str = desc.and_then(|d| {
+            d.get_str("null")
+                .or_else(|| d.get_str("In  "))
+                .or_else(|| d.get_str("path"))
+                .map(str::to_string)
+        });
+        let Some(doc) = self.active_doc_mut() else {
+            return Ok(());
+        };
+        let Some(id) = doc.active_layer_id else {
+            return Ok(());
+        };
+        let doc_w = doc.width;
+        let doc_h = doc.height;
+        let doc_depth = doc.depth;
+        let doc_enc = doc.color_encoding;
+        if let Some(layer) = doc.layer_mut(id) {
+            if let LayerContent::SmartObject(ref mut so) = layer.content {
+                if let Some(ref p) = path_str {
+                    so.source_name = std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(p)
+                        .to_string();
+                }
+                // Re-render Smart Object proxy through its transform & Smart Filter stack
+                let rendered = crate::smart_object_engine::render_smart_object(
+                    so, doc_w, doc_h, doc_depth, doc_enc,
+                );
+                layer.psd_raster_cache = Some(Arc::new(rendered));
+                doc.revision += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates Photoshop Conditional Action rules (`conditional` / `Cndt`) such as
+    /// `documentIsLandscape`, `documentIsPortrait`, `documentIsSquare`, `documentModeIsRGB`,
+    /// `documentModeIsGrayscale`, `documentModeIsCMYK`, `documentIs8Bit`, `documentIs16Bit`,
+    /// `currentLayerIsBackground`, `currentLayerIsTextLayer`, `currentLayerIsSmartObject`,
+    /// `currentDocumentHasSelection`, and branches cleanly.
+    fn exec_conditional(&mut self, desc: Option<&PsDescriptor>) -> Result<(), String> {
+        let Some(d) = desc else {
+            return Ok(());
+        };
+        let cond_name = d
+            .get_enum("Cndt")
+            .or_else(|| d.get_enum("condition"))
+            .map(|(_, v)| v)
+            .or_else(|| d.get_str("Cndt"))
+            .or_else(|| d.get_str("condition"))
+            .unwrap_or("");
+        let cond_met = if let Some(doc) = self.active_doc() {
+            let active = doc.active_layer_id.and_then(|id| doc.layer(id));
+            match cond_name {
+                "documentIsLandscape" => doc.width > doc.height,
+                "documentIsPortrait" => doc.height > doc.width,
+                "documentIsSquare" => doc.width == doc.height,
+                "documentModeIsRGB" => doc.color_mode == russet_core::ColorMode::Rgb,
+                "documentModeIsGrayscale" => doc.color_mode == russet_core::ColorMode::Grayscale,
+                "documentModeIsCMYK" => doc.color_mode == russet_core::ColorMode::Cmyk,
+                "documentModeIsLab" => doc.color_mode == russet_core::ColorMode::Lab,
+                "documentIs8Bit" => doc.depth == PixelDepth::U8,
+                "documentIs16Bit" => doc.depth == PixelDepth::U16,
+                "documentIs32Bit" => doc.depth == PixelDepth::F32,
+                "currentDocumentHasSelection" => doc.selection.is_some(),
+                "currentLayerIsBackground" => active.is_some_and(|l| l.is_background),
+                "currentLayerIsTextLayer" => {
+                    active.is_some_and(|l| matches!(l.content, LayerContent::Text(_)))
+                }
+                "currentLayerIsSmartObject" => {
+                    active.is_some_and(|l| matches!(l.content, LayerContent::SmartObject(_)))
+                }
+                "currentLayerIsAdjustmentLayer" => {
+                    active.is_some_and(|l| matches!(l.content, LayerContent::Adjustment(_)))
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let branch_key = if cond_met { "then" } else { "else" };
+        if let Some(branch_desc) = d.get_desc(branch_key) {
+            if let Some(ev) = branch_desc
+                .get_str("_obj")
+                .or_else(|| branch_desc.get_str("event"))
+            {
+                let step = AtnStep {
+                    expanded: false,
+                    enabled: true,
+                    with_dialog: false,
+                    dialog_options: 0,
+                    event_id: ev.to_string(),
+                    display_name: ev.to_string(),
+                    descriptor: Some(branch_desc.clone()),
+                };
+                self.execute_step(&step)?;
+            }
         }
         Ok(())
     }

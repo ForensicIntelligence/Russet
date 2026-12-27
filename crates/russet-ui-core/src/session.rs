@@ -4064,9 +4064,10 @@ impl RussetSession {
                 let opacity = (dlg.float("opacity", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
                 let sel = self.active_tab_ref().and_then(|t| t.doc.selection.clone());
                 self.apply_active_layer_op("Stroke", move |_, s| {
-                    let mask = sel.as_deref().cloned().unwrap_or_else(|| {
-                        SelectionMask::full(s.width(), s.height())
-                    });
+                    let mask = sel
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_else(|| SelectionMask::full(s.width(), s.height()));
                     russet_imaging::atn_geometry::stroke_selection_surface(
                         s,
                         &mask,

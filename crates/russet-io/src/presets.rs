@@ -899,3 +899,352 @@ pub fn decode_pat(bytes: &[u8]) -> IoResult<Vec<PatternPreset>> {
     }
     Ok(out)
 }
+
+// ---------------------------------------------------------------------------
+// Adobe Color Book (`.acb` `8BCB` v1) Spot & Process Color Libraries
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcbColorSpace {
+    Rgb = 0,
+    Cmyk = 2,
+    Lab = 7,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorBookEntry {
+    pub name: String,
+    pub code: String,
+    pub rgb: [u8; 3],
+    pub color_space: AcbColorSpace,
+    pub raw_components: Vec<u8>,
+    pub is_spot: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdobeColorBook {
+    pub book_id: u16,
+    pub title: String,
+    pub prefix: String,
+    pub postfix: String,
+    pub description: String,
+    pub page_size: u16,
+    pub page_offset: u16,
+    pub color_space: AcbColorSpace,
+    pub is_spot_book: bool,
+    pub entries: Vec<ColorBookEntry>,
+}
+
+fn strip_adobe_loc_key(raw: String) -> String {
+    if let Some(rest) = raw.strip_prefix("$$$/") {
+        if let Some((_, rhs)) = rest.split_once('=') {
+            return rhs.to_string();
+        }
+    }
+    raw
+}
+
+fn acb_lab_to_srgb(l_byte: u8, a_byte: u8, b_byte: u8) -> [u8; 3] {
+    let l = (l_byte as f64) * 100.0 / 255.0;
+    let a = (a_byte as f64) - 128.0;
+    let b = (b_byte as f64) - 128.0;
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let finv = |t: f64| -> f64 {
+        let d = 6.0 / 29.0;
+        if t > d {
+            t * t * t
+        } else {
+            3.0 * d * d * (t - 4.0 / 29.0)
+        }
+    };
+    let x50 = 0.96422 * finv(fx);
+    let y50 = finv(fy);
+    let z50 = 0.82521 * finv(fz);
+    // D50 -> D65 Bradford -> linear sRGB
+    let rl = 3.1338561 * x50 - 1.6168667 * y50 - 0.4906146 * z50;
+    let gl = -0.9787684 * x50 + 1.9161415 * y50 + 0.0334540 * z50;
+    let bl = 0.0719453 * x50 - 0.2289914 * y50 + 1.4052427 * z50;
+    let to_u8 = |u: f64| -> u8 {
+        let c = u.clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
+    };
+    [to_u8(rl), to_u8(gl), to_u8(bl)]
+}
+
+/// Decodes an Adobe Photoshop `.acb` (`8BCB` v1) binary Color Book (RGB, CMYK, or Lab).
+pub fn decode_acb(bytes: &[u8]) -> IoResult<AdobeColorBook> {
+    if bytes.len() < 24 || &bytes[0..4] != b"8BCB" {
+        return Err(IoError::InvalidFormat(
+            "invalid .acb file: missing 8BCB signature".into(),
+        ));
+    }
+    let mut pos = 4usize;
+    let read_u16 = |p: &mut usize| -> IoResult<u16> {
+        let s = bytes
+            .get(*p..*p + 2)
+            .ok_or_else(|| IoError::CorruptData("ACB truncated".into()))?;
+        *p += 2;
+        Ok(u16::from_be_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |p: &mut usize| -> IoResult<u32> {
+        let s = bytes
+            .get(*p..*p + 4)
+            .ok_or_else(|| IoError::CorruptData("ACB truncated".into()))?;
+        *p += 4;
+        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_utf16 = |p: &mut usize| -> IoResult<String> {
+        let n = read_u32(p)? as usize;
+        let s = bytes
+            .get(*p..*p + n * 2)
+            .ok_or_else(|| IoError::CorruptData("ACB string truncated".into()))?;
+        *p += n * 2;
+        let mut units: Vec<u16> = s
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        Ok(String::from_utf16_lossy(&units))
+    };
+
+    let version = read_u16(&mut pos)?;
+    if version != 1 {
+        return Err(IoError::Unsupported(format!(
+            "unsupported .acb version {version}"
+        )));
+    }
+    let book_id = read_u16(&mut pos)?;
+    let title = strip_adobe_loc_key(read_utf16(&mut pos)?);
+    let prefix = strip_adobe_loc_key(read_utf16(&mut pos)?);
+    let postfix = strip_adobe_loc_key(read_utf16(&mut pos)?);
+    let description = strip_adobe_loc_key(read_utf16(&mut pos)?);
+    let count = read_u16(&mut pos)? as usize;
+    let page_size = read_u16(&mut pos)?;
+    let page_offset = read_u16(&mut pos)?;
+    let cs_raw = read_u16(&mut pos)?;
+    let color_space = match cs_raw {
+        0 => AcbColorSpace::Rgb,
+        2 => AcbColorSpace::Cmyk,
+        _ => AcbColorSpace::Lab,
+    };
+    let n_comp = if color_space == AcbColorSpace::Cmyk {
+        4
+    } else {
+        3
+    };
+    let is_spot_book = bytes
+        .len()
+        .checked_sub(4)
+        .is_some_and(|i| &bytes[i..] == b"spfl")
+        || bytes
+            .len()
+            .checked_sub(8)
+            .is_some_and(|i| &bytes[i..i + 4] == b"spfl")
+        || color_space == AcbColorSpace::Lab;
+
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let cname = read_utf16(&mut pos)?;
+        if pos + 6 + n_comp > bytes.len() {
+            break;
+        }
+        let code = String::from_utf8_lossy(&bytes[pos..pos + 6])
+            .trim()
+            .to_string();
+        pos += 6;
+        let comps = bytes[pos..pos + n_comp].to_vec();
+        pos += n_comp;
+        let rgb = match color_space {
+            AcbColorSpace::Rgb => [comps[0], comps[1], comps[2]],
+            AcbColorSpace::Cmyk => {
+                let c = 1.0 - comps[0] as f32 / 255.0;
+                let m = 1.0 - comps[1] as f32 / 255.0;
+                let y = 1.0 - comps[2] as f32 / 255.0;
+                let k = 1.0 - comps[3] as f32 / 255.0;
+                [
+                    ((1.0 - c) * (1.0 - k) * 255.0).round() as u8,
+                    ((1.0 - m) * (1.0 - k) * 255.0).round() as u8,
+                    ((1.0 - y) * (1.0 - k) * 255.0).round() as u8,
+                ]
+            }
+            AcbColorSpace::Lab => acb_lab_to_srgb(comps[0], comps[1], comps[2]),
+        };
+        let full_name = if cname.is_empty() {
+            code.clone()
+        } else {
+            format!("{prefix}{cname}{postfix}")
+        };
+        entries.push(ColorBookEntry {
+            name: full_name,
+            code,
+            rgb,
+            color_space,
+            raw_components: comps,
+            is_spot: is_spot_book,
+        });
+    }
+    Ok(AdobeColorBook {
+        book_id,
+        title,
+        prefix,
+        postfix,
+        description,
+        page_size,
+        page_offset,
+        color_space,
+        is_spot_book,
+        entries,
+    })
+}
+
+/// Encodes an `AdobeColorBook` into Adobe Photoshop `.acb` (`8BCB` v1) binary bytes.
+pub fn encode_acb(book: &AdobeColorBook) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"8BCB");
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&book.book_id.to_be_bytes());
+    let put_utf16 = |dst: &mut Vec<u8>, s: &str| {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        dst.extend_from_slice(&(units.len() as u32).to_be_bytes());
+        for u in units {
+            dst.extend_from_slice(&u.to_be_bytes());
+        }
+    };
+    put_utf16(&mut out, &book.title);
+    put_utf16(&mut out, &book.prefix);
+    put_utf16(&mut out, &book.postfix);
+    put_utf16(&mut out, &book.description);
+    let count = book.entries.len().min(u16::MAX as usize) as u16;
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&book.page_size.to_be_bytes());
+    out.extend_from_slice(&book.page_offset.to_be_bytes());
+    out.extend_from_slice(&(book.color_space as u16).to_be_bytes());
+    let n_comp = if book.color_space == AcbColorSpace::Cmyk {
+        4
+    } else {
+        3
+    };
+    for e in book.entries.iter().take(count as usize) {
+        put_utf16(&mut out, &e.name);
+        let mut code = [b' '; 6];
+        for (dst, &src) in code.iter_mut().zip(e.code.as_bytes().iter()) {
+            *dst = src;
+        }
+        out.extend_from_slice(&code);
+        for i in 0..n_comp {
+            out.push(e.raw_components.get(i).copied().unwrap_or(0));
+        }
+    }
+    out.extend_from_slice(if book.is_spot_book { b"spfl" } else { b"proc" });
+    out
+}
+
+/// Built-in royalty-free open-source spot color books (RAL Classic Essentials & Open Studio Spot Inks).
+pub fn open_source_spot_color_books() -> Vec<AdobeColorBook> {
+    let mk = |name: &str, code: &str, rgb: [u8; 3]| ColorBookEntry {
+        name: name.to_string(),
+        code: code.to_string(),
+        rgb,
+        color_space: AcbColorSpace::Rgb,
+        raw_components: rgb.to_vec(),
+        is_spot: true,
+    };
+    vec![
+        AdobeColorBook {
+            book_id: 9001,
+            title: "RAL Classic Essentials (Open)".into(),
+            prefix: "RAL ".into(),
+            postfix: String::new(),
+            description: "Royalty-free industrial RAL Classic spot color reference book.".into(),
+            page_size: 7,
+            page_offset: 3,
+            color_space: AcbColorSpace::Rgb,
+            is_spot_book: true,
+            entries: vec![
+                mk("1003 Signal Yellow", "R1003", [249, 168, 0]),
+                mk("2004 Pure Orange", "R2004", [231, 91, 18]),
+                mk("3000 Flame Red", "R3000", [175, 43, 30]),
+                mk("3020 Traffic Red", "R3020", [204, 6, 5]),
+                mk("4005 Blue Lilac", "R4005", [108, 70, 117]),
+                mk("5002 Ultramarine Blue", "R5002", [32, 33, 79]),
+                mk("5015 Sky Blue", "R5015", [34, 113, 179]),
+                mk("6005 Moss Green", "R6005", [47, 69, 56]),
+                mk("6018 Yellow Green", "R6018", [87, 166, 57]),
+                mk("7016 Anthracite Grey", "R7016", [41, 49, 51]),
+                mk("9005 Jet Black", "R9005", [10, 10, 10]),
+                mk("9010 Pure White", "R9010", [247, 247, 244]),
+            ],
+        },
+        AdobeColorBook {
+            book_id: 9002,
+            title: "Open Studio Spot Inks (MIT)".into(),
+            prefix: "OPEN ".into(),
+            postfix: " C".into(),
+            description:
+                "Open-source studio spot & metallic ink palette (zero proprietary licensing)."
+                    .into(),
+            page_size: 7,
+            page_offset: 3,
+            color_space: AcbColorSpace::Rgb,
+            is_spot_book: true,
+            entries: vec![
+                mk("Crimson 01", "OP001", [218, 41, 28]),
+                mk("Vermilion 02", "OP002", [254, 80, 0]),
+                mk("Marigold 03", "OP003", [255, 184, 28]),
+                mk("Emerald 04", "OP004", [0, 150, 94]),
+                mk("Teal 05", "OP005", [0, 133, 155]),
+                mk("Cobalt 06", "OP006", [0, 71, 187]),
+                mk("Indigo 07", "OP007", [75, 48, 106]),
+                mk("Magenta 08", "OP008", [214, 0, 110]),
+                mk("Warm Gold", "OPG01", [212, 175, 55]),
+                mk("Cool Silver", "OPS01", [167, 172, 176]),
+            ],
+        },
+    ]
+}
+
+#[cfg(test)]
+mod acb_tests {
+    use super::*;
+
+    #[test]
+    fn acb_roundtrip_and_live_photoshop_2026_color_books() {
+        let libs = open_source_spot_color_books();
+        assert_eq!(libs.len(), 2);
+        for lib in &libs {
+            let enc = encode_acb(lib);
+            let dec = decode_acb(&enc).expect("decode encoded acb");
+            assert_eq!(dec.book_id, lib.book_id);
+            assert_eq!(dec.entries.len(), lib.entries.len());
+            assert_eq!(dec.entries[0].rgb, lib.entries[0].rgb);
+            assert!(dec.is_spot_book);
+        }
+        // If Adobe Photoshop 2026 Color Books are installed locally, verify EVERY .acb decodes cleanly!
+        let dir = std::path::Path::new("/Applications/Adobe Photoshop 2026/Presets/Color Books");
+        if dir.exists() {
+            let mut decoded_books = 0usize;
+            let mut total_colors = 0usize;
+            for ent in std::fs::read_dir(dir).unwrap().flatten() {
+                if ent.path().extension().and_then(|e| e.to_str()) == Some("acb") {
+                    let bytes = std::fs::read(ent.path()).unwrap();
+                    let book = decode_acb(&bytes)
+                        .unwrap_or_else(|e| panic!("failed {}: {e}", ent.path().display()));
+                    assert!(!book.entries.is_empty());
+                    decoded_books += 1;
+                    total_colors += book.entries.len();
+                }
+            }
+            assert!(decoded_books >= 10, "expected Adobe PS 2026 .acb books");
+            println!("Decoded {decoded_books} live Adobe PS 2026 .acb Color Books ({total_colors} spot/process colors)!");
+        }
+    }
+}

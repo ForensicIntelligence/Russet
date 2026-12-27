@@ -340,6 +340,20 @@ impl RussetCanvasView {
         view
     }
 
+    fn set_edr_enabled(&self, enable: bool) {
+        unsafe {
+            self.setWantsLayer(true);
+            let layer: *mut AnyObject = msg_send![self, layer];
+            if !layer.is_null() {
+                let sel = objc2::sel!(setWantsExtendedDynamicRangeContent:);
+                let responds: bool = msg_send![layer, respondsToSelector: sel];
+                if responds {
+                    let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: enable];
+                }
+            }
+        }
+    }
+
     fn viewport_size(&self) -> Vec2 {
         let b = self.bounds();
         Vec2::new(b.size.width as f32, b.size.height as f32)
@@ -438,6 +452,15 @@ impl RussetCanvasView {
                 }
                 (t.uid, t.doc.revision, sig)
             };
+            // Enable native macOS EDR (Extended Dynamic Range 10-bit / 32-bit Float Linear HDR)
+            // when viewing 32-bit HDR documents so highlights > 1.0 glow on XDR displays.
+            let is_hdr32 = app
+                .session
+                .tabs
+                .get(tab_idx)
+                .is_some_and(|t| t.doc.depth == russet_core::PixelDepth::F32);
+            self.set_edr_enabled(is_hdr32);
+
             let cache_hit = {
                 let guard = self.ivars().cached_image.borrow();
                 guard.as_ref().and_then(|c| {
@@ -451,6 +474,36 @@ impl RussetCanvasView {
             };
             if let Some(img) = cache_hit {
                 draw_cg_image(&img, dest);
+            } else if is_hdr32 {
+                if let Some(hdr_surf) = app
+                    .session
+                    .tabs
+                    .get(tab_idx)
+                    .and_then(|t| russet_imaging::composite_document(&t.doc).ok())
+                {
+                    let cg_opt = if hdr_surf.depth() == russet_core::PixelDepth::F32 {
+                        build_cg_image_from_rgba32f_edr(
+                            hdr_surf.bytes(),
+                            hdr_surf.width(),
+                            hdr_surf.height(),
+                        )
+                    } else {
+                        build_cg_image_from_rgba8(
+                            hdr_surf.bytes(),
+                            hdr_surf.width(),
+                            hdr_surf.height(),
+                        )
+                    };
+                    if let Some(img) = cg_opt {
+                        draw_cg_image(&img, dest);
+                        *self.ivars().cached_image.borrow_mut() = Some(CachedCgImage {
+                            doc_uid,
+                            revision: doc_rev,
+                            channel_sig,
+                            image: img,
+                        });
+                    }
+                }
             } else if let Some(surf) = app.session.ensure_display_rgba8_for_tab(tab_idx) {
                 if let Some(img) =
                     build_cg_image_from_rgba8(surf.bytes(), surf.width(), surf.height())
@@ -1069,6 +1122,41 @@ fn build_cg_image_from_rgba8(
             8,
             32,
             (width as usize) * 4,
+            Some(&cs),
+            bitmap_info,
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+}
+
+/// Builds a native 32-bit float Extended Linear sRGB `CGImage` for macOS EDR (10-bit / XDR HDR)
+/// canvas output so scene-referred linear values > 1.0 render above SDR reference white.
+fn build_cg_image_from_rgba32f_edr(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<objc2_core_foundation::CFRetained<CGImage>> {
+    if width == 0 || height == 0 || bytes.len() < (width as usize * height as usize * 16) {
+        return None;
+    }
+    let cs = unsafe {
+        CGColorSpace::with_name(Some(objc2_core_graphics::kCGColorSpaceExtendedLinearSRGB))
+    }
+    .or_else(CGColorSpace::new_device_rgb)?;
+    let data = objc2_core_foundation::CFData::from_bytes(bytes);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    // kCGBitmapFloatComponents (1 << 8) | kCGBitmapByteOrder32Little (2 << 12) | Last
+    let bitmap_info = CGBitmapInfo(CGImageAlphaInfo::Last.0 | (1 << 8) | (2 << 12));
+    unsafe {
+        CGImage::new(
+            width as usize,
+            height as usize,
+            32,
+            128,
+            (width as usize) * 16,
             Some(&cs),
             bitmap_info,
             Some(&provider),

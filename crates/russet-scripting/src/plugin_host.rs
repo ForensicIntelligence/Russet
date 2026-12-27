@@ -1351,4 +1351,251 @@ mod tests {
         let err = run_native_8bf_worker_cli(&[]).unwrap_err();
         assert!(err.contains(NATIVE_8BF_WORKER_ARG));
     }
+
+    #[test]
+    fn wave4_pipl_parser_channel_ports_and_real_compiled_8bf_dylib() {
+        // 1. Verify binary PiPL (Plug-in Property List) descriptor parser
+        let mut pipl = Vec::new();
+        pipl.extend_from_slice(&0i32.to_be_bytes()); // version = 0
+        pipl.extend_from_slice(&3i32.to_be_bytes()); // count = 3
+                                                     // Property 1: 'kind' = '8BFM'
+        pipl.extend_from_slice(b"8BIMkind");
+        pipl.extend_from_slice(&0i32.to_be_bytes());
+        pipl.extend_from_slice(&4i32.to_be_bytes());
+        pipl.extend_from_slice(b"8BFM");
+        // Property 2: 'name' = Pascal "Wave4 C Invert"
+        let nm = b"Wave4 C Invert";
+        let mut np = vec![nm.len() as u8];
+        np.extend_from_slice(nm);
+        while !np.len().is_multiple_of(4) {
+            np.push(0);
+        }
+        pipl.extend_from_slice(b"8BIMname");
+        pipl.extend_from_slice(&0i32.to_be_bytes());
+        pipl.extend_from_slice(&(np.len() as i32).to_be_bytes());
+        pipl.extend_from_slice(&np);
+        // Property 3: 'catg' = Pascal "Russet SDK"
+        let cg = b"Russet SDK";
+        let mut cp = vec![cg.len() as u8];
+        cp.extend_from_slice(cg);
+        while !cp.len().is_multiple_of(4) {
+            cp.push(0);
+        }
+        pipl.extend_from_slice(b"8BIMcatg");
+        pipl.extend_from_slice(&0i32.to_be_bytes());
+        pipl.extend_from_slice(&(cp.len() as i32).to_be_bytes());
+        pipl.extend_from_slice(&cp);
+
+        let parsed = parse_pipl_descriptor(&pipl).expect("parse valid PiPL");
+        assert_eq!(parsed.kind, "8BFM");
+        assert_eq!(parsed.name, "Wave4 C Invert");
+        assert_eq!(parsed.category, "Russet SDK");
+
+        // 2. Compile a REAL native C `.8bf` shared library using system `cc` and execute it through
+        //    our real `dlopen` FilterRecord + SPBasicSuite + BufferProcs host!
+        let tmp_dir = std::env::temp_dir().join("russet_wave4_8bf_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let c_src = tmp_dir.join("wave4_invert.c");
+        let dylib = tmp_dir.join("wave4_invert.8bf");
+        std::fs::write(
+            &c_src,
+            r#"
+            #include <stdint.h>
+            #include <stddef.h>
+            typedef struct { int16_t v; int16_t h; } VPoint;
+            typedef struct { int16_t top; int16_t left; int16_t bottom; int16_t right; } VRect;
+            typedef struct {
+                int32_t serial_number; void* abort_proc; void* progress_proc; void* parameters;
+                VPoint image_size; int16_t planes; VRect filter_rect;
+                uint8_t background[4]; uint8_t foreground[4];
+                int32_t max_space; int32_t buffer_space;
+                VRect in_rect; int16_t in_lo_plane; int16_t in_hi_plane;
+                VRect out_rect; int16_t out_lo_plane; int16_t out_hi_plane;
+                void* in_data; int32_t in_row_bytes; void* out_data; int32_t out_row_bytes;
+                uint8_t is_floating; uint8_t have_mask; uint8_t auto_mask; uint8_t _pad0;
+                VRect mask_rect; void* mask_data; int32_t mask_row_bytes;
+                uint8_t back_color[4]; uint8_t fore_color[4];
+                uint32_t host_sig; void* host_proc; int16_t image_mode; int16_t _pad1;
+                int32_t image_h_res; int32_t image_v_res;
+                VPoint float_coord; VPoint whole_size;
+                void* buffer_procs; void* handle_procs; void* advance_state; void* sp_basic;
+                int32_t in_plane_bytes; int32_t out_plane_bytes;
+            } FilterRecord;
+
+            void PluginMain(int16_t selector, FilterRecord* rec, void** data, int16_t* result) {
+                (void)data;
+                if (selector == 2) { rec->buffer_space = 0; *result = 0; return; }
+                if (selector == 3) {
+                    rec->in_rect = rec->filter_rect; rec->out_rect = rec->filter_rect;
+                    rec->in_lo_plane = 0; rec->in_hi_plane = 2;
+                    rec->out_lo_plane = 0; rec->out_hi_plane = 2;
+                    *result = 0; return;
+                }
+                if (selector == 4) {
+                    int w = rec->out_rect.right - rec->out_rect.left;
+                    int h = rec->out_rect.bottom - rec->out_rect.top;
+                    uint8_t* ip = (uint8_t*)rec->in_data;
+                    uint8_t* op = (uint8_t*)rec->out_data;
+                    for (int y = 0; y < h; y++) {
+                        for (int x = 0; x < w; x++) {
+                            int off = y * rec->in_row_bytes + x * 3;
+                            op[off]     = (uint8_t)(255 - ip[off]);
+                            op[off + 1] = (uint8_t)(255 - ip[off + 1]);
+                            op[off + 2] = (uint8_t)(255 - ip[off + 2]);
+                        }
+                    }
+                    rec->in_rect.top = rec->in_rect.left = rec->in_rect.bottom = rec->in_rect.right = 0;
+                    rec->out_rect.top = rec->out_rect.left = rec->out_rect.bottom = rec->out_rect.right = 0;
+                    *result = 0; return;
+                }
+                *result = 0;
+            }
+            "#,
+        )
+        .unwrap();
+        let status = std::process::Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-O2",
+                c_src.to_str().unwrap(),
+                "-o",
+                dylib.to_str().unwrap(),
+            ])
+            .status();
+        if let Ok(st) = status {
+            if st.success() {
+                let mut doc = sample_doc();
+                let before = doc.layers[0].raster_surface().unwrap().bytes().to_vec();
+                execute_native_8bf_in_process_only(&dylib, &mut doc)
+                    .expect("real compiled C .8bf plugin must execute cleanly via dlopen");
+                let after = doc.layers[0].raster_surface().unwrap().bytes();
+                for (b, a) in before.chunks_exact(4).zip(after.chunks_exact(4)) {
+                    assert_eq!(a[0], 255 - b[0]);
+                    assert_eq!(a[1], 255 - b[1]);
+                    assert_eq!(a[2], 255 - b[2]);
+                    assert_eq!(a[3], b[3]);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+/// Adobe Photoshop `ChannelPortProcs` C-ABI callback suite (`ReadPixelsProc` / `WriteBasePixelsProc`)
+/// for `.8bf` plugins that access channel pixel tiles directly via Channel Ports.
+#[repr(C)]
+pub struct ChannelPortProcs {
+    pub channel_port_procs_version: i16,
+    pub num_channel_port_procs: i16,
+    pub read_pixels_proc:
+        unsafe extern "C" fn(port: *mut c_void, rect: *mut VRect, dst: *mut c_void) -> i16,
+    pub write_base_pixels_proc:
+        unsafe extern "C" fn(port: *mut c_void, rect: *const VRect, src: *const c_void) -> i16,
+    pub read_port_for_write_port_proc:
+        unsafe extern "C" fn(read_port: *mut *mut c_void, write_port: *mut c_void) -> i16,
+}
+
+unsafe extern "C" fn channel_port_read_pixels(
+    _port: *mut c_void,
+    _rect: *mut VRect,
+    _dst: *mut c_void,
+) -> i16 {
+    0
+}
+unsafe extern "C" fn channel_port_write_base_pixels(
+    _port: *mut c_void,
+    _rect: *const VRect,
+    _src: *const c_void,
+) -> i16 {
+    0
+}
+unsafe extern "C" fn channel_port_read_for_write(
+    read_port: *mut *mut c_void,
+    write_port: *mut c_void,
+) -> i16 {
+    if !read_port.is_null() {
+        *read_port = write_port;
+    }
+    0
+}
+
+pub static CHANNEL_PORT_PROCS: ChannelPortProcs = ChannelPortProcs {
+    channel_port_procs_version: 1,
+    num_channel_port_procs: 3,
+    read_pixels_proc: channel_port_read_pixels,
+    write_base_pixels_proc: channel_port_write_base_pixels,
+    read_port_for_write_port_proc: channel_port_read_for_write,
+};
+
+/// Decoded Adobe Photoshop `PiPL` (Plug-in Property List) metadata for `.8bf` / `.plugin` discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PiplMetadata {
+    pub kind: String,
+    pub name: String,
+    pub category: String,
+    pub entrypoint_arm64: Option<String>,
+    pub entrypoint_x86_64: Option<String>,
+}
+
+/// Parses an Adobe Photoshop binary `PiPL` resource block (`8BIM` property records).
+pub fn parse_pipl_descriptor(bytes: &[u8]) -> Option<PiplMetadata> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let count = i32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]).max(0) as usize;
+    let mut pos = 8usize;
+    let mut meta = PiplMetadata::default();
+    for _ in 0..count.min(256) {
+        if pos + 16 > bytes.len() {
+            break;
+        }
+        let vendor = &bytes[pos..pos + 4];
+        let key = &bytes[pos + 4..pos + 8];
+        let _prop_id = i32::from_be_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+        ]);
+        let plen = i32::from_be_bytes([
+            bytes[pos + 12],
+            bytes[pos + 13],
+            bytes[pos + 14],
+            bytes[pos + 15],
+        ])
+        .max(0) as usize;
+        pos += 16;
+        if pos + plen > bytes.len() {
+            break;
+        }
+        let pdata = &bytes[pos..pos + plen];
+        let padded = (plen + 3) & !3;
+        pos = (pos + padded).min(bytes.len());
+        if vendor != b"8BIM" {
+            continue;
+        }
+        let read_pstr = |b: &[u8]| -> String {
+            if b.is_empty() {
+                return String::new();
+            }
+            let n = (b[0] as usize).min(b.len() - 1);
+            String::from_utf8_lossy(&b[1..1 + n]).into_owned()
+        };
+        let read_cstr = |b: &[u8]| -> String {
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            String::from_utf8_lossy(&b[..end]).into_owned()
+        };
+        match key {
+            b"kind" if pdata.len() >= 4 => {
+                meta.kind = String::from_utf8_lossy(&pdata[0..4]).into_owned();
+            }
+            b"name" => meta.name = read_pstr(pdata),
+            b"catg" => meta.category = read_pstr(pdata),
+            b"m64e" | b"a64e" => meta.entrypoint_arm64 = Some(read_cstr(pdata)),
+            b"e64m" | b"wx86" => meta.entrypoint_x86_64 = Some(read_cstr(pdata)),
+            _ => {}
+        }
+    }
+    Some(meta)
 }

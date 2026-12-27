@@ -207,6 +207,9 @@ pub struct Layer {
     pub group_expanded: bool,
     /// Optional untouched Photoshop AGM raster preview cached from PSD decode (invalidated on edit).
     pub psd_raster_cache: Option<Arc<Surface>>,
+    /// Preserved native Adobe PSD/PSB per-layer tagged blocks (`TySh`, `SoLd`, `lfx2`, `vogk`,
+    /// `artb`, `SoCo`, `vstk`, `lyid`, `lnsr`, etc.) for lossless bidirectional Photoshop round-trips.
+    pub psd_source_tags: Vec<([u8; 4], Vec<u8>)>,
     pub blending: LayerBlendingOptions,
 }
 
@@ -239,6 +242,7 @@ impl Layer {
             color_label: 0,
             group_expanded: true,
             psd_raster_cache: None,
+            psd_source_tags: Vec::new(),
             blending: LayerBlendingOptions::default(),
         }
     }
@@ -367,6 +371,11 @@ pub struct Document {
     pub video_timeline: crate::comps_timeline::VideoTimeline,
     /// Named vector paths / Work Path stored in the document (Paths panel + PSD Path Resources).
     pub saved_paths: Vec<(String, VectorPath)>,
+    /// Preserved global Additional Layer Information blocks (`lnk2`, `lnkE`, `FEid`, `Txt2`,
+    /// `artd`, `Patt`, `FMsk`, `cinf`, etc.) for lossless Adobe Photoshop PSD/PSB round-tripping.
+    pub psd_global_blocks: Vec<([u8; 4], Vec<u8>)>,
+    /// Preserved native Adobe PSD Image Resource Blocks (beyond DPI/Guides/ICC/Paths/Alpha).
+    pub psd_extra_resources: Vec<(u16, String, Vec<u8>)>,
 }
 
 impl Document {
@@ -414,6 +423,8 @@ impl Document {
             animation_frames: Vec::new(),
             video_timeline: crate::comps_timeline::VideoTimeline::default(),
             saved_paths: Vec::new(),
+            psd_global_blocks: Vec::new(),
+            psd_extra_resources: Vec::new(),
         }
     }
 

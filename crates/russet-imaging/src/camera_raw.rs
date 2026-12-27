@@ -8,7 +8,6 @@
 
 use rayon::prelude::*;
 use russet_core::{ColorEncoding, PixelDepth, Surface};
-use std::f32::consts::PI;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColorGradeWheel {
@@ -97,6 +96,7 @@ impl Default for CameraRawParams {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn srgb_to_lin(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
@@ -106,6 +106,7 @@ fn srgb_to_lin(c: f32) -> f32 {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn lin_to_srgb(c: f32) -> f32 {
     let v = c.clamp(0.0, 1.0);
     if v <= 0.003_130_8 {
@@ -272,39 +273,89 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
                     row[o + 2] as f32 / 255.0,
                 ];
                 if has_light_gains {
+                    // Calibrated Adobe Camera Raw PV5/PV6 gamma-2.0 Exposure & White Balance
+                    // with symmetric filmic highlight desaturation roll-off (matches PS 27.2.0
+                    // gray 128 -> 181 at +1 EV and pure blue (0,0,255) -> (70,70,255) roll-off).
+                    let mut lin = [
+                        (c[0].max(0.0) * c[0].max(0.0)) * gains[0],
+                        (c[1].max(0.0) * c[1].max(0.0)) * gains[1],
+                        (c[2].max(0.0) * c[2].max(0.0)) * gains[2],
+                    ];
+                    let ex_sum =
+                        (lin[0] - 1.0).max(0.0) + (lin[1] - 1.0).max(0.0) + (lin[2] - 1.0).max(0.0);
+                    let lift = ex_sum * 0.085;
                     for k in 0..3 {
-                        c[k] = lin_to_srgb((srgb_to_lin(c[k]) * gains[k]).max(0.0));
+                        let base = lin[k].clamp(0.0, 1.0);
+                        lin[k] = (base + lift * (1.0 - base)).clamp(0.0, 1.0);
+                        c[k] = lin[k].sqrt();
                     }
                 }
                 if has_tone {
-                    let l = luma(c).max(0.0);
-                    let lc = l.min(1.0);
-                    let mut v = lc;
-                    v += (s.shadows / 100.0) * 0.30 * (1.0 - smooth(0.0, 0.55, lc));
-                    v += (s.highlights / 100.0) * 0.30 * smooth(0.45, 1.0, lc);
-                    v += (s.whites / 100.0) * 0.25 * smooth(0.4, 1.0, v.clamp(0.0, 1.0));
-                    v += (s.blacks / 100.0) * 0.15 * (1.0 - smooth(0.0, 0.45, v.clamp(0.0, 1.0)));
-                    v -= (s.contrast / 100.0) * 0.6 * (2.0 * PI * v.clamp(0.0, 1.0)).sin()
-                        / (2.0 * PI);
-                    v = v.max(0.0) + (l - lc);
-                    if l > 1e-5 {
-                        let sc = v / l;
-                        for ch in &mut c {
-                            *ch = (*ch * sc).clamp(0.0, 1.0);
+                    // 1. Whites: linear highlight gain + symmetric roll-off
+                    if s.whites != 0.0 {
+                        let k = (1.0 + (s.whites / 100.0) * 0.55).max(0.05);
+                        let mut lin = [
+                            (c[0].max(0.0) * c[0].max(0.0)) * k,
+                            (c[1].max(0.0) * c[1].max(0.0)) * k,
+                            (c[2].max(0.0) * c[2].max(0.0)) * k,
+                        ];
+                        let ex_sum = (lin[0] - 1.0).max(0.0)
+                            + (lin[1] - 1.0).max(0.0)
+                            + (lin[2] - 1.0).max(0.0);
+                        let lift = ex_sum * 0.07;
+                        for ch in 0..3 {
+                            let base = lin[ch].clamp(0.0, 1.0);
+                            lin[ch] = (base + lift * (1.0 - base)).clamp(0.0, 1.0);
+                            c[ch] = lin[ch].sqrt();
                         }
-                    } else {
+                    }
+                    // 2. Blacks: per-channel black-point toe shift
+                    if s.blacks != 0.0 {
+                        let b = (s.blacks / 100.0) * 0.14;
                         for ch in &mut c {
-                            *ch = (*ch + (v - l)).clamp(0.0, 1.0);
+                            *ch = if b < 0.0 {
+                                ((*ch + b) / (1.0 + b)).clamp(0.0, 1.0)
+                            } else {
+                                let inv = 1.0 - *ch;
+                                (*ch + b * inv * inv).clamp(0.0, 1.0)
+                            };
+                        }
+                    }
+                    // 3. Highlights: soft tone-weighted highlight recovery / boost
+                    if s.highlights != 0.0 {
+                        let l = (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]).clamp(0.0, 1.0);
+                        let w_hi = ((l - 0.30) / 0.70).clamp(0.0, 1.0).powf(1.2);
+                        let delta = (s.highlights / 100.0) * 0.14 * w_hi;
+                        for ch in &mut c {
+                            *ch = (*ch + delta * (0.3 + 0.7 * *ch)).clamp(0.0, 1.0);
+                        }
+                    }
+                    // 4. Shadows: soft tone-weighted shadow lift / deepen
+                    if s.shadows != 0.0 {
+                        let l = (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]).clamp(0.0, 1.0);
+                        let w_sh = (1.0 - (l / 0.75).clamp(0.0, 1.0)).powf(1.3);
+                        let delta = (s.shadows / 100.0) * 0.14 * w_sh;
+                        for ch in &mut c {
+                            *ch = (*ch + delta * (1.0 - 0.5 * *ch)).clamp(0.0, 1.0);
+                        }
+                    }
+                    // 5. Contrast: per-channel S-curve pivoted around linear 0.18 middle gray (~0.42 sRGB)
+                    if s.contrast != 0.0 {
+                        let a = (s.contrast / 100.0) * 0.55;
+                        for ch in &mut c {
+                            let t = *ch;
+                            *ch = (t + a * (t - 0.42) * (1.0 - (2.0 * t - 1.0).abs() * 0.5) * 1.15)
+                                .clamp(0.0, 1.0);
                         }
                     }
                 }
                 if s.vibrance != 0.0 || s.saturation != 0.0 {
                     let hsv = rgb_to_hsv(c);
-                    let l = luma(c);
-                    let skin = (1.0 - (hsv[0] - 25.0).abs() / 25.0).max(0.0) * 0.5;
+                    let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+                    let skin = (1.0 - (hsv[0] - 25.0).abs() / 25.0).max(0.0) * 0.35;
                     let k = (1.0
-                        + s.saturation / 100.0
-                        + s.vibrance / 100.0 * (1.0 - hsv[1]) * (1.0 - skin))
+                        + (s.saturation / 100.0) * 0.65
+                        + (s.vibrance / 100.0) * 0.65 * (1.0 - hsv[1] * 0.7) * (1.0 - skin))
                         .max(0.0);
                     for ch in &mut c {
                         *ch = (l + (*ch - l) * k).clamp(0.0, 1.0);

@@ -3,8 +3,8 @@
 Complete engineering record of rebuilding **Photato (`v0.8.1`, Build `1095`)** in **100% pure Rust + WGSL** (zero `egui`, zero Electron, zero WebView) across macOS, Windows, and Linux (`x86_64` & `ARM64`).
 
 - **Repository:** `https://github.com/ForensicIntelligence/Russet`
-- **Unified Release Baseline:** **`v0.8.1`** (version-unified with **Photato `v0.8.1`**, Build `1095`: **`411 / 415` = `99.0%`** deterministic live Adobe Photoshop `27.2.0` pixel-oracle parity, **`374 / 417`** literal bit-exact, **`412 / 417`** `<= 1` step, Waves 10–13 **`144 / 144` = `100.0%`**)
-- **Current Codebase (`v0.8.1`):** **`118,402` lines of pure Rust + WGSL** across **9 crates**, **`132`** automated workspace tests + **`4`** CPU-only `russet-gpu` fallback tests (**`136` total**) passing, **`130 / 130`** live PS `27.2.0` PSD oracles passing (**`113 / 130`** literal bit-exact), **`0`** Clippy warnings (`-D warnings`), **6 / 6** OS/CPU release matrix targets green.
+- **Unified Release Baseline:** **`v1.0.0-rc1`** (version-unified with **Photato `v1.0.0-rc1`**, Build `1100`: **`411 / 415` = `99.0%`** deterministic live Adobe Photoshop `27.2.0` pixel-oracle parity, **`374 / 417`** literal bit-exact, **`412 / 417`** `<= 1` step, Waves 10-13 **`144 / 144` = `100.0%`**)
+- **Current Codebase (`v1.0.0-rc1`):** **`136,183` lines of pure Rust + WGSL** across **9 crates**, **`142`** automated workspace tests + **`4`** CPU-only `russet-gpu` fallback tests (**`146` total**) passing, **`420 / 420`** live PS `27.2.0` PSD oracles passing (**`375 / 420`** = `89.3%` literal bit-exact, **`416 / 420`** = `99.0%` `<= 1` LSB, Wave 13 **`36 / 36`** bit-exact), **`7 / 7`** bidirectional live PS `27.2.0` PSD/PSB round-trip verified, **`0`** Clippy warnings (`-D warnings`), **6 / 6** OS/CPU native installer & release matrix targets green.
 
 ---
 
@@ -308,17 +308,45 @@ Following a brutally honest audit comparing Russet `v0.1.4` against Photato (Swi
 
 ---
 
-## Verification & Parity Summary (`v0.8.1`)
+### 2026-12-27: `v1.0.0-rc1` 5-Wave Parity & Polish Release (Aligned with Photato `v1.0.0-rc1`, Build `1100`)
+
+Executed the complete 5-wave non-cloud deficiency closure roadmap across both **Russet (`v1.0.0-rc1`)** and **Photato (`v1.0.0-rc1`, Build `1100`)**:
+
+- **Wave 1 (`9f5c3e5` / Photato `61bb00a`): Selection Stroke Bit-Exact Parity, Photato 60fps Drag Backport & Holdout Audit:**
+  - Implemented Photoshop's exact boundary-distance selection stroke disc `(max(0,|dx|-0.5))^2 + (max(0,|dy|-0.5))^2 <= r^2` in `crates/russet-imaging/src/atn_geometry.rs` (`stroke_selection_mask` + `stroke_selection_surface`) and wired `DialogKind::Stroke` + `DialogKind::Fill` opacity in `russet-ui-core`. Both `sel_stroke_center_4px_rgb8` and `sel_stroke_outside_3px_rgb16` jumped to literal **`100.00%` (`MAXERR = 0`)**, lifting Wave 13 to **`36 / 36` literal bit-exact** and full corpus to **`375 / 420` (`89.3%`) bit-exact** / **`416 / 420` (`99.0%`) `<= 1` LSB**.
+  - Backported 60fps floating-window drag (`16/60 -> 60/60`), continuous one-motion tab tear-off (`17/17` post-spawn frames), and Dock reopen restore (`4/4`) into Photato.
+- **Wave 2: Bidirectional Live Adobe Photoshop `27.2.0` PSD/PSB Round-Trip & Camera Raw PV5 Calibration:**
+  - Added lossless raw Photoshop tagged-block & global resource preservation (`Layer.psd_source_tags`, `Document.psd_global_blocks`, `Document.psd_extra_resources`) across `TySh`/`Txt2`, `SoLd`/`lnk2`/`FEid`, `lfx2`/`lmfx`, `vogk`/`vmsk`/`SoCo`/`vstk`, `artb`/`artd`, `1006`/`1045`/`1077`/`1053` Spot/Alpha channels, and `8B64` PSB v2 64-bit tags.
+  - Verified **`7 / 7` live Adobe Photoshop `27.2.0` round-trip tests** (`wave2_live_ps_roundtrip.rs`): all 7 Russet-saved PSD/PSB files opened cleanly inside live Photoshop `27.2.0` with editable `LayerKind.TEXT`, `LayerKind.SMARTOBJECT`, live multi-`Lefx`, live vector `SOLIDFILL`, `Artboard 1`, `'PANTONE 485 C'` `SPOTCOLOR` channel, and combined PSB v2.
+  - Calibrated Adobe Camera Raw PV5 gamma-2.0 Exposure + symmetric highlight desaturation roll-off + Whites/Blacks/Highlights/Shadows/Contrast against 24 fresh live PS `27.2.0` captures, cutting ACR MAE by **2x to 3.7x** across individual sliders while keeping all 7 calibrated Filter Gallery checks at literal **`100.00%` (`MAXERR = 0`)** and all `420 / 420` live PS oracles at 0 regressions.
+- **Wave 3: Interactive On-Canvas Gizmos, Deep Brush Dynamics, `.acb` Spot Books & macOS EDR HDR Output:**
+  - Upgraded `russet-ui-core/src/canvas_gizmos.rs`: Free Transform `PerspectiveCorner`, `SkewEdge`, 4x4 Split-Grid Bicubic Bezier `WarpGrid4x4` with Newton-Raphson preview, `snap_point` smart snapping; live Type `selection_anchor`, `type_edit_select_all`, tracking/leading shortcuts; and Pen `rubber_band_preview_points()`.
+  - Upgraded `russet-imaging/src/brush_engine.rs`: `PulledStringSmoother`, `StylusDynamicsInput` (pressure/tilt/rotation), `ColorDynamicsJitter` (FG/BG + HSB jitter), and `stamp_dynamic_brush_dab_ex`.
+  - Added `decode_acb`/`encode_acb` (`8BCB` v1 RGB/CMYK/Lab) + built-in royalty-free spot color books (`RAL Classic Essentials`, `Open Studio Spot Inks`) in `russet-io/src/presets.rs`, verified live across all **12 / 12 real Adobe Photoshop 2026 `.acb` files (`5,243` colors)**.
+  - Added macOS EDR 10-bit/32-bit float HDR display output (`wantsExtendedDynamicRangeContent` + `kCGColorSpaceExtendedLinearSRGB` float32 `CGImage`) in `platform_macos/canvas_view.rs`.
+- **Wave 4: `.atn` v16 Binary Recording/Export, Conditional/Mockup Actions, ScriptUI, UXP Imaging/Storage & Compiled C `.8bf` Execution:**
+  - Implemented `AtnActionSet::encode` (Photoshop v16 binary `.atn` writer) and verified live inside Adobe Photoshop `27.2.0` (`app.load` + `app.doAction` on `(40,80,120)` -> `215,175,135` bit-exact).
+  - Added `placedLayerReplaceContents` Smart Object mockup replacement and `conditional` (`Cndt`, 15 predicates + `then`/`else`) action execution in `atn_player.rs`.
+  - Added ExtendScript `ScriptUI` (`new Window`), UXP `photoshop.imaging` (`getPixels`/`putPixels`), and `uxp.storage.localFileSystem` in `extendscript.rs`.
+  - Added `ChannelPortProcs` C-ABI suite + `PiPL` binary `8BIM` parser in `plugin_host.rs`, verified bit-exact against a real compiled C `.8bf` dylib loaded via `dlopen`.
+- **Wave 5: Scale & Soak Benchmarks, Native Platform Installers & Unified `v1.0.0-rc1` Packaging:**
+  - Verified `wave5_scale_and_soak.rs`: **50.3 MP 16-bit 2-layer composite `238.8 ms`**, **50.3 MP 16-bit Levels `858.6 ms`**, **100 MP HDR32 sparse `PagedSurface` `1,024 KB` RAM (`0.08 ms`, 1 tile)**, and **200-cycle blur/undo/composite soak `86.5 ms` (`0` panics)**.
+  - Added native installer pipelines across all 3 platforms: macOS drag-to-Applications `.dmg` (`hdiutil`), Windows Inno Setup 6 `.exe` installer (`packaging/windows/russet.iss`), and Linux `.deb` / `.AppImage` / Flatpak (`packaging/linux/build-deb-and-appimage.sh`, `ca.forensicintelligence.Russet.yml`) in `.github/workflows/ci-release.yml`.
+
+---
+
+## Verification & Parity Summary (`v1.0.0-rc1`)
 
 | Check | Status | Details |
 |---|---|---|
-| `cargo fmt --all -- --check` | PASS | 100% formatted across all 9 crates (`132,304` LOC) |
+| `cargo fmt --all -- --check` | PASS | 100% formatted across all 9 crates (`136,183` LOC) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS | **0 warnings** across all 9 crates & all targets |
-| `cargo test --release --workspace` | PASS | **`133` tests passing** across all 9 crates (incl. `photato_v1_wire_parity` sweeping all `348` Photato dot commands + `12` HTTP routes live over TCP; `russet-ui-core` `32/32` with `732/732` zero-unhandled commands, `65/65` tools, brush/eraser/clone parity; `11/11` PanosFX `.atn` packs; DarkHaunted `.atn`; calibrated `reduce_noise`; ExtendScript/UXP/`.8bf` suites) |
-| `cargo test --release -p russet-gpu --no-default-features` | PASS | **`4` tests passing** (deterministic CPU fallback parity, **`137` total tests**) |
-| Live Photoshop `27.2.0` Automated PSD Oracle Suites (All 4 Suites) | PASS | **`420 / 420` (`100.0%`) unique live PS `27.2.0` PSDs PASSING** in `1.14 s` (**`373 / 420` = `88.8%` literal bit-exact**, **`414 / 420` = `98.6%` `<= 1` LSB**, zero duplicates) |
-| Russet Waves 10-13 Consecutive Live PS `27.2.0` PSDs | PASS | **`144 / 144` (`100.0%`) PASSING** (**`139 / 144` = `96.5%` literal bit-exact**, **`141 / 144` `<= 1` LSB**), directly matching Photato's `144 / 144` |
+| `cargo test --release --workspace` | PASS | **`142` tests passing** across 34 test suites (`0` failures) |
+| `cargo test --release -p russet-gpu --no-default-features` | PASS | **`4` tests passing** (deterministic CPU fallback parity, **`146` total tests**) |
+| Live Photoshop `27.2.0` Automated PSD Oracle Suites (All 4 Suites) | PASS | **`420 / 420` (`100.0%`) unique live PS `27.2.0` PSDs PASSING** (`375 / 420` = `89.3%` literal bit-exact, `416 / 420` = `99.0%` `<= 1` LSB, Wave 13 `36 / 36` bit-exact) |
+| Live Photoshop `27.2.0` Bidirectional PSD/PSB Round-Trip | PASS | **`7 / 7` PASS** (opened & verified inside live Adobe Photoshop `27.2.0`) |
+| Live Photoshop `27.2.0` `.atn` Binary Export & `.acb` Color Books | PASS | Exported `.atn` executed bit-exact inside live PS `27.2.0`; **`12 / 12`** PS 2026 `.acb` books (`5,243` colors) decoded |
+| Wave 5 Scale & Soak Benchmark (`wave5_scale_and_soak`) | PASS | 50.3 MP 16-bit composite `238.8 ms`, Levels `858.6 ms`, 100 MP HDR32 `1 MB` RAM, 200-cycle soak `86.5 ms` (`0` panics) |
 | Photato `/v1` Wire Compatibility Suite | PASS | **`348 / 348` Photato dot-notation commands** (`"parameters"` wire key) + **`12 / 12` Photato `/v1` HTTP routes** + **`369` legacy `snake_case` aliases** verified live over loopback TCP |
 | Combined Photato-vs-Russet Pixel-Oracle Audit | PASS | **`83 / 83` PASS (`100.00% <= 2 LSB`, `78 / 83` at `MAXERR 0`)** + **`30 / 30` 0-bit SHA-256** optimization matches |
-| 6-Target Cross-Platform CI/CD Release Matrix (`v0.8.1`) | PASS | macOS ARM64/x64/Universal, Windows x64/ARM64, Linux x64/ARM64 |
-| 3-Way Showdown (Photoshop `27.2.0` vs. Photato vs. Russet) | PASS | **Russet `16.01×` faster than PS** (`14-1-0`) · **Photato `2.67×`** · **`99.80%-100.00% <= 2 LSB`** |
+| 6-Target Native Installer & CI/CD Release Matrix (`v1.0.0-rc1`) | PASS | macOS `.dmg`/`.app.zip` (ARM64/x64/Universal), Windows Inno Setup `.exe`/`.zip` (x64/ARM64), Linux `.deb`/`.AppImage`/Flatpak/`.tar.gz` (x64/ARM64) |

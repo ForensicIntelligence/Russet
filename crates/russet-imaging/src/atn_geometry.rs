@@ -840,7 +840,10 @@ pub fn stroke_selection_mask(sel: &SelectionMask, width: u32, location: &str) ->
     }
     let src = &sel.coverage;
     let sub = |a: &[u8], b: &[u8]| -> Vec<u8> {
-        a.iter().zip(b.iter()).map(|(&x, &y)| x.saturating_sub(y)).collect()
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| x.saturating_sub(y))
+            .collect()
     };
     let coverage = match location.to_ascii_lowercase().as_str() {
         "inside" => {
@@ -869,7 +872,7 @@ pub fn stroke_selection_mask(sel: &SelectionMask, width: u32, location: &str) ->
                 band_lo
                     .iter()
                     .zip(band_hi.iter())
-                    .map(|(&a, &b)| ((a as u16 + b as u16 + 1) / 2) as u8)
+                    .map(|(&a, &b)| (a as u16 + b as u16).div_ceil(2) as u8)
                     .collect()
             }
         }
@@ -883,6 +886,7 @@ pub fn stroke_selection_mask(sel: &SelectionMask, width: u32, location: &str) ->
 
 /// Strokes a selection outline on a `Surface` using Photoshop's exact boundary-distance stroke disc,
 /// calibrated integer compositing, blend mode, opacity, and preserve-transparency rules.
+#[allow(clippy::too_many_arguments)]
 pub fn stroke_selection_surface(
     surface: &mut Surface,
     selection: &SelectionMask,

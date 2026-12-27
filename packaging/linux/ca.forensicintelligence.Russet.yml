@@ -1,0 +1,40 @@
+app-id: ca.forensicintelligence.Russet
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: russet
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/russet/cargo
+modules:
+  - name: russet
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline -p russet-app
+      - install -Dm755 target/release/russet-app /app/bin/russet
+      - install -Dm644 crates/russet-app/assets/russet_icon_256.png /app/share/icons/hicolor/256x256/apps/ca.forensicintelligence.Russet.png
+      - |
+        cat > /app/share/applications/ca.forensicintelligence.Russet.desktop <<'EOF'
+        [Desktop Entry]
+        Type=Application
+        Name=Russet
+        GenericName=Photo Editor
+        Comment=Photato on Rust - Fast Pure-Rust Photo Editor
+        Exec=russet %F
+        Icon=ca.forensicintelligence.Russet
+        Terminal=false
+        Categories=Graphics;2DGraphics;RasterGraphics;Photography;
+        MimeType=image/png;image/jpeg;image/tiff;image/webp;image/gif;image/bmp;image/x-exr;image/vnd.adobe.photoshop;application/pdf;
+        EOF
+    sources:
+      - type: dir
+        path: ../..

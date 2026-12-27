@@ -335,6 +335,238 @@ impl AtnActionSet {
             .find(|a| a.name == name)
             .or_else(|| self.actions.iter().find(|a| a.name.trim() == name.trim()))
     }
+
+    /// Encodes this `AtnActionSet` into a binary Adobe Photoshop v16 `.atn` file that loads
+    /// and plays back natively inside Adobe Photoshop, Photato, and Russet.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&16u32.to_be_bytes());
+        write_unicode_string(&mut out, &self.name);
+        out.push(u8::from(self.expanded));
+        out.extend_from_slice(&(self.actions.len() as u32).to_be_bytes());
+        for action in &self.actions {
+            out.extend_from_slice(&action.function_key.to_be_bytes());
+            out.push(u8::from(action.shift_key));
+            out.push(u8::from(action.command_key));
+            out.extend_from_slice(&action.color_index.to_be_bytes());
+            write_unicode_string(&mut out, &action.name);
+            out.push(u8::from(action.expanded));
+            out.extend_from_slice(&(action.steps.len() as u32).to_be_bytes());
+            for step in &action.steps {
+                out.push(u8::from(step.expanded));
+                out.push(u8::from(step.enabled));
+                out.push(u8::from(step.with_dialog));
+                out.push(step.dialog_options);
+                if step.event_id.len() == 4 && step.event_id.is_ascii() {
+                    out.extend_from_slice(b"long");
+                    out.extend_from_slice(step.event_id.as_bytes());
+                } else {
+                    out.extend_from_slice(b"TEXT");
+                    write_len_string(&mut out, &step.event_id);
+                }
+                write_len_string(&mut out, &step.display_name);
+                if let Some(ref desc) = step.descriptor {
+                    out.extend_from_slice(&(-1i32).to_be_bytes());
+                    write_descriptor(&mut out, desc);
+                } else {
+                    out.extend_from_slice(&0i32.to_be_bytes());
+                }
+            }
+        }
+        out
+    }
+}
+
+fn write_unicode_string(out: &mut Vec<u8>, s: &str) {
+    let mut units: Vec<u16> = s.encode_utf16().collect();
+    units.push(0);
+    out.extend_from_slice(&(units.len() as u32).to_be_bytes());
+    for u in units {
+        out.extend_from_slice(&u.to_be_bytes());
+    }
+}
+
+fn write_len_string(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+fn write_id(out: &mut Vec<u8>, id: &str) {
+    let b = id.as_bytes();
+    if b.len() == 4 {
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b);
+    } else {
+        out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        out.extend_from_slice(b);
+    }
+}
+
+fn write_fourcc(out: &mut Vec<u8>, s: &str) {
+    let mut buf = [b' '; 4];
+    for (dst, &src) in buf.iter_mut().zip(s.as_bytes().iter()) {
+        *dst = src;
+    }
+    out.extend_from_slice(&buf);
+}
+
+fn write_descriptor(out: &mut Vec<u8>, d: &PsDescriptor) {
+    write_unicode_string(out, &d.name);
+    write_id(out, &d.class_id);
+    out.extend_from_slice(&(d.fields.len() as u32).to_be_bytes());
+    for (k, v) in &d.fields {
+        write_id(out, k);
+        write_value(out, v);
+    }
+}
+
+fn write_value(out: &mut Vec<u8>, v: &PsValue) {
+    match v {
+        PsValue::Descriptor(d) => {
+            out.extend_from_slice(b"Objc");
+            write_descriptor(out, d);
+        }
+        PsValue::List(items) => {
+            out.extend_from_slice(b"VlLs");
+            out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+            for it in items {
+                write_value(out, it);
+            }
+        }
+        PsValue::Double(f) => {
+            out.extend_from_slice(b"doub");
+            out.extend_from_slice(&f.to_be_bytes());
+        }
+        PsValue::UnitFloat { unit, value } => {
+            out.extend_from_slice(b"UntF");
+            write_fourcc(out, unit);
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        PsValue::String(s) => {
+            out.extend_from_slice(b"TEXT");
+            write_unicode_string(out, s);
+        }
+        PsValue::Enum { type_id, value } => {
+            out.extend_from_slice(b"enum");
+            write_id(out, type_id);
+            write_id(out, value);
+        }
+        PsValue::Integer(i) => {
+            out.extend_from_slice(b"long");
+            out.extend_from_slice(&i.to_be_bytes());
+        }
+        PsValue::LargeInteger(i) => {
+            out.extend_from_slice(b"comp");
+            out.extend_from_slice(&i.to_be_bytes());
+        }
+        PsValue::Bool(b) => {
+            out.extend_from_slice(b"bool");
+            out.push(u8::from(*b));
+        }
+        PsValue::Class { name, class_id } => {
+            out.extend_from_slice(b"type");
+            write_unicode_string(out, name);
+            write_id(out, class_id);
+        }
+        PsValue::Reference(refs) => {
+            out.extend_from_slice(b"obj ");
+            out.extend_from_slice(&(refs.len() as u32).to_be_bytes());
+            for r in refs {
+                match r {
+                    PsReference::Property {
+                        name,
+                        class_id,
+                        key_id,
+                    } => {
+                        out.extend_from_slice(b"prop");
+                        write_unicode_string(out, name);
+                        write_id(out, class_id);
+                        write_id(out, key_id);
+                    }
+                    PsReference::Class { name, class_id } => {
+                        out.extend_from_slice(b"Clss");
+                        write_unicode_string(out, name);
+                        write_id(out, class_id);
+                    }
+                    PsReference::Enumerated {
+                        name,
+                        class_id,
+                        type_id,
+                        value,
+                    } => {
+                        out.extend_from_slice(b"Enmr");
+                        write_unicode_string(out, name);
+                        write_id(out, class_id);
+                        write_id(out, type_id);
+                        write_id(out, value);
+                    }
+                    PsReference::Offset {
+                        name,
+                        class_id,
+                        offset,
+                    } => {
+                        out.extend_from_slice(b"rele");
+                        write_unicode_string(out, name);
+                        write_id(out, class_id);
+                        out.extend_from_slice(&offset.to_be_bytes());
+                    }
+                    PsReference::Identifier { name, class_id, id } => {
+                        out.extend_from_slice(b"Idnt");
+                        write_unicode_string(out, name);
+                        write_id(out, class_id);
+                        out.extend_from_slice(&id.to_be_bytes());
+                    }
+                    PsReference::Index {
+                        name,
+                        class_id,
+                        index,
+                    } => {
+                        out.extend_from_slice(b"indx");
+                        write_unicode_string(out, name);
+                        write_id(out, class_id);
+                        out.extend_from_slice(&index.to_be_bytes());
+                    }
+                    PsReference::Name {
+                        name,
+                        class_id,
+                        value,
+                    } => {
+                        out.extend_from_slice(b"name");
+                        write_unicode_string(out, name);
+                        write_id(out, class_id);
+                        write_unicode_string(out, value);
+                    }
+                }
+            }
+        }
+        PsValue::Alias(b) => {
+            out.extend_from_slice(b"alis");
+            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        PsValue::RawData(b) => {
+            out.extend_from_slice(b"tdta");
+            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        PsValue::PathData(b) => {
+            out.extend_from_slice(b"Pth ");
+            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        PsValue::ObjectArray {
+            class_id,
+            item_count,
+            ..
+        } => {
+            out.extend_from_slice(b"ObAr");
+            out.extend_from_slice(&item_count.to_be_bytes());
+            write_unicode_string(out, "");
+            write_id(out, class_id);
+            out.extend_from_slice(&0u32.to_be_bytes());
+        }
+    }
 }
 
 struct Cursor<'a> {
