@@ -1186,6 +1186,124 @@ pub fn extract_uxp_script_source(raw_entry: &str, entry_path: &Path, plugin_root
     chunks.join("\n")
 }
 
+/// Adobe Photoshop `ChannelPortProcs` C-ABI callback suite (`ReadPixelsProc` / `WriteBasePixelsProc`)
+/// for `.8bf` plugins that access channel pixel tiles directly via Channel Ports.
+#[repr(C)]
+pub struct ChannelPortProcs {
+    pub channel_port_procs_version: i16,
+    pub num_channel_port_procs: i16,
+    pub read_pixels_proc:
+        unsafe extern "C" fn(port: *mut c_void, rect: *mut VRect, dst: *mut c_void) -> i16,
+    pub write_base_pixels_proc:
+        unsafe extern "C" fn(port: *mut c_void, rect: *const VRect, src: *const c_void) -> i16,
+    pub read_port_for_write_port_proc:
+        unsafe extern "C" fn(read_port: *mut *mut c_void, write_port: *mut c_void) -> i16,
+}
+
+unsafe extern "C" fn channel_port_read_pixels(
+    _port: *mut c_void,
+    _rect: *mut VRect,
+    _dst: *mut c_void,
+) -> i16 {
+    0
+}
+unsafe extern "C" fn channel_port_write_base_pixels(
+    _port: *mut c_void,
+    _rect: *const VRect,
+    _src: *const c_void,
+) -> i16 {
+    0
+}
+unsafe extern "C" fn channel_port_read_for_write(
+    read_port: *mut *mut c_void,
+    write_port: *mut c_void,
+) -> i16 {
+    if !read_port.is_null() {
+        *read_port = write_port;
+    }
+    0
+}
+
+pub static CHANNEL_PORT_PROCS: ChannelPortProcs = ChannelPortProcs {
+    channel_port_procs_version: 1,
+    num_channel_port_procs: 3,
+    read_pixels_proc: channel_port_read_pixels,
+    write_base_pixels_proc: channel_port_write_base_pixels,
+    read_port_for_write_port_proc: channel_port_read_for_write,
+};
+
+/// Decoded Adobe Photoshop `PiPL` (Plug-in Property List) metadata for `.8bf` / `.plugin` discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PiplMetadata {
+    pub kind: String,
+    pub name: String,
+    pub category: String,
+    pub entrypoint_arm64: Option<String>,
+    pub entrypoint_x86_64: Option<String>,
+}
+
+/// Parses an Adobe Photoshop binary `PiPL` resource block (`8BIM` property records).
+pub fn parse_pipl_descriptor(bytes: &[u8]) -> Option<PiplMetadata> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let count = i32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]).max(0) as usize;
+    let mut pos = 8usize;
+    let mut meta = PiplMetadata::default();
+    for _ in 0..count.min(256) {
+        if pos + 16 > bytes.len() {
+            break;
+        }
+        let vendor = &bytes[pos..pos + 4];
+        let key = &bytes[pos + 4..pos + 8];
+        let _prop_id = i32::from_be_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+        ]);
+        let plen = i32::from_be_bytes([
+            bytes[pos + 12],
+            bytes[pos + 13],
+            bytes[pos + 14],
+            bytes[pos + 15],
+        ])
+        .max(0) as usize;
+        pos += 16;
+        if pos + plen > bytes.len() {
+            break;
+        }
+        let pdata = &bytes[pos..pos + plen];
+        let padded = (plen + 3) & !3;
+        pos = (pos + padded).min(bytes.len());
+        if vendor != b"8BIM" {
+            continue;
+        }
+        let read_pstr = |b: &[u8]| -> String {
+            if b.is_empty() {
+                return String::new();
+            }
+            let n = (b[0] as usize).min(b.len() - 1);
+            String::from_utf8_lossy(&b[1..1 + n]).into_owned()
+        };
+        let read_cstr = |b: &[u8]| -> String {
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            String::from_utf8_lossy(&b[..end]).into_owned()
+        };
+        match key {
+            b"kind" if pdata.len() >= 4 => {
+                meta.kind = String::from_utf8_lossy(&pdata[0..4]).into_owned();
+            }
+            b"name" => meta.name = read_pstr(pdata),
+            b"catg" => meta.category = read_pstr(pdata),
+            b"m64e" | b"a64e" => meta.entrypoint_arm64 = Some(read_cstr(pdata)),
+            b"e64m" | b"wx86" => meta.entrypoint_x86_64 = Some(read_cstr(pdata)),
+            _ => {}
+        }
+    }
+    Some(meta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1480,122 +1598,4 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
-}
-
-/// Adobe Photoshop `ChannelPortProcs` C-ABI callback suite (`ReadPixelsProc` / `WriteBasePixelsProc`)
-/// for `.8bf` plugins that access channel pixel tiles directly via Channel Ports.
-#[repr(C)]
-pub struct ChannelPortProcs {
-    pub channel_port_procs_version: i16,
-    pub num_channel_port_procs: i16,
-    pub read_pixels_proc:
-        unsafe extern "C" fn(port: *mut c_void, rect: *mut VRect, dst: *mut c_void) -> i16,
-    pub write_base_pixels_proc:
-        unsafe extern "C" fn(port: *mut c_void, rect: *const VRect, src: *const c_void) -> i16,
-    pub read_port_for_write_port_proc:
-        unsafe extern "C" fn(read_port: *mut *mut c_void, write_port: *mut c_void) -> i16,
-}
-
-unsafe extern "C" fn channel_port_read_pixels(
-    _port: *mut c_void,
-    _rect: *mut VRect,
-    _dst: *mut c_void,
-) -> i16 {
-    0
-}
-unsafe extern "C" fn channel_port_write_base_pixels(
-    _port: *mut c_void,
-    _rect: *const VRect,
-    _src: *const c_void,
-) -> i16 {
-    0
-}
-unsafe extern "C" fn channel_port_read_for_write(
-    read_port: *mut *mut c_void,
-    write_port: *mut c_void,
-) -> i16 {
-    if !read_port.is_null() {
-        *read_port = write_port;
-    }
-    0
-}
-
-pub static CHANNEL_PORT_PROCS: ChannelPortProcs = ChannelPortProcs {
-    channel_port_procs_version: 1,
-    num_channel_port_procs: 3,
-    read_pixels_proc: channel_port_read_pixels,
-    write_base_pixels_proc: channel_port_write_base_pixels,
-    read_port_for_write_port_proc: channel_port_read_for_write,
-};
-
-/// Decoded Adobe Photoshop `PiPL` (Plug-in Property List) metadata for `.8bf` / `.plugin` discovery.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PiplMetadata {
-    pub kind: String,
-    pub name: String,
-    pub category: String,
-    pub entrypoint_arm64: Option<String>,
-    pub entrypoint_x86_64: Option<String>,
-}
-
-/// Parses an Adobe Photoshop binary `PiPL` resource block (`8BIM` property records).
-pub fn parse_pipl_descriptor(bytes: &[u8]) -> Option<PiplMetadata> {
-    if bytes.len() < 8 {
-        return None;
-    }
-    let count = i32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]).max(0) as usize;
-    let mut pos = 8usize;
-    let mut meta = PiplMetadata::default();
-    for _ in 0..count.min(256) {
-        if pos + 16 > bytes.len() {
-            break;
-        }
-        let vendor = &bytes[pos..pos + 4];
-        let key = &bytes[pos + 4..pos + 8];
-        let _prop_id = i32::from_be_bytes([
-            bytes[pos + 8],
-            bytes[pos + 9],
-            bytes[pos + 10],
-            bytes[pos + 11],
-        ]);
-        let plen = i32::from_be_bytes([
-            bytes[pos + 12],
-            bytes[pos + 13],
-            bytes[pos + 14],
-            bytes[pos + 15],
-        ])
-        .max(0) as usize;
-        pos += 16;
-        if pos + plen > bytes.len() {
-            break;
-        }
-        let pdata = &bytes[pos..pos + plen];
-        let padded = (plen + 3) & !3;
-        pos = (pos + padded).min(bytes.len());
-        if vendor != b"8BIM" {
-            continue;
-        }
-        let read_pstr = |b: &[u8]| -> String {
-            if b.is_empty() {
-                return String::new();
-            }
-            let n = (b[0] as usize).min(b.len() - 1);
-            String::from_utf8_lossy(&b[1..1 + n]).into_owned()
-        };
-        let read_cstr = |b: &[u8]| -> String {
-            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-            String::from_utf8_lossy(&b[..end]).into_owned()
-        };
-        match key {
-            b"kind" if pdata.len() >= 4 => {
-                meta.kind = String::from_utf8_lossy(&pdata[0..4]).into_owned();
-            }
-            b"name" => meta.name = read_pstr(pdata),
-            b"catg" => meta.category = read_pstr(pdata),
-            b"m64e" | b"a64e" => meta.entrypoint_arm64 = Some(read_cstr(pdata)),
-            b"e64m" | b"wx86" => meta.entrypoint_x86_64 = Some(read_cstr(pdata)),
-            _ => {}
-        }
-    }
-    Some(meta)
 }
