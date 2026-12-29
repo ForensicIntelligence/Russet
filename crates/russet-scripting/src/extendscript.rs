@@ -8,8 +8,8 @@
 //! AND UXP `require("photoshop")` (`action.batchPlay`, `core.executeAsModal`), wired directly
 //! into Russet's Photoshop 27.2.0-calibrated imaging & ATN engines.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use russet_core::{
@@ -24,6 +24,59 @@ use russet_imaging::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Declarative ScriptUI widget node serialized from `new Window("dialog", ...)` for native rendering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptUiWidget {
+    pub id: String,
+    pub kind: String,
+    pub text: String,
+    pub value: f64,
+    pub bool_value: bool,
+    pub min_value: f64,
+    pub max_value: f64,
+    pub items: Vec<String>,
+    pub selected_index: usize,
+    pub children: Vec<ScriptUiWidget>,
+}
+
+/// Values returned from a live native ScriptUI modal dialog back into ExtendScript.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptUiResult {
+    /// `1` = OK, `2` = Cancel
+    pub code: i32,
+    pub text_values: HashMap<String, String>,
+    pub num_values: HashMap<String, f64>,
+    pub bool_values: HashMap<String, bool>,
+    pub selection_indices: HashMap<String, usize>,
+}
+
+/// Optional native OS desktop UI bridge (`NSAlert`, `NSOpenPanel`, `NSSavePanel`, live `ScriptUI`).
+/// Headless tests leave `ScriptContext::host = None` so scripts never block on modal dialogs.
+pub trait ScriptHostCallbacks: Send + Sync {
+    fn on_alert(&self, _msg: &str) {}
+    fn on_confirm(&self, _msg: &str) -> bool {
+        true
+    }
+    fn on_prompt(&self, _msg: &str, default_val: &str) -> Option<String> {
+        Some(default_val.to_string())
+    }
+    fn on_open_file_dialog(&self, _prompt: &str, _multi: bool) -> Option<Vec<String>> {
+        None
+    }
+    fn on_save_file_dialog(&self, _prompt: &str) -> Option<String> {
+        None
+    }
+    fn on_select_folder_dialog(&self, _prompt: &str) -> Option<String> {
+        None
+    }
+    fn on_show_script_ui(&self, _title: &str, _widgets: &[ScriptUiWidget]) -> ScriptUiResult {
+        ScriptUiResult {
+            code: 1,
+            ..Default::default()
+        }
+    }
+}
+
 /// Mutable host context shared with an ExtendScript / UXP execution session.
 pub struct ScriptContext<'a> {
     pub documents: &'a mut Vec<Document>,
@@ -36,6 +89,8 @@ pub struct ScriptContext<'a> {
     pub string_ids: HashMap<i64, String>,
     pub reverse_string_ids: HashMap<String, i64>,
     pub next_string_id: i64,
+    pub script_path: Option<PathBuf>,
+    pub host: Option<Arc<dyn ScriptHostCallbacks>>,
 }
 
 impl<'a> ScriptContext<'a> {
@@ -51,6 +106,8 @@ impl<'a> ScriptContext<'a> {
             string_ids: HashMap::new(),
             reverse_string_ids: HashMap::new(),
             next_string_id: 0x0100_0000,
+            script_path: None,
+            host: None,
         }
     }
 
@@ -147,9 +204,161 @@ pub fn run_extendscript_on_document(doc: &mut Document, source: &str) -> ScriptE
     report
 }
 
+/// Recursively expands ExtendScript `#include`, `//@include`, and `#includepath` directives
+/// with cycle protection, matching Adobe Photoshop ExtendScript preprocessor semantics.
+pub fn preprocess_includes(source: &str, base_dir: Option<&Path>) -> Result<String, String> {
+    let mut visited = HashSet::new();
+    let mut extra_dirs = Vec::new();
+    preprocess_includes_inner(source, base_dir, &mut extra_dirs, &mut visited)
+}
+
+fn resolve_script_path(
+    raw: &str,
+    base_dir: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let expanded = expand_tilde_path(raw);
+    let p = PathBuf::from(&expanded);
+    if p.is_absolute() && p.exists() {
+        return Some(p);
+    }
+    if let Some(dir) = base_dir {
+        let cand = dir.join(&expanded);
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    for dir in extra_dirs {
+        let cand = dir.join(&expanded);
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    if p.exists() {
+        return Some(p);
+    }
+    None
+}
+
+fn expand_tilde_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home)
+                .join(rest)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    raw.to_string()
+}
+
+fn preprocess_includes_inner(
+    source: &str,
+    base_dir: Option<&Path>,
+    extra_dirs: &mut Vec<PathBuf>,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("#includepath")
+            .or_else(|| trimmed.strip_prefix("//@includepath"))
+        {
+            let cleaned = rest
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'' || c == ';');
+            for part in cleaned.split(';') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    let exp = expand_tilde_path(p);
+                    let pb = PathBuf::from(&exp);
+                    if pb.is_absolute() {
+                        extra_dirs.push(pb);
+                    } else if let Some(base) = base_dir {
+                        extra_dirs.push(base.join(pb));
+                    } else {
+                        extra_dirs.push(pb);
+                    }
+                }
+            }
+            out.push('\n');
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("#include")
+            .or_else(|| trimmed.strip_prefix("//@include"))
+        {
+            let cleaned = rest
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'' || c == ';');
+            let Some(resolved) = resolve_script_path(cleaned, base_dir, extra_dirs) else {
+                return Err(format!("ExtendScript #include file not found: {cleaned}"));
+            };
+            let canon = resolved.canonicalize().unwrap_or(resolved.clone());
+            if visited.insert(canon.clone()) {
+                let content = std::fs::read_to_string(&resolved)
+                    .map_err(|e| format!("ExtendScript #include read error ({cleaned}): {e}"))?;
+                let expanded =
+                    preprocess_includes_inner(&content, resolved.parent(), extra_dirs, visited)?;
+                out.push_str(&expanded);
+            }
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn glob_matches(name: &str, pattern: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" || pattern == "*.*" {
+        return true;
+    }
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let s: Vec<char> = name.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_p, mut star_s) = (None, 0usize);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_s = si;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_s += 1;
+            si = star_s;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Runs an ExtendScript (`.jsx`) or UXP script against a live multi-document `ScriptContext`.
 pub fn run_extendscript(source: &str, ctx: &mut ScriptContext<'_>) -> ScriptExecutionReport {
-    let tokens = match tokenize(source) {
+    let base_dir = ctx.script_path.as_deref().and_then(|p| p.parent());
+    let expanded = match preprocess_includes(source, base_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            return ScriptExecutionReport {
+                ok: false,
+                return_value: String::new(),
+                stdout: ctx.stdout.clone(),
+                alerts: ctx.alerts.clone(),
+                actions_executed: ctx.actions_executed,
+                error: Some(e),
+            };
+        }
+    };
+    let tokens = match tokenize(&expanded) {
         Ok(t) => t,
         Err(e) => {
             return ScriptExecutionReport {
@@ -1153,7 +1362,12 @@ enum HostKind {
     UxpLocalFileSystem,
     UxpFolder(String),
     UxpFile(String),
-    ScriptUiWindow(String),
+    FileClass,
+    FolderClass,
+    FileObj(usize),
+    FolderObj(String),
+    ScriptUiWindow(usize),
+    ScriptUiControl(usize, usize),
     ActionDescriptor(usize),
     ActionReference(usize),
     ActionList(usize),
@@ -1255,11 +1469,86 @@ enum Flow {
     Continue,
 }
 
+#[derive(Debug, Clone)]
+struct OpenFileHandle {
+    path: PathBuf,
+    mode: String,
+    lines: Vec<String>,
+    cursor: usize,
+    out_buf: String,
+    is_open: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ScriptUiCtrlState {
+    id: String,
+    kind: String,
+    text: String,
+    value: f64,
+    bool_value: bool,
+    min_value: f64,
+    max_value: f64,
+    items: Vec<String>,
+    selected_index: usize,
+    children: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct ScriptUiWinState {
+    title: String,
+    root_children: Vec<usize>,
+    controls: Vec<ScriptUiCtrlState>,
+}
+
+impl ScriptUiWinState {
+    fn build_widget(&self, cid: usize) -> ScriptUiWidget {
+        let c = &self.controls[cid];
+        ScriptUiWidget {
+            id: c.id.clone(),
+            kind: c.kind.clone(),
+            text: c.text.clone(),
+            value: c.value,
+            bool_value: c.bool_value,
+            min_value: c.min_value,
+            max_value: c.max_value,
+            items: c.items.clone(),
+            selected_index: c.selected_index,
+            children: c.children.iter().map(|&ch| self.build_widget(ch)).collect(),
+        }
+    }
+
+    fn export_widgets(&self) -> Vec<ScriptUiWidget> {
+        self.root_children
+            .iter()
+            .map(|&cid| self.build_widget(cid))
+            .collect()
+    }
+
+    fn apply_result(&mut self, res: &ScriptUiResult) {
+        for c in &mut self.controls {
+            if let Some(t) = res.text_values.get(&c.id) {
+                c.text = t.clone();
+            }
+            if let Some(&n) = res.num_values.get(&c.id) {
+                c.value = n;
+            }
+            if let Some(&b) = res.bool_values.get(&c.id) {
+                c.bool_value = b;
+            }
+            if let Some(&s) = res.selection_indices.get(&c.id) {
+                c.selected_index = s;
+            }
+        }
+    }
+}
+
 struct Interpreter {
     scopes: Vec<HashMap<String, JsVal>>,
     descriptors: Vec<PsDescriptor>,
     references: Vec<Vec<(String, String, PsValue)>>,
     lists: Vec<Vec<PsValue>>,
+    files: Vec<OpenFileHandle>,
+    script_ui_windows: Vec<ScriptUiWinState>,
     step_budget: usize,
 }
 
@@ -1270,6 +1559,8 @@ impl Interpreter {
         globals.insert("$".into(), JsVal::HostRef(HostKind::Dollar));
         globals.insert("Math".into(), JsVal::HostRef(HostKind::Math));
         globals.insert("JSON".into(), JsVal::HostRef(HostKind::Json));
+        globals.insert("File".into(), JsVal::HostRef(HostKind::FileClass));
+        globals.insert("Folder".into(), JsVal::HostRef(HostKind::FolderClass));
         // Standard Photoshop ExtendScript enum objects
         let mut dm = BTreeMap::new();
         dm.insert("ALL".into(), JsVal::Num(1.0));
@@ -1320,6 +1611,8 @@ impl Interpreter {
             descriptors: Vec::new(),
             references: Vec::new(),
             lists: Vec::new(),
+            files: Vec::new(),
+            script_ui_windows: Vec::new(),
             step_budget: 250_000,
         }
     }
@@ -1813,16 +2106,29 @@ impl Interpreter {
                 m.insert("rgb".into(), JsVal::Object(rgb));
                 Ok(JsVal::Object(m))
             }
-            "File" | "Folder" => {
-                let p = args
+            "File" => {
+                let raw = args
                     .first()
                     .map(|v| v.to_display_string())
                     .unwrap_or_default();
-                let mut m = BTreeMap::new();
-                m.insert("fsName".into(), JsVal::Str(p.clone()));
-                m.insert("fullName".into(), JsVal::Str(p));
-                m.insert("exists".into(), JsVal::Bool(false));
-                Ok(JsVal::Object(m))
+                let path = PathBuf::from(expand_tilde_path(&raw));
+                let id = self.files.len();
+                self.files.push(OpenFileHandle {
+                    path,
+                    mode: String::new(),
+                    lines: Vec::new(),
+                    cursor: 0,
+                    out_buf: String::new(),
+                    is_open: false,
+                });
+                Ok(JsVal::HostRef(HostKind::FileObj(id)))
+            }
+            "Folder" => {
+                let raw = args
+                    .first()
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+                Ok(JsVal::HostRef(HostKind::FolderObj(expand_tilde_path(&raw))))
             }
             "UnitValue" => {
                 let v = args.first().map(|x| x.as_num()).unwrap_or(0.0);
@@ -1840,7 +2146,13 @@ impl Interpreter {
                     .get(1)
                     .map(|v| v.to_display_string())
                     .unwrap_or_else(|| "Dialog".into());
-                Ok(JsVal::HostRef(HostKind::ScriptUiWindow(title)))
+                let wid = self.script_ui_windows.len();
+                self.script_ui_windows.push(ScriptUiWinState {
+                    title,
+                    root_children: Vec::new(),
+                    controls: Vec::new(),
+                });
+                Ok(JsVal::HostRef(HostKind::ScriptUiWindow(wid)))
             }
             "PNGSaveOptions" | "JPEGSaveOptions" | "PhotoshopSaveOptions" | "TiffSaveOptions" => {
                 let mut m = BTreeMap::new();
@@ -1865,10 +2177,65 @@ impl Interpreter {
                     .unwrap_or_default();
                 ctx.alerts.push(msg.clone());
                 ctx.stdout.push(format!("[alert] {msg}"));
+                if let Some(ref host) = ctx.host {
+                    host.on_alert(&msg);
+                }
                 JsVal::Undefined
             }
-            "confirm" => JsVal::Bool(true),
-            "prompt" => args.get(1).cloned().unwrap_or(JsVal::Str(String::new())),
+            "confirm" => {
+                let msg = args
+                    .first()
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+                let ok = ctx
+                    .host
+                    .as_ref()
+                    .map(|h| h.on_confirm(&msg))
+                    .unwrap_or(true);
+                JsVal::Bool(ok)
+            }
+            "prompt" => {
+                let msg = args
+                    .first()
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+                let def = args
+                    .get(1)
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+                if let Some(ref host) = ctx.host {
+                    match host.on_prompt(&msg, &def) {
+                        Some(s) => JsVal::Str(s),
+                        None => JsVal::Null,
+                    }
+                } else {
+                    JsVal::Str(def)
+                }
+            }
+            "File" => {
+                let raw = args
+                    .first()
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+                let path = PathBuf::from(expand_tilde_path(&raw));
+                let id = self.files.len();
+                self.files.push(OpenFileHandle {
+                    path,
+                    mode: String::new(),
+                    lines: Vec::new(),
+                    cursor: 0,
+                    out_buf: String::new(),
+                    is_open: false,
+                });
+                JsVal::HostRef(HostKind::FileObj(id))
+            }
+            "Folder" => {
+                let raw = args
+                    .first()
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+                JsVal::HostRef(HostKind::FolderObj(expand_tilde_path(&raw)))
+            }
             "charIDToTypeID" => {
                 let s = args
                     .first()
@@ -2063,6 +2430,12 @@ impl Interpreter {
             HostKind::Dollar => match prop {
                 "version" => JsVal::Str("4.5.6".into()),
                 "os" => JsVal::Str(std::env::consts::OS.into()),
+                "fileName" => JsVal::Str(
+                    ctx.script_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                ),
                 _ => JsVal::Undefined,
             },
             HostKind::Math => match prop {
@@ -2139,10 +2512,118 @@ impl Interpreter {
                 "isFile" => JsVal::Bool(matches!(kind, HostKind::UxpFile(_))),
                 _ => JsVal::Undefined,
             },
-            HostKind::ScriptUiWindow(ref title) => match prop {
-                "text" => JsVal::Str(title.clone()),
+            HostKind::FolderClass => {
+                let home = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                match prop {
+                    "desktop" => JsVal::HostRef(HostKind::FolderObj(
+                        home.join("Desktop").to_string_lossy().into_owned(),
+                    )),
+                    "myDocuments" => JsVal::HostRef(HostKind::FolderObj(
+                        home.join("Documents").to_string_lossy().into_owned(),
+                    )),
+                    "temp" => JsVal::HostRef(HostKind::FolderObj(
+                        std::env::temp_dir().to_string_lossy().into_owned(),
+                    )),
+                    "current" => JsVal::HostRef(HostKind::FolderObj(
+                        ctx.script_path
+                            .as_deref()
+                            .and_then(|p| p.parent())
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| {
+                                std::env::current_dir()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|_| ".".into())
+                            }),
+                    )),
+                    _ => JsVal::Undefined,
+                }
+            }
+            HostKind::FileObj(fid) => {
+                if let Some(fh) = self.files.get(*fid) {
+                    let full = fh.path.to_string_lossy().into_owned();
+                    let name = fh
+                        .path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let parent = fh
+                        .path
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".into());
+                    match prop {
+                        "fsName" | "fullName" => JsVal::Str(full),
+                        "name" | "displayName" => JsVal::Str(name),
+                        "path" => JsVal::Str(parent),
+                        "parent" => JsVal::HostRef(HostKind::FolderObj(parent)),
+                        "exists" => JsVal::Bool(fh.path.exists()),
+                        "length" => JsVal::Num(
+                            std::fs::metadata(&fh.path)
+                                .map(|m| m.len() as f64)
+                                .unwrap_or(0.0),
+                        ),
+                        "eof" => JsVal::Bool(!fh.is_open || fh.cursor >= fh.lines.len()),
+                        "encoding" => JsVal::Str("UTF-8".into()),
+                        _ => JsVal::Undefined,
+                    }
+                } else {
+                    JsVal::Undefined
+                }
+            }
+            HostKind::FolderObj(ref p) => {
+                let pb = PathBuf::from(p);
+                let name = pb
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.clone());
+                match prop {
+                    "fsName" | "fullName" => JsVal::Str(p.clone()),
+                    "name" | "displayName" => JsVal::Str(name),
+                    "exists" => JsVal::Bool(pb.is_dir()),
+                    _ => JsVal::Undefined,
+                }
+            }
+            HostKind::ScriptUiWindow(wid) => match prop {
+                "text" => JsVal::Str(
+                    self.script_ui_windows
+                        .get(*wid)
+                        .map(|w| w.title.clone())
+                        .unwrap_or_default(),
+                ),
                 _ => JsVal::Undefined,
             },
+            HostKind::ScriptUiControl(wid, cid) => {
+                if let Some(c) = self
+                    .script_ui_windows
+                    .get(*wid)
+                    .and_then(|w| w.controls.get(*cid))
+                {
+                    match prop {
+                        "type" => JsVal::Str(c.kind.clone()),
+                        "text" => JsVal::Str(c.text.clone()),
+                        "value" => {
+                            if c.kind == "checkbox" || c.kind == "radiobutton" {
+                                JsVal::Bool(c.bool_value)
+                            } else {
+                                JsVal::Num(c.value)
+                            }
+                        }
+                        "selection" => {
+                            let mut sel = BTreeMap::new();
+                            let txt = c.items.get(c.selected_index).cloned().unwrap_or_default();
+                            sel.insert("index".into(), JsVal::Num(c.selected_index as f64));
+                            sel.insert("text".into(), JsVal::Str(txt));
+                            JsVal::Object(sel)
+                        }
+                        _ => JsVal::Undefined,
+                    }
+                } else {
+                    JsVal::Undefined
+                }
+            }
             _ => JsVal::Undefined,
         })
     }
@@ -2202,6 +2683,28 @@ impl Interpreter {
                             _ => {}
                         }
                         doc.revision += 1;
+                    }
+                }
+            }
+            HostKind::ScriptUiControl(wid, cid) => {
+                if let Some(c) = self
+                    .script_ui_windows
+                    .get_mut(wid)
+                    .and_then(|w| w.controls.get_mut(cid))
+                {
+                    match prop {
+                        "text" => c.text = val.to_display_string(),
+                        "value" => {
+                            if c.kind == "checkbox" || c.kind == "radiobutton" {
+                                c.bool_value = val.is_truthy();
+                            } else {
+                                c.value = val.as_num();
+                            }
+                        }
+                        "selection" => {
+                            c.selected_index = val.as_num().max(0.0) as usize;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2280,6 +2783,21 @@ impl Interpreter {
                         .collect::<Vec<_>>()
                         .join(" ");
                     ctx.stdout.push(line);
+                    return Ok(JsVal::Undefined);
+                }
+                if method == "evalFile" {
+                    let raw = self.extract_path_arg(args.first());
+                    let base = ctx.script_path.as_deref().and_then(|p| p.parent());
+                    let Some(resolved) = resolve_script_path(&raw, base, &[]) else {
+                        return Err(format!("$.evalFile: file not found: {raw}"));
+                    };
+                    let src = std::fs::read_to_string(&resolved)
+                        .map_err(|e| format!("$.evalFile read error ({raw}): {e}"))?;
+                    let expanded = preprocess_includes(&src, resolved.parent())?;
+                    let toks = tokenize(&expanded)?;
+                    let mut p = Parser::new(toks);
+                    let stmts = p.parse_program()?;
+                    return self.eval_program(&stmts, ctx);
                 }
                 Ok(JsVal::Undefined)
             }
@@ -2332,6 +2850,16 @@ impl Interpreter {
                 | "executeAction" => Ok(self
                     .try_call_global_builtin(method, &args, ctx)?
                     .unwrap_or(JsVal::Undefined)),
+                "open" => {
+                    let p_str = self.extract_path_arg(args.first());
+                    let doc = russet_io::open_document(Path::new(&p_str))
+                        .map_err(|e| format!("app.open({p_str}) failed: {e}"))?;
+                    ctx.documents.push(doc);
+                    let idx = ctx.documents.len() - 1;
+                    ctx.active_doc_idx = idx;
+                    ctx.actions_executed += 1;
+                    Ok(JsVal::HostRef(HostKind::Document(idx)))
+                }
                 "refresh" | "purge" | "beep" => Ok(JsVal::Undefined),
                 _ => Ok(JsVal::Undefined),
             },
@@ -2516,25 +3044,270 @@ impl Interpreter {
                 }
                 _ => Ok(JsVal::Undefined),
             },
-            JsVal::HostRef(HostKind::ScriptUiWindow(_)) => match method {
-                "add" => {
-                    let kind = args
+            JsVal::HostRef(HostKind::FileClass) => match method {
+                "openDialog" => {
+                    let prompt = args
                         .first()
                         .map(|v| v.to_display_string())
-                        .unwrap_or_default();
-                    let label = args
-                        .get(2)
-                        .map(|v| v.to_display_string())
-                        .unwrap_or_default();
-                    let mut ctrl = BTreeMap::new();
-                    ctrl.insert("type".into(), JsVal::Str(kind));
-                    ctrl.insert("text".into(), JsVal::Str(label));
-                    ctrl.insert("value".into(), JsVal::Bool(true));
-                    Ok(JsVal::Object(ctrl))
+                        .unwrap_or_else(|| "Open File".into());
+                    let multi = args.get(2).map(|v| v.is_truthy()).unwrap_or(false);
+                    if let Some(paths) = ctx
+                        .host
+                        .as_ref()
+                        .and_then(|h| h.on_open_file_dialog(&prompt, multi))
+                    {
+                        if multi {
+                            let arr: Vec<JsVal> = paths
+                                .into_iter()
+                                .map(|p| {
+                                    let id = self.files.len();
+                                    self.files.push(OpenFileHandle {
+                                        path: PathBuf::from(p),
+                                        mode: String::new(),
+                                        lines: Vec::new(),
+                                        cursor: 0,
+                                        out_buf: String::new(),
+                                        is_open: false,
+                                    });
+                                    JsVal::HostRef(HostKind::FileObj(id))
+                                })
+                                .collect();
+                            return Ok(JsVal::Array(arr));
+                        } else if let Some(first) = paths.into_iter().next() {
+                            let id = self.files.len();
+                            self.files.push(OpenFileHandle {
+                                path: PathBuf::from(first),
+                                mode: String::new(),
+                                lines: Vec::new(),
+                                cursor: 0,
+                                out_buf: String::new(),
+                                is_open: false,
+                            });
+                            return Ok(JsVal::HostRef(HostKind::FileObj(id)));
+                        }
+                    }
+                    Ok(JsVal::Null)
                 }
-                // Headless ScriptUI show() returns 1 (OK button confirmed)
-                "show" => Ok(JsVal::Num(1.0)),
-                "close" => Ok(JsVal::Undefined),
+                "saveDialog" => {
+                    let prompt = args
+                        .first()
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_else(|| "Save File".into());
+                    if let Some(p) = ctx
+                        .host
+                        .as_ref()
+                        .and_then(|h| h.on_save_file_dialog(&prompt))
+                    {
+                        let id = self.files.len();
+                        self.files.push(OpenFileHandle {
+                            path: PathBuf::from(p),
+                            mode: String::new(),
+                            lines: Vec::new(),
+                            cursor: 0,
+                            out_buf: String::new(),
+                            is_open: false,
+                        });
+                        return Ok(JsVal::HostRef(HostKind::FileObj(id)));
+                    }
+                    Ok(JsVal::Null)
+                }
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::HostRef(HostKind::FolderClass) => match method {
+                "selectDialog" => {
+                    let prompt = args
+                        .first()
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_else(|| "Select Folder".into());
+                    if let Some(p) = ctx
+                        .host
+                        .as_ref()
+                        .and_then(|h| h.on_select_folder_dialog(&prompt))
+                    {
+                        return Ok(JsVal::HostRef(HostKind::FolderObj(p)));
+                    }
+                    Ok(JsVal::Null)
+                }
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::HostRef(HostKind::FileObj(fid)) => {
+                let Some(fh) = self.files.get_mut(fid) else {
+                    return Ok(JsVal::Undefined);
+                };
+                match method {
+                    "open" => {
+                        let mode = args
+                            .first()
+                            .map(|v| v.to_display_string().to_ascii_lowercase())
+                            .unwrap_or_else(|| "r".into());
+                        if mode.starts_with('r') {
+                            match std::fs::read_to_string(&fh.path) {
+                                Ok(txt) => {
+                                    fh.lines = txt.lines().map(|s| s.to_string()).collect();
+                                    fh.cursor = 0;
+                                    fh.mode = mode;
+                                    fh.is_open = true;
+                                    Ok(JsVal::Bool(true))
+                                }
+                                Err(_) => Ok(JsVal::Bool(false)),
+                            }
+                        } else if mode.starts_with('a') {
+                            fh.out_buf = std::fs::read_to_string(&fh.path).unwrap_or_default();
+                            fh.mode = mode;
+                            fh.is_open = true;
+                            Ok(JsVal::Bool(true))
+                        } else {
+                            fh.out_buf.clear();
+                            fh.mode = mode;
+                            fh.is_open = true;
+                            Ok(JsVal::Bool(true))
+                        }
+                    }
+                    "read" => {
+                        if fh.is_open && fh.cursor < fh.lines.len() {
+                            let rest = fh.lines[fh.cursor..].join("\n");
+                            fh.cursor = fh.lines.len();
+                            Ok(JsVal::Str(rest))
+                        } else {
+                            Ok(JsVal::Str(String::new()))
+                        }
+                    }
+                    "readln" => {
+                        if fh.is_open && fh.cursor < fh.lines.len() {
+                            let l = fh.lines[fh.cursor].clone();
+                            fh.cursor += 1;
+                            Ok(JsVal::Str(l))
+                        } else {
+                            Ok(JsVal::Str(String::new()))
+                        }
+                    }
+                    "write" => {
+                        let s = args
+                            .first()
+                            .map(|v| v.to_display_string())
+                            .unwrap_or_default();
+                        fh.out_buf.push_str(&s);
+                        Ok(JsVal::Bool(true))
+                    }
+                    "writeln" => {
+                        let s = args
+                            .first()
+                            .map(|v| v.to_display_string())
+                            .unwrap_or_default();
+                        fh.out_buf.push_str(&s);
+                        fh.out_buf.push('\n');
+                        Ok(JsVal::Bool(true))
+                    }
+                    "close" => {
+                        let ok = if fh.is_open
+                            && (fh.mode.starts_with('w') || fh.mode.starts_with('a'))
+                        {
+                            if let Some(parent) = fh.path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            std::fs::write(&fh.path, fh.out_buf.as_bytes()).is_ok()
+                        } else {
+                            fh.is_open
+                        };
+                        fh.is_open = false;
+                        Ok(JsVal::Bool(ok))
+                    }
+                    "remove" => Ok(JsVal::Bool(std::fs::remove_file(&fh.path).is_ok())),
+                    "copy" => {
+                        let dst = self.extract_path_arg(args.first());
+                        let src = self.files[fid].path.clone();
+                        Ok(JsVal::Bool(std::fs::copy(&src, Path::new(&dst)).is_ok()))
+                    }
+                    _ => Ok(JsVal::Undefined),
+                }
+            }
+            JsVal::HostRef(HostKind::FolderObj(path)) => match method {
+                "create" => Ok(JsVal::Bool(
+                    std::fs::create_dir_all(Path::new(&path)).is_ok(),
+                )),
+                "getFiles" => {
+                    let mask = args
+                        .first()
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_else(|| "*".into());
+                    let mut entries: Vec<(String, bool)> = std::fs::read_dir(Path::new(&path))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            if name.starts_with('.') || !glob_matches(&name, &mask) {
+                                return None;
+                            }
+                            let is_dir = e.path().is_dir();
+                            Some((e.path().to_string_lossy().into_owned(), is_dir))
+                        })
+                        .collect();
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    let arr: Vec<JsVal> = entries
+                        .into_iter()
+                        .map(|(ep, is_dir)| {
+                            if is_dir {
+                                JsVal::HostRef(HostKind::FolderObj(ep))
+                            } else {
+                                let id = self.files.len();
+                                self.files.push(OpenFileHandle {
+                                    path: PathBuf::from(ep),
+                                    mode: String::new(),
+                                    lines: Vec::new(),
+                                    cursor: 0,
+                                    out_buf: String::new(),
+                                    is_open: false,
+                                });
+                                JsVal::HostRef(HostKind::FileObj(id))
+                            }
+                        })
+                        .collect();
+                    Ok(JsVal::Array(arr))
+                }
+                "selectDlg" => {
+                    let prompt = args
+                        .first()
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_else(|| "Select Folder".into());
+                    if let Some(p) = ctx
+                        .host
+                        .as_ref()
+                        .and_then(|h| h.on_select_folder_dialog(&prompt))
+                    {
+                        return Ok(JsVal::HostRef(HostKind::FolderObj(p)));
+                    }
+                    Ok(JsVal::Null)
+                }
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::HostRef(HostKind::ScriptUiWindow(wid)) => match method {
+                "add" => Ok(self.add_script_ui_control(wid, None, &args)),
+                "show" => {
+                    let code = if let Some(ref host) = ctx.host {
+                        if let Some((title, widgets)) = self
+                            .script_ui_windows
+                            .get(wid)
+                            .map(|w| (w.title.clone(), w.export_widgets()))
+                        {
+                            let res = host.on_show_script_ui(&title, &widgets);
+                            if let Some(win) = self.script_ui_windows.get_mut(wid) {
+                                win.apply_result(&res);
+                            }
+                            res.code as f64
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    Ok(JsVal::Num(code))
+                }
+                "close" | "center" => Ok(JsVal::Undefined),
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::HostRef(HostKind::ScriptUiControl(wid, cid)) => match method {
+                "add" => Ok(self.add_script_ui_control(wid, Some(cid), &args)),
                 _ => Ok(JsVal::Undefined),
             },
             _ => Ok(JsVal::Undefined),
@@ -2705,37 +3478,15 @@ impl Interpreter {
             }
             "saveAs" => {
                 if let Some(doc) = ctx.documents.get(didx) {
-                    let path_str = match args.first() {
-                        Some(JsVal::Object(m)) => m
-                            .get("fsName")
-                            .or_else(|| m.get("fullName"))
-                            .map(|v| v.to_display_string())
-                            .unwrap_or_default(),
-                        Some(v) => v.to_display_string(),
-                        None => String::new(),
-                    };
+                    let path_str = self.extract_path_arg(args.first());
                     if !path_str.is_empty() {
-                        if let Ok(flat) = composite_document(doc) {
-                            let p = Path::new(&path_str);
-                            let fmt = match p
-                                .extension()
-                                .and_then(|s| s.to_str())
-                                .map(|s| s.to_ascii_lowercase())
-                                .as_deref()
-                            {
-                                Some("jpg" | "jpeg") => russet_io::ImageFormat::Jpeg,
-                                Some("webp") => russet_io::ImageFormat::WebP,
-                                Some("tif" | "tiff") => russet_io::ImageFormat::Tiff,
-                                _ => russet_io::ImageFormat::Png,
-                            };
-                            if let Ok(bytes) = russet_io::encode_raster(
-                                &flat,
-                                fmt,
-                                &russet_io::RasterEncodeOptions::default(),
-                            ) {
-                                let _ = std::fs::write(p, bytes);
-                            }
+                        let p = Path::new(&path_str);
+                        if let Some(parent) = p.parent() {
+                            let _ = std::fs::create_dir_all(parent);
                         }
+                        russet_io::save_document(doc, p)
+                            .map_err(|e| format!("doc.saveAs({path_str}) failed: {e}"))?;
+                        ctx.actions_executed += 1;
                     }
                 }
             }
@@ -3317,6 +4068,103 @@ impl Interpreter {
             }
         }
         Ok(JsVal::Array(results))
+    }
+
+    fn extract_path_arg(&self, arg: Option<&JsVal>) -> String {
+        let Some(v) = arg else {
+            return String::new();
+        };
+        match v {
+            JsVal::HostRef(HostKind::FileObj(fid)) => self
+                .files
+                .get(*fid)
+                .map(|f| f.path.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            JsVal::HostRef(HostKind::FolderObj(p)) => p.clone(),
+            JsVal::Object(m) => {
+                if let Some(p) = m.get("fsName").or_else(|| m.get("fullName")) {
+                    expand_tilde_path(&p.to_display_string())
+                } else {
+                    String::new()
+                }
+            }
+            _ => expand_tilde_path(&v.to_display_string()),
+        }
+    }
+
+    fn add_script_ui_control(
+        &mut self,
+        wid: usize,
+        parent_cid: Option<usize>,
+        args: &[JsVal],
+    ) -> JsVal {
+        let Some(win) = self.script_ui_windows.get_mut(wid) else {
+            return JsVal::Undefined;
+        };
+        let kind = args
+            .first()
+            .map(|v| v.to_display_string().to_lowercase())
+            .unwrap_or_else(|| "statictext".into());
+        let cid = win.controls.len();
+        let id = format!("w{wid}_c{cid}");
+        let mut text = String::new();
+        let mut value = 0.0_f64;
+        let mut bool_value = false;
+        let mut min_value = 0.0_f64;
+        let mut max_value = 100.0_f64;
+        let mut items = Vec::new();
+        let selected_index = 0_usize;
+
+        match kind.as_str() {
+            "slider" => {
+                value = args.get(2).map(|v| v.as_num()).unwrap_or(50.0);
+                min_value = args.get(3).map(|v| v.as_num()).unwrap_or(0.0);
+                max_value = args.get(4).map(|v| v.as_num()).unwrap_or(100.0);
+            }
+            "dropdownlist" | "listbox" => {
+                if let Some(JsVal::Array(arr)) = args.get(2) {
+                    items = arr.iter().map(|v| v.to_display_string()).collect();
+                } else if let Some(v) = args.get(2) {
+                    if !matches!(v, JsVal::Undefined | JsVal::Null) {
+                        items.push(v.to_display_string());
+                    }
+                }
+            }
+            "checkbox" | "radiobutton" => {
+                text = args
+                    .get(2)
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+                bool_value = args.get(3).map(|v| v.is_truthy()).unwrap_or(false);
+            }
+            _ => {
+                text = args
+                    .get(2)
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+            }
+        }
+
+        win.controls.push(ScriptUiCtrlState {
+            id,
+            kind,
+            text,
+            value,
+            bool_value,
+            min_value,
+            max_value,
+            items,
+            selected_index,
+            children: Vec::new(),
+        });
+        if let Some(pcid) = parent_cid {
+            if let Some(parent) = win.controls.get_mut(pcid) {
+                parent.children.push(cid);
+            }
+        } else {
+            win.root_children.push(cid);
+        }
+        JsVal::HostRef(HostKind::ScriptUiControl(wid, cid))
     }
 }
 

@@ -436,6 +436,7 @@ pub struct RussetSession {
     pub actions_panel: ActionsPanelState,
     pub custom_gradient: Option<GradientDefinition>,
     pub plugin_manager: russet_scripting::PluginManager,
+    pub script_host: Option<Arc<dyn russet_scripting::ScriptHostCallbacks>>,
     pub clipboard: Option<ClipboardLayer>,
     pub clipboard_revision: u64,
     pub style_clipboard: Option<russet_core::LayerStyleSpec>,
@@ -687,6 +688,7 @@ impl RussetSession {
             actions_panel: ActionsPanelState::default(),
             custom_gradient: None,
             plugin_manager: russet_scripting::PluginManager::new(),
+            script_host: None,
             clipboard: None,
             clipboard_revision: 0,
             style_clipboard: None,
@@ -3233,14 +3235,29 @@ impl RussetSession {
     }
 
     pub fn run_extendscript_source(&mut self, source: &str) -> UpdateHints {
+        self.run_extendscript_source_with_path(source, None)
+    }
+
+    pub fn run_extendscript_source_with_path(
+        &mut self,
+        source: &str,
+        script_path: Option<PathBuf>,
+    ) -> UpdateHints {
         let mut docs: Vec<Document> = self.tabs.iter().map(|t| t.doc.clone()).collect();
         let active_idx = self.active_tab.min(docs.len().saturating_sub(1));
         let mut ctx = russet_scripting::ScriptContext::new(&mut docs, active_idx);
         ctx.fg_rgb = self.fg_color;
         ctx.bg_rgb = self.bg_color;
+        ctx.script_path = script_path;
+        ctx.host = self.script_host.clone();
         let rep = russet_scripting::run_extendscript(source, &mut ctx);
         self.fg_color = ctx.fg_rgb;
         self.bg_color = ctx.bg_rgb;
+        let final_active = ctx.active_doc_idx;
+        let final_len = docs.len();
+        if final_len < self.tabs.len() {
+            self.tabs.truncate(final_len);
+        }
         for (i, d) in docs.into_iter().enumerate() {
             if let Some(tab) = self.tabs.get_mut(i) {
                 if tab.doc.revision != d.revision || tab.doc.layers.len() != d.layers.len() {
@@ -3258,6 +3275,10 @@ impl RussetSession {
                     tab.commit_state("ExtendScript New Document");
                 }
             }
+        }
+        if !self.tabs.is_empty() {
+            self.active_tab = final_active.min(self.tabs.len() - 1);
+            self.show_home_screen = false;
         }
         if rep.ok {
             let out_tail = rep
@@ -3280,7 +3301,7 @@ impl RussetSession {
 
     pub fn run_extendscript_file(&mut self, path: &Path) -> UpdateHints {
         match std::fs::read_to_string(path) {
-            Ok(src) => self.run_extendscript_source(&src),
+            Ok(src) => self.run_extendscript_source_with_path(&src, Some(path.to_path_buf())),
             Err(e) => {
                 self.status_message = format!("Failed to read script '{}': {e}", path.display());
                 UpdateHints::all()

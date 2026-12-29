@@ -155,6 +155,7 @@ jobs:
                   <string>com.adobe.photoshop-large-document-format</string>
                   <string>com.adobe.pdf</string>
                   <string>public.camera-raw-image</string>
+                  <string>public.javascript-source</string>
                 </array>
                 <key>CFBundleTypeExtensions</key>
                 <array>
@@ -165,6 +166,7 @@ jobs:
                   <string>tga</string><string>qoi</string><string>ico</string><string>hdr</string>
                   <string>pdf</string><string>dng</string><string>cr2</string><string>cr3</string>
                   <string>nef</string><string>arw</string><string>raf</string><string>orf</string><string>rw2</string>
+                  <string>jsx</string><string>jsxbin</string>
                 </array>
               </dict>
             </array>
@@ -280,6 +282,7 @@ jobs:
                   <string>com.adobe.photoshop-large-document-format</string>
                   <string>com.adobe.pdf</string>
                   <string>public.camera-raw-image</string>
+                  <string>public.javascript-source</string>
                 </array>
                 <key>CFBundleTypeExtensions</key>
                 <array>
@@ -290,6 +293,7 @@ jobs:
                   <string>tga</string><string>qoi</string><string>ico</string><string>hdr</string>
                   <string>pdf</string><string>dng</string><string>cr2</string><string>cr3</string>
                   <string>nef</string><string>arw</string><string>raf</string><string>orf</string><string>rw2</string>
+                  <string>jsx</string><string>jsxbin</string>
                 </array>
               </dict>
             </array>

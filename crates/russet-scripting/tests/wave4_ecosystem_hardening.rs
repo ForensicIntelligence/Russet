@@ -167,3 +167,130 @@ fn wave4_scriptui_and_uxp_imaging_storage_apis() {
     assert!(rep.error.is_none(), "script error: {:?}", rep.error);
     assert_eq!(rep.alerts, vec!["OK:1:32x24"]);
 }
+
+#[test]
+fn extendscript_jsx_full_photoshop_parity() {
+    use russet_scripting::{ScriptHostCallbacks, ScriptUiResult, ScriptUiWidget};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct MockHost;
+    impl ScriptHostCallbacks for MockHost {
+        fn on_show_script_ui(&self, _title: &str, widgets: &[ScriptUiWidget]) -> ScriptUiResult {
+            let mut res = ScriptUiResult {
+                code: 1,
+                ..Default::default()
+            };
+            fn visit(list: &[ScriptUiWidget], res: &mut ScriptUiResult) {
+                for w in list {
+                    match w.kind.as_str() {
+                        "edittext" => {
+                            res.text_values.insert(w.id.clone(), "NeonRusset".into());
+                        }
+                        "checkbox" => {
+                            res.bool_values.insert(w.id.clone(), true);
+                        }
+                        "slider" => {
+                            res.num_values.insert(w.id.clone(), 84.0);
+                        }
+                        "dropdownlist" => {
+                            res.selection_indices.insert(w.id.clone(), 2);
+                        }
+                        _ => {}
+                    }
+                    visit(&w.children, res);
+                }
+            }
+            visit(widgets, &mut res);
+            res
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("russet_jsx_parity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Helper files for #include and $.evalFile
+    std::fs::write(
+        tmp_dir.join("helper_inc.jsx"),
+        "var INC_TAG = 'INCLUDED_OK';\nfunction triple(n) { return n * 3; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("helper_eval.jsx"),
+        "var EVAL_TAG = 'EVALFILE_OK';\n",
+    )
+    .unwrap();
+
+    let main_script_path = tmp_dir.join("main.jsx");
+    let png_out = tmp_dir.join("saved_by_jsx.png");
+    let txt_out = tmp_dir.join("disk_io.txt");
+
+    let script = format!(
+        r#"
+        #include "helper_inc.jsx"
+        $.evalFile("helper_eval.jsx");
+
+        // 1. Real File & Folder disk I/O + glob getFiles
+        var f = new File("{txt}");
+        f.open("w");
+        f.writeln(INC_TAG + ":" + triple(7));
+        f.writeln(EVAL_TAG);
+        f.close();
+        var fExists = f.exists;
+        f.open("r");
+        var line1 = f.readln();
+        var line2 = f.readln();
+        f.close();
+
+        var dir = new Folder("{dir}");
+        var jsxFiles = dir.getFiles("*.jsx");
+
+        // 2. Interactive ScriptUI dialog with nested panel & live value sync
+        var dlg = new Window("dialog", "Export Setup");
+        var grp = dlg.add("panel", undefined, "Options");
+        var nameInput = grp.add("edittext", undefined, "Initial");
+        var invertChk = grp.add("checkbox", undefined, "Invert");
+        var qualitySl = grp.add("slider", undefined, 50, 0, 100);
+        var modeDrop = grp.add("dropdownlist", undefined, ["Low", "Med", "High"]);
+        var ok = dlg.show();
+
+        // 3. Multi-document app.documents.add + resize + invert + saveAs + app.open
+        var d = app.documents.add(24, 16, 72, nameInput.text);
+        d.resizeImage(12, 8);
+        if (invertChk.value) {{
+            d.activeLayer.invert();
+        }}
+        d.saveAs(new File("{png}"));
+        var reopened = app.open(new File("{png}"));
+        var reopenedW = reopened.width;
+        var reopenedH = reopened.height;
+        var docCount = app.documents.length;
+
+        alert(line1 + "|" + line2 + "|" + fExists + "|" + jsxFiles.length + "|" + ok + "|" + nameInput.text + "|" + qualitySl.value + "|" + modeDrop.selection.index + ":" + modeDrop.selection.text + "|" + reopenedW + "x" + reopenedH + "|" + docCount);
+        "#,
+        txt = txt_out.to_string_lossy().replace('\\', "/"),
+        dir = tmp_dir.to_string_lossy().replace('\\', "/"),
+        png = png_out.to_string_lossy().replace('\\', "/"),
+    );
+
+    let mut docs: Vec<Document> = Vec::new();
+    let mut ctx = ScriptContext::new(&mut docs, 0);
+    ctx.script_path = Some(main_script_path);
+    ctx.host = Some(Arc::new(MockHost));
+
+    let rep = run_extendscript(&script, &mut ctx);
+    assert!(rep.error.is_none(), "ExtendScript error: {:?}", rep.error);
+    assert_eq!(
+        rep.alerts,
+        vec!["INCLUDED_OK:21|EVALFILE_OK|true|2|1|NeonRusset|84|2:High|12x8|2"]
+    );
+    assert!(png_out.exists(), "doc.saveAs must write PNG to disk");
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[0].name, "NeonRusset");
+    assert_eq!(docs[1].width, 12);
+    assert_eq!(docs[1].height, 8);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = PathBuf::new();
+}

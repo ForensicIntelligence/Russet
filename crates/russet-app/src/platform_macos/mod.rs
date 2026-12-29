@@ -43,6 +43,7 @@ use objc2_foundation::{
 
 use russet_core::{BlendMode, LayerId};
 use russet_gpu::{ComputeBackend, ComputeEngine};
+use russet_scripting::{ScriptHostCallbacks, ScriptUiResult, ScriptUiWidget};
 use russet_ui_core::{
     build_full_menu_tree, ActiveTool, BackgroundChoice, CommandOutcome, ControlValue, DialogKind,
     DimensionUnit, GradientStyleUi, InteractiveCanvasKind, MenuBarPrefs, MenuNode, NewDocCategory,
@@ -68,6 +69,295 @@ thread_local! {
     static PENDING_OPEN_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
+fn is_extendscript_path(p: &std::path::Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let low = e.to_ascii_lowercase();
+            low == "jsx" || low == "jsxbin" || low == "js"
+        })
+        .unwrap_or(false)
+}
+
+/// Native macOS AppKit host bridge for Adobe Photoshop ExtendScript (`.jsx`):
+/// powers `alert()`, `confirm()`, `prompt()`, `File.openDialog()`, `File.saveDialog()`,
+/// `Folder.selectDialog()`, and interactive `ScriptUI` (`new Window("dialog", ...)`).
+struct MacScriptHostCallbacks;
+
+impl MacScriptHostCallbacks {
+    fn flatten_widgets<'a>(
+        widgets: &'a [ScriptUiWidget],
+        depth: usize,
+        out: &mut Vec<(&'a ScriptUiWidget, usize)>,
+    ) {
+        for w in widgets {
+            out.push((w, depth));
+            if !w.children.is_empty() {
+                Self::flatten_widgets(&w.children, depth + 1, out);
+            }
+        }
+    }
+}
+
+impl ScriptHostCallbacks for MacScriptHostCallbacks {
+    fn on_alert(&self, message: &str) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Informational);
+        alert.setMessageText(&NSString::from_str("Russet Script"));
+        alert.setInformativeText(&NSString::from_str(message));
+        alert.addButtonWithTitle(&NSString::from_str("OK"));
+        let _ = alert.runModal();
+    }
+
+    fn on_confirm(&self, message: &str) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return true;
+        };
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Informational);
+        alert.setMessageText(&NSString::from_str("Russet Script"));
+        alert.setInformativeText(&NSString::from_str(message));
+        alert.addButtonWithTitle(&NSString::from_str("OK"));
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        alert.runModal() == NSAlertFirstButtonReturn
+    }
+
+    fn on_prompt(&self, message: &str, default_val: &str) -> Option<String> {
+        let mtm = MainThreadMarker::new()?;
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Informational);
+        alert.setMessageText(&NSString::from_str("Russet Script"));
+        alert.setInformativeText(&NSString::from_str(message));
+        alert.addButtonWithTitle(&NSString::from_str("OK"));
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        let tf = NSTextField::initWithFrame(
+            NSTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 24.0)),
+        );
+        tf.setStringValue(&NSString::from_str(default_val));
+        alert.setAccessoryView(Some(&tf));
+        if alert.runModal() == NSAlertFirstButtonReturn {
+            Some(tf.stringValue().to_string())
+        } else {
+            None
+        }
+    }
+
+    fn on_open_file_dialog(&self, prompt: &str, multi_select: bool) -> Option<Vec<String>> {
+        let mtm = MainThreadMarker::new()?;
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(multi_select);
+        if !prompt.is_empty() {
+            panel.setMessage(Some(&NSString::from_str(prompt)));
+        }
+        if panel.runModal() == NSModalResponseOK {
+            let urls = panel.URLs();
+            let mut out = Vec::new();
+            for i in 0..urls.count() {
+                if let Some(p) = urls.objectAtIndex(i).path() {
+                    out.push(p.to_string());
+                }
+            }
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn on_save_file_dialog(&self, prompt: &str) -> Option<String> {
+        let mtm = MainThreadMarker::new()?;
+        let panel = NSSavePanel::savePanel(mtm);
+        if !prompt.is_empty() {
+            panel.setMessage(Some(&NSString::from_str(prompt)));
+        }
+        if panel.runModal() == NSModalResponseOK {
+            panel.URL().and_then(|u| u.path()).map(|p| p.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn on_select_folder_dialog(&self, prompt: &str) -> Option<String> {
+        let mtm = MainThreadMarker::new()?;
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(false);
+        panel.setCanChooseDirectories(true);
+        panel.setAllowsMultipleSelection(false);
+        if !prompt.is_empty() {
+            panel.setMessage(Some(&NSString::from_str(prompt)));
+        }
+        if panel.runModal() == NSModalResponseOK {
+            let urls = panel.URLs();
+            if urls.count() > 0 {
+                return urls.objectAtIndex(0).path().map(|p| p.to_string());
+            }
+        }
+        None
+    }
+
+    fn on_show_script_ui(&self, title: &str, widgets: &[ScriptUiWidget]) -> ScriptUiResult {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return ScriptUiResult {
+                code: 1,
+                ..Default::default()
+            };
+        };
+        let mut flat = Vec::new();
+        Self::flatten_widgets(widgets, 0, &mut flat);
+
+        // Filter to renderable rows (skip standalone OK/Cancel buttons since NSAlert supplies them)
+        let rows: Vec<(&ScriptUiWidget, usize)> = flat
+            .into_iter()
+            .filter(|(w, _)| {
+                !(w.kind == "button"
+                    && (w.text.eq_ignore_ascii_case("ok") || w.text.eq_ignore_ascii_case("cancel")))
+            })
+            .collect();
+
+        let width = 340.0_f64;
+        let row_h = 28.0_f64;
+        let total_h = (rows.len().max(1) as f64 * row_h + 12.0).min(460.0);
+        let container = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, total_h)),
+        );
+
+        let mut text_fields: Vec<(String, Retained<NSTextField>)> = Vec::new();
+        let mut bool_buttons: Vec<(String, Retained<NSButton>)> = Vec::new();
+        let mut sliders: Vec<(String, Retained<NSSlider>)> = Vec::new();
+        let mut popups: Vec<(String, Retained<NSPopUpButton>)> = Vec::new();
+
+        for (idx, (w, depth)) in rows.iter().enumerate() {
+            let indent = (*depth as f64 * 12.0).min(48.0);
+            let y = total_h - 8.0 - ((idx + 1) as f64 * row_h);
+            let rw = (width - indent - 8.0).max(120.0);
+
+            match w.kind.as_str() {
+                "edittext" => {
+                    let tf = NSTextField::initWithFrame(
+                        NSTextField::alloc(mtm),
+                        NSRect::new(NSPoint::new(indent, y + 2.0), NSSize::new(rw, 22.0)),
+                    );
+                    tf.setStringValue(&NSString::from_str(&w.text));
+                    container.addSubview(&tf);
+                    text_fields.push((w.id.clone(), tf));
+                }
+                "checkbox" | "radiobutton" => {
+                    let btn = NSButton::initWithFrame(
+                        NSButton::alloc(mtm),
+                        NSRect::new(NSPoint::new(indent, y + 2.0), NSSize::new(rw, 22.0)),
+                    );
+                    let btn_type = if w.kind == "radiobutton" {
+                        objc2_app_kit::NSButtonType::Radio
+                    } else {
+                        objc2_app_kit::NSButtonType::Switch
+                    };
+                    btn.setButtonType(btn_type);
+                    btn.setTitle(&NSString::from_str(&w.text));
+                    btn.setState(if w.bool_value {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    container.addSubview(&btn);
+                    bool_buttons.push((w.id.clone(), btn));
+                }
+                "slider" => {
+                    let sl = NSSlider::initWithFrame(
+                        NSSlider::alloc(mtm),
+                        NSRect::new(NSPoint::new(indent, y + 3.0), NSSize::new(rw, 20.0)),
+                    );
+                    sl.setMinValue(w.min_value);
+                    sl.setMaxValue(w.max_value);
+                    sl.setDoubleValue(w.value);
+                    container.addSubview(&sl);
+                    sliders.push((w.id.clone(), sl));
+                }
+                "dropdownlist" | "listbox" => {
+                    let pop = NSPopUpButton::initWithFrame_pullsDown(
+                        NSPopUpButton::alloc(mtm),
+                        NSRect::new(NSPoint::new(indent, y + 1.0), NSSize::new(rw, 24.0)),
+                        false,
+                    );
+                    for item in &w.items {
+                        pop.addItemWithTitle(&NSString::from_str(item));
+                    }
+                    if w.selected_index < w.items.len() {
+                        pop.selectItemAtIndex(w.selected_index as isize);
+                    }
+                    container.addSubview(&pop);
+                    popups.push((w.id.clone(), pop));
+                }
+                "panel" => {
+                    if !w.text.is_empty() {
+                        let lbl = make_label(
+                            mtm,
+                            &w.text,
+                            NSRect::new(NSPoint::new(indent, y + 4.0), NSSize::new(rw, 18.0)),
+                            12.0,
+                            true,
+                        );
+                        container.addSubview(&lbl);
+                    }
+                }
+                "group" => {}
+                _ => {
+                    if !w.text.is_empty() {
+                        let lbl = make_label(
+                            mtm,
+                            &w.text,
+                            NSRect::new(NSPoint::new(indent, y + 4.0), NSSize::new(rw, 18.0)),
+                            12.0,
+                            false,
+                        );
+                        container.addSubview(&lbl);
+                    }
+                }
+            }
+        }
+
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Informational);
+        alert.setMessageText(&NSString::from_str(if title.is_empty() {
+            "ScriptUI"
+        } else {
+            title
+        }));
+        if !rows.is_empty() {
+            alert.setAccessoryView(Some(&container));
+        }
+        alert.addButtonWithTitle(&NSString::from_str("OK"));
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        let accepted = alert.runModal() == NSAlertFirstButtonReturn;
+        let mut res = ScriptUiResult {
+            code: if accepted { 1 } else { 2 },
+            ..Default::default()
+        };
+        if accepted {
+            for (id, tf) in text_fields {
+                res.text_values.insert(id, tf.stringValue().to_string());
+            }
+            for (id, btn) in bool_buttons {
+                res.bool_values
+                    .insert(id, btn.state() == NSControlStateValueOn);
+            }
+            for (id, sl) in sliders {
+                res.num_values.insert(id, sl.doubleValue());
+            }
+            for (id, pop) in popups {
+                let idx = pop.indexOfSelectedItem().max(0) as usize;
+                res.selection_indices.insert(id, idx);
+            }
+        }
+        res
+    }
+}
+
 fn open_external_files_from_macos(paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
@@ -75,12 +365,18 @@ fn open_external_files_from_macos(paths: Vec<PathBuf>) {
     let handled = with_mac_app(|app| {
         let mut opened_any = false;
         for p in &paths {
-            if app.session.open_file(p).is_ok() {
+            if is_extendscript_path(p) {
+                let hints = app.session.run_extendscript_file(p);
+                app.apply_hints(hints);
+                opened_any = true;
+            } else if app.session.open_file(p).is_ok() {
                 opened_any = true;
             }
         }
         if opened_any {
-            app.session.set_home_visible(false);
+            if !app.session.tabs.is_empty() {
+                app.session.set_home_visible(false);
+            }
             app.sync_floating_windows();
             app.refresh_chrome();
             app.invalidate_all_canvases();
@@ -4095,6 +4391,11 @@ impl MacAppState {
             let b = self.main_canvas.bounds();
             let vp = Vec2::new(b.size.width as f32, b.size.height as f32);
             for p in paths {
+                if is_extendscript_path(&p) {
+                    let hints = self.session.run_extendscript_file(&p);
+                    self.apply_hints(hints);
+                    continue;
+                }
                 match self.session.open_file(&p) {
                     Ok(idx) => {
                         if let Some(tab) = self.session.tabs.get(idx) {
@@ -7126,6 +7427,7 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     };
 
     let mut session = RussetSession::new(Arc::new(engine));
+    session.script_host = Some(Arc::new(MacScriptHostCallbacks));
     let mut prefs = MenuBarPrefs::load();
     if let Some(g) = cfg.global_menu {
         prefs.show_global_menu = g;
@@ -7137,7 +7439,11 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     session.menu_prefs = prefs;
 
     for p in &cfg.open_paths {
-        let _ = session.open_file(p);
+        if is_extendscript_path(p) {
+            let _ = session.run_extendscript_file(p);
+        } else {
+            let _ = session.open_file(p);
+        }
     }
 
     let target: Retained<MacActionTarget> = {

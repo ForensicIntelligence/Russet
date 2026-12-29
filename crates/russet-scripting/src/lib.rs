@@ -8,8 +8,9 @@ pub mod extendscript;
 pub mod plugin_host;
 
 pub use extendscript::{
-    char_id_to_type_id, run_extendscript, run_extendscript_on_document, string_id_to_type_id,
-    type_id_to_char_id, type_id_to_string_id, ScriptContext, ScriptExecutionReport,
+    char_id_to_type_id, preprocess_includes, run_extendscript, run_extendscript_on_document,
+    string_id_to_type_id, type_id_to_char_id, type_id_to_string_id, ScriptContext,
+    ScriptExecutionReport, ScriptHostCallbacks, ScriptUiResult, ScriptUiWidget,
 };
 pub use plugin_host::{
     execute_filter_entrypoint_in_process, execute_native_8bf_file, run_native_8bf_worker_cli,
