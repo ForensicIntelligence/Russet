@@ -294,3 +294,52 @@ fn extendscript_jsx_full_photoshop_parity() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let _ = PathBuf::new();
 }
+
+#[test]
+#[ignore]
+fn live_run_desktop_psb_benchmark_1_2() {
+    let jsx_path =
+        std::path::Path::new("/Users/johnczlonka/Desktop/psb/Photoshoo_Benchmark_1.2.jsx");
+    let raw = std::fs::read_to_string(jsx_path).expect("read Photoshoo_Benchmark_1.2.jsx");
+    // Remap the hardcoded ~/Desktop/Photoshop_Speed_Benchmark/ hex-encoded path to ~/Desktop/psb/
+    // without touching the user's original file!
+    let orig_hex = "\\x7E\\x2F\\x44\\x65\\x73\\x6B\\x74\\x6F\\x70\\x2F\\x50\\x68\\x6F\\x74\\x6F\\x73\\x68\\x6F\\x70\\x5F\\x53\\x70\\x65\\x65\\x64\\x5F\\x42\\x65\\x6E\\x63\\x68\\x6D\\x61\\x72\\x6B\\x2F";
+    let psb_hex = "\\x7E\\x2F\\x44\\x65\\x73\\x6B\\x74\\x6F\\x70\\x2F\\x70\\x73\\x62\\x2F";
+    let patched = raw.replace(orig_hex, psb_hex);
+    assert_ne!(patched, raw, "hex path substitution must match both images");
+    // Also probe final document dimensions & layer names right before the close loop
+    let probe_patched = patched.replace(
+        "while(app[_0xa20f[15]][_0xa20f[14]]> 0)",
+        "$.writeln('FINAL_DOC=' + app.activeDocument.width + 'x' + app.activeDocument.height + ' layers=' + app.activeDocument.layers.length + ' top=' + app.activeDocument.layers[0].name); while(app[_0xa20f[15]][_0xa20f[14]]> 0)",
+    );
+
+    let t0 = std::time::Instant::now();
+    let mut docs: Vec<Document> = Vec::new();
+    let mut ctx = ScriptContext::new(&mut docs, 0);
+    ctx.script_path = Some(jsx_path.to_path_buf());
+    let rep = run_extendscript(&probe_patched, &mut ctx);
+    let wall = t0.elapsed().as_secs_f64();
+    println!("=== RUSSET Photoshoo_Benchmark_1.2.jsx RESULT (wall: {wall:.3}s) ===");
+    println!("error: {:?}", rep.error);
+    println!("actions_executed: {}", rep.actions_executed);
+    println!("stdout: {:?}", rep.stdout);
+    for a in &rep.alerts {
+        println!("{a}");
+    }
+    assert!(
+        rep.error.is_none(),
+        "Benchmark script error: {:?}",
+        rep.error
+    );
+    assert!(
+        !rep.alerts.is_empty(),
+        "Expected final alert() timing summary"
+    );
+    assert!(
+        !rep.alerts
+            .iter()
+            .any(|a| a.contains("ERROR") || a.contains("needs a selection")),
+        "Benchmark hit an internal error alert: {:?}",
+        rep.alerts
+    );
+}

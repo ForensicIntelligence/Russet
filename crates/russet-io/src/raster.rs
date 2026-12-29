@@ -380,17 +380,46 @@ pub fn encode_png(surface: &Surface, opts: &RasterEncodeOptions) -> IoResult<Vec
 // ---------------------------------------------------------------------------
 
 pub fn decode_tiff(bytes: &[u8]) -> IoResult<DecodedRaster> {
-    let mut dec = tiff::decoder::Decoder::new(Cursor::new(bytes))
-        .map_err(|e| IoError::InvalidFormat(format!("TIFF decode init failed: {e}")))?;
-    let (w, h) = dec
-        .dimensions()
-        .map_err(|e| IoError::InvalidFormat(format!("TIFF dimensions error: {e}")))?;
-    let color_type = dec
-        .colortype()
-        .map_err(|e| IoError::InvalidFormat(format!("TIFF colortype error: {e}")))?;
-    let img = dec
-        .read_image()
-        .map_err(|e| IoError::CorruptData(format!("TIFF pixel read failed: {e}")))?;
+    let tiff_res: Result<(u32, u32, tiff::ColorType, tiff::decoder::DecodingResult), String> =
+        (|| {
+            let mut dec = tiff::decoder::Decoder::new(Cursor::new(bytes))
+                .map_err(|e| format!("TIFF decode init failed: {e}"))?;
+            let (w, h) = dec
+                .dimensions()
+                .map_err(|e| format!("TIFF dimensions error: {e}"))?;
+            let color_type = dec
+                .colortype()
+                .map_err(|e| format!("TIFF colortype error: {e}"))?;
+            let img = dec
+                .read_image()
+                .map_err(|e| format!("TIFF pixel read failed: {e}"))?;
+            Ok((w, h, color_type, img))
+        })();
+
+    let (w, h, color_type, img) = match tiff_res {
+        Ok(v) => v,
+        Err(orig_err) => {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(decoded) = decode_via_macos_sips(bytes, "tif") {
+                    return Ok(decoded);
+                }
+            }
+            if let Ok(dyn_img) =
+                image::load_from_memory_with_format(bytes, image::ImageFormat::Tiff)
+            {
+                let rgba = dyn_img.to_rgba8();
+                let surface = Surface::from_rgba8(rgba.width(), rgba.height(), rgba.into_raw())
+                    .map_err(|e| IoError::InvalidFormat(e.into()))?;
+                return Ok(DecodedRaster {
+                    surface,
+                    dpi: 72.0,
+                    icc_profile: None,
+                });
+            }
+            return Err(IoError::CorruptData(orig_err));
+        }
+    };
     let px_count = (w as usize) * (h as usize);
 
     let surface = match (color_type, img) {
@@ -474,6 +503,12 @@ pub fn decode_tiff(bytes: &[u8]) -> IoResult<DecodedRaster> {
                 .map_err(|e| IoError::InvalidFormat(e.into()))?
         }
         _ => {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(decoded) = decode_via_macos_sips(bytes, "tif") {
+                    return Ok(decoded);
+                }
+            }
             // Fallback via `image` crate for exotic TIFF variants
             let dyn_img = image::load_from_memory_with_format(bytes, image::ImageFormat::Tiff)
                 .map_err(|e| IoError::InvalidFormat(format!("TIFF fallback decode failed: {e}")))?;
@@ -483,6 +518,44 @@ pub fn decode_tiff(bytes: &[u8]) -> IoResult<DecodedRaster> {
         }
     };
 
+    Ok(DecodedRaster {
+        surface,
+        dpi: 72.0,
+        icc_profile: None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn decode_via_macos_sips(bytes: &[u8], ext: &str) -> IoResult<DecodedRaster> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let tmp_in = std::env::temp_dir().join(format!("russet_sips_in_{pid}_{ts}.{ext}"));
+    let tmp_out = std::env::temp_dir().join(format!("russet_sips_out_{pid}_{ts}.bmp"));
+    std::fs::write(&tmp_in, bytes).map_err(|e| IoError::InvalidFormat(e.to_string()))?;
+    let status = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "bmp"])
+        .arg(&tmp_in)
+        .arg("--out")
+        .arg(&tmp_out)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = std::fs::remove_file(&tmp_in);
+    let ok = status.map(|s| s.success()).unwrap_or(false);
+    if !ok {
+        let _ = std::fs::remove_file(&tmp_out);
+        return Err(IoError::InvalidFormat("macOS sips decode failed".into()));
+    }
+    let bmp_bytes = std::fs::read(&tmp_out).map_err(|e| IoError::InvalidFormat(e.to_string()))?;
+    let _ = std::fs::remove_file(&tmp_out);
+    let dyn_img = image::load_from_memory_with_format(&bmp_bytes, image::ImageFormat::Bmp)
+        .map_err(|e| IoError::InvalidFormat(format!("sips BMP load failed: {e}")))?;
+    let rgba = dyn_img.to_rgba8();
+    let surface = Surface::from_rgba8(rgba.width(), rgba.height(), rgba.into_raw())
+        .map_err(|e| IoError::InvalidFormat(e.into()))?;
     Ok(DecodedRaster {
         surface,
         dpi: 72.0,

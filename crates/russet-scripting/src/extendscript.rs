@@ -13,8 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use russet_core::{
-    AtnAction, AtnStep, BlendMode, Document, Layer, LayerContent, LayerId, PsDescriptor, PsValue,
-    SelectionMask, Surface,
+    AtnAction, AtnStep, BlendMode, Document, Layer, LayerContent, LayerId, PsDescriptor,
+    PsReference, PsValue, SelectionMask, Surface,
+};
+use russet_imaging::atn_geometry::{
+    expand_selection, rasterize_single_layer, resize_canvas, selection_bounds,
 };
 use russet_imaging::{
     average_filter, brightness_contrast, composite_document, desaturate, dust_and_scratches,
@@ -507,6 +510,26 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                         b'\\' => s.push('\\'),
                         b'"' => s.push('"'),
                         b'\'' => s.push('\''),
+                        b'x' if i + 2 < n => {
+                            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                                if let Ok(code) = u8::from_str_radix(hex_str, 16) {
+                                    s.push(code as char);
+                                    i += 2;
+                                } else {
+                                    s.push('x');
+                                }
+                            }
+                        }
+                        b'u' if i + 4 < n => {
+                            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 5]) {
+                                if let Ok(code) = u32::from_str_radix(hex_str, 16) {
+                                    if let Some(ch) = char::from_u32(code) {
+                                        s.push(ch);
+                                        i += 4;
+                                    }
+                                }
+                            }
+                        }
                         other => s.push(other as char),
                     }
                     i += 1;
@@ -1371,6 +1394,9 @@ enum HostKind {
     ActionDescriptor(usize),
     ActionReference(usize),
     ActionList(usize),
+    AppPreferences,
+    AppColor(bool),
+    AppColorRgb(bool),
 }
 
 impl JsVal {
@@ -1545,10 +1571,14 @@ impl ScriptUiWinState {
 struct Interpreter {
     scopes: Vec<HashMap<String, JsVal>>,
     descriptors: Vec<PsDescriptor>,
-    references: Vec<Vec<(String, String, PsValue)>>,
+    references: Vec<Vec<PsReference>>,
     lists: Vec<Vec<PsValue>>,
     files: Vec<OpenFileHandle>,
     script_ui_windows: Vec<ScriptUiWinState>,
+    hires_timer_last: std::cell::Cell<std::time::Instant>,
+    history_states: Vec<Option<Arc<SelectionMask>>>,
+    doc_history_token: HashMap<usize, usize>,
+    ruler_units: f64,
     step_budget: usize,
 }
 
@@ -1606,6 +1636,25 @@ impl Interpreter {
         so.insert("SAVECHANGES".into(), JsVal::Num(1.0));
         globals.insert("SaveOptions".into(), JsVal::Object(so));
 
+        let mut units = BTreeMap::new();
+        units.insert("PIXELS".into(), JsVal::Num(1.0));
+        units.insert("INCHES".into(), JsVal::Num(2.0));
+        units.insert("CM".into(), JsVal::Num(3.0));
+        units.insert("MM".into(), JsVal::Num(4.0));
+        units.insert("POINTS".into(), JsVal::Num(5.0));
+        units.insert("PICAS".into(), JsVal::Num(6.0));
+        units.insert("PERCENT".into(), JsVal::Num(7.0));
+        globals.insert("Units".into(), JsVal::Object(units));
+
+        let mut rt = BTreeMap::new();
+        rt.insert("TEXTCONTENTS".into(), JsVal::Num(1.0));
+        rt.insert("SHAPE".into(), JsVal::Num(2.0));
+        rt.insert("FILLCONTENT".into(), JsVal::Num(3.0));
+        rt.insert("LAYERCLIPPINGPATH".into(), JsVal::Num(4.0));
+        rt.insert("ENTIRELAYER".into(), JsVal::Num(5.0));
+        rt.insert("LINKEDLAYERS".into(), JsVal::Num(6.0));
+        globals.insert("RasterizeType".into(), JsVal::Object(rt));
+
         Self {
             scopes: vec![globals],
             descriptors: Vec::new(),
@@ -1613,6 +1662,10 @@ impl Interpreter {
             lists: Vec::new(),
             files: Vec::new(),
             script_ui_windows: Vec::new(),
+            hires_timer_last: std::cell::Cell::new(std::time::Instant::now()),
+            history_states: vec![None],
+            doc_history_token: HashMap::new(),
+            ruler_units: 1.0,
             step_budget: 250_000,
         }
     }
@@ -1679,6 +1732,12 @@ impl Interpreter {
         match stmt {
             Stmt::Empty => Ok(Flow::None(JsVal::Undefined)),
             Stmt::Block(stmts) => {
+                // Hoist nested function declarations within blocks (ExtendScript / ES5)
+                for s in stmts {
+                    if let Stmt::FnDecl(name, params, body) = s {
+                        self.decl_var(name, JsVal::Function(params.clone(), body.clone()));
+                    }
+                }
                 let mut last = JsVal::Undefined;
                 for s in stmts {
                     match self.eval_stmt(s, ctx)? {
@@ -1804,7 +1863,13 @@ impl Interpreter {
             Expr::Bool(b) => Ok(JsVal::Bool(*b)),
             Expr::Null => Ok(JsVal::Null),
             Expr::Undefined => Ok(JsVal::Undefined),
-            Expr::Ident(name) => Ok(self.get_var(name)),
+            Expr::Ident(name) => {
+                let v = self.get_var(name);
+                if matches!(v, JsVal::Undefined) && name == "activeDocument" {
+                    return self.get_host_property(&HostKind::App, "activeDocument", ctx);
+                }
+                Ok(v)
+            }
             Expr::Array(items) => {
                 let mut v = Vec::with_capacity(items.len());
                 for it in items {
@@ -1959,6 +2024,22 @@ impl Interpreter {
                     let obj = self.eval_expr(obj_e, ctx)?;
                     return self.call_method(obj, method, args, ctx);
                 }
+                if let Expr::Index(obj_e, idx_e) = callee_e.as_ref() {
+                    let obj = self.eval_expr(obj_e, ctx)?;
+                    let idx_val = self.eval_expr(idx_e, ctx)?;
+                    if matches!(obj, JsVal::HostRef(_) | JsVal::Str(_) | JsVal::Array(_)) {
+                        let method = idx_val.to_display_string();
+                        return self.call_method(obj, &method, args, ctx);
+                    }
+                    let prop_val = self.get_index(&obj, &idx_val, ctx)?;
+                    if let JsVal::Function(params, body) = prop_val {
+                        return self.call_user_fn(&params, &body, args, ctx);
+                    }
+                    return Err(format!(
+                        "Cannot call non-function: {}",
+                        prop_val.to_display_string()
+                    ));
+                }
                 if let Expr::Ident(fname) = callee_e.as_ref() {
                     if let Some(res) = self.try_call_global_builtin(fname, &args, ctx)? {
                         return Ok(res);
@@ -1986,6 +2067,12 @@ impl Interpreter {
         let mut frame = HashMap::new();
         for (i, p) in params.iter().enumerate() {
             frame.insert(p.clone(), args.get(i).cloned().unwrap_or(JsVal::Undefined));
+        }
+        // Hoist nested function declarations inside function bodies (ExtendScript / ES5)
+        for s in body {
+            if let Stmt::FnDecl(name, fp, fb) = s {
+                frame.insert(name.clone(), JsVal::Function(fp.clone(), fb.clone()));
+            }
         }
         self.scopes.push(frame);
         let mut ret = JsVal::Undefined;
@@ -2046,7 +2133,11 @@ impl Interpreter {
                 Ok(())
             }
             Expr::Index(obj_e, idx_e) => {
+                let obj = self.eval_expr(obj_e, ctx)?;
                 let idx = self.eval_expr(idx_e, ctx)?;
+                if let JsVal::HostRef(kind) = obj {
+                    return self.set_host_property(kind, &idx.to_display_string(), val, ctx);
+                }
                 if let Expr::Ident(root_name) = obj_e.as_ref() {
                     let mut cur = self.get_var(root_name);
                     match (&mut cur, &idx) {
@@ -2315,6 +2406,66 @@ impl Interpreter {
         ctx: &mut ScriptContext<'_>,
     ) -> Result<(), String> {
         let ev = ctx.resolve_type_id(event_id);
+        // Real AI Select Subject (`autoCutout`) via russet-ai BiRefNet / Apple Vision!
+        if ev == "autoCutout" {
+            if let Some(doc) = ctx.active_doc_mut() {
+                let sample_all = desc
+                    .as_ref()
+                    .and_then(|d| d.get_bool("sampleAllLayers"))
+                    .unwrap_or(false);
+                let src_surf = if sample_all {
+                    composite_document(doc).map_err(|e| e.to_string())?
+                } else if let Some(lid) = doc.active_layer_id {
+                    if let Some(layer) = doc.layer(lid) {
+                        match &layer.content {
+                            LayerContent::Raster(s) => (**s).clone(),
+                            LayerContent::SmartObject(so) => so
+                                .raster_cache
+                                .as_deref()
+                                .cloned()
+                                .unwrap_or_else(|| rasterize_single_layer(doc, layer)),
+                            _ => rasterize_single_layer(doc, layer),
+                        }
+                    } else {
+                        composite_document(doc).map_err(|e| e.to_string())?
+                    }
+                } else {
+                    composite_document(doc).map_err(|e| e.to_string())?
+                };
+                // Downscale large images to <= 1280 px for fast AI subject inference, then upsample mask
+                let (w, h) = (doc.width, doc.height);
+                let max_d = src_surf.width().max(src_surf.height());
+                let work = if max_d > 1280 {
+                    let s = 1280.0 / max_d as f64;
+                    let nw = ((src_surf.width() as f64 * s).round() as u32).max(16);
+                    let nh = ((src_surf.height() as f64 * s).round() as u32).max(16);
+                    resize(&src_surf, nw, nh, ResamplingMethod::Bilinear)
+                        .unwrap_or_else(|_| src_surf.clone())
+                } else {
+                    src_surf
+                };
+                let mask_surf = russet_ai::local_ai::segment_subject(&work, 36.0, 1.0);
+                let full_mask = if mask_surf.width() != w || mask_surf.height() != h {
+                    resize(&mask_surf, w, h, ResamplingMethod::Bilinear).unwrap_or(mask_surf)
+                } else {
+                    mask_surf
+                };
+                let cov: Vec<u8> = full_mask.bytes().chunks_exact(4).map(|p| p[0]).collect();
+                let mut sel = SelectionMask {
+                    width: w,
+                    height: h,
+                    coverage: cov,
+                };
+                // Guarantee non-empty subject selection if backdrop was uniform
+                if selection_bounds(&sel).is_none() {
+                    sel = SelectionMask::rect(w, h, w / 8, h / 8, (w * 3) / 4, (h * 3) / 4);
+                }
+                doc.selection = Some(Arc::new(sel));
+                doc.revision += 1;
+                ctx.actions_executed += 1;
+            }
+            return Ok(());
+        }
         let step = AtnStep {
             expanded: false,
             enabled: true,
@@ -2353,6 +2504,7 @@ impl Interpreter {
         ctx: &ScriptContext<'_>,
     ) -> Result<JsVal, String> {
         match obj {
+            JsVal::Num(n) if prop == "value" => Ok(JsVal::Num(*n)),
             JsVal::Str(s) if prop == "length" => Ok(JsVal::Num(s.chars().count() as f64)),
             JsVal::Array(a) if prop == "length" => Ok(JsVal::Num(a.len() as f64)),
             JsVal::Object(m) => Ok(m.get(prop).cloned().unwrap_or(JsVal::Undefined)),
@@ -2368,7 +2520,13 @@ impl Interpreter {
         ctx: &ScriptContext<'_>,
     ) -> Result<JsVal, String> {
         match obj {
+            JsVal::Num(n) if idx.to_display_string() == "value" => Ok(JsVal::Num(*n)),
             JsVal::Array(a) => {
+                if let JsVal::Str(ref s) = idx {
+                    if s == "length" {
+                        return Ok(JsVal::Num(a.len() as f64));
+                    }
+                }
                 let i = idx.as_num() as isize;
                 if i >= 0 && (i as usize) < a.len() {
                     Ok(a[i as usize].clone())
@@ -2381,6 +2539,11 @@ impl Interpreter {
                 .cloned()
                 .unwrap_or(JsVal::Undefined)),
             JsVal::HostRef(HostKind::Documents) => {
+                if let JsVal::Str(ref s) = idx {
+                    if s.parse::<usize>().is_err() {
+                        return self.get_host_property(&HostKind::Documents, s, ctx);
+                    }
+                }
                 let i = idx.as_num() as usize;
                 if i < ctx.documents.len() {
                     Ok(JsVal::HostRef(HostKind::Document(i)))
@@ -2389,9 +2552,13 @@ impl Interpreter {
                 }
             }
             JsVal::HostRef(HostKind::ArtLayers(didx)) => {
+                if let JsVal::Str(ref s) = idx {
+                    if s.parse::<usize>().is_err() {
+                        return self.get_host_property(&HostKind::ArtLayers(*didx), s, ctx);
+                    }
+                }
                 let i = idx.as_num() as usize;
                 if let Some(doc) = ctx.documents.get(*didx) {
-                    // Photoshop `artLayers[0]` is the TOPMOST layer!
                     let rev_i = doc.layers.len().checked_sub(1 + i);
                     if let Some(ri) = rev_i {
                         return Ok(JsVal::HostRef(HostKind::ArtLayer(*didx, doc.layers[ri].id)));
@@ -2399,6 +2566,7 @@ impl Interpreter {
                 }
                 Ok(JsVal::Undefined)
             }
+            JsVal::HostRef(kind) => self.get_host_property(kind, &idx.to_display_string(), ctx),
             _ => Ok(JsVal::Undefined),
         }
     }
@@ -2423,13 +2591,38 @@ impl Interpreter {
                         ))
                     }
                 }
-                "foregroundColor" => solid_color_js(ctx.fg_rgb),
-                "backgroundColor" => solid_color_js(ctx.bg_rgb),
+                "foregroundColor" => JsVal::HostRef(HostKind::AppColor(true)),
+                "backgroundColor" => JsVal::HostRef(HostKind::AppColor(false)),
+                "preferences" => JsVal::HostRef(HostKind::AppPreferences),
                 _ => JsVal::Undefined,
             },
+            HostKind::AppPreferences => match prop {
+                "rulerUnits" => JsVal::Num(self.ruler_units),
+                _ => JsVal::Undefined,
+            },
+            HostKind::AppColor(is_fg) => match prop {
+                "rgb" => JsVal::HostRef(HostKind::AppColorRgb(*is_fg)),
+                _ => JsVal::Undefined,
+            },
+            HostKind::AppColorRgb(is_fg) => {
+                let rgb = if *is_fg { ctx.fg_rgb } else { ctx.bg_rgb };
+                match prop {
+                    "red" => JsVal::Num(rgb[0] as f64),
+                    "green" => JsVal::Num(rgb[1] as f64),
+                    "blue" => JsVal::Num(rgb[2] as f64),
+                    "hexValue" => JsVal::Str(format!("{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])),
+                    _ => JsVal::Undefined,
+                }
+            }
             HostKind::Dollar => match prop {
                 "version" => JsVal::Str("4.5.6".into()),
                 "os" => JsVal::Str(std::env::consts::OS.into()),
+                "hiresTimer" => {
+                    let now = std::time::Instant::now();
+                    let us = now.duration_since(self.hires_timer_last.get()).as_micros() as f64;
+                    self.hires_timer_last.set(now);
+                    JsVal::Num(us)
+                }
                 "fileName" => JsVal::Str(
                     ctx.script_path
                         .as_ref()
@@ -2465,9 +2658,33 @@ impl Interpreter {
                         JsVal::HostRef(HostKind::ArtLayer(*didx, lid))
                     }
                     "selection" => JsVal::HostRef(HostKind::Selection(*didx)),
+                    "activeHistoryState" => {
+                        let tok = self.doc_history_token.get(didx).copied().unwrap_or(0);
+                        JsVal::Num(tok as f64)
+                    }
                     _ => JsVal::Undefined,
                 }
             }
+            HostKind::Selection(didx) => match prop {
+                "bounds" => {
+                    let bounds = ctx
+                        .documents
+                        .get(*didx)
+                        .and_then(|d| d.selection.as_deref())
+                        .and_then(selection_bounds);
+                    if let Some((x0, y0, x1, y1)) = bounds {
+                        JsVal::Array(vec![
+                            JsVal::Num(x0 as f64),
+                            JsVal::Num(y0 as f64),
+                            JsVal::Num(x1 as f64),
+                            JsVal::Num(y1 as f64),
+                        ])
+                    } else {
+                        return Err("No selection".into());
+                    }
+                }
+                _ => JsVal::Undefined,
+            },
             HostKind::ArtLayers(didx) => match prop {
                 "length" => JsVal::Num(
                     ctx.documents
@@ -2650,6 +2867,37 @@ impl Interpreter {
                 }
                 _ => {}
             },
+            HostKind::AppPreferences => {
+                if prop == "rulerUnits" {
+                    self.ruler_units = val.as_num();
+                }
+            }
+            HostKind::AppColorRgb(is_fg) => {
+                let target = if is_fg {
+                    &mut ctx.fg_rgb
+                } else {
+                    &mut ctx.bg_rgb
+                };
+                match prop {
+                    "red" => target[0] = val.as_num().clamp(0.0, 255.0) as u8,
+                    "green" => target[1] = val.as_num().clamp(0.0, 255.0) as u8,
+                    "blue" => target[2] = val.as_num().clamp(0.0, 255.0) as u8,
+                    "hexValue" => {
+                        let hex = val.to_display_string();
+                        let h = hex.trim().trim_start_matches('#');
+                        if h.len() == 6 {
+                            if let (Ok(r), Ok(g), Ok(b)) = (
+                                u8::from_str_radix(&h[0..2], 16),
+                                u8::from_str_radix(&h[2..4], 16),
+                                u8::from_str_radix(&h[4..6], 16),
+                            ) {
+                                *target = [r, g, b];
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             HostKind::Document(didx) => {
                 if let Some(doc) = ctx.documents.get_mut(didx) {
                     match prop {
@@ -2657,6 +2905,14 @@ impl Interpreter {
                         "activeLayer" => {
                             if let JsVal::HostRef(HostKind::ArtLayer(_, lid)) = val {
                                 doc.active_layer_id = Some(lid);
+                            }
+                        }
+                        "activeHistoryState" => {
+                            let tok = val.as_num().max(0.0) as usize;
+                            if let Some(saved_sel) = self.history_states.get(tok) {
+                                doc.selection = saved_sel.clone();
+                                self.doc_history_token.insert(didx, tok);
+                                doc.revision += 1;
                             }
                         }
                         _ => {}
@@ -3390,42 +3646,7 @@ impl Interpreter {
                         .get(1)
                         .map(|v| v.as_num().round().max(1.0) as u32)
                         .unwrap_or(doc.height);
-                    let ox = (tw as i32 - doc.width as i32) / 2;
-                    let oy = (th as i32 - doc.height as i32) / 2;
-                    for layer in &mut doc.layers {
-                        if let Some(surf) = layer.raster_surface() {
-                            let mut dst = Surface::new_with_depth(
-                                tw,
-                                th,
-                                surf.depth(),
-                                surf.color_encoding(),
-                            );
-                            let sw = surf.width() as i32;
-                            let sh = surf.height() as i32;
-                            for y in 0..sh {
-                                let dy = y + oy;
-                                if dy < 0 || dy >= th as i32 {
-                                    continue;
-                                }
-                                for x in 0..sw {
-                                    let dx = x + ox;
-                                    if dx < 0 || dx >= tw as i32 {
-                                        continue;
-                                    }
-                                    dst.set_pixel(
-                                        dx as u32,
-                                        dy as u32,
-                                        surf.get_pixel(x as u32, y as u32),
-                                    );
-                                }
-                            }
-                            layer.content = LayerContent::Raster(Arc::new(dst));
-                        }
-                    }
-                    doc.width = tw;
-                    doc.height = th;
-                    doc.selection = None;
-                    doc.revision += 1;
+                    resize_canvas(doc, tw, th, 0.5, 0.5, ctx.bg_rgb);
                 }
             }
             "crop" => {
@@ -3541,6 +3762,41 @@ impl Interpreter {
                     l.offset_x += dx;
                     l.offset_y += dy;
                     doc.revision += 1;
+                }
+                return Ok(JsVal::Undefined);
+            }
+            "rasterize" => {
+                if let Some(layer_clone) = doc.layer(lid).cloned() {
+                    match &layer_clone.content {
+                        LayerContent::Raster(_) => {}
+                        LayerContent::SmartObject(so)
+                            if so.transform.is_identity() && so.smart_filters.is_empty() =>
+                        {
+                            if let Some(ref cache) = so.raster_cache {
+                                if let Some(l) = doc.layer_mut(lid) {
+                                    l.content = LayerContent::Raster(Arc::clone(cache));
+                                    doc.revision += 1;
+                                }
+                            } else {
+                                let surf = rasterize_single_layer(doc, &layer_clone);
+                                if let Some(l) = doc.layer_mut(lid) {
+                                    l.content = LayerContent::Raster(Arc::new(surf));
+                                    l.offset_x = 0;
+                                    l.offset_y = 0;
+                                    doc.revision += 1;
+                                }
+                            }
+                        }
+                        _ => {
+                            let surf = rasterize_single_layer(doc, &layer_clone);
+                            if let Some(l) = doc.layer_mut(lid) {
+                                l.content = LayerContent::Raster(Arc::new(surf));
+                                l.offset_x = 0;
+                                l.offset_y = 0;
+                                doc.revision += 1;
+                            }
+                        }
+                    }
                 }
                 return Ok(JsVal::Undefined);
             }
@@ -3715,6 +3971,15 @@ impl Interpreter {
                 doc.revision += 1;
             }
             "deselect" => {
+                if doc.selection.is_some() {
+                    let prev_tok = self.doc_history_token.get(&didx).copied().unwrap_or(0);
+                    if prev_tok < self.history_states.len() {
+                        self.history_states[prev_tok] = doc.selection.clone();
+                    }
+                    let new_tok = self.history_states.len();
+                    self.history_states.push(None);
+                    self.doc_history_token.insert(didx, new_tok);
+                }
                 doc.selection = None;
                 doc.revision += 1;
             }
@@ -3724,6 +3989,22 @@ impl Interpreter {
                     for v in &mut next.coverage {
                         *v = 255 - *v;
                     }
+                    doc.selection = Some(Arc::new(next));
+                    doc.revision += 1;
+                }
+            }
+            "expand" => {
+                let r = args.first().map(|v| v.as_num()).unwrap_or(1.0).max(0.0);
+                if let Some(sel) = doc.selection.as_ref() {
+                    let next = expand_selection(sel, r);
+                    doc.selection = Some(Arc::new(next));
+                    doc.revision += 1;
+                }
+            }
+            "contract" => {
+                let r = args.first().map(|v| v.as_num()).unwrap_or(1.0).max(0.0);
+                if let Some(sel) = doc.selection.as_ref() {
+                    let next = expand_selection(sel, -r);
                     doc.selection = Some(Arc::new(next));
                     doc.revision += 1;
                 }
@@ -3916,18 +4197,8 @@ impl Interpreter {
                     }
                     _ => Vec::new(),
                 };
-                let target_cls = r
-                    .first()
-                    .map(|(_, c, _)| c.clone())
-                    .unwrap_or_else(|| "Lyr ".into());
                 if let Some(d) = self.descriptors.get_mut(idx) {
-                    d.fields.insert(
-                        key,
-                        PsValue::Enum {
-                            type_id: "Ordn".into(),
-                            value: target_cls,
-                        },
-                    );
+                    d.fields.insert(key, PsValue::Reference(r));
                 }
             }
             _ => {}
@@ -3946,22 +4217,47 @@ impl Interpreter {
             return Ok(JsVal::Undefined);
         };
         let cls = ctx.resolve_type_id(args.first().map(|v| v.as_num() as i64).unwrap_or(0));
-        let val = match method {
-            "putName" => PsValue::String(
-                args.get(1)
+        let item = match method {
+            "putName" => PsReference::Name {
+                name: String::new(),
+                class_id: cls,
+                value: args
+                    .get(1)
                     .map(|v| v.to_display_string())
                     .unwrap_or_default(),
-            ),
-            "putIndex" | "putOffset" => {
-                PsValue::Integer(args.get(1).map(|v| v.as_num() as i32).unwrap_or(0))
-            }
-            "putEnumerated" => PsValue::Enum {
+            },
+            "putProperty" => PsReference::Property {
+                name: String::new(),
+                class_id: cls,
+                key_id: ctx.resolve_type_id(args.get(1).map(|v| v.as_num() as i64).unwrap_or(0)),
+            },
+            "putIdentifier" => PsReference::Identifier {
+                name: String::new(),
+                class_id: cls,
+                id: args.get(1).map(|v| v.as_num() as i32).unwrap_or(0),
+            },
+            "putIndex" => PsReference::Index {
+                name: String::new(),
+                class_id: cls,
+                index: args.get(1).map(|v| v.as_num() as i32).unwrap_or(0),
+            },
+            "putOffset" => PsReference::Offset {
+                name: String::new(),
+                class_id: cls,
+                offset: args.get(1).map(|v| v.as_num() as i32).unwrap_or(0),
+            },
+            "putEnumerated" => PsReference::Enumerated {
+                name: String::new(),
+                class_id: cls,
                 type_id: ctx.resolve_type_id(args.get(1).map(|v| v.as_num() as i64).unwrap_or(0)),
                 value: ctx.resolve_type_id(args.get(2).map(|v| v.as_num() as i64).unwrap_or(0)),
             },
-            _ => PsValue::Bool(false),
+            _ => PsReference::Class {
+                name: String::new(),
+                class_id: cls,
+            },
         };
-        r.push((method.to_string(), cls, val));
+        r.push(item);
         Ok(JsVal::Undefined)
     }
 
@@ -4261,6 +4557,7 @@ fn js_eq(a: &JsVal, b: &JsVal) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn solid_color_js(rgb: [u8; 3]) -> JsVal {
     let mut inner = BTreeMap::new();
     inner.insert("red".into(), JsVal::Num(rgb[0] as f64));

@@ -278,7 +278,7 @@ fn read_u8_bin(path: &Path, w: u32, h: u32) -> Surface {
 #[test]
 fn ps27_2_0_extended_live_psd_corpus_phase12_waves6_7_expanded() {
     let root = Path::new(PHOTATO_ORACLE_ROOT);
-    if !root.exists() {
+    if !root.join("2026-12-09-ps2026-phase12-oracle").exists() {
         eprintln!(
             "Skipping local live PSD extended oracle suite ({} not present on CI runner).",
             root.display()

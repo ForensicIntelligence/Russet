@@ -23,13 +23,13 @@ use crate::atn_descriptors::{
 };
 use crate::atn_geometry::{
     align_layers, apply_filter_masked, clear_surface_selection, combine_selections,
-    composite_layer_subset, copy_surface_selection, crop_document, ensure_layer_raster,
-    expand_selection, feather_coverage, fill_surface, flip_document, flip_surface,
-    invert_selection, magic_wand_select, offset_selection, pixel_rgb, rasterize_path_to_selection,
-    rasterize_single_layer, reframe_surface, resize_canvas, resize_document_image, rotate_document,
-    selection_bounds, selection_from_alpha, selection_from_channel_surface,
-    selection_to_mask_surface, surface_alpha_bounds, transform_selection, transform_surface,
-    SelectionCombineOp, TransformSpec,
+    composite_layer_subset, content_aware_fill_document, copy_surface_selection, crop_document,
+    ensure_layer_raster, expand_selection, feather_coverage, fill_surface, flip_document,
+    flip_surface, invert_selection, magic_wand_select, offset_selection, pixel_rgb,
+    rasterize_path_to_selection, rasterize_single_layer, reframe_surface, resize_canvas,
+    resize_document_image, rotate_document, selection_bounds, selection_from_alpha,
+    selection_from_channel_surface, selection_to_mask_surface, surface_alpha_bounds,
+    transform_selection, transform_surface, SelectionCombineOp, TransformSpec,
 };
 use crate::camera_raw::CameraRawParams;
 use crate::distort::{polar_coordinates, DistortEdge, PolarMode};
@@ -322,6 +322,17 @@ impl AtnSession {
             }
             "autoCutout" => self.exec_select_subject(),
             "smartBrushWorkspace" => Ok(()),
+            "cafWorkspace" => {
+                let sample_all = d
+                    .and_then(|d| d.get_bool("cafSampleAllLayers"))
+                    .unwrap_or(false);
+                let out_new = !matches!(
+                    d.and_then(|d| d.get_enum("cafOutput")).map(|(_, v)| v),
+                    Some("cafOutputToCurrentLayer")
+                );
+                let doc = self.active_doc_mut().ok_or("no active document")?;
+                content_aware_fill_document(doc, sample_all, out_new)
+            }
 
             // --- Canvas, image geometry, transforms ---
             "transform" | "Trnf" => self.exec_transform(d),
@@ -1204,10 +1215,35 @@ impl AtnSession {
                     .or(doc.active_layer_id)?;
                 let layer = doc.layer(target_layer_id)?;
                 match value.as_str() {
-                    "Trsp" => {
-                        let surf = rasterize_single_layer(doc, layer);
-                        Some(selection_from_alpha(&surf, w, h, 0, 0))
-                    }
+                    "Trsp" => match &layer.content {
+                        LayerContent::Raster(s) => Some(selection_from_alpha(
+                            s,
+                            w,
+                            h,
+                            layer.offset_x,
+                            layer.offset_y,
+                        )),
+                        LayerContent::SmartObject(so)
+                            if so.transform.is_identity() && so.smart_filters.is_empty() =>
+                        {
+                            if let Some(ref c) = so.raster_cache {
+                                Some(selection_from_alpha(
+                                    c,
+                                    w,
+                                    h,
+                                    layer.offset_x,
+                                    layer.offset_y,
+                                ))
+                            } else {
+                                let surf = rasterize_single_layer(doc, layer);
+                                Some(selection_from_alpha(&surf, w, h, 0, 0))
+                            }
+                        }
+                        _ => {
+                            let surf = rasterize_single_layer(doc, layer);
+                            Some(selection_from_alpha(&surf, w, h, 0, 0))
+                        }
+                    },
                     "Msk " => layer
                         .mask
                         .as_ref()
@@ -2153,8 +2189,14 @@ impl AtnSession {
             .iter()
             .rev()
             .find(|l| targets.contains(&l.id))
-            .map(|l| l.name.clone())
-            .unwrap_or_else(|| "Smart Object".to_string());
+            .map(|l| {
+                if l.is_background || l.name == "Background" {
+                    "Layer 0".to_string()
+                } else {
+                    l.name.clone()
+                }
+            })
+            .unwrap_or_else(|| "Layer 0".to_string());
         let parent_id = doc
             .layers
             .iter()
@@ -2601,7 +2643,7 @@ impl AtnSession {
         };
         let v_anchor = match d.get_enum("Vrtc").map(|(_, v)| v) {
             Some("Top ") => 0.0,
-            Some("Btom") => 1.0,
+            Some("Btom") | Some("Bttm") => 1.0,
             _ => 0.5,
         };
         resize_canvas(doc, new_w, new_h, h_anchor, v_anchor, fill_col);

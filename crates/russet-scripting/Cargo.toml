@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Photoshop ExtendScript (.jsx), UXP batchPlay, and Adobe .8bf FilterRecord C-ABI plugin host for Russet"
 
 [dependencies]
+russet-ai = { path = "../russet-ai" }
 russet-core = { path = "../russet-core" }
 russet-imaging = { path = "../russet-imaging" }
 russet-io = { path = "../russet-io" }

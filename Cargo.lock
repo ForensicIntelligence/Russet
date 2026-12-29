@@ -3214,6 +3214,7 @@ name = "russet-scripting"
 version = "1.0.0-rc2"
 dependencies = [
  "libloading",
+ "russet-ai",
  "russet-core",
  "russet-imaging",
  "russet-io",

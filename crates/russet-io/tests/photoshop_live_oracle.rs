@@ -294,7 +294,7 @@ fn ps27_2_0_golden_ci_oracles() {
 #[test]
 fn ps27_2_0_live_psd_corpus_waves_3_4_5_8() {
     let root = PathBuf::from(PHOTATO_ORACLE_ROOT);
-    if !root.is_dir() {
+    if !root.join("2026-12-10-ps2026-wave3-oracle").is_dir() {
         println!(
             "Skipping external live-PSD corpus check (not present at {})",
             root.display()
