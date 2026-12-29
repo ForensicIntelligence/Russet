@@ -37,6 +37,15 @@ use crate::tools::{
 
 static NEXT_DOC_UID: AtomicU64 = AtomicU64::new(1);
 
+/// Pending Export As / Quick Export request awaiting native OS save destination picker.
+#[derive(Debug, Clone)]
+pub struct PendingExportRequest {
+    pub format_ext: String,
+    pub quality: u8,
+    pub scale_pct: f32,
+    pub convert_srgb: bool,
+}
+
 /// Actions returned to the native OS shell after dispatching a menu command or keyboard shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandOutcome {
@@ -432,6 +441,8 @@ pub struct RussetSession {
     pub style_clipboard: Option<russet_core::LayerStyleSpec>,
     pub engine_mode: russet_core::EngineMode,
     pub cursor_doc: Option<Point2>,
+    pub pending_export_request: Option<PendingExportRequest>,
+    pub last_active_viewport: Vec2,
 
     // Interactive gesture state
     modifiers: Modifiers,
@@ -611,6 +622,7 @@ impl RussetSession {
             engine.kind().label(),
             engine.device_name()
         );
+        let open_as_tabs = menu_prefs.open_as_tabs;
         Self {
             engine,
             tabs: Vec::new(),
@@ -650,7 +662,7 @@ impl RussetSession {
             show_snap: true,
             quick_mask_mode: false,
             scrubby_zoom: true,
-            open_as_tabs: true,
+            open_as_tabs,
             double_column_rail: false,
             quick_compare: false,
             quick_compare_split: 0.5,
@@ -680,6 +692,8 @@ impl RussetSession {
             style_clipboard: None,
             engine_mode: russet_core::EngineMode::Photoshop2026Calibrated,
             cursor_doc: None,
+            pending_export_request: None,
+            last_active_viewport: Vec2::new(1000.0, 720.0),
             modifiers: Modifiers::default(),
             pointer_down: false,
             last_pointer_screen: None,
@@ -874,6 +888,127 @@ impl RussetSession {
         self.recent_files.record(path, w, h);
         self.status_message = format!("Saved {}", path.display());
         Ok(())
+    }
+
+    /// Exports the active document to `path`, applying optional Export As `scale_pct` without
+    /// altering the active document's file path or dirty state (Photoshop Export As semantics).
+    pub fn export_active_to(&mut self, path: &Path, scale_pct: f32) -> Result<(), String> {
+        let (w, h) = {
+            let tab = self
+                .active_tab_ref()
+                .ok_or_else(|| "No active document".to_string())?;
+            if (scale_pct - 100.0).abs() > 0.5 {
+                let comp = composite_document(&tab.doc).map_err(|e| e.to_string())?;
+                let nw = ((tab.doc.width as f32 * scale_pct / 100.0).round() as u32).max(1);
+                let nh = ((tab.doc.height as f32 * scale_pct / 100.0).round() as u32).max(1);
+                let scaled = russet_imaging::resize(
+                    &comp,
+                    nw,
+                    nh,
+                    russet_imaging::ResamplingMethod::Bicubic,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut export_doc = Document::new(&tab.doc.name, nw, nh);
+                export_doc.depth = scaled.depth();
+                export_doc.layers[0].content = LayerContent::Raster(Arc::new(scaled));
+                save_document(&export_doc, path).map_err(|e| format!("{e}"))?;
+                (nw, nh)
+            } else {
+                save_document(&tab.doc, path).map_err(|e| format!("{e}"))?;
+                (tab.doc.width, tab.doc.height)
+            }
+        };
+        self.recent_files.record(path, w, h);
+        self.status_message = format!("Exported {}", path.display());
+        Ok(())
+    }
+
+    /// Returns `true` when the user is actively dragging a layer with the Move tool (or Cmd-drag).
+    pub fn is_moving_layer(&self) -> bool {
+        self.move_origin.is_some()
+    }
+
+    /// Photoshop cross-document Move Tool drag-and-drop: restores the dragged layer's original
+    /// position in `src_tab` and composites a copy into `dst_tab` centered at `drop_canvas_pt`
+    /// (or centered in `dst_tab` when `center_in_doc` / Shift is held).
+    pub fn move_layer_to_document(
+        &mut self,
+        src_tab: usize,
+        dst_tab: usize,
+        drop_canvas_pt: Point2,
+        center_in_doc: bool,
+    ) -> UpdateHints {
+        self.pointer_down = false;
+        let Some((_, start_ox, start_oy, dup, _)) = self.move_origin.take() else {
+            return UpdateHints::default();
+        };
+        if src_tab == dst_tab || src_tab >= self.tabs.len() || dst_tab >= self.tabs.len() {
+            return UpdateHints::all();
+        }
+        let (src_name, mut cloned_layer) = {
+            let src = &mut self.tabs[src_tab];
+            let Some(aid) = src.doc.active_layer_id else {
+                return UpdateHints::all();
+            };
+            let Some(layer) = src.doc.layer(aid).cloned() else {
+                return UpdateHints::all();
+            };
+            if dup {
+                // Option-drag created a temporary duplicate in source; remove it cleanly.
+                if let Some(pos) = src.doc.layers.iter().position(|l| l.id == aid) {
+                    src.doc.layers.remove(pos);
+                    src.doc.active_layer_id =
+                        src.doc.layers.get(pos.saturating_sub(1)).map(|l| l.id);
+                    src.doc.revision += 1;
+                }
+            } else if let Some(l_mut) = src.doc.layer_mut(aid) {
+                l_mut.offset_x = start_ox;
+                l_mut.offset_y = start_oy;
+                src.doc.revision += 1;
+            }
+            (src.doc.name.clone(), layer)
+        };
+
+        let (lw, lh) = cloned_layer
+            .raster_surface()
+            .map(|s| (s.width() as f32, s.height() as f32))
+            .unwrap_or_else(|| {
+                let s = &self.tabs[src_tab];
+                (s.doc.width as f32, s.doc.height as f32)
+            });
+
+        let dst = &mut self.tabs[dst_tab];
+        let new_id = dst.doc.alloc_layer_id();
+        cloned_layer.id = new_id;
+        cloned_layer.is_background = false;
+        cloned_layer.locks = Default::default();
+        if cloned_layer.name == "Background" {
+            cloned_layer.name = src_name.clone();
+        }
+        if center_in_doc {
+            cloned_layer.offset_x = ((dst.doc.width as f32 - lw) * 0.5).round() as i32;
+            cloned_layer.offset_y = ((dst.doc.height as f32 - lh) * 0.5).round() as i32;
+        } else {
+            cloned_layer.offset_x = (drop_canvas_pt.x - lw * 0.5).round() as i32;
+            cloned_layer.offset_y = (drop_canvas_pt.y - lh * 0.5).round() as i32;
+        }
+        let insert_idx = dst
+            .doc
+            .active_layer_id
+            .and_then(|aid| dst.doc.layers.iter().position(|l| l.id == aid))
+            .map(|i| i + 1)
+            .unwrap_or(dst.doc.layers.len());
+        dst.doc.layers.insert(insert_idx, cloned_layer);
+        dst.doc.active_layer_id = Some(new_id);
+        dst.selected_layers.clear();
+        dst.selected_layers.insert(new_id);
+        dst.commit_state(format!("Drop Layer from {src_name}"));
+        self.active_tab = dst_tab;
+        self.status_message = format!(
+            "Dropped layer from \"{src_name}\" into \"{}\"",
+            self.tabs[dst_tab].doc.name
+        );
+        UpdateHints::all()
     }
 
     /// Moves docked tab `uid` by `step` (`-1` = left, `+1` = right) among docked tabs.
@@ -1994,6 +2129,35 @@ impl RussetSession {
             state.values.insert(
                 "show_contextual_bar".into(),
                 ControlValue::Bool(self.show_contextual_task_bar),
+            );
+            state.values.insert(
+                "quick_export_format".into(),
+                ControlValue::Choice(self.menu_prefs.quick_export_format.min(3)),
+            );
+            state.values.insert(
+                "quick_export_quality".into(),
+                ControlValue::Int(self.menu_prefs.quick_export_quality as i64),
+            );
+            state.values.insert(
+                "quick_export_srgb".into(),
+                ControlValue::Bool(self.menu_prefs.quick_export_srgb),
+            );
+            state.values.insert(
+                "quick_export_metadata".into(),
+                ControlValue::Bool(self.menu_prefs.quick_export_metadata),
+            );
+        } else if kind == DialogKind::ExportAs {
+            state.values.insert(
+                "format".into(),
+                ControlValue::Choice(self.menu_prefs.quick_export_format.min(4)),
+            );
+            state.values.insert(
+                "quality".into(),
+                ControlValue::Float(self.menu_prefs.quick_export_quality as f64),
+            );
+            state.values.insert(
+                "convert_srgb".into(),
+                ControlValue::Bool(self.menu_prefs.quick_export_srgb),
             );
         } else if matches!(kind, DialogKind::ImageSize | DialogKind::CanvasSize) {
             if let Some(tab) = self.active_tab_ref() {
@@ -4080,6 +4244,34 @@ impl RussetSession {
                     );
                 });
             }
+            DialogKind::ExportAs => {
+                let fmt_idx = dlg.choice("format", self.menu_prefs.quick_export_format.min(4));
+                let ext = match fmt_idx {
+                    1 => "jpg",
+                    2 => "webp",
+                    3 => "tiff",
+                    4 => "psd",
+                    _ => "png",
+                };
+                let quality = dlg
+                    .float("quality", self.menu_prefs.quick_export_quality as f64)
+                    .round()
+                    .clamp(1.0, 100.0) as u8;
+                let scale_pct = dlg.float("scale", 100.0).clamp(10.0, 400.0) as f32;
+                let convert_srgb = dlg.bool("convert_srgb", self.menu_prefs.quick_export_srgb);
+                if fmt_idx <= 3 {
+                    self.menu_prefs.quick_export_format = fmt_idx;
+                }
+                self.menu_prefs.quick_export_quality = quality;
+                self.menu_prefs.quick_export_srgb = convert_srgb;
+                self.menu_prefs.save();
+                self.pending_export_request = Some(PendingExportRequest {
+                    format_ext: ext.to_string(),
+                    quality,
+                    scale_pct,
+                    convert_srgb,
+                });
+            }
             DialogKind::Settings => {
                 let mode = if dlg.choice("engine_mode", 0) == 1 {
                     russet_core::EngineMode::Native
@@ -4091,10 +4283,26 @@ impl RussetSession {
                 let a = dlg.bool("show_in_app_menu", self.menu_prefs.show_in_app_menu);
                 self.menu_prefs.show_global_menu = g;
                 self.menu_prefs.show_in_app_menu = a;
-                self.menu_prefs.enforce_invariant();
-                self.menu_prefs.save();
                 self.scrubby_zoom = dlg.bool("scrubby_zoom", self.scrubby_zoom);
                 self.open_as_tabs = dlg.bool("open_as_tabs", self.open_as_tabs);
+                self.menu_prefs.open_as_tabs = self.open_as_tabs;
+                self.menu_prefs.quick_export_format = dlg
+                    .choice("quick_export_format", self.menu_prefs.quick_export_format)
+                    .min(3);
+                self.menu_prefs.quick_export_quality = dlg
+                    .int(
+                        "quick_export_quality",
+                        self.menu_prefs.quick_export_quality as i64,
+                    )
+                    .clamp(1, 100) as u8;
+                self.menu_prefs.quick_export_srgb =
+                    dlg.bool("quick_export_srgb", self.menu_prefs.quick_export_srgb);
+                self.menu_prefs.quick_export_metadata = dlg.bool(
+                    "quick_export_metadata",
+                    self.menu_prefs.quick_export_metadata,
+                );
+                self.menu_prefs.enforce_invariant();
+                self.menu_prefs.save();
                 self.show_contextual_task_bar =
                     dlg.bool("show_contextual_bar", self.show_contextual_task_bar);
                 if dlg.bool("install_birefnet", false) {
@@ -6185,7 +6393,12 @@ impl RussetSession {
 
     // --- Internal Geometry & Painting Helpers ---
 
-    fn to_canvas_point(&self, tab_idx: usize, screen: Point2, viewport: Vec2) -> Option<Point2> {
+    pub fn to_canvas_point(
+        &self,
+        tab_idx: usize,
+        screen: Point2,
+        viewport: Vec2,
+    ) -> Option<Point2> {
         let tab = self.tabs.get(tab_idx)?;
         let center = Point2::new(viewport.x * 0.5 + tab.pan.x, viewport.y * 0.5 + tab.pan.y);
         Some(screen_to_canvas(

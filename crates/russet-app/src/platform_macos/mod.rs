@@ -46,8 +46,8 @@ use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_ui_core::{
     build_full_menu_tree, ActiveTool, BackgroundChoice, CommandOutcome, ControlValue, DialogKind,
     DimensionUnit, GradientStyleUi, InteractiveCanvasKind, MenuBarPrefs, MenuNode, NewDocCategory,
-    NewDocPreset, ResolutionUnit, RussetSession, SelectionCombineMode, SpectrumDark, UpdateHints,
-    Vec2,
+    NewDocPreset, PendingExportRequest, Point2, ResolutionUnit, RussetSession,
+    SelectionCombineMode, SpectrumDark, UpdateHints, Vec2,
 };
 
 use crate::launch::LaunchConfig;
@@ -151,19 +151,31 @@ pub fn cancel_dialog_panel_safe() {
 
 /// Safely commits and closes the active modeless dialog panel outside `MAC_APP`'s `RefCell` borrow.
 pub fn commit_dialog_panel_safe() {
-    let panel = with_mac_app(|app| {
+    let (panel, pending_export) = with_mac_app(|app| {
         let hints = app.session.commit_dialog();
         let old = app.active_dialog_panel.take().map(|d| d.panel);
+        let export_req = app.session.pending_export_request.take();
         app.apply_hints(hints);
         app.sync_floating_windows();
         app.refresh_chrome();
         app.restore_active_canvas_focus();
-        old
+        (old, export_req)
     })
-    .flatten();
+    .unwrap_or((None, None));
     if let Some(p) = panel {
         p.ivars().is_closing.set(true);
         p.orderOut(None);
+    }
+    if let Some(req) = pending_export {
+        with_mac_app(|app| {
+            let stem = app
+                .session
+                .active_tab_ref()
+                .map(|t| stem_without_ext(&t.doc.name))
+                .unwrap_or_else(|| "Untitled".to_string());
+            let suggested = format!("{stem}.{}", req.format_ext);
+            app.run_save_panel_inner(&suggested, Some(req));
+        });
     }
 }
 
@@ -2946,11 +2958,12 @@ impl MacAppState {
                 self.run_open_panel(true);
             }
             CommandOutcome::RequestSaveFile { save_as } => {
+                let pending_export = self.session.pending_export_request.take();
                 let existing = self
                     .session
                     .active_tab_ref()
                     .and_then(|t| t.file_path.clone());
-                if !save_as {
+                if !save_as && pending_export.is_none() {
                     if let Some(p) = existing {
                         if let Err(e) = self.session.save_active_to(&p) {
                             self.session.status_message = format!("Save failed: {e}");
@@ -2959,12 +2972,24 @@ impl MacAppState {
                         return;
                     }
                 }
-                let suggested = self
+                let default_ext = pending_export
+                    .as_ref()
+                    .map(|r| r.format_ext.as_str())
+                    .or_else(|| {
+                        existing
+                            .as_ref()
+                            .and_then(|p| p.extension())
+                            .and_then(|e| e.to_str())
+                    })
+                    .unwrap_or("png")
+                    .to_ascii_lowercase();
+                let stem = self
                     .session
                     .active_tab_ref()
-                    .map(|t| format!("{}.png", t.doc.name))
-                    .unwrap_or_else(|| "Untitled.png".to_string());
-                self.run_save_panel(&suggested);
+                    .map(|t| stem_without_ext(&t.doc.name))
+                    .unwrap_or_else(|| "Untitled".to_string());
+                let suggested = format!("{stem}.{default_ext}");
+                self.run_save_panel_inner(&suggested, pending_export);
             }
             CommandOutcome::OpenAbout => {
                 self.show_about_panel();
@@ -3913,11 +3938,9 @@ impl MacAppState {
                     if active_uid == Some(uid)
                         && self.active_dialog_panel.is_none()
                         && entry.window.isVisible()
+                        && !entry.window.isKeyWindow()
                     {
-                        entry.window.orderWindow_relativeTo(
-                            NSWindowOrderingMode::Above,
-                            self.main_window.windowNumber(),
-                        );
+                        entry.window.orderFront(None);
                     }
                 }
                 continue;
@@ -4162,19 +4185,164 @@ impl MacAppState {
     }
 
     fn run_save_panel(&mut self, suggested_name: &str) {
+        self.run_save_panel_inner(suggested_name, None);
+    }
+
+    fn run_save_panel_inner(
+        &mut self,
+        suggested_name: &str,
+        export_req: Option<PendingExportRequest>,
+    ) {
         let panel = NSSavePanel::savePanel(self.mtm);
+        panel.setCanCreateDirectories(true);
+        panel.setExtensionHidden(false);
         panel.setNameFieldStringValue(&NSString::from_str(suggested_name));
+
+        // Native macOS Format selector accessory view so Save As / Export As can freely switch
+        // between PNG, JPEG, PSD, PSB, TIFF, WebP, PDF, OpenEXR, GIF, BMP, TGA, Photato, Russet.
+        let initial_ext = std::path::Path::new(suggested_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let initial_idx = SAVE_FORMAT_CHOICES
+            .iter()
+            .position(|(_, ext)| *ext == initial_ext || (*ext == "jpg" && initial_ext == "jpeg"))
+            .unwrap_or(0);
+
+        let accessory = NSView::initWithFrame(
+            self.mtm.alloc::<NSView>(),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 38.0)),
+        );
+        let lbl = make_label(
+            self.mtm,
+            "Format:",
+            NSRect::new(NSPoint::new(8.0, 10.0), NSSize::new(62.0, 18.0)),
+            12.5,
+            false,
+        );
+        accessory.addSubview(&lbl);
+
+        let popup = NSPopUpButton::initWithFrame_pullsDown(
+            self.mtm.alloc::<NSPopUpButton>(),
+            NSRect::new(NSPoint::new(72.0, 6.0), NSSize::new(258.0, 26.0)),
+            false,
+        );
+        for (title, _) in SAVE_FORMAT_CHOICES {
+            popup.addItemWithTitle(&NSString::from_str(title));
+        }
+        popup.selectItemAtIndex(initial_idx as isize);
+        let fmt_target = RussetSaveFormatTarget::new(self.mtm, panel.clone(), popup.clone());
+        unsafe {
+            popup.setTarget(Some(&fmt_target));
+            popup.setAction(Some(sel!(formatChanged:)));
+        }
+        accessory.addSubview(&popup);
+        panel.setAccessoryView(Some(&accessory));
+
         let resp = panel.runModal();
+        let chosen_idx =
+            (popup.indexOfSelectedItem().max(0) as usize).min(SAVE_FORMAT_CHOICES.len() - 1);
+        let chosen_ext = SAVE_FORMAT_CHOICES[chosen_idx].1;
+        drop(fmt_target);
+
         if resp == NSModalResponseOK {
             if let Some(url) = panel.URL() {
                 if let Some(p) = url.path() {
-                    let path = PathBuf::from(p.to_string());
-                    if let Err(e) = self.session.save_active_to(&path) {
+                    let mut path = PathBuf::from(p.to_string());
+                    // Ensure the chosen format extension is applied if the user didn't type one
+                    if path.extension().is_none() {
+                        path.set_extension(chosen_ext);
+                    }
+                    let res = if let Some(req) = export_req {
+                        self.session.export_active_to(&path, req.scale_pct)
+                    } else {
+                        self.session.save_active_to(&path)
+                    };
+                    if let Err(e) = res {
                         self.session.status_message = format!("Save failed: {e}");
                     }
                     self.refresh_chrome();
                 }
             }
+        }
+    }
+
+    /// Hit-tests `screen_pt` (global macOS screen coordinates) against all OTHER visible
+    /// Russet document canvases (floating windows and the main docked canvas) for cross-document
+    /// Move Tool drag-and-drop compositing.
+    pub fn hit_test_other_document_canvas(
+        &self,
+        src_tab: usize,
+        screen_pt: NSPoint,
+    ) -> Option<(usize, Point2, u64)> {
+        let src_uid = self.session.tabs.get(src_tab).map(|t| t.uid).unwrap_or(0);
+        // 1. Check floating document windows first (front-most candidates)
+        for (&uid, entry) in &self.floating_windows {
+            if uid == src_uid || !entry.window.isVisible() || entry.window.isMiniaturized() {
+                continue;
+            }
+            let Some(dst_tab) = self.resolve_tab_index(uid) else {
+                continue;
+            };
+            if dst_tab == src_tab {
+                continue;
+            }
+            let win_pt = entry.window.convertPointFromScreen(screen_pt);
+            let local_pt = entry.canvas.convertPoint_fromView(win_pt, None);
+            let b = entry.canvas.bounds();
+            if local_pt.x >= 0.0
+                && local_pt.y >= 0.0
+                && local_pt.x <= b.size.width
+                && local_pt.y <= b.size.height
+            {
+                let vp = Vec2::new(b.size.width as f32, b.size.height as f32);
+                if let Some(c_pt) = self.session.to_canvas_point(
+                    dst_tab,
+                    Point2::new(local_pt.x as f32, local_pt.y as f32),
+                    vp,
+                ) {
+                    return Some((dst_tab, c_pt, uid));
+                }
+            }
+        }
+        // 2. Check the main workspace's docked canvas if a different docked tab is visible
+        if self.main_window.isVisible()
+            && !self.main_window.isMiniaturized()
+            && !self.session.show_home_screen
+        {
+            if let Some(dst_tab) = self.resolve_tab_index(0) {
+                if dst_tab != src_tab {
+                    let win_pt = self.main_window.convertPointFromScreen(screen_pt);
+                    let local_pt = self.main_canvas.convertPoint_fromView(win_pt, None);
+                    let b = self.main_canvas.bounds();
+                    if local_pt.x >= 0.0
+                        && local_pt.y >= 0.0
+                        && local_pt.x <= b.size.width
+                        && local_pt.y <= b.size.height
+                    {
+                        let vp = Vec2::new(b.size.width as f32, b.size.height as f32);
+                        if let Some(c_pt) = self.session.to_canvas_point(
+                            dst_tab,
+                            Point2::new(local_pt.x as f32, local_pt.y as f32),
+                            vp,
+                        ) {
+                            return Some((dst_tab, c_pt, 0));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn focus_document_window(&self, uid: u64) {
+        if uid == 0 {
+            self.main_window.makeKeyAndOrderFront(None);
+            let _ = self.main_window.makeFirstResponder(Some(&self.main_canvas));
+        } else if let Some(entry) = self.floating_windows.get(&uid) {
+            entry.window.makeKeyAndOrderFront(None);
+            let _ = entry.window.makeFirstResponder(Some(&entry.canvas));
         }
     }
 
@@ -8551,6 +8719,82 @@ fn make_canvas_scroller(
         }));
     }
     sc
+}
+
+const SAVE_FORMAT_CHOICES: &[(&str, &str)] = &[
+    ("PNG (*.png)", "png"),
+    ("JPEG (*.jpg)", "jpg"),
+    ("Photoshop (*.psd)", "psd"),
+    ("Large Document Format (*.psb)", "psb"),
+    ("TIFF (*.tiff)", "tiff"),
+    ("WebP (*.webp)", "webp"),
+    ("Photoshop PDF (*.pdf)", "pdf"),
+    ("OpenEXR (*.exr)", "exr"),
+    ("CompuServe GIF (*.gif)", "gif"),
+    ("BMP (*.bmp)", "bmp"),
+    ("Targa (*.tga)", "tga"),
+    ("Photato (*.photato)", "photato"),
+    ("Russet (*.russet)", "russet"),
+];
+
+fn stem_without_ext(name: &str) -> String {
+    let p = std::path::Path::new(name);
+    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        let known = [
+            "png", "jpg", "jpeg", "psd", "psb", "tif", "tiff", "webp", "pdf", "exr", "gif", "bmp",
+            "tga", "photato", "russet", "hdr", "avif", "heic", "svg",
+        ];
+        if known.contains(&lower.as_str()) {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if !stem.is_empty() {
+                    return stem.to_string();
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
+struct SaveFormatTargetIvars {
+    panel: Retained<NSSavePanel>,
+    popup: Retained<NSPopUpButton>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetSaveFormatTarget"]
+    #[ivars = SaveFormatTargetIvars]
+    struct RussetSaveFormatTarget;
+
+    impl RussetSaveFormatTarget {
+        #[unsafe(method(formatChanged:))]
+        fn format_changed(&self, _sender: Option<&AnyObject>) {
+            let idx = (self.ivars().popup.indexOfSelectedItem().max(0) as usize)
+                .min(SAVE_FORMAT_CHOICES.len() - 1);
+            let ext = SAVE_FORMAT_CHOICES[idx].1;
+            let current = self.ivars().panel.nameFieldStringValue().to_string();
+            let stem = stem_without_ext(&current);
+            let next = format!("{stem}.{ext}");
+            self.ivars()
+                .panel
+                .setNameFieldStringValue(&NSString::from_str(&next));
+        }
+    }
+);
+
+impl RussetSaveFormatTarget {
+    fn new(
+        mtm: MainThreadMarker,
+        panel: Retained<NSSavePanel>,
+        popup: Retained<NSPopUpButton>,
+    ) -> Retained<Self> {
+        let this = mtm
+            .alloc::<Self>()
+            .set_ivars(SaveFormatTargetIvars { panel, popup });
+        unsafe { msg_send![super(this), init] }
+    }
 }
 
 #[allow(dead_code)]

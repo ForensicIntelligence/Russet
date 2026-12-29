@@ -213,8 +213,27 @@ define_class!(
             let vp = self.viewport_size();
             let mods = self.modifiers_from_event(event);
             let uid = self.ivars().tab_uid.get();
+            let screen_pt = NSEvent::mouseLocation();
             with_mac_app(|app| {
                 if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                    app.session.last_active_viewport = vp;
+                    // Photoshop cross-document Move Tool drag-and-drop: if cursor released over
+                    // a DIFFERENT open document window/canvas, composite the dragged layer into it.
+                    if app.session.is_moving_layer() {
+                        if let Some((dst_tab, drop_pt, dst_win_uid)) =
+                            app.hit_test_other_document_canvas(tab_idx, screen_pt)
+                        {
+                            let hints = app.session.move_layer_to_document(
+                                tab_idx,
+                                dst_tab,
+                                drop_pt,
+                                mods.shift,
+                            );
+                            app.apply_hints(hints);
+                            app.focus_document_window(dst_win_uid);
+                            return;
+                        }
+                    }
                     let hints = app.session.on_pointer_up(tab_idx, pos, vp, mods);
                     app.apply_hints(hints);
                 }
@@ -337,6 +356,15 @@ impl RussetCanvasView {
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
+        // On macOS 14+, NSView.clipsToBounds defaults to false. Enforce clipping so zoomed
+        // documents never overflow canvas bounds onto scrollbars, toolbars, or docks.
+        unsafe {
+            let sel = objc2::sel!(setClipsToBounds:);
+            let responds: bool = msg_send![&*view, respondsToSelector: sel];
+            if responds {
+                let _: () = msg_send![&*view, setClipsToBounds: true];
+            }
+        }
         view
     }
 
@@ -405,8 +433,21 @@ impl RussetCanvasView {
         let vp = Vec2::new(bounds.size.width as f32, bounds.size.height as f32);
         let uid = self.ivars().tab_uid.get();
 
+        // Strictly clip all CoreGraphics / NSBezierPath canvas drawing to this view's bounds
+        // so zoomed images can never bleed over UI chrome on macOS 14+.
+        let saved_ctx = NSGraphicsContext::currentContext();
+        if let Some(ref ctx) = saved_ctx {
+            ctx.saveGraphicsState();
+        }
+        NSBezierPath::clipRect(bounds);
+
         // Fill Adobe Photoshop dark canvas surround
         let bg = with_mac_app(|app| {
+            if let Some(tab_idx) = app.resolve_tab_index(uid) {
+                if tab_idx == app.session.active_tab {
+                    app.session.last_active_viewport = vp;
+                }
+            }
             if app.session.screen_mode == ScreenMode::FullScreen {
                 (0.0, 0.0, 0.0, 1.0)
             } else {
@@ -1058,6 +1099,9 @@ impl RussetCanvasView {
                 }
             }
         });
+        if let Some(ctx) = saved_ctx {
+            ctx.restoreGraphicsState();
+        }
     }
 }
 

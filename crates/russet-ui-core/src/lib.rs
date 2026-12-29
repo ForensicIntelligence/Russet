@@ -47,7 +47,8 @@ pub use overlays::{
     sample_averaged_pixel, screen_to_canvas, snap_point_45, OverlayFrame, Point2, Rect2, Vec2,
 };
 pub use session::{
-    ClipboardLayer, CommandOutcome, ContextualTaskBarItem, DocTab, RussetSession, UpdateHints,
+    ClipboardLayer, CommandOutcome, ContextualTaskBarItem, DocTab, PendingExportRequest,
+    RussetSession, UpdateHints,
 };
 pub use theme::{MenuBarPrefs, Rgba8, SpectrumDark};
 pub use tools::{
@@ -104,6 +105,7 @@ mod tests {
         let mut prefs = MenuBarPrefs {
             show_global_menu: true,
             show_in_app_menu: false,
+            ..Default::default()
         };
         assert!(!prefs.set_global(false));
         assert!(prefs.show_global_menu);
@@ -1673,5 +1675,121 @@ mod tests {
             .unwrap()
             .get_pixel(30, 30);
         assert_eq!(stamped, [250, 250, 250, 255]);
+    }
+
+    #[test]
+    fn rc2_beta_fixes_export_prefs_cross_doc_move_fit_and_drop_shadow_top() {
+        let engine = Arc::new(ComputeEngine::with_preference(BackendPreference::CpuOnly));
+        let mut s = RussetSession::new(engine);
+
+        // 1. Drop Shadow controls are at the TOP of Layer Style dialog (indices 1..=7)
+        let ls_spec = build_dialog_spec(DialogKind::LayerStyle);
+        let ds_idx = ls_spec
+            .controls
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    DialogControl::Toggle {
+                        key: "drop_shadow",
+                        ..
+                    }
+                )
+            })
+            .expect("drop_shadow toggle present");
+        let angle_idx = ls_spec
+            .controls
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    DialogControl::Slider {
+                        key: "ds_angle",
+                        ..
+                    }
+                )
+            })
+            .expect("ds_angle slider present");
+        let dist_idx = ls_spec
+            .controls
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    DialogControl::Slider {
+                        key: "ds_distance",
+                        ..
+                    }
+                )
+            })
+            .expect("ds_distance slider present");
+        assert!(
+            ds_idx <= 2 && angle_idx <= 3 && dist_idx <= 4,
+            "Drop Shadow basic controls must appear at the top"
+        );
+
+        // 2. Export Preferences (JPEG) sticks into Export As and emits pending_export_request
+        let _ = s.open_settings_category(7);
+        let _ = s.set_dialog_value("quick_export_format", ControlValue::Choice(1)); // JPEG
+        let _ = s.set_dialog_value("quick_export_quality", ControlValue::Int(88));
+        let _ = s.commit_dialog();
+        assert_eq!(s.menu_prefs.quick_export_format, 1);
+        assert_eq!(s.menu_prefs.quick_export_quality, 88);
+        assert_eq!(s.menu_prefs.quick_export_extension(), "jpg");
+
+        let _ = s.open_dialog(DialogKind::ExportAs);
+        let fmt_val = s.active_dialog.as_ref().unwrap().choice("format", 0);
+        assert_eq!(
+            fmt_val, 1,
+            "Export As must default to saved JPEG preference"
+        );
+        let _ = s.commit_dialog();
+        let req = s
+            .pending_export_request
+            .take()
+            .expect("Export As commit must request native save destination picker");
+        assert_eq!(req.format_ext, "jpg");
+        assert_eq!(req.quality, 88);
+
+        // 3. Cross-document Move Tool drag composites source layer into destination & restores source
+        s.new_document("SourceDoc", 64, 64, PixelDepth::U8, [255, 255, 255, 255]);
+        s.new_document("DestDoc", 128, 128, PixelDepth::U8, [0, 0, 0, 255]);
+        assert_eq!(s.tabs.len(), 2);
+        s.active_tab = 0;
+        s.select_tool(ActiveTool::Move);
+        let vp = Vec2::new(400.0, 400.0);
+        let _ = s.on_pointer_down(
+            0,
+            Point2::new(200.0, 200.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_move(0, Point2::new(230.0, 220.0), vp, Modifiers::default());
+        assert!(s.is_moving_layer());
+        let _ = s.move_layer_to_document(0, 1, Point2::new(64.0, 64.0), false);
+        assert_eq!(s.active_tab, 1);
+        assert_eq!(
+            s.tabs[0].doc.layers[0].offset_x, 0,
+            "Source layer must snap back to original offset"
+        );
+        assert_eq!(
+            s.tabs[1].doc.layers.len(),
+            2,
+            "Destination doc must receive composited layer"
+        );
+        assert_eq!(s.tabs[1].doc.layers[1].offset_x, 32);
+        assert_eq!(s.tabs[1].doc.layers[1].offset_y, 32);
+
+        // 4. Cmd+0 (view.fit) uses last_active_viewport and recenters pan to ZERO
+        s.tabs[1].pan = Vec2::new(240.0, -180.0);
+        s.tabs[1].zoom = 4.0;
+        s.last_active_viewport = Vec2::new(560.0, 304.0);
+        let _ = s.execute_command("view.fit");
+        assert_eq!(s.tabs[1].pan, Vec2::ZERO, "Cmd+0 must recenter pan to ZERO");
+        assert!(
+            (s.tabs[1].zoom - 2.0).abs() < 0.01,
+            "Cmd+0 must fit to real viewport (304-48)/128 = 2.0"
+        );
     }
 }

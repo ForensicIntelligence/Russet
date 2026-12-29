@@ -204,6 +204,18 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "ps.file.export.export_preferences" => {
             return (CommandOutcome::Handled, session.open_settings_category(7));
         }
+        "ps.file.export.quick_export_as_png" => {
+            session.pending_export_request = Some(crate::session::PendingExportRequest {
+                format_ext: session.menu_prefs.quick_export_extension().to_string(),
+                quality: session.menu_prefs.quick_export_quality,
+                scale_pct: 100.0,
+                convert_srgb: session.menu_prefs.quick_export_srgb,
+            });
+            return (
+                CommandOutcome::RequestSaveFile { save_as: true },
+                UpdateHints::default(),
+            );
+        }
         _ if id.starts_with("ps.file.export.") => return open_dlg(session, DialogKind::ExportAs),
         "ps.file.automate.lens_correction" => return open_dlg(session, DialogKind::CameraRaw),
         "ps.file.automate.fit_image" => return open_dlg(session, DialogKind::ImageSize),
@@ -2176,7 +2188,8 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "view.fit" | "ps.view.fit_artboard_on_screen" | "ps.view.fit_layer_s_on_screen" => {
             if !session.tabs.is_empty() {
                 let idx = session.active_tab;
-                session.fit_tab_to_viewport(idx, Vec2::new(1000.0, 720.0));
+                let vp = session.last_active_viewport;
+                session.fit_tab_to_viewport(idx, vp);
             }
             return (CommandOutcome::Handled, UpdateHints::all());
         }

@@ -77,10 +77,29 @@ impl SpectrumDark {
 
 /// Persistent menu bar visibility preferences enforcing the user invariant:
 /// Global menu bar and/or In-App menu bar may both be active, and at least one MUST remain active.
+fn default_true() -> bool {
+    true
+}
+
+fn default_export_quality() -> u8 {
+    92
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuBarPrefs {
     pub show_global_menu: bool,
     pub show_in_app_menu: bool,
+    #[serde(default = "default_true")]
+    pub open_as_tabs: bool,
+    /// Quick Export / Export As default format index: 0=PNG, 1=JPEG, 2=WebP, 3=TIFF
+    #[serde(default)]
+    pub quick_export_format: usize,
+    #[serde(default = "default_export_quality")]
+    pub quick_export_quality: u8,
+    #[serde(default = "default_true")]
+    pub quick_export_srgb: bool,
+    #[serde(default)]
+    pub quick_export_metadata: bool,
 }
 
 impl Default for MenuBarPrefs {
@@ -90,6 +109,11 @@ impl Default for MenuBarPrefs {
             Self {
                 show_global_menu: true,
                 show_in_app_menu: false,
+                open_as_tabs: true,
+                quick_export_format: 0,
+                quick_export_quality: 92,
+                quick_export_srgb: true,
+                quick_export_metadata: false,
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -97,12 +121,27 @@ impl Default for MenuBarPrefs {
             Self {
                 show_global_menu: true,
                 show_in_app_menu: true,
+                open_as_tabs: true,
+                quick_export_format: 0,
+                quick_export_quality: 92,
+                quick_export_srgb: true,
+                quick_export_metadata: false,
             }
         }
     }
 }
 
 impl MenuBarPrefs {
+    /// Returns the preferred file extension for `quick_export_format`.
+    pub fn quick_export_extension(&self) -> &'static str {
+        match self.quick_export_format {
+            1 => "jpg",
+            2 => "webp",
+            3 => "tiff",
+            4 => "psd",
+            _ => "png",
+        }
+    }
     pub fn enforce_invariant(&mut self) {
         if !self.show_global_menu && !self.show_in_app_menu {
             self.show_in_app_menu = true;

@@ -607,8 +607,100 @@ fn ls_sample_gradient_idx(
     idx.clamp(0, 4096) as usize
 }
 
+/// Porter-Duff source-over RGB8 compositing onto `(br, bg, bb, ba)` with source `(sr, sg, sb)` and coverage `a` (`0..=255`).
+/// When `ba == 255` (opaque backdrop), executes the exact Photoshop integer path with 0-bit regression.
+/// When `ba < 255` (e.g. transparent backdrop when Background layer is hidden), computes true alpha-weighted RGB and updates `ba`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ls_composite_over_rgb8(
+    br: i32,
+    bg: i32,
+    bb: i32,
+    ba: i32,
+    sr: i32,
+    sg: i32,
+    sb: i32,
+    a: i32,
+    mode: BlendMode,
+) -> (i32, i32, i32, i32) {
+    if ba >= 255 {
+        let bl = ls_blend_rgb8(mode, (br, bg, bb), (sr, sg, sb));
+        if a >= 255 {
+            return (bl.0, bl.1, bl.2, 255);
+        }
+        return (
+            ls_div255(br * (255 - a) + bl.0 * a),
+            ls_div255(bg * (255 - a) + bl.1 * a),
+            ls_div255(bb * (255 - a) + bl.2 * a),
+            255,
+        );
+    }
+    if ba <= 0 {
+        return (sr, sg, sb, a.clamp(0, 255));
+    }
+    let bl = ls_blend_rgb8(mode, (br, bg, bb), (sr, sg, sb));
+    let out_a = (a + ls_div255(ba * (255 - a))).clamp(1, 255);
+    let ba_inv_a = ls_div255(ba * (255 - a));
+    let a_ba = ls_div255(a * ba);
+    let a_inv_ba = ls_div255(a * (255 - ba));
+    let r = ((br * ba_inv_a + bl.0 * a_ba + sr * a_inv_ba) + (out_a / 2)) / out_a;
+    let g = ((bg * ba_inv_a + bl.1 * a_ba + sg * a_inv_ba) + (out_a / 2)) / out_a;
+    let b = ((bb * ba_inv_a + bl.2 * a_ba + sb * a_inv_ba) + (out_a / 2)) / out_a;
+    (r.clamp(0, 255), g.clamp(0, 255), b.clamp(0, 255), out_a)
+}
+
+/// Porter-Duff source-over 15-bit (`0..=32768`) compositing for RGB16 layer styles.
+/// When `ba >= 32768` (opaque backdrop), executes the exact Photoshop 15-bit path with 0-bit regression.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ls_composite_over_rgb15(
+    br: i32,
+    bg: i32,
+    bb: i32,
+    ba: i32,
+    sr: i32,
+    sg: i32,
+    sb: i32,
+    a15: i32,
+    mode: BlendMode,
+) -> (i32, i32, i32, i32) {
+    if ba >= 32_768 {
+        let bl = ls_blend_rgb15(mode, (br, bg, bb), (sr, sg, sb));
+        return (
+            ls_lerp15(br, bl.0, a15),
+            ls_lerp15(bg, bl.1, a15),
+            ls_lerp15(bb, bl.2, a15),
+            32_768,
+        );
+    }
+    if ba <= 0 {
+        return (sr, sg, sb, a15.clamp(0, 32_768));
+    }
+    let bl = ls_blend_rgb15(mode, (br, bg, bb), (sr, sg, sb));
+    let ba_inv_a = ls_mul15(ba, 32_768 - a15);
+    let out_a = (a15 + ba_inv_a).clamp(1, 32_768) as i64;
+    let a_ba = ls_mul15(a15, ba) as i64;
+    let a_inv_ba = ls_mul15(a15, 32_768 - ba) as i64;
+    let ba_inv_a_64 = ba_inv_a as i64;
+    let half = out_a / 2;
+    let r = ((br as i64 * ba_inv_a_64 + bl.0 as i64 * a_ba + sr as i64 * a_inv_ba + half) / out_a)
+        as i32;
+    let g = ((bg as i64 * ba_inv_a_64 + bl.1 as i64 * a_ba + sg as i64 * a_inv_ba + half) / out_a)
+        as i32;
+    let b = ((bb as i64 * ba_inv_a_64 + bl.2 as i64 * a_ba + sb as i64 * a_inv_ba + half) / out_a)
+        as i32;
+    (
+        r.clamp(0, 32_768),
+        g.clamp(0, 32_768),
+        b.clamp(0, 32_768),
+        out_a as i32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ls_composite_solid(
     canvas: &mut [i32],
+    mut canvas_a: Option<&mut [i32]>,
     count: usize,
     col: (i32, i32, i32),
     cov: &[i32],
@@ -630,10 +722,19 @@ fn ls_composite_solid(
         }
         let base = i * 3;
         let (br, bg, bb) = (canvas[base], canvas[base + 1], canvas[base + 2]);
-        let bl = ls_blend_rgb8(mode, (br, bg, bb), col);
-        canvas[base] = ls_div255(br * (255 - a) + bl.0 * a);
-        canvas[base + 1] = ls_div255(bg * (255 - a) + bl.1 * a);
-        canvas[base + 2] = ls_div255(bb * (255 - a) + bl.2 * a);
+        if let Some(ca) = canvas_a.as_deref_mut() {
+            let (nr, ng, nb, na) =
+                ls_composite_over_rgb8(br, bg, bb, ca[i], col.0, col.1, col.2, a, mode);
+            canvas[base] = nr;
+            canvas[base + 1] = ng;
+            canvas[base + 2] = nb;
+            ca[i] = na;
+        } else {
+            let bl = ls_blend_rgb8(mode, (br, bg, bb), col);
+            canvas[base] = ls_div255(br * (255 - a) + bl.0 * a);
+            canvas[base + 1] = ls_div255(bg * (255 - a) + bl.1 * a);
+            canvas[base + 2] = ls_div255(bb * (255 - a) + bl.2 * a);
+        }
     }
 }
 
@@ -909,11 +1010,21 @@ fn render_layer_style_rgb16(layer: &Surface, backdrop: &Surface, spec: &LayerSty
                 continue;
             }
             let base = i * 3;
-            let (br, bg, bb) = (canvas[base], canvas[base + 1], canvas[base + 2]);
-            let bl = ls_blend_rgb15(ds.blend_mode, (br, bg, bb), col);
-            canvas[base] = ls_lerp15(br, bl.0, a15);
-            canvas[base + 1] = ls_lerp15(bg, bl.1, a15);
-            canvas[base + 2] = ls_lerp15(bb, bl.2, a15);
+            let (nr, ng, nb, na) = ls_composite_over_rgb15(
+                canvas[base],
+                canvas[base + 1],
+                canvas[base + 2],
+                canvas_a[i],
+                col.0,
+                col.1,
+                col.2,
+                a15,
+                ds.blend_mode,
+            );
+            canvas[base] = nr;
+            canvas[base + 1] = ng;
+            canvas[base + 2] = nb;
+            canvas_a[i] = na;
         }
     }
 
@@ -947,11 +1058,21 @@ fn render_layer_style_rgb16(layer: &Surface, backdrop: &Surface, spec: &LayerSty
                     continue;
                 }
                 let base = i * 3;
-                let (br, bg, bb) = (canvas[base], canvas[base + 1], canvas[base + 2]);
-                let bl = ls_blend_rgb15(og.blend_mode, (br, bg, bb), col);
-                canvas[base] = ls_lerp15(br, bl.0, a15);
-                canvas[base + 1] = ls_lerp15(bg, bl.1, a15);
-                canvas[base + 2] = ls_lerp15(bb, bl.2, a15);
+                let (nr, ng, nb, na) = ls_composite_over_rgb15(
+                    canvas[base],
+                    canvas[base + 1],
+                    canvas[base + 2],
+                    canvas_a[i],
+                    col.0,
+                    col.1,
+                    col.2,
+                    a15,
+                    og.blend_mode,
+                );
+                canvas[base] = nr;
+                canvas[base + 1] = ng;
+                canvas[base + 2] = nb;
+                canvas_a[i] = na;
             }
         } else {
             let src_mask: Vec<i32> = if spread_px > 0 {
@@ -985,11 +1106,21 @@ fn render_layer_style_rgb16(layer: &Surface, backdrop: &Surface, spec: &LayerSty
                     continue;
                 }
                 let base = i * 3;
-                let (br, bg, bb) = (canvas[base], canvas[base + 1], canvas[base + 2]);
-                let bl = ls_blend_rgb15(og.blend_mode, (br, bg, bb), col);
-                canvas[base] = ls_lerp15(br, bl.0, a15);
-                canvas[base + 1] = ls_lerp15(bg, bl.1, a15);
-                canvas[base + 2] = ls_lerp15(bb, bl.2, a15);
+                let (nr, ng, nb, na) = ls_composite_over_rgb15(
+                    canvas[base],
+                    canvas[base + 1],
+                    canvas[base + 2],
+                    canvas_a[i],
+                    col.0,
+                    col.1,
+                    col.2,
+                    a15,
+                    og.blend_mode,
+                );
+                canvas[base] = nr;
+                canvas[base + 1] = ng;
+                canvas[base + 2] = nb;
+                canvas_a[i] = na;
             }
         }
     }
@@ -1010,14 +1141,21 @@ fn render_layer_style_rgb16(layer: &Surface, backdrop: &Surface, spec: &LayerSty
                 continue;
             }
             let base = i * 3;
-            let bl = ls_blend_rgb15(
+            let (nr, ng, nb, na) = ls_composite_over_rgb15(
+                target[base],
+                target[base + 1],
+                target[base + 2],
+                canvas_a[i],
+                fg[base],
+                fg[base + 1],
+                fg[base + 2],
+                a15,
                 spec.layer_blend_mode,
-                (target[base], target[base + 1], target[base + 2]),
-                (fg[base], fg[base + 1], fg[base + 2]),
             );
-            target[base] = ls_lerp15(target[base], bl.0, a15);
-            target[base + 1] = ls_lerp15(target[base + 1], bl.1, a15);
-            target[base + 2] = ls_lerp15(target[base + 2], bl.2, a15);
+            target[base] = nr;
+            target[base + 1] = ng;
+            target[base + 2] = nb;
+            canvas_a[i] = na;
         }
     }
 
@@ -1140,14 +1278,21 @@ fn render_layer_style_rgb16(layer: &Surface, backdrop: &Surface, spec: &LayerSty
                 continue;
             }
             let base = i * 3;
-            let bl = ls_blend_rgb15(
+            let (nr, ng, nb, na) = ls_composite_over_rgb15(
+                canvas[base],
+                canvas[base + 1],
+                canvas[base + 2],
+                canvas_a[i],
+                target[base],
+                target[base + 1],
+                target[base + 2],
+                a15,
                 spec.layer_blend_mode,
-                (canvas[base], canvas[base + 1], canvas[base + 2]),
-                (target[base], target[base + 1], target[base + 2]),
             );
-            canvas[base] = ls_lerp15(canvas[base], bl.0, a15);
-            canvas[base + 1] = ls_lerp15(canvas[base + 1], bl.1, a15);
-            canvas[base + 2] = ls_lerp15(canvas[base + 2], bl.2, a15);
+            canvas[base] = nr;
+            canvas[base + 1] = ng;
+            canvas[base + 2] = nb;
+            canvas_a[i] = na;
         }
     } else {
         canvas = target;
@@ -1231,14 +1376,33 @@ fn render_layer_style_rgb16(layer: &Surface, backdrop: &Surface, spec: &LayerSty
                     solid_col
                 };
                 let base = i * 3;
-                let (br, bg, bb) = (canvas[base], canvas[base + 1], canvas[base + 2]);
-                let bl = ls_blend_rgb15(st.blend_mode, (br, bg, bb), col);
-                let t1r = ls_lerp15(br, bl.0, op15);
-                let t1g = ls_lerp15(bg, bl.1, op15);
-                let t1b = ls_lerp15(bb, bl.2, op15);
-                canvas[base] = ls_lerp15(br, t1r, cov15);
-                canvas[base + 1] = ls_lerp15(bg, t1g, cov15);
-                canvas[base + 2] = ls_lerp15(bb, t1b, cov15);
+                if canvas_a[i] >= 32_768 {
+                    let (br, bg, bb) = (canvas[base], canvas[base + 1], canvas[base + 2]);
+                    let bl = ls_blend_rgb15(st.blend_mode, (br, bg, bb), col);
+                    let t1r = ls_lerp15(br, bl.0, op15);
+                    let t1g = ls_lerp15(bg, bl.1, op15);
+                    let t1b = ls_lerp15(bb, bl.2, op15);
+                    canvas[base] = ls_lerp15(br, t1r, cov15);
+                    canvas[base + 1] = ls_lerp15(bg, t1g, cov15);
+                    canvas[base + 2] = ls_lerp15(bb, t1b, cov15);
+                } else {
+                    let a15 = ls_mul15(op15, cov15);
+                    let (nr, ng, nb, na) = ls_composite_over_rgb15(
+                        canvas[base],
+                        canvas[base + 1],
+                        canvas[base + 2],
+                        canvas_a[i],
+                        col.0,
+                        col.1,
+                        col.2,
+                        a15,
+                        st.blend_mode,
+                    );
+                    canvas[base] = nr;
+                    canvas[base + 1] = ng;
+                    canvas[base + 2] = nb;
+                    canvas_a[i] = na;
+                }
             }
         }
     }
@@ -1367,6 +1531,7 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
         let col = (ds.color[0] as i32, ds.color[1] as i32, ds.color[2] as i32);
         ls_composite_solid(
             &mut canvas,
+            Some(&mut canvas_a),
             count,
             col,
             &cov,
@@ -1422,6 +1587,7 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
         let col = (og.color[0] as i32, og.color[1] as i32, og.color[2] as i32);
         ls_composite_solid(
             &mut canvas,
+            Some(&mut canvas_a),
             count,
             col,
             &cov,
@@ -1447,20 +1613,21 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
                 continue;
             }
             let base = i * 3;
-            let bl = ls_blend_rgb8(
+            let (nr, ng, nb, na) = ls_composite_over_rgb8(
+                target[base],
+                target[base + 1],
+                target[base + 2],
+                canvas_a[i],
+                fg[base],
+                fg[base + 1],
+                fg[base + 2],
+                a,
                 spec.layer_blend_mode,
-                (target[base], target[base + 1], target[base + 2]),
-                (fg[base], fg[base + 1], fg[base + 2]),
             );
-            if a == 255 {
-                target[base] = bl.0;
-                target[base + 1] = bl.1;
-                target[base + 2] = bl.2;
-            } else {
-                target[base] = ls_div255(target[base] * (255 - a) + bl.0 * a);
-                target[base + 1] = ls_div255(target[base + 1] * (255 - a) + bl.1 * a);
-                target[base + 2] = ls_div255(target[base + 2] * (255 - a) + bl.2 * a);
-            }
+            target[base] = nr;
+            target[base + 1] = ng;
+            target[base + 2] = nb;
+            canvas_a[i] = na;
         }
     }
 
@@ -1548,6 +1715,7 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
         let col = (co.color[0] as i32, co.color[1] as i32, co.color[2] as i32);
         ls_composite_solid(
             &mut target,
+            None,
             count,
             col,
             &mask,
@@ -1634,6 +1802,7 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
         let col = (ig.color[0] as i32, ig.color[1] as i32, ig.color[2] as i32);
         ls_composite_solid(
             &mut target,
+            None,
             count,
             col,
             &cov,
@@ -1685,6 +1854,7 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
         let col = (is.color[0] as i32, is.color[1] as i32, is.color[2] as i32);
         ls_composite_solid(
             &mut target,
+            None,
             count,
             col,
             &cov,
@@ -1702,14 +1872,21 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
                 continue;
             }
             let base = i * 3;
-            let bl = ls_blend_rgb8(
+            let (nr, ng, nb, na) = ls_composite_over_rgb8(
+                canvas[base],
+                canvas[base + 1],
+                canvas[base + 2],
+                canvas_a[i],
+                target[base],
+                target[base + 1],
+                target[base + 2],
+                a,
                 spec.layer_blend_mode,
-                (canvas[base], canvas[base + 1], canvas[base + 2]),
-                (target[base], target[base + 1], target[base + 2]),
             );
-            canvas[base] = ls_div255(canvas[base] * (255 - a) + bl.0 * a);
-            canvas[base + 1] = ls_div255(canvas[base + 1] * (255 - a) + bl.1 * a);
-            canvas[base + 2] = ls_div255(canvas[base + 2] * (255 - a) + bl.2 * a);
+            canvas[base] = nr;
+            canvas[base + 1] = ng;
+            canvas[base + 2] = nb;
+            canvas_a[i] = na;
         }
     } else {
         canvas = target;
@@ -1793,14 +1970,33 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
                     solid_col
                 };
                 let base = i * 3;
-                let (br, bg, bb) = (canvas[base], canvas[base + 1], canvas[base + 2]);
-                let bl = ls_blend_rgb8(st.blend_mode, (br, bg, bb), col);
-                let t1r = ls_div255(br * (255 - op_byte) + bl.0 * op_byte);
-                let t1g = ls_div255(bg * (255 - op_byte) + bl.1 * op_byte);
-                let t1b = ls_div255(bb * (255 - op_byte) + bl.2 * op_byte);
-                canvas[base] = ls_div255(br * (255 - cov) + t1r * cov);
-                canvas[base + 1] = ls_div255(bg * (255 - cov) + t1g * cov);
-                canvas[base + 2] = ls_div255(bb * (255 - cov) + t1b * cov);
+                if canvas_a[i] >= 255 {
+                    let (br, bg, bb) = (canvas[base], canvas[base + 1], canvas[base + 2]);
+                    let bl = ls_blend_rgb8(st.blend_mode, (br, bg, bb), col);
+                    let t1r = ls_div255(br * (255 - op_byte) + bl.0 * op_byte);
+                    let t1g = ls_div255(bg * (255 - op_byte) + bl.1 * op_byte);
+                    let t1b = ls_div255(bb * (255 - op_byte) + bl.2 * op_byte);
+                    canvas[base] = ls_div255(br * (255 - cov) + t1r * cov);
+                    canvas[base + 1] = ls_div255(bg * (255 - cov) + t1g * cov);
+                    canvas[base + 2] = ls_div255(bb * (255 - cov) + t1b * cov);
+                } else {
+                    let a = ls_div255(op_byte * cov);
+                    let (nr, ng, nb, na) = ls_composite_over_rgb8(
+                        canvas[base],
+                        canvas[base + 1],
+                        canvas[base + 2],
+                        canvas_a[i],
+                        col.0,
+                        col.1,
+                        col.2,
+                        a,
+                        st.blend_mode,
+                    );
+                    canvas[base] = nr;
+                    canvas[base + 1] = ng;
+                    canvas[base + 2] = nb;
+                    canvas_a[i] = na;
+                }
             }
         }
     }
@@ -1815,4 +2011,77 @@ pub fn render_layer_style(layer: &Surface, backdrop: &Surface, spec: &LayerStyle
         out_bytes[p4 + 3] = canvas_a[i].clamp(0, 255) as u8;
     }
     Surface::from_rgba8(w as u32, h as u32, out_bytes).unwrap()
+}
+
+#[cfg(test)]
+mod rc2_transparent_backdrop_tests {
+    use super::*;
+    use russet_core::DropShadowStyle;
+
+    #[test]
+    fn drop_shadow_over_transparent_backdrop_stays_visible_rgb8_and_rgb16() {
+        let w = 40u32;
+        let h = 40u32;
+        let backdrop8 = Surface::new(w, h);
+        let mut layer8 = Surface::new(w, h);
+        for y in 12..24 {
+            for x in 12..24 {
+                layer8.set_pixel(x, y, [220, 40, 40, 255]);
+            }
+        }
+        let spec = LayerStyleSpec {
+            enabled: true,
+            drop_shadow: Some(DropShadowStyle {
+                enabled: true,
+                opacity: 0.75,
+                angle_degrees: 120.0,
+                distance: 4.0,
+                spread_percent: 0.0,
+                size: 4.0,
+                color: [0, 0, 0],
+                blend_mode: BlendMode::Multiply,
+                use_global_light: false,
+                layer_knocks_out_shadow: true,
+            }),
+            ..Default::default()
+        };
+
+        let out8 = render_layer_style(&layer8, &backdrop8, &spec);
+        // Center of layer MUST remain opaque and red even with transparent backdrop (Background hidden)
+        let c8 = out8.get_pixel(18, 18);
+        assert_eq!(
+            c8[3], 255,
+            "Layer center alpha must remain 255 over transparent backdrop"
+        );
+        assert!(
+            c8[0] > 200 && c8[1] < 60,
+            "Layer center RGB must remain red, got {c8:?}"
+        );
+        // Offset shadow pixel outside the red square MUST have non-zero alpha
+        let s8 = out8.get_pixel(25, 25);
+        assert!(
+            s8[3] > 20,
+            "Drop shadow over transparent backdrop must have non-zero alpha, got {s8:?}"
+        );
+
+        // Verify RGB16 path as well
+        let backdrop16 = backdrop8.converted(PixelDepth::U16, ColorEncoding::SRgb);
+        let layer16 = layer8.converted(PixelDepth::U16, ColorEncoding::SRgb);
+        let out16 = render_layer_style(&layer16, &backdrop16, &spec);
+        let out16_as_8 = out16.converted(PixelDepth::U8, ColorEncoding::SRgb);
+        let c16 = out16_as_8.get_pixel(18, 18);
+        assert_eq!(
+            c16[3], 255,
+            "RGB16 layer center alpha must remain 255 over transparent backdrop"
+        );
+        assert!(
+            c16[0] > 200 && c16[1] < 60,
+            "RGB16 layer center RGB must remain red, got {c16:?}"
+        );
+        let s16 = out16_as_8.get_pixel(25, 25);
+        assert!(
+            s16[3] > 20,
+            "RGB16 drop shadow over transparent backdrop must have non-zero alpha, got {s16:?}"
+        );
+    }
 }
