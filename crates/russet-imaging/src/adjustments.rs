@@ -366,22 +366,28 @@ pub fn build_levels_lut4097(ch: LevelsChannel) -> [i32; 4097] {
     out
 }
 
+/// Builds the exact RGB8 256-entry composite LUTs `(r, g, b)` for Photoshop 27.2.0 Levels.
+pub fn levels_luts_rgb8(params: LevelsParams) -> ([u8; 256], [u8; 256], [u8; 256]) {
+    let r_l = build_levels_lut8(params.red);
+    let g_l = build_levels_lut8(params.green);
+    let b_l = build_levels_lut8(params.blue);
+    let m_l = build_levels_lut8(params.rgb);
+    let mut r_c = [0u8; 256];
+    let mut g_c = [0u8; 256];
+    let mut b_c = [0u8; 256];
+    for i in 0..256 {
+        r_c[i] = m_l[r_l[i] as usize];
+        g_c[i] = m_l[g_l[i] as usize];
+        b_c[i] = m_l[b_l[i] as usize];
+    }
+    (r_c, g_c, b_c)
+}
+
 /// Photoshop 27.2.0 calibrated Levels (`RGB8` & `RGB16` bit-exact + `F32` continuous).
 pub fn levels(surface: &Surface, params: LevelsParams) -> Surface {
     match surface.depth() {
         PixelDepth::U8 => {
-            let r_l = build_levels_lut8(params.red);
-            let g_l = build_levels_lut8(params.green);
-            let b_l = build_levels_lut8(params.blue);
-            let m_l = build_levels_lut8(params.rgb);
-            let mut r_c = [0u8; 256];
-            let mut g_c = [0u8; 256];
-            let mut b_c = [0u8; 256];
-            for i in 0..256 {
-                r_c[i] = m_l[r_l[i] as usize];
-                g_c[i] = m_l[g_l[i] as usize];
-                b_c[i] = m_l[b_l[i] as usize];
-            }
+            let (r_c, g_c, b_c) = levels_luts_rgb8(params);
             apply_lut_rgb8(surface, &r_c, &g_c, &b_c)
         }
         PixelDepth::U16 => {
@@ -736,6 +742,18 @@ pub fn build_brightness_contrast_lut4097(
         *slot = mapped.clamp(0, 32_768);
     }
     tbl
+}
+
+/// Builds the exact RGB8 256-entry LUT for modern (non-legacy) Photoshop 27.2.0 Brightness/Contrast.
+pub fn brightness_contrast_lut_rgb8(brightness: i32, contrast: i32) -> [u8; 256] {
+    let b = brightness.clamp(-150, 150);
+    let c = contrast.clamp(-100, 100);
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let u = evaluate_brightness_contrast((i as f64) / 255.0, b, c, false, false, 127);
+        *slot = ((u * 255.0).round() as i32).clamp(0, 255) as u8;
+    }
+    lut
 }
 
 /// Photoshop 27.2.0 calibrated Brightness/Contrast (`brightness` in `-150..=150`, `contrast` in `-100..=100`).

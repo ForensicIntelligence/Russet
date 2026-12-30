@@ -1220,6 +1220,261 @@ pub fn sharpen_more_3x3(surface: &Surface) -> Surface {
     convolve_3x3_cross(surface, 12, -1, -1, 2, 2)
 }
 
+/// Exact 2D Tile-Parallel Perreault-Hebert O(1) Constant-Time Lazy-Bucket Median on a vertical
+/// row band `[y_start..y_end)` of packed RGBA8 buffers (`3 <= radius <= 120`).
+/// Uses 128x128 L1D-resident tiles (~38 KB/core), `u8` bucket-major column histograms, ARM64 NEON
+/// `vsubw_u8`/`vaddw_u8` updates, and branchless ARM64 NEON Hillis-Steele prefix-sum bin selection.
+/// Safe for heterogeneous Apple Silicon UMA execution concurrently with GPU bands outside `[y_start..y_end)`.
+pub fn median_rgba8_band(
+    src: &[u8],
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    radius: usize,
+    y_start: usize,
+    y_end: usize,
+) {
+    if y_start >= y_end || y_end > h || w == 0 || radius == 0 {
+        return;
+    }
+    #[inline(always)]
+    fn hist_add_u8_to_u16(acc: &mut [u16; 16], add: &[u8; 16]) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `acc` has 16 u16s and `add` has 16 u8s; NEON is mandatory on aarch64.
+        unsafe {
+            use std::arch::aarch64::*;
+            let v = vld1q_u8(add.as_ptr());
+            let lo = vaddw_u8(vld1q_u16(acc.as_ptr()), vget_low_u8(v));
+            let hi = vaddw_high_u8(vld1q_u16(acc.as_ptr().add(8)), v);
+            vst1q_u16(acc.as_mut_ptr(), lo);
+            vst1q_u16(acc.as_mut_ptr().add(8), hi);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for i in 0..16 {
+                acc[i] = acc[i].wrapping_add(add[i] as u16);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn hist_sub_add_u8_to_u16(acc: &mut [u16; 16], rem: &[u8; 16], add: &[u8; 16]) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `acc` has 16 u16s, `rem` and `add` have 16 u8s; NEON is mandatory on aarch64.
+        unsafe {
+            use std::arch::aarch64::*;
+            let vr = vld1q_u8(rem.as_ptr());
+            let va = vld1q_u8(add.as_ptr());
+            let lo = vaddw_u8(
+                vsubw_u8(vld1q_u16(acc.as_ptr()), vget_low_u8(vr)),
+                vget_low_u8(va),
+            );
+            let hi = vaddw_high_u8(vsubw_high_u8(vld1q_u16(acc.as_ptr().add(8)), vr), va);
+            vst1q_u16(acc.as_mut_ptr(), lo);
+            vst1q_u16(acc.as_mut_ptr().add(8), hi);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for i in 0..16 {
+                acc[i] = acc[i]
+                    .wrapping_sub(rem[i] as u16)
+                    .wrapping_add(add[i] as u16);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn find_bin16_branchless(hist: &[u16; 16], target: u16) -> (usize, u32) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `hist` has 16 u16s; NEON is mandatory on aarch64; max sum <= 58,081 <= u16::MAX.
+        unsafe {
+            use std::arch::aarch64::*;
+            let lo = vld1q_u16(hist.as_ptr());
+            let hi = vld1q_u16(hist.as_ptr().add(8));
+            let z = vdupq_n_u16(0);
+            let lo1 = vaddq_u16(lo, vextq_u16::<7>(z, lo));
+            let hi1 = vaddq_u16(hi, vextq_u16::<7>(z, hi));
+            let lo2 = vaddq_u16(lo1, vextq_u16::<6>(z, lo1));
+            let hi2 = vaddq_u16(hi1, vextq_u16::<6>(z, hi1));
+            let lo_pre = vaddq_u16(lo2, vextq_u16::<4>(z, lo2));
+            let hi_local = vaddq_u16(hi2, vextq_u16::<4>(z, hi2));
+            let hi_pre = vaddq_u16(hi_local, vdupq_laneq_u16::<7>(lo_pre));
+
+            let vt = vdupq_n_u16(target);
+            let m_u8 = vcombine_u8(
+                vmovn_u16(vcleq_u16(lo_pre, vt)),
+                vmovn_u16(vcleq_u16(hi_pre, vt)),
+            );
+            let bin = (vaddvq_u8(vshrq_n_u8::<7>(m_u8)) as usize).min(15);
+            let mut pre = [0u16; 16];
+            vst1q_u16(pre.as_mut_ptr(), lo_pre);
+            vst1q_u16(pre.as_mut_ptr().add(8), hi_pre);
+            let acc = if bin == 0 { 0 } else { pre[bin - 1] as u32 };
+            (bin, acc)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut acc = 0u32;
+            let target_u32 = target as u32;
+            let mut bin = 0usize;
+            while bin < 16 {
+                let next = acc + hist[bin] as u32;
+                if next > target_u32 {
+                    break;
+                }
+                acc = next;
+                bin += 1;
+            }
+            (bin.min(15), acc)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct DisjointDst(*mut u8);
+    // SAFETY: Each 2D tile `(ty_idx, tx_idx)` writes strictly to disjoint `[y0..y1) x [x0..x1)`
+    // pixel coordinates inside `[y_start..y_end)`.
+    unsafe impl Sync for DisjointDst {}
+    unsafe impl Send for DisjointDst {}
+
+    let r = radius as isize;
+    let win_w = 2 * radius + 1;
+    let mid_rank_u16 = ((win_w * win_w) / 2) as u16;
+    let tile_w = 128usize;
+    let tile_h = 128usize;
+    let band_h = y_end - y_start;
+    let tiles_x = w.div_ceil(tile_w);
+    let tiles_y = band_h.div_ceil(tile_h);
+    let total_tiles = tiles_x * tiles_y;
+    let row_stride = w * 4;
+    let dst_ptr = DisjointDst(dst.as_mut_ptr());
+
+    (0..total_tiles).into_par_iter().for_each(|tile_idx| {
+        let _ = &dst_ptr;
+        let ty_idx = tile_idx / tiles_x;
+        let tx_idx = tile_idx % tiles_x;
+        let y0 = y_start + ty_idx * tile_h;
+        let y1 = (y0 + tile_h).min(y_end);
+        let x0 = tx_idx * tile_w;
+        let x1 = (x0 + tile_w).min(w);
+        let tw = x1 - x0;
+        let col_w = tw + 2 * radius;
+
+        let mut src_x_off = Vec::with_capacity(col_w);
+        for cx in 0..col_w {
+            let sx = (x0 as isize - r + cx as isize).clamp(0, w as isize - 1) as usize;
+            src_x_off.push(sx * 4);
+        }
+
+        let base_dst = dst_ptr.0;
+        for y in y0..y1 {
+            let row_off = y * row_stride;
+            for x in x0..x1 {
+                let idx = row_off + x * 4 + 3;
+                // SAFETY: `(x, y)` is strictly inside `[x0..x1) x [y0..y1)`, disjoint per tile.
+                unsafe {
+                    *base_dst.add(idx) = *src.get_unchecked(idx);
+                }
+            }
+        }
+
+        let mut col_coarse = vec![[0u8; 16]; col_w];
+        let mut col_fine = vec![[0u8; 16]; 16 * col_w];
+        let mut k_fine = [[0u16; 16]; 16];
+
+        for ch in 0..3usize {
+            if ch > 0 {
+                col_coarse.fill([0u8; 16]);
+                col_fine.fill([0u8; 16]);
+            }
+
+            for dy in -r..=r {
+                let sy = (y0 as isize + dy).clamp(0, h as isize - 1) as usize * row_stride + ch;
+                for (cx, &xo) in src_x_off.iter().enumerate() {
+                    // SAFETY: `sy + xo < src.len()`.
+                    let v = unsafe { *src.get_unchecked(sy + xo) as usize };
+                    let b = v >> 4;
+                    col_coarse[cx][b] = col_coarse[cx][b].wrapping_add(1);
+                    let cf = &mut col_fine[b * col_w + cx];
+                    cf[v & 15] = cf[v & 15].wrapping_add(1);
+                }
+            }
+
+            for y in y0..y1 {
+                if y > y0 {
+                    let out_y = (y as isize - 1 - r).clamp(0, h as isize - 1) as usize;
+                    let in_y = (y as isize + r).clamp(0, h as isize - 1) as usize;
+                    if out_y != in_y {
+                        let out_row = out_y * row_stride + ch;
+                        let in_row = in_y * row_stride + ch;
+                        for (cx, &xo) in src_x_off.iter().enumerate() {
+                            // SAFETY: `out_row + xo` and `in_row + xo` are in bounds.
+                            let ov = unsafe { *src.get_unchecked(out_row + xo) as usize };
+                            let iv = unsafe { *src.get_unchecked(in_row + xo) as usize };
+                            if ov != iv {
+                                let ob = ov >> 4;
+                                let ib = iv >> 4;
+                                col_coarse[cx][ob] = col_coarse[cx][ob].wrapping_sub(1);
+                                let cfo = &mut col_fine[ob * col_w + cx];
+                                cfo[ov & 15] = cfo[ov & 15].wrapping_sub(1);
+                                col_coarse[cx][ib] = col_coarse[cx][ib].wrapping_add(1);
+                                let cfi = &mut col_fine[ib * col_w + cx];
+                                cfi[iv & 15] = cfi[iv & 15].wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+
+                let mut k_coarse = [0u16; 16];
+                for col in &col_coarse[..win_w] {
+                    hist_add_u8_to_u16(&mut k_coarse, col);
+                }
+                let mut fine_valid_x = [-1isize; 16];
+
+                let d_row = y * row_stride + ch;
+                for tx in 0..tw {
+                    if tx > 0 {
+                        hist_sub_add_u8_to_u16(
+                            &mut k_coarse,
+                            &col_coarse[tx - 1],
+                            &col_coarse[tx - 1 + win_w],
+                        );
+                    }
+                    let (bucket, acc) = find_bin16_branchless(&k_coarse, mid_rank_u16);
+                    let rem = (mid_rank_u16 as u32 - acc) as u16;
+
+                    let prev = fine_valid_x[bucket];
+                    let txi = tx as isize;
+                    let bucket_base = bucket * col_w;
+                    if prev < 0 || (txi - prev) as usize >= win_w {
+                        let mut sum = [0u16; 16];
+                        for cf in &col_fine[bucket_base + tx..bucket_base + tx + win_w] {
+                            hist_add_u8_to_u16(&mut sum, cf);
+                        }
+                        k_fine[bucket] = sum;
+                    } else if prev < txi {
+                        let cur = &mut k_fine[bucket];
+                        let p = prev as usize;
+                        for k in p..tx {
+                            hist_sub_add_u8_to_u16(
+                                cur,
+                                &col_fine[bucket_base + k],
+                                &col_fine[bucket_base + k + win_w],
+                            );
+                        }
+                    }
+                    fine_valid_x[bucket] = txi;
+
+                    let (off, _) = find_bin16_branchless(&k_fine[bucket], rem);
+                    // SAFETY: `(x0 + tx, y)` is strictly inside this tile's disjoint region.
+                    unsafe {
+                        *base_dst.add(d_row + (x0 + tx) * 4) = ((bucket << 4) | off) as u8;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Photoshop 27.2.0 calibrated Median filter (`(2r + 1) × (2r + 1)` window, clamp-edge padding).
 pub fn median(surface: &Surface, radius: usize) -> Surface {
     if radius == 0 || surface.width() == 0 || surface.height() == 0 {
@@ -1235,223 +1490,7 @@ pub fn median(surface: &Surface, radius: usize) -> Surface {
         let src = surface.bytes();
         let mut dst = vec![0u8; src.len()];
         if (3..=120).contains(&radius) && w * h >= 4096 {
-            // Exact 2D Tile-Parallel Perreault-Hebert O(1) Constant-Time Lazy-Bucket Median
-            // with 128x128 tiles (768 parallel tasks on 4032x3024), L1D-resident u8 column
-            // histograms (~38 KB per core, bucket-major layout for contiguous 16-byte loads),
-            // and explicit ARM64 NEON vsubw_u8/vaddw_u8 widening vector updates (0-bit exact).
-            #[inline(always)]
-            fn hist_add_u8_to_u16(acc: &mut [u16; 16], add: &[u8; 16]) {
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: `acc` has 16 u16s and `add` has 16 u8s; NEON is mandatory on aarch64.
-                unsafe {
-                    use std::arch::aarch64::*;
-                    let v = vld1q_u8(add.as_ptr());
-                    let lo = vaddw_u8(vld1q_u16(acc.as_ptr()), vget_low_u8(v));
-                    let hi = vaddw_high_u8(vld1q_u16(acc.as_ptr().add(8)), v);
-                    vst1q_u16(acc.as_mut_ptr(), lo);
-                    vst1q_u16(acc.as_mut_ptr().add(8), hi);
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                {
-                    for i in 0..16 {
-                        acc[i] = acc[i].wrapping_add(add[i] as u16);
-                    }
-                }
-            }
-
-            #[inline(always)]
-            fn hist_sub_add_u8_to_u16(acc: &mut [u16; 16], rem: &[u8; 16], add: &[u8; 16]) {
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: `acc` has 16 u16s, `rem` and `add` have 16 u8s; NEON is mandatory on aarch64.
-                unsafe {
-                    use std::arch::aarch64::*;
-                    let vr = vld1q_u8(rem.as_ptr());
-                    let va = vld1q_u8(add.as_ptr());
-                    let lo = vaddw_u8(
-                        vsubw_u8(vld1q_u16(acc.as_ptr()), vget_low_u8(vr)),
-                        vget_low_u8(va),
-                    );
-                    let hi = vaddw_high_u8(vsubw_high_u8(vld1q_u16(acc.as_ptr().add(8)), vr), va);
-                    vst1q_u16(acc.as_mut_ptr(), lo);
-                    vst1q_u16(acc.as_mut_ptr().add(8), hi);
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                {
-                    for i in 0..16 {
-                        acc[i] = acc[i]
-                            .wrapping_sub(rem[i] as u16)
-                            .wrapping_add(add[i] as u16);
-                    }
-                }
-            }
-
-            #[derive(Clone, Copy)]
-            struct DisjointDst(*mut u8);
-            // SAFETY: Each 2D tile `(ty_idx, tx_idx)` writes strictly to disjoint `[y0..y1) x [x0..x1)`
-            // pixel coordinates within `dst`.
-            unsafe impl Sync for DisjointDst {}
-            unsafe impl Send for DisjointDst {}
-
-            let win_w = 2 * radius + 1;
-            let tile_w = 128usize;
-            let tile_h = 128usize;
-            let tiles_x = w.div_ceil(tile_w);
-            let tiles_y = h.div_ceil(tile_h);
-            let total_tiles = tiles_x * tiles_y;
-            let row_stride = w * 4;
-            let mid_rank_u32 = mid_rank as u32;
-            let dst_ptr = DisjointDst(dst.as_mut_ptr());
-
-            (0..total_tiles).into_par_iter().for_each(|tile_idx| {
-                let _ = &dst_ptr;
-                let ty_idx = tile_idx / tiles_x;
-                let tx_idx = tile_idx % tiles_x;
-                let y0 = ty_idx * tile_h;
-                let y1 = (y0 + tile_h).min(h);
-                let x0 = tx_idx * tile_w;
-                let x1 = (x0 + tile_w).min(w);
-                let tw = x1 - x0;
-                let col_w = tw + 2 * radius;
-
-                let mut src_x_off = Vec::with_capacity(col_w);
-                for cx in 0..col_w {
-                    let sx = (x0 as isize - r + cx as isize).clamp(0, w as isize - 1) as usize;
-                    src_x_off.push(sx * 4);
-                }
-
-                // Copy alpha once for this tile
-                let base_dst = dst_ptr.0;
-                for y in y0..y1 {
-                    let row_off = y * row_stride;
-                    for x in x0..x1 {
-                        let idx = row_off + x * 4 + 3;
-                        // SAFETY: `(x, y)` is strictly inside `[x0..x1) x [y0..y1)`, disjoint per tile.
-                        unsafe {
-                            *base_dst.add(idx) = *src.get_unchecked(idx);
-                        }
-                    }
-                }
-
-                // Column histograms fit in u8 because column height `2*r + 1 <= 241 <= 255`.
-                // Bucket-major layout `col_fine[bucket * col_w + cx]` gives contiguous 16-byte loads.
-                let mut col_coarse = vec![[0u8; 16]; col_w];
-                let mut col_fine = vec![[0u8; 16]; 16 * col_w];
-                let mut k_fine = [[0u16; 16]; 16];
-
-                for ch in 0..3usize {
-                    if ch > 0 {
-                        col_coarse.fill([0u8; 16]);
-                        col_fine.fill([0u8; 16]);
-                    }
-
-                    // Seed column histograms at y = y0
-                    for dy in -r..=r {
-                        let sy =
-                            (y0 as isize + dy).clamp(0, h as isize - 1) as usize * row_stride + ch;
-                        for (cx, &xo) in src_x_off.iter().enumerate() {
-                            // SAFETY: `sy + xo < src.len()`.
-                            let v = unsafe { *src.get_unchecked(sy + xo) as usize };
-                            let b = v >> 4;
-                            col_coarse[cx][b] = col_coarse[cx][b].wrapping_add(1);
-                            let cf = &mut col_fine[b * col_w + cx];
-                            cf[v & 15] = cf[v & 15].wrapping_add(1);
-                        }
-                    }
-
-                    for y in y0..y1 {
-                        if y > y0 {
-                            let out_y = (y as isize - 1 - r).clamp(0, h as isize - 1) as usize;
-                            let in_y = (y as isize + r).clamp(0, h as isize - 1) as usize;
-                            if out_y != in_y {
-                                let out_row = out_y * row_stride + ch;
-                                let in_row = in_y * row_stride + ch;
-                                for (cx, &xo) in src_x_off.iter().enumerate() {
-                                    // SAFETY: `out_row + xo` and `in_row + xo` are in bounds.
-                                    let ov = unsafe { *src.get_unchecked(out_row + xo) as usize };
-                                    let iv = unsafe { *src.get_unchecked(in_row + xo) as usize };
-                                    if ov != iv {
-                                        let ob = ov >> 4;
-                                        let ib = iv >> 4;
-                                        col_coarse[cx][ob] = col_coarse[cx][ob].wrapping_sub(1);
-                                        let cfo = &mut col_fine[ob * col_w + cx];
-                                        cfo[ov & 15] = cfo[ov & 15].wrapping_sub(1);
-                                        col_coarse[cx][ib] = col_coarse[cx][ib].wrapping_add(1);
-                                        let cfi = &mut col_fine[ib * col_w + cx];
-                                        cfi[iv & 15] = cfi[iv & 15].wrapping_add(1);
-                                    }
-                                }
-                            }
-                        }
-
-                        let mut k_coarse = [0u16; 16];
-                        for col in &col_coarse[..win_w] {
-                            hist_add_u8_to_u16(&mut k_coarse, col);
-                        }
-                        let mut fine_valid_x = [-1isize; 16];
-
-                        let d_row = y * row_stride + ch;
-                        for tx in 0..tw {
-                            if tx > 0 {
-                                hist_sub_add_u8_to_u16(
-                                    &mut k_coarse,
-                                    &col_coarse[tx - 1],
-                                    &col_coarse[tx - 1 + win_w],
-                                );
-                            }
-                            let mut acc = 0u32;
-                            let mut bucket = 0usize;
-                            while bucket < 16 {
-                                let next = acc + k_coarse[bucket] as u32;
-                                if next > mid_rank_u32 {
-                                    break;
-                                }
-                                acc = next;
-                                bucket += 1;
-                            }
-                            let bucket = bucket.min(15);
-                            let rem = mid_rank_u32 - acc;
-
-                            let prev = fine_valid_x[bucket];
-                            let txi = tx as isize;
-                            let bucket_base = bucket * col_w;
-                            if prev < 0 || (txi - prev) as usize >= win_w {
-                                let mut sum = [0u16; 16];
-                                for cf in &col_fine[bucket_base + tx..bucket_base + tx + win_w] {
-                                    hist_add_u8_to_u16(&mut sum, cf);
-                                }
-                                k_fine[bucket] = sum;
-                            } else if prev < txi {
-                                let cur = &mut k_fine[bucket];
-                                let p = prev as usize;
-                                for k in p..tx {
-                                    hist_sub_add_u8_to_u16(
-                                        cur,
-                                        &col_fine[bucket_base + k],
-                                        &col_fine[bucket_base + k + win_w],
-                                    );
-                                }
-                            }
-                            fine_valid_x[bucket] = txi;
-
-                            let fv = &k_fine[bucket];
-                            let mut acc2 = 0u32;
-                            let mut off = 0usize;
-                            while off < 16 {
-                                acc2 += fv[off] as u32;
-                                if acc2 > rem {
-                                    break;
-                                }
-                                off += 1;
-                            }
-                            // SAFETY: `(x0 + tx, y)` is strictly inside this tile's disjoint region.
-                            unsafe {
-                                *base_dst.add(d_row + (x0 + tx) * 4) =
-                                    ((bucket << 4) | off.min(15)) as u8;
-                            }
-                        }
-                    }
-                }
-            });
+            median_rgba8_band(src, &mut dst, w, h, radius, 0, h);
             return Surface::from_rgba8(surface.width(), surface.height(), dst)
                 .unwrap_or_else(|_| surface.clone());
         }

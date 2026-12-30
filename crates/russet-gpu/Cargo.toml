@@ -20,3 +20,7 @@ russet-imaging = { path = "../russet-imaging" }
 bytemuck = { version = "1.21", features = ["derive"] }
 wgpu = { version = "24.0", optional = true }
 pollster = { version = "0.4", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = "0.31"
+objc = "0.2"

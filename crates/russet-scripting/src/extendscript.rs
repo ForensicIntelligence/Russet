@@ -13,18 +13,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use russet_core::{
-    AtnAction, AtnStep, BlendMode, Document, Layer, LayerContent, LayerId, PsDescriptor,
-    PsReference, PsValue, SelectionMask, Surface,
+    AtnAction, AtnStep, BlendMode, Document, Layer, LayerContent, LayerId, PixelDepth,
+    PsDescriptor, PsReference, PsValue, SelectionMask, Surface,
 };
+use russet_gpu::GpuBatchOp;
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::atn_geometry::{
     expand_selection, rasterize_single_layer, resize_canvas, selection_bounds,
 };
 use russet_imaging::{
-    average_filter, brightness_contrast, composite_document, desaturate, dust_and_scratches,
-    emboss, feather_mask, gaussian_blur, high_pass, hue_saturation, invert_rgba8, levels,
-    map_ps_blend_mode, median, motion_blur, play_atn_action, resize, sharpen_3x3, sharpen_more_3x3,
-    unsharp_mask, HueSaturationParams, LevelsChannel, LevelsParams, ResamplingMethod,
+    average_filter, brightness_contrast, brightness_contrast_lut_rgb8, composite_document,
+    desaturate, dust_and_scratches, emboss, feather_mask, gaussian_blur, high_pass, hue_saturation,
+    invert_rgba8, levels, levels_luts_rgb8, map_ps_blend_mode, median, motion_blur,
+    play_atn_action, resize, sharpen_3x3, sharpen_more_3x3, unsharp_mask, HueSaturationParams,
+    LevelsChannel, LevelsParams, ResamplingMethod,
 };
 use serde::{Deserialize, Serialize};
 
@@ -392,7 +394,9 @@ pub fn run_extendscript(source: &str, ctx: &mut ScriptContext<'_>) -> ScriptExec
         }
     };
     let mut interp = Interpreter::new();
-    match interp.eval_program(&stmts, ctx) {
+    let eval_res = interp.eval_program(&stmts, ctx);
+    interp.flush_gpu_batch(ctx, true);
+    match eval_res {
         Ok(val) => ScriptExecutionReport {
             ok: true,
             return_value: val.to_display_string(),
@@ -1582,6 +1586,7 @@ struct Interpreter {
     hires_timer_last: std::cell::Cell<std::time::Instant>,
     history_states: Vec<Option<Arc<SelectionMask>>>,
     doc_history_token: HashMap<usize, usize>,
+    pending_gpu_batch: Option<(usize, LayerId, Vec<GpuBatchOp>)>,
     ruler_units: f64,
     step_budget: usize,
 }
@@ -1671,9 +1676,72 @@ impl Interpreter {
             hires_timer_last: std::cell::Cell::new(std::time::Instant::now()),
             history_states: vec![None],
             doc_history_token: HashMap::new(),
+            pending_gpu_batch: None,
             ruler_units: 1.0,
             step_budget: 2_000_000,
         }
+    }
+
+    fn flush_gpu_batch(&mut self, ctx: &mut ScriptContext<'_>, writeback: bool) {
+        let Some((didx, lid, ops)) = self.pending_gpu_batch.take() else {
+            return;
+        };
+        if ops.is_empty() {
+            return;
+        }
+        let Some(eng) = ctx.engine.as_deref() else {
+            return;
+        };
+        let Some(doc) = ctx.documents.get_mut(didx) else {
+            return;
+        };
+        let Some(layer) = doc.layer_mut(lid) else {
+            return;
+        };
+        let LayerContent::Raster(ref mut arc_surf) = layer.content else {
+            return;
+        };
+        if let Some(updated) = eng.execute_batch(arc_surf, &ops, writeback) {
+            *arc_surf = Arc::new(updated);
+            doc.revision += 1;
+        }
+    }
+
+    fn try_enqueue_gpu_op(
+        &mut self,
+        didx: usize,
+        lid: LayerId,
+        op: GpuBatchOp,
+        ctx: &mut ScriptContext<'_>,
+    ) -> bool {
+        let supported = ctx
+            .engine
+            .as_deref()
+            .is_some_and(|eng| eng.supports_gpu_batch_op(&op));
+        if !supported {
+            return false;
+        }
+        let eligible = ctx.documents.get(didx).is_some_and(|doc| {
+            doc.selection.is_none()
+                && doc
+                    .layer(lid)
+                    .and_then(|l| l.raster_surface())
+                    .is_some_and(|s| s.depth() == PixelDepth::U8 && s.width() > 0 && s.height() > 0)
+        });
+        if !eligible {
+            return false;
+        }
+        let same_target = self
+            .pending_gpu_batch
+            .as_ref()
+            .is_some_and(|(pd, pl, _)| *pd == didx && *pl == lid);
+        if !same_target {
+            self.flush_gpu_batch(ctx, true);
+            self.pending_gpu_batch = Some((didx, lid, vec![op]));
+        } else if let Some((_, _, ref mut ops)) = self.pending_gpu_batch {
+            ops.push(op);
+        }
+        true
     }
 
     fn tick(&mut self) -> Result<(), String> {
@@ -2428,6 +2496,140 @@ impl Interpreter {
         ctx: &mut ScriptContext<'_>,
     ) -> Result<(), String> {
         let ev = ctx.resolve_type_id(event_id);
+        // Fast GPU-resident batching for ActionManager Levels, Brightness/Contrast, and Master Hue/Saturation
+        if !ctx.documents.is_empty() {
+            let didx = ctx.active_doc_idx.min(ctx.documents.len() - 1);
+            if let Some(lid) = ctx
+                .documents
+                .get(didx)
+                .filter(|d| d.selection.is_none())
+                .and_then(|d| d.active_layer_id)
+            {
+                if let Some(ref d) = desc {
+                    match ev.as_str() {
+                        "Lvls" | "levels" => {
+                            let mut params = LevelsParams::default();
+                            if let Some(PsValue::List(items)) = d.fields.get("Adjs") {
+                                for item in items {
+                                    if let PsValue::Descriptor(ad) = item {
+                                        let mut ch = LevelsChannel::default();
+                                        if let Some(PsValue::List(inp)) = ad.fields.get("Inpt") {
+                                            if inp.len() >= 2 {
+                                                let ib = match inp[0] {
+                                                    PsValue::Integer(v) => v,
+                                                    PsValue::Double(v) => v.round() as i32,
+                                                    _ => 0,
+                                                };
+                                                let iw = match inp[1] {
+                                                    PsValue::Integer(v) => v,
+                                                    PsValue::Double(v) => v.round() as i32,
+                                                    _ => 255,
+                                                };
+                                                ch.input_black = ib.clamp(0, 253) as u8;
+                                                ch.input_white =
+                                                    iw.clamp(ch.input_black as i32 + 1, 255) as u8;
+                                            }
+                                        }
+                                        if let Some(PsValue::List(outp)) = ad.fields.get("Otpt") {
+                                            if outp.len() >= 2 {
+                                                let ob = match outp[0] {
+                                                    PsValue::Integer(v) => v,
+                                                    PsValue::Double(v) => v.round() as i32,
+                                                    _ => 0,
+                                                };
+                                                let ow = match outp[1] {
+                                                    PsValue::Integer(v) => v,
+                                                    PsValue::Double(v) => v.round() as i32,
+                                                    _ => 255,
+                                                };
+                                                ch.output_black = ob.clamp(0, 255) as u8;
+                                                ch.output_white = ow.clamp(0, 255) as u8;
+                                            }
+                                        }
+                                        if let Some(g) = ad.get_f64("Gmm ") {
+                                            ch.gamma = (g as f32).clamp(0.1, 9.99);
+                                        }
+                                        let ch_code = ad
+                                            .fields
+                                            .get("Chnl")
+                                            .and_then(|v| match v {
+                                                PsValue::Reference(refs) => {
+                                                    refs.first().and_then(|r| match r {
+                                                        PsReference::Enumerated {
+                                                            value, ..
+                                                        } => Some(value.as_str()),
+                                                        _ => None,
+                                                    })
+                                                }
+                                                _ => None,
+                                            })
+                                            .unwrap_or("Cmps");
+                                        match ch_code {
+                                            "Rd  " => params.red = ch,
+                                            "Grn " => params.green = ch,
+                                            "Bl  " => params.blue = ch,
+                                            _ => params.rgb = ch,
+                                        }
+                                    }
+                                }
+                            }
+                            let (r_l, g_l, b_l) = levels_luts_rgb8(params);
+                            let op = GpuBatchOp::LutRgb8 {
+                                r: Box::new(r_l),
+                                g: Box::new(g_l),
+                                b: Box::new(b_l),
+                            };
+                            if self.try_enqueue_gpu_op(didx, lid, op, ctx) {
+                                ctx.actions_executed += 1;
+                                return Ok(());
+                            }
+                        }
+                        "BrgC" | "brightnessEvent" => {
+                            let use_legacy = d.get_bool("useLegacy").unwrap_or(false);
+                            if !use_legacy {
+                                let b = d.get_i32("Brgh").unwrap_or(0);
+                                let c = d.get_i32("Cntr").unwrap_or(0);
+                                let lut = brightness_contrast_lut_rgb8(b, c);
+                                let op = GpuBatchOp::LutRgb8 {
+                                    r: Box::new(lut),
+                                    g: Box::new(lut),
+                                    b: Box::new(lut),
+                                };
+                                if self.try_enqueue_gpu_op(didx, lid, op, ctx) {
+                                    ctx.actions_executed += 1;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        "HStr" | "hueSaturation" => {
+                            let colorize = d.get_bool("Clrz").unwrap_or(false);
+                            if !colorize {
+                                if let Some(PsValue::List(items)) = d.fields.get("Adjs") {
+                                    if items.len() == 1 {
+                                        if let PsValue::Descriptor(ad) = &items[0] {
+                                            let is_master = !ad.fields.contains_key("LclR");
+                                            if is_master {
+                                                let hue = ad.get_i32("H   ").unwrap_or(0);
+                                                let sat = ad.get_i32("Strt").unwrap_or(0);
+                                                let light = ad.get_i32("Lght").unwrap_or(0);
+                                                let op =
+                                                    GpuBatchOp::HueSatMaster { hue, sat, light };
+                                                if self.try_enqueue_gpu_op(didx, lid, op, ctx) {
+                                                    ctx.actions_executed += 1;
+                                                    return Ok(());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.flush_gpu_batch(ctx, true);
         // Real AI Select Subject (`autoCutout`) via russet-ai BiRefNet / Apple Vision!
         if ev == "autoCutout" {
             if let Some(doc) = ctx.active_doc_mut() {
@@ -3634,6 +3836,7 @@ impl Interpreter {
         args: Vec<JsVal>,
         ctx: &mut ScriptContext<'_>,
     ) -> Result<JsVal, String> {
+        self.flush_gpu_batch(ctx, true);
         match method {
             "flatten" | "mergeVisibleLayers" => {
                 if let Some(doc) = ctx.documents.get_mut(didx) {
@@ -3787,11 +3990,18 @@ impl Interpreter {
         args: Vec<JsVal>,
         ctx: &mut ScriptContext<'_>,
     ) -> Result<JsVal, String> {
-        let Some(doc) = ctx.documents.get_mut(didx) else {
-            return Ok(JsVal::Undefined);
-        };
         match method {
             "duplicate" => {
+                if self
+                    .pending_gpu_batch
+                    .as_ref()
+                    .is_some_and(|(pd, pl, _)| *pd == didx && *pl == lid)
+                {
+                    self.flush_gpu_batch(ctx, true);
+                }
+                let Some(doc) = ctx.documents.get_mut(didx) else {
+                    return Ok(JsVal::Undefined);
+                };
                 if let Some(pos) = doc.layers.iter().position(|l| l.id == lid) {
                     let mut copy = doc.layers[pos].clone();
                     let new_id = doc.alloc_layer_id();
@@ -3806,6 +4016,18 @@ impl Interpreter {
                 return Ok(JsVal::Undefined);
             }
             "remove" => {
+                if self
+                    .pending_gpu_batch
+                    .as_ref()
+                    .is_some_and(|(pd, pl, _)| *pd == didx && *pl == lid)
+                {
+                    // Execute all queued GPU kernels to completion, skipping dead CPU readback
+                    // since this layer is being immediately deleted.
+                    self.flush_gpu_batch(ctx, false);
+                }
+                let Some(doc) = ctx.documents.get_mut(didx) else {
+                    return Ok(JsVal::Undefined);
+                };
                 if doc.layers.len() > 1 {
                     doc.layers.retain(|l| l.id != lid);
                     doc.active_layer_id = doc.layers.last().map(|l| l.id);
@@ -3814,6 +4036,10 @@ impl Interpreter {
                 return Ok(JsVal::Undefined);
             }
             "translate" => {
+                self.flush_gpu_batch(ctx, true);
+                let Some(doc) = ctx.documents.get_mut(didx) else {
+                    return Ok(JsVal::Undefined);
+                };
                 let dx = args.first().map(|v| v.as_num().round() as i32).unwrap_or(0);
                 let dy = args.get(1).map(|v| v.as_num().round() as i32).unwrap_or(0);
                 if let Some(l) = doc.layer_mut(lid) {
@@ -3824,6 +4050,10 @@ impl Interpreter {
                 return Ok(JsVal::Undefined);
             }
             "rasterize" => {
+                self.flush_gpu_batch(ctx, true);
+                let Some(doc) = ctx.documents.get_mut(didx) else {
+                    return Ok(JsVal::Undefined);
+                };
                 if let Some(layer_clone) = doc.layer(lid).cloned() {
                     match &layer_clone.content {
                         LayerContent::Raster(_) => {}
@@ -3861,6 +4091,97 @@ impl Interpreter {
             _ => {}
         }
 
+        // Try native Apple Silicon GPU-resident single-CommandBuffer batching first!
+        let batch_op: Option<GpuBatchOp> = match method {
+            "invert" => Some(GpuBatchOp::Invert),
+            "desaturate" => Some(GpuBatchOp::Desaturate),
+            "applyGaussianBlur" => Some(GpuBatchOp::GaussianBlur(
+                args.first().map(|v| v.as_num()).unwrap_or(2.0).max(0.1),
+            )),
+            "applyUnSharpMask" => Some(GpuBatchOp::UnsharpMask {
+                amount: args.first().map(|v| v.as_num()).unwrap_or(100.0),
+                radius: args.get(1).map(|v| v.as_num()).unwrap_or(1.5).max(0.1),
+                threshold: args
+                    .get(2)
+                    .map(|v| v.as_num().round().clamp(0.0, 255.0) as u8)
+                    .unwrap_or(0),
+            }),
+            "applyMotionBlur" => Some(GpuBatchOp::MotionBlur {
+                angle: args.first().map(|v| v.as_num()).unwrap_or(0.0),
+                distance: args.get(1).map(|v| v.as_num()).unwrap_or(10.0).max(1.0),
+            }),
+            "applyMedianNoise" => Some(GpuBatchOp::Median(
+                args.first()
+                    .map(|v| v.as_num().round().max(1.0) as usize)
+                    .unwrap_or(2),
+            )),
+            "applySharpen" => Some(GpuBatchOp::Sharpen3x3),
+            "applySharpenMore" => Some(GpuBatchOp::SharpenMore3x3),
+            "applyHighPass" => Some(GpuBatchOp::HighPass(
+                args.first().map(|v| v.as_num()).unwrap_or(4.0).max(0.1),
+            )),
+            "adjustLevels" => {
+                let in_b = args
+                    .first()
+                    .map(|v| v.as_num().clamp(0.0, 255.0) as u8)
+                    .unwrap_or(0);
+                let in_w = args
+                    .get(1)
+                    .map(|v| v.as_num().clamp(0.0, 255.0) as u8)
+                    .unwrap_or(255);
+                let gamma = args.get(2).map(|v| v.as_num() as f32).unwrap_or(1.0);
+                let out_b = args
+                    .get(3)
+                    .map(|v| v.as_num().clamp(0.0, 255.0) as u8)
+                    .unwrap_or(0);
+                let out_w = args
+                    .get(4)
+                    .map(|v| v.as_num().clamp(0.0, 255.0) as u8)
+                    .unwrap_or(255);
+                let params = LevelsParams {
+                    rgb: LevelsChannel {
+                        input_black: in_b,
+                        input_white: in_w.max(in_b.saturating_add(1)),
+                        gamma: gamma.clamp(0.1, 9.99),
+                        output_black: out_b,
+                        output_white: out_w,
+                    },
+                    ..Default::default()
+                };
+                let (r_l, g_l, b_l) = levels_luts_rgb8(params);
+                Some(GpuBatchOp::LutRgb8 {
+                    r: Box::new(r_l),
+                    g: Box::new(g_l),
+                    b: Box::new(b_l),
+                })
+            }
+            "adjustBrightnessContrast" => {
+                let b = args.first().map(|v| v.as_num().round() as i32).unwrap_or(0);
+                let c = args.get(1).map(|v| v.as_num().round() as i32).unwrap_or(0);
+                let lut = brightness_contrast_lut_rgb8(b, c);
+                Some(GpuBatchOp::LutRgb8 {
+                    r: Box::new(lut),
+                    g: Box::new(lut),
+                    b: Box::new(lut),
+                })
+            }
+            "adjustHueSaturation" => Some(GpuBatchOp::HueSatMaster {
+                hue: args.first().map(|v| v.as_num().round() as i32).unwrap_or(0),
+                sat: args.get(1).map(|v| v.as_num().round() as i32).unwrap_or(0),
+                light: args.get(2).map(|v| v.as_num().round() as i32).unwrap_or(0),
+            }),
+            _ => None,
+        };
+        if let Some(op) = batch_op {
+            if self.try_enqueue_gpu_op(didx, lid, op, ctx) {
+                return Ok(JsVal::Undefined);
+            }
+        }
+
+        self.flush_gpu_batch(ctx, true);
+        let Some(doc) = ctx.documents.get_mut(didx) else {
+            return Ok(JsVal::Undefined);
+        };
         let gpu = ctx.engine.as_deref();
         // Zero-copy dispatch: out-of-place filters read `&Surface` directly without
         // cloning the 48 MB layer buffer first, while in-place / GPU filters mutate
@@ -4069,6 +4390,7 @@ impl Interpreter {
         args: Vec<JsVal>,
         ctx: &mut ScriptContext<'_>,
     ) -> Result<JsVal, String> {
+        self.flush_gpu_batch(ctx, true);
         let Some(doc) = ctx.documents.get_mut(didx) else {
             return Ok(JsVal::Undefined);
         };

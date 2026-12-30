@@ -36,12 +36,12 @@ pub mod warp;
 
 pub use adjustments::{
     apply_lut_rgb16, apply_lut_rgb8, black_and_white_calibrated, brightness_contrast,
-    build_brightness_contrast_lut4097, build_curve_lut4097, build_curve_lut8, build_levels_lut4097,
-    build_levels_lut8, channel_mixer, color_balance, curves, desaturate, equalize,
-    evaluate_brightness_contrast, exposure, gradient_map, hue_saturation, levels, photo_filter,
-    selective_color, vibrance, ColorBalanceParams, ColorBalanceTriplet, CurveChannel, CurvePoint,
-    CurvesParams, GradientStop, HueSatRange, HueSatValues, HueSaturationParams, LevelsChannel,
-    LevelsParams,
+    brightness_contrast_lut_rgb8, build_brightness_contrast_lut4097, build_curve_lut4097,
+    build_curve_lut8, build_levels_lut4097, build_levels_lut8, channel_mixer, color_balance,
+    curves, desaturate, equalize, evaluate_brightness_contrast, exposure, gradient_map,
+    hue_saturation, levels, levels_luts_rgb8, photo_filter, selective_color, vibrance,
+    ColorBalanceParams, ColorBalanceTriplet, CurveChannel, CurvePoint, CurvesParams, GradientStop,
+    HueSatRange, HueSatValues, HueSaturationParams, LevelsChannel, LevelsParams,
 };
 pub use atn_descriptors::map_ps_blend_mode;
 pub use atn_player::{play_atn_action, AtnActiveChannel, AtnPlaybackReport, AtnSession};
@@ -71,8 +71,8 @@ pub use filter_gallery::*;
 pub use filters::{
     average_filter, blur_3x3, box_blur, dust_and_scratches, emboss, feather_box_widths,
     feather_mask, find_edges, gaussian_blur, gaussian_box_widths, gaussian_half_kernel, high_pass,
-    median, mosaic, motion_blur, sharpen_3x3, sharpen_more_3x3, solarize, surface_blur,
-    unsharp_mask,
+    median, median_rgba8_band, mosaic, motion_blur, sharpen_3x3, sharpen_more_3x3, solarize,
+    surface_blur, unsharp_mask,
 };
 pub use filters_detail::*;
 pub use filters_distort_ext::*;

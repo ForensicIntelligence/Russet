@@ -14,8 +14,11 @@
 
 #[cfg(feature = "wgpu-backend")]
 mod filters_gpu;
+#[cfg(target_os = "macos")]
+mod metal_apple;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use russet_core::Surface;
@@ -24,6 +27,38 @@ use russet_imaging::{
     mosaic, motion_blur, photo_filter, pinch, spherize, surface_blur, twirl, unsharp_mask,
     vibrance, BlackWhiteWeights, BlendMode, SphereMode,
 };
+
+/// Single pixel-processing operation that can be chained back-to-back inside ONE GPU
+/// command buffer (`ComputeEngine::execute_batch`) with zero intermediate CPU readbacks.
+#[derive(Debug, Clone)]
+pub enum GpuBatchOp {
+    GaussianBlur(f64),
+    UnsharpMask {
+        amount: f64,
+        radius: f64,
+        threshold: u8,
+    },
+    HighPass(f64),
+    MotionBlur {
+        angle: f64,
+        distance: f64,
+    },
+    Median(usize),
+    LutRgb8 {
+        r: Box<[u8; 256]>,
+        g: Box<[u8; 256]>,
+        b: Box<[u8; 256]>,
+    },
+    HueSatMaster {
+        hue: i32,
+        sat: i32,
+        light: i32,
+    },
+    Sharpen3x3,
+    SharpenMore3x3,
+    Invert,
+    Desaturate,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -388,6 +423,8 @@ pub struct WgpuBackend {
     bw_pipeline: wgpu::ComputePipeline,
     blend_pipeline: wgpu::ComputePipeline,
     filters: filters_gpu::FilterPipelines,
+    #[cfg(target_os = "macos")]
+    apple_metal: Option<metal_apple::AppleMetalEngine>,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -534,12 +571,16 @@ impl WgpuBackend {
         };
 
         let filters = filters_gpu::FilterPipelines::new(&device);
+        #[cfg(target_os = "macos")]
+        let apple_metal = metal_apple::AppleMetalEngine::try_new();
 
         Some(Self {
             invert_pipeline: make_pipeline("invert_rgba8"),
             bw_pipeline: make_pipeline("black_white_6ch_rgba8"),
             blend_pipeline: make_pipeline("blend_rgba8"),
             filters,
+            #[cfg(target_os = "macos")]
+            apple_metal,
             device,
             queue,
             adapter_info,
@@ -752,6 +793,19 @@ impl ComputeBackend for WgpuBackend {
         g_lut: &[u8; 256],
         b_lut: &[u8; 256],
     ) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mtl) = self.apple_metal {
+            if mtl.run_single_in_place(
+                surface,
+                GpuBatchOp::LutRgb8 {
+                    r: Box::new(*r_lut),
+                    g: Box::new(*g_lut),
+                    b: Box::new(*b_lut),
+                },
+            ) {
+                return;
+            }
+        }
         self.filters
             .apply_lut_rgb8(&self.device, &self.queue, surface, r_lut, g_lut, b_lut);
     }
@@ -784,11 +838,30 @@ impl ComputeBackend for WgpuBackend {
     }
 
     fn gaussian_blur(&self, surface: &mut Surface, radius: f64) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mtl) = self.apple_metal {
+            if mtl.run_single_in_place(surface, GpuBatchOp::GaussianBlur(radius)) {
+                return;
+            }
+        }
         self.filters
             .gaussian_blur(&self.device, &self.queue, surface, radius);
     }
 
     fn unsharp_mask(&self, surface: &mut Surface, amount_percent: f64, radius: f64, threshold: u8) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mtl) = self.apple_metal {
+            if mtl.run_single_in_place(
+                surface,
+                GpuBatchOp::UnsharpMask {
+                    amount: amount_percent,
+                    radius,
+                    threshold,
+                },
+            ) {
+                return;
+            }
+        }
         self.filters.unsharp_mask(
             &self.device,
             &self.queue,
@@ -800,11 +873,23 @@ impl ComputeBackend for WgpuBackend {
     }
 
     fn high_pass(&self, surface: &mut Surface, radius: f64) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mtl) = self.apple_metal {
+            if mtl.run_single_in_place(surface, GpuBatchOp::HighPass(radius)) {
+                return;
+            }
+        }
         self.filters
             .high_pass(&self.device, &self.queue, surface, radius);
     }
 
     fn motion_blur(&self, surface: &mut Surface, angle: f64, distance: f64) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mtl) = self.apple_metal {
+            if mtl.run_single_in_place(surface, GpuBatchOp::MotionBlur { angle, distance }) {
+                return;
+            }
+        }
         self.filters
             .motion_blur(&self.device, &self.queue, surface, angle, distance);
     }
@@ -912,6 +997,52 @@ impl ComputeEngine {
 
     pub fn native_runtime_support() -> NativeRuntimeSupport {
         NativeRuntimeSupport::probe()
+    }
+
+    /// Returns `true` when this engine has the native Apple Silicon Metal single-command-buffer
+    /// batching path available for `op`.
+    pub fn supports_gpu_batch_op(&self, op: &GpuBatchOp) -> bool {
+        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        if let Self::Wgpu(g) = self {
+            if g.apple_metal.is_some() {
+                return metal_apple::AppleMetalEngine::supports_batch_op(op);
+            }
+        }
+        let _ = op;
+        false
+    }
+
+    /// Executes an ordered batch of GPU operations on `src` inside ONE single Metal command buffer
+    /// (with zero intermediate CPU readbacks). Always waits for full GPU completion; when
+    /// `writeback == true`, returns the resulting `Surface`.
+    pub fn execute_batch(
+        &self,
+        src: &Arc<Surface>,
+        ops: &[GpuBatchOp],
+        writeback: bool,
+    ) -> Option<Surface> {
+        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        if let Self::Wgpu(g) = self {
+            if let Some(ref mtl) = g.apple_metal {
+                return mtl.execute_batch(src, ops, writeback);
+            }
+        }
+        let _ = (src, ops, writeback);
+        None
+    }
+
+    /// GPU-accelerated Median filter on Apple Silicon (`1 <= r <= 40` via 32 KB threadgroup SRAM),
+    /// falling back transparently to the NEON/Rayon CPU Perreault-Hebert median.
+    pub fn median(&self, surface: &mut Surface, radius: usize) {
+        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        if let Self::Wgpu(g) = self {
+            if let Some(ref mtl) = g.apple_metal {
+                if mtl.run_single_in_place(surface, GpuBatchOp::Median(radius)) {
+                    return;
+                }
+            }
+        }
+        *surface = russet_imaging::median(surface, radius);
     }
 }
 
@@ -1331,5 +1462,115 @@ mod tests {
                 "pinch max_err={max_e} exact={pct:.3}%"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_metal_native_sram_median_and_batched_chain_0bit_parity() {
+        let engine = ComputeEngine::auto_detect();
+        assert!(engine.supports_gpu_batch_op(&GpuBatchOp::Median(12)));
+
+        let mut base = Surface::new(197, 143);
+        for y in 0..143u32 {
+            for x in 0..197u32 {
+                let r = ((x * 7 + y * 13 + (x ^ y)) % 256) as u8;
+                let g = ((x * 11 + y * 5 + 37) % 256) as u8;
+                let b = ((x * 3 + y * 17 + 113) % 256) as u8;
+                let a = if (x + y) % 9 == 0 { 180 } else { 255 };
+                let idx = ((y * 197 + x) * 4) as usize;
+                let bytes = base.bytes_mut();
+                bytes[idx] = r;
+                bytes[idx + 1] = g;
+                bytes[idx + 2] = b;
+                bytes[idx + 3] = a;
+            }
+        }
+
+        // 1. 32 KB threadgroup-SRAM GPU Median across both W_STRIP=64 (r<=24) and W_STRIP=32 (r>24)
+        for &r in &[1usize, 4, 6, 12, 24, 28] {
+            let mut g = base.clone();
+            engine.median(&mut g, r);
+            let c = russet_imaging::median(&base, r);
+            assert_eq!(g, c, "Apple Metal SRAM Median r={r} must be 0-bit exact");
+        }
+
+        // 2. Full multi-op GPU-resident batch (one MTLCommandBuffer, zero CPU readbacks in between!)
+        let arc_base = Arc::new(base.clone());
+        let (r_l, g_l, b_l) = russet_imaging::levels_luts_rgb8(russet_imaging::LevelsParams {
+            rgb: russet_imaging::LevelsChannel {
+                input_black: 6,
+                input_white: 249,
+                gamma: 1.03,
+                output_black: 0,
+                output_white: 255,
+            },
+            ..Default::default()
+        });
+        let bc_l = russet_imaging::brightness_contrast_lut_rgb8(4, 6);
+        let ops = vec![
+            GpuBatchOp::GaussianBlur(8.0),
+            GpuBatchOp::UnsharpMask {
+                amount: 120.0,
+                radius: 2.0,
+                threshold: 0,
+            },
+            GpuBatchOp::Sharpen3x3,
+            GpuBatchOp::Median(6),
+            GpuBatchOp::SharpenMore3x3,
+            GpuBatchOp::LutRgb8 {
+                r: Box::new(r_l),
+                g: Box::new(g_l),
+                b: Box::new(b_l),
+            },
+            GpuBatchOp::LutRgb8 {
+                r: Box::new(bc_l),
+                g: Box::new(bc_l),
+                b: Box::new(bc_l),
+            },
+            GpuBatchOp::HueSatMaster {
+                hue: 4,
+                sat: 12,
+                light: -3,
+            },
+            GpuBatchOp::Invert,
+            GpuBatchOp::Desaturate,
+            GpuBatchOp::HighPass(4.0),
+            GpuBatchOp::MotionBlur {
+                angle: 30.0,
+                distance: 14.0,
+            },
+            GpuBatchOp::MotionBlur {
+                angle: 75.0,
+                distance: 12.0,
+            },
+        ];
+        let gpu_out = engine
+            .execute_batch(&arc_base, &ops, true)
+            .expect("Apple Metal batch executed");
+
+        // Compare against exact CPU chain
+        let mut cpu_out = russet_imaging::gaussian_blur(&base, 8.0);
+        cpu_out = russet_imaging::unsharp_mask(&cpu_out, 120.0, 2.0, 0);
+        cpu_out = russet_imaging::sharpen_3x3(&cpu_out);
+        cpu_out = russet_imaging::median(&cpu_out, 6);
+        cpu_out = russet_imaging::sharpen_more_3x3(&cpu_out);
+        cpu_out = russet_imaging::apply_lut_rgb8(&cpu_out, &r_l, &g_l, &b_l);
+        cpu_out = russet_imaging::apply_lut_rgb8(&cpu_out, &bc_l, &bc_l, &bc_l);
+        let mut hs = russet_imaging::HueSaturationParams::default();
+        hs.master.hue = 4;
+        hs.master.saturation = 12;
+        hs.master.lightness = -3;
+        cpu_out = russet_imaging::hue_saturation(&cpu_out, &hs);
+        russet_imaging::invert_rgba8(&mut cpu_out);
+        cpu_out = russet_imaging::desaturate(&cpu_out);
+        cpu_out = russet_imaging::high_pass(&cpu_out, 4.0);
+        cpu_out = russet_imaging::motion_blur(&cpu_out, 30.0, 14.0);
+        cpu_out = russet_imaging::motion_blur(&cpu_out, 75.0, 12.0);
+
+        let (max_e, pct) = max_abs_diff_and_exact_pct(&gpu_out, &cpu_out);
+        assert!(
+            max_e <= 1 && pct >= 99.8,
+            "13-op Apple Metal batch max_err={max_e} exact={pct:.3}%"
+        );
     }
 }

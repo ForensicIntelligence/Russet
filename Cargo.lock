@@ -3170,6 +3170,8 @@ name = "russet-gpu"
 version = "1.0.0-rc3"
 dependencies = [
  "bytemuck",
+ "metal",
+ "objc",
  "pollster",
  "russet-core",
  "russet-imaging",
