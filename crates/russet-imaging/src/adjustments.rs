@@ -1215,77 +1215,95 @@ pub fn hue_saturation(surface: &Surface, params: &HueSaturationParams) -> Surfac
             (255.0 * light as f64 / 100.0).round() as i32
         };
 
-        let mut out = surface.clone();
-        out.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
-            let mut r = px[0] as i32;
-            let mut g = px[1] as i32;
-            let mut b = px[2] as i32;
-            if light < 0 {
-                r = (r * l_scale + 127) / 255;
-                g = (g * l_scale + 127) / 255;
-                b = (b * l_scale + 127) / 255;
+        let mut l_lut = [0i32; 256];
+        for (i, slot) in l_lut.iter_mut().enumerate() {
+            let v = i as i32;
+            *slot = if light < 0 {
+                (v * l_scale + 127) / 255
             } else if light > 0 {
-                r += ((255 - r) * l_scale + 127) / 255;
-                g += ((255 - g) * l_scale + 127) / 255;
-                b += ((255 - b) * l_scale + 127) / 255;
-            }
-            let mut mx = r.max(g.max(b));
-            let mut mn = r.min(g.min(b));
-            let d0 = mx - mn;
-            if d0 == 0 {
-                px[0] = mx as u8;
-                px[1] = mx as u8;
-                px[2] = mx as u8;
-                return;
-            }
-            let half_d = d0 >> 1;
-            let (sec, f) = if mx == r {
-                if g >= b {
-                    (0, ((g - b) * 255 + half_d) / d0)
-                } else {
-                    (5, 255 - (((b - g) * 255 + half_d) / d0))
-                }
-            } else if mx == g {
-                if b >= r {
-                    (2, ((b - r) * 255 + half_d) / d0)
-                } else {
-                    (1, 255 - (((r - b) * 255 + half_d) / d0))
-                }
-            } else if r >= g {
-                (4, ((r - g) * 255 + half_d) / d0)
+                v + ((255 - v) * l_scale + 127) / 255
             } else {
-                (3, 255 - (((g - r) * 255 + half_d) / d0))
+                v
             };
-            let h_idx = (sec * 255 + f + h_shift).rem_euclid(1530);
-            let s = mx + mn;
-            let mut d = d0;
-            let max_d = s.min(510 - s);
-            if sat > 0 && max_d > 0 {
-                let den = (255 - s_byte_pos).max(1);
-                d = max_d.min((d * 255 + (den - 1) / 2) / den);
-            } else if sat < 0 {
-                d = (d * (255 - s_byte_neg) + 127) / 255;
-            }
-            mx = (s + d) >> 1;
-            mn = (s - d) >> 1;
-            d = mx - mn;
-            let sec2 = h_idx / 255;
-            let rem = h_idx % 255;
-            let up = mn + ((d * rem + 127) >> 8);
-            let dn = mn + ((d * (255 - rem) + 127) >> 8);
-            let (or, og, ob) = match sec2 {
-                0 => (mx, up, mn),
-                1 => (dn, mx, mn),
-                2 => (mn, mx, up),
-                3 => (mn, dn, mx),
-                4 => (up, mn, mx),
-                _ => (mx, mn, dn),
-            };
-            px[0] = or as u8;
-            px[1] = og as u8;
-            px[2] = ob as u8;
-        });
-        return out;
+        }
+        let h_shift_mod = h_shift.rem_euclid(1530);
+        let src = surface.bytes();
+        let stride = (surface.width() as usize) * 4;
+        if src.is_empty() || stride == 0 {
+            return surface.clone();
+        }
+        let mut dst = vec![0u8; src.len()];
+        dst.par_chunks_exact_mut(stride)
+            .zip(src.par_chunks_exact(stride))
+            .for_each(|(drow, srow)| {
+                for (px, sp) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    let r = l_lut[sp[0] as usize];
+                    let g = l_lut[sp[1] as usize];
+                    let b = l_lut[sp[2] as usize];
+                    px[3] = sp[3];
+                    let mut mx = r.max(g.max(b));
+                    let mut mn = r.min(g.min(b));
+                    let d0 = mx - mn;
+                    if d0 == 0 {
+                        let u = mx as u8;
+                        px[0] = u;
+                        px[1] = u;
+                        px[2] = u;
+                        continue;
+                    }
+                    let half_d = d0 >> 1;
+                    let (sec, f) = if mx == r {
+                        if g >= b {
+                            (0, ((g - b) * 255 + half_d) / d0)
+                        } else {
+                            (5, 255 - (((b - g) * 255 + half_d) / d0))
+                        }
+                    } else if mx == g {
+                        if b >= r {
+                            (2, ((b - r) * 255 + half_d) / d0)
+                        } else {
+                            (1, 255 - (((r - b) * 255 + half_d) / d0))
+                        }
+                    } else if r >= g {
+                        (4, ((r - g) * 255 + half_d) / d0)
+                    } else {
+                        (3, 255 - (((g - r) * 255 + half_d) / d0))
+                    };
+                    let mut h_idx = sec * 255 + f + h_shift_mod;
+                    if h_idx >= 1530 {
+                        h_idx -= 1530;
+                    }
+                    let s = mx + mn;
+                    let mut d = d0;
+                    let max_d = s.min(510 - s);
+                    if sat > 0 && max_d > 0 {
+                        let den = (255 - s_byte_pos).max(1);
+                        d = max_d.min((d * 255 + (den - 1) / 2) / den);
+                    } else if sat < 0 {
+                        d = (d * (255 - s_byte_neg) + 127) / 255;
+                    }
+                    mx = (s + d) >> 1;
+                    mn = (s - d) >> 1;
+                    d = mx - mn;
+                    let sec2 = h_idx / 255;
+                    let rem = h_idx - sec2 * 255;
+                    let up = mn + ((d * rem + 127) >> 8);
+                    let dn = mn + ((d * (255 - rem) + 127) >> 8);
+                    let (or, og, ob) = match sec2 {
+                        0 => (mx, up, mn),
+                        1 => (dn, mx, mn),
+                        2 => (mn, mx, up),
+                        3 => (mn, dn, mx),
+                        4 => (up, mn, mx),
+                        _ => (mx, mn, dn),
+                    };
+                    px[0] = or as u8;
+                    px[1] = og as u8;
+                    px[2] = ob as u8;
+                }
+            });
+        return Surface::from_rgba8(surface.width(), surface.height(), dst)
+            .unwrap_or_else(|_| surface.clone());
     }
 
     if surface.depth() == PixelDepth::U8 && !params.colorize {

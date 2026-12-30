@@ -255,33 +255,55 @@ fn pad_u8_to_i32(@builtin(global_invocation_id) gid: vec3<u32>) {
     store_i32_4_dst(y * params.i3 + x, unpack_u8_4(buf_src[src_idx]));
 }
 
-// box_h_i32: i0=srcW, i1=dstW, i2=h, i3=bw
-@compute @workgroup_size(16, 16)
+// box_h_i32: i0=srcW, i1=dstW, i2=h, i3=bw, i4=chunkW
+// Chunked O(1) sliding-window horizontal box sum (~2.3 reads/px instead of bw reads/px, 0-bit exact).
+@compute @workgroup_size(1, 64)
 fn box_h_i32(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let x = i32(gid.x);
+    let chunk_x = i32(gid.x);
     let y = i32(gid.y);
-    if (x >= params.i1 || y >= params.i2) { return; }
-    let base = y * params.i0 + x;
+    let dst_w = params.i1;
+    let chunk_w = params.i4;
+    let x0 = chunk_x * chunk_w;
+    if (x0 >= dst_w || y >= params.i2) { return; }
+    let x1 = min(x0 + chunk_w, dst_w);
+    let src_row = y * params.i0;
+    let dst_row = y * dst_w;
+    let bw = params.i3;
     var acc = vec4<i32>(0);
-    for (var k = 0; k < params.i3; k = k + 1) {
-        acc += load_i32_4_src(base + k);
+    for (var k = 0; k < bw; k = k + 1) {
+        acc += load_i32_4_src(src_row + x0 + k);
     }
-    store_i32_4_dst(y * params.i1 + x, acc);
+    store_i32_4_dst(dst_row + x0, acc);
+    for (var x = x0 + 1; x < x1; x = x + 1) {
+        acc = acc - load_i32_4_src(src_row + x - 1) + load_i32_4_src(src_row + x + bw - 1);
+        store_i32_4_dst(dst_row + x, acc);
+    }
 }
 
-// box_v_i32_div: i0=w, i1=srcH, i2=dstH, i3=bw, i4=denom, i5=halfD
-@compute @workgroup_size(16, 16)
+// box_v_i32_div: i0=w, i1=srcH, i2=dstH, i3=bw, i4=denom, i5=halfD, i6=chunkH
+// Coalesced 64-wide X chunked O(1) sliding-window vertical box sum + exact rounded divide (0-bit exact).
+@compute @workgroup_size(64, 1)
 fn box_v_i32_div(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = i32(gid.x);
-    let y = i32(gid.y);
-    if (x >= params.i0 || y >= params.i2) { return; }
+    let chunk_y = i32(gid.y);
+    let w = params.i0;
+    let dst_h = params.i2;
+    let chunk_h = params.i6;
+    let y0 = chunk_y * chunk_h;
+    if (x >= w || y0 >= dst_h) { return; }
+    let y1 = min(y0 + chunk_h, dst_h);
+    let bw = params.i3;
+    let denom = vec4<i32>(params.i4);
+    let half_d = vec4<i32>(params.i5);
     var acc = vec4<i32>(0);
-    let base = y * params.i0 + x;
-    for (var k = 0; k < params.i3; k = k + 1) {
-        acc += load_i32_4_src(base + k * params.i0);
+    for (var k = 0; k < bw; k = k + 1) {
+        acc += load_i32_4_src((y0 + k) * w + x);
     }
-    let res = (acc + vec4<i32>(params.i5)) / vec4<i32>(params.i4);
-    store_i32_4_dst(y * params.i0 + x, res);
+    store_i32_4_dst(y0 * w + x, (acc + half_d) / denom);
+    for (var y = y0 + 1; y < y1; y = y + 1) {
+        acc = acc - load_i32_4_src((y - 1) * w + x) + load_i32_4_src((y + bw - 1) * w + x);
+        store_i32_4_dst(y * w + x, (acc + half_d) / denom);
+    }
 }
 
 // fir_h_i32: i0=w, i1=h, i2=rad, i3=sum, i4=halfSum; aux_i32 = full kernel weights
@@ -367,18 +389,33 @@ fn highpass_combine_u8(
 // 5. Motion Blur (1D Horizontal Box + 128-Phase Keys a=-0.75 Vertical Shear)
 // ---------------------------------------------------------------------------
 
-// motion_blur_box_h_i32: i0=w, i1=h, i2=left, i3=right, i4=taps, i5=bias
-@compute @workgroup_size(16, 16)
+// motion_blur_box_h_i32: i0=w, i1=h, i2=left, i3=right, i4=taps, i5=bias, i6=chunkW
+// Chunked O(1) sliding-window horizontal motion blur box (0-bit exact).
+@compute @workgroup_size(1, 64)
 fn motion_blur_box_h_i32(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let x = i32(gid.x);
+    let chunk_x = i32(gid.x);
     let y = i32(gid.y);
-    if (x >= params.i0 || y >= params.i1) { return; }
-    let row = y * params.i0;
+    let w = params.i0;
+    let chunk_w = params.i6;
+    let x0 = chunk_x * chunk_w;
+    if (x0 >= w || y >= params.i1) { return; }
+    let x1 = min(x0 + chunk_w, w);
+    let row = y * w;
+    let left = params.i2;
+    let right = params.i3;
+    let taps = vec4<i32>(params.i4);
+    let bias = vec4<i32>(params.i5);
     var acc = vec4<i32>(0);
-    for (var k = -params.i2; k <= params.i3; k = k + 1) {
-        acc += load_i32_4_src(row + clamp(x + k, 0, params.i0 - 1));
+    for (var k = -left; k <= right; k = k + 1) {
+        acc += load_i32_4_src(row + clamp(x0 + k, 0, w - 1));
     }
-    store_i32_4_dst(row + x, (acc + vec4<i32>(params.i5)) / vec4<i32>(params.i4));
+    store_i32_4_dst(row + x0, (acc + bias) / taps);
+    for (var x = x0 + 1; x < x1; x = x + 1) {
+        let rem_x = clamp(x - 1 - left, 0, w - 1);
+        let add_x = clamp(x + right, 0, w - 1);
+        acc = acc - load_i32_4_src(row + rem_x) + load_i32_4_src(row + add_x);
+        store_i32_4_dst(row + x, (acc + bias) / taps);
+    }
 }
 
 fn bicubic_weight_keys(t: f32) -> f32 {

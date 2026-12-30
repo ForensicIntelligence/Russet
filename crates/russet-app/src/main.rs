@@ -172,6 +172,7 @@ fn main() {
         let mut docs = Vec::new();
         let mut ctx = russet_scripting::ScriptContext::new(&mut docs, 0);
         ctx.script_path = Some(path.clone());
+        ctx.engine = Some(std::sync::Arc::new(engine));
         let rep = russet_scripting::run_extendscript(&source, &mut ctx);
         if !rep.ok {
             eprintln!(

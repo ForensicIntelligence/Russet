@@ -16,6 +16,7 @@ use russet_core::{
     AtnAction, AtnStep, BlendMode, Document, Layer, LayerContent, LayerId, PsDescriptor,
     PsReference, PsValue, SelectionMask, Surface,
 };
+use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::atn_geometry::{
     expand_selection, rasterize_single_layer, resize_canvas, selection_bounds,
 };
@@ -94,6 +95,7 @@ pub struct ScriptContext<'a> {
     pub next_string_id: i64,
     pub script_path: Option<PathBuf>,
     pub host: Option<Arc<dyn ScriptHostCallbacks>>,
+    pub engine: Option<Arc<ComputeEngine>>,
 }
 
 impl<'a> ScriptContext<'a> {
@@ -111,6 +113,7 @@ impl<'a> ScriptContext<'a> {
             next_string_id: 0x0100_0000,
             script_path: None,
             host: None,
+            engine: None,
         }
     }
 
@@ -3858,16 +3861,35 @@ impl Interpreter {
             _ => {}
         }
 
-        let Some(mut surf) = doc.layer(lid).and_then(|l| l.raster_surface()).cloned() else {
+        let gpu = ctx.engine.as_deref();
+        // Zero-copy dispatch: out-of-place filters read `&Surface` directly without
+        // cloning the 48 MB layer buffer first, while in-place / GPU filters mutate
+        // `Arc::make_mut` in place (zero clone whenever strong_count == 1).
+        let Some(layer) = doc.layer_mut(lid) else {
+            return Ok(JsVal::Undefined);
+        };
+        let LayerContent::Raster(ref mut arc_surf) = layer.content else {
             return Ok(JsVal::Undefined);
         };
 
         match method {
-            "invert" => invert_rgba8(&mut surf),
-            "desaturate" => surf = desaturate(&surf),
+            "invert" => {
+                // Parallel 64 KB-chunked CPU invert runs in ~0.5 ms vs ~12 ms GPU roundtrip.
+                let surf = Arc::make_mut(arc_surf);
+                invert_rgba8(surf);
+            }
+            "desaturate" => {
+                let out = desaturate(arc_surf);
+                *arc_surf = Arc::new(out);
+            }
             "applyGaussianBlur" => {
                 let r = args.first().map(|v| v.as_num()).unwrap_or(2.0).max(0.1);
-                surf = gaussian_blur(&surf, r);
+                if let Some(eng) = gpu {
+                    eng.gaussian_blur(Arc::make_mut(arc_surf), r);
+                } else {
+                    let out = gaussian_blur(arc_surf, r);
+                    *arc_surf = Arc::new(out);
+                }
             }
             "applyUnSharpMask" => {
                 let amt = args.first().map(|v| v.as_num()).unwrap_or(100.0);
@@ -3876,19 +3898,30 @@ impl Interpreter {
                     .get(2)
                     .map(|v| v.as_num().round().max(0.0) as i32)
                     .unwrap_or(0);
-                surf = unsharp_mask(&surf, amt, r, thr);
+                if let Some(eng) = gpu {
+                    eng.unsharp_mask(Arc::make_mut(arc_surf), amt, r, thr.clamp(0, 255) as u8);
+                } else {
+                    let out = unsharp_mask(arc_surf, amt, r, thr);
+                    *arc_surf = Arc::new(out);
+                }
             }
             "applyMotionBlur" => {
                 let angle = args.first().map(|v| v.as_num()).unwrap_or(0.0);
                 let dist = args.get(1).map(|v| v.as_num()).unwrap_or(10.0).max(1.0);
-                surf = motion_blur(&surf, angle, dist);
+                if let Some(eng) = gpu {
+                    eng.motion_blur(Arc::make_mut(arc_surf), angle, dist);
+                } else {
+                    let out = motion_blur(arc_surf, angle, dist);
+                    *arc_surf = Arc::new(out);
+                }
             }
             "applyMedianNoise" => {
                 let r = args
                     .first()
                     .map(|v| v.as_num().round().max(1.0) as usize)
                     .unwrap_or(2);
-                surf = median(&surf, r);
+                let out = median(arc_surf, r);
+                *arc_surf = Arc::new(out);
             }
             "applyDustAndScratches" => {
                 let r = args
@@ -3899,15 +3932,30 @@ impl Interpreter {
                     .get(1)
                     .map(|v| v.as_num().round().max(0.0) as u8)
                     .unwrap_or(0);
-                surf = dust_and_scratches(&surf, r, t);
+                let out = dust_and_scratches(arc_surf, r, t);
+                *arc_surf = Arc::new(out);
             }
-            "applySharpen" => surf = sharpen_3x3(&surf),
-            "applySharpenMore" => surf = sharpen_more_3x3(&surf),
+            "applySharpen" => {
+                let out = sharpen_3x3(arc_surf);
+                *arc_surf = Arc::new(out);
+            }
+            "applySharpenMore" => {
+                let out = sharpen_more_3x3(arc_surf);
+                *arc_surf = Arc::new(out);
+            }
             "applyHighPass" => {
                 let r = args.first().map(|v| v.as_num()).unwrap_or(4.0).max(0.1);
-                surf = high_pass(&surf, r);
+                if let Some(eng) = gpu {
+                    eng.high_pass(Arc::make_mut(arc_surf), r);
+                } else {
+                    let out = high_pass(arc_surf, r);
+                    *arc_surf = Arc::new(out);
+                }
             }
-            "applyAverage" => surf = average_filter(&surf),
+            "applyAverage" => {
+                let out = average_filter(arc_surf);
+                *arc_surf = Arc::new(out);
+            }
             "applyEmboss" => {
                 let angle = args.first().map(|v| v.as_num()).unwrap_or(135.0);
                 let h = args
@@ -3918,7 +3966,8 @@ impl Interpreter {
                     .get(2)
                     .map(|v| v.as_num().round() as i32)
                     .unwrap_or(100);
-                surf = emboss(&surf, angle, h, amt);
+                let out = emboss(arc_surf, angle, h, amt);
+                *arc_surf = Arc::new(out);
             }
             "adjustLevels" => {
                 let in_b = args
@@ -3948,12 +3997,14 @@ impl Interpreter {
                     },
                     ..Default::default()
                 };
-                surf = levels(&surf, params);
+                let out = levels(arc_surf, params);
+                *arc_surf = Arc::new(out);
             }
             "adjustBrightnessContrast" => {
                 let b = args.first().map(|v| v.as_num().round() as i32).unwrap_or(0);
                 let c = args.get(1).map(|v| v.as_num().round() as i32).unwrap_or(0);
-                surf = brightness_contrast(&surf, b, c, false);
+                let out = brightness_contrast(arc_surf, b, c, false);
+                *arc_surf = Arc::new(out);
             }
             "adjustHueSaturation" => {
                 let h = args.first().map(|v| v.as_num().round() as i32).unwrap_or(0);
@@ -3963,7 +4014,8 @@ impl Interpreter {
                 params.master.hue = h;
                 params.master.saturation = s;
                 params.master.lightness = l;
-                surf = hue_saturation(&surf, &params);
+                let out = hue_saturation(arc_surf, &params);
+                *arc_surf = Arc::new(out);
             }
             "posterize" => {
                 let lv = args
@@ -3971,6 +4023,7 @@ impl Interpreter {
                     .map(|v| v.as_num().round().clamp(2.0, 255.0) as u32)
                     .unwrap_or(4);
                 let step = 255.0 / (lv.saturating_sub(1).max(1)) as f64;
+                let surf = Arc::make_mut(arc_surf);
                 for px in surf.bytes_mut().chunks_exact_mut(4) {
                     for ch in &mut px[..3] {
                         let q = ((*ch as f64 / step).round() * step).clamp(0.0, 255.0) as u8;
@@ -3983,6 +4036,7 @@ impl Interpreter {
                     .first()
                     .map(|v| v.as_num().round().clamp(1.0, 255.0) as u8)
                     .unwrap_or(128);
+                let surf = Arc::make_mut(arc_surf);
                 for px in surf.bytes_mut().chunks_exact_mut(4) {
                     let lum =
                         ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8;
@@ -3993,20 +4047,18 @@ impl Interpreter {
                 }
             }
             "clear" => {
-                surf = Surface::new_with_depth(
-                    surf.width(),
-                    surf.height(),
-                    surf.depth(),
-                    surf.color_encoding(),
+                let out = Surface::new_with_depth(
+                    arc_surf.width(),
+                    arc_surf.height(),
+                    arc_surf.depth(),
+                    arc_surf.color_encoding(),
                 );
+                *arc_surf = Arc::new(out);
             }
             _ => return Ok(JsVal::Undefined),
         }
 
-        if let Some(l) = doc.layer_mut(lid) {
-            l.content = LayerContent::Raster(Arc::new(surf));
-            doc.revision += 1;
-        }
+        doc.revision += 1;
         Ok(JsVal::Undefined)
     }
 

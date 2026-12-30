@@ -39,11 +39,11 @@ pub fn composite_document(doc: &Document) -> Result<Surface, &'static str> {
     Ok(canvas)
 }
 
-/// Applies a calibrated layer adjustment onto a copy of `source`.
+/// Applies a calibrated layer adjustment onto `source` (without redundant 48 MB pre-clones).
 fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
-    let mut out = source.clone();
     match spec {
         AdjustmentSpec::Invert => {
+            let mut out = source.clone();
             if out.depth() == PixelDepth::U8 {
                 invert_rgba8(&mut out);
             } else {
@@ -54,6 +54,7 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     }
                 }
             }
+            out
         }
         AdjustmentSpec::BlackWhite {
             red,
@@ -71,10 +72,12 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                 blue: *blue,
                 magenta: *magenta,
             };
-            if out.depth() == PixelDepth::U8 {
+            if source.depth() == PixelDepth::U8 {
+                let mut out = source.clone();
                 black_white_6ch_rgba8(&mut out, weights);
+                out
             } else {
-                return crate::adjustments::black_and_white_calibrated(
+                crate::adjustments::black_and_white_calibrated(
                     source,
                     [
                         weights.red.round() as i32,
@@ -85,10 +88,11 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                         weights.magenta.round() as i32,
                     ],
                     None,
-                );
+                )
             }
         }
         AdjustmentSpec::Posterize { levels } => {
+            let mut out = source.clone();
             let count = (*levels).clamp(2, 255) as f32;
             let depth = out.depth();
             for y in 0..out.height() {
@@ -115,8 +119,10 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     out.set_pixel_f32(x, y, Pixel::new(q(p.r), q(p.g), q(p.b), p.a));
                 }
             }
+            out
         }
         AdjustmentSpec::Threshold { level } => {
+            let mut out = source.clone();
             let depth = out.depth();
             let lvl = *level as f32;
             for y in 0..out.height() {
@@ -132,32 +138,27 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     out.set_pixel_f32(x, y, Pixel::new(v, v, v, p.a));
                 }
             }
+            out
         }
         AdjustmentSpec::BrightnessContrast {
             brightness,
             contrast,
             legacy,
-        } => {
-            return crate::adjustments::brightness_contrast(
-                source,
-                brightness.round() as i32,
-                contrast.round() as i32,
-                *legacy,
-            );
-        }
+        } => crate::adjustments::brightness_contrast(
+            source,
+            brightness.round() as i32,
+            contrast.round() as i32,
+            *legacy,
+        ),
         AdjustmentSpec::Exposure {
             exposure,
             offset,
             gamma,
-        } => {
-            return crate::adjustments::exposure(source, *exposure, *offset, *gamma);
-        }
+        } => crate::adjustments::exposure(source, *exposure, *offset, *gamma),
         AdjustmentSpec::Vibrance {
             vibrance,
             saturation,
-        } => {
-            return crate::adjustments::vibrance(source, *vibrance as f64, *saturation as f64);
-        }
+        } => crate::adjustments::vibrance(source, *vibrance as f64, *saturation as f64),
         AdjustmentSpec::PhotoFilter {
             rgb,
             density,
@@ -168,12 +169,7 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                 (unit(rgb[1]) * 255.0).round() as u8,
                 (unit(rgb[2]) * 255.0).round() as u8,
             ];
-            return crate::adjustments::photo_filter(
-                source,
-                rgb8,
-                *density as f64,
-                *preserve_luminosity,
-            );
+            crate::adjustments::photo_filter(source, rgb8, *density as f64, *preserve_luminosity)
         }
         AdjustmentSpec::Levels {
             in_black,
@@ -189,7 +185,7 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                 output_black: out_black.round().clamp(0.0, 255.0) as u8,
                 output_white: out_white.round().clamp(0.0, 255.0) as u8,
             };
-            return crate::adjustments::levels(
+            crate::adjustments::levels(
                 source,
                 crate::adjustments::LevelsParams {
                     rgb: ch,
@@ -197,7 +193,7 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     green: crate::adjustments::LevelsChannel::default(),
                     blue: crate::adjustments::LevelsChannel::default(),
                 },
-            );
+            )
         }
         AdjustmentSpec::Curves { points } => {
             let pts: Vec<crate::adjustments::CurvePoint> = points
@@ -207,7 +203,7 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     output: y.round().clamp(0.0, 255.0) as u8,
                 })
                 .collect();
-            return crate::adjustments::curves(
+            crate::adjustments::curves(
                 source,
                 &crate::adjustments::CurvesParams {
                     rgb: crate::adjustments::CurveChannel { points: pts },
@@ -215,7 +211,7 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     green: crate::adjustments::CurveChannel::default(),
                     blue: crate::adjustments::CurveChannel::default(),
                 },
-            );
+            )
         }
         AdjustmentSpec::CurvesMulti {
             rgb,
@@ -238,7 +234,7 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     }
                 }
             };
-            return crate::adjustments::curves(
+            crate::adjustments::curves(
                 source,
                 &crate::adjustments::CurvesParams {
                     rgb: to_ch(rgb),
@@ -246,14 +242,12 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     green: to_ch(green),
                     blue: to_ch(blue),
                 },
-            );
+            )
         }
         AdjustmentSpec::SelectiveColor {
             adjustments,
             relative,
-        } => {
-            return crate::adjustments::selective_color(source, *adjustments, *relative);
-        }
+        } => crate::adjustments::selective_color(source, *adjustments, *relative),
         AdjustmentSpec::HueSaturation {
             hue,
             saturation,
@@ -265,7 +259,7 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                 saturation: saturation.round() as i32,
                 lightness: lightness.round() as i32,
             };
-            return crate::adjustments::hue_saturation(
+            crate::adjustments::hue_saturation(
                 source,
                 &crate::adjustments::HueSaturationParams {
                     master: vals,
@@ -273,36 +267,34 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     colorization: vals,
                     ranges: Vec::new(),
                 },
-            );
+            )
         }
         AdjustmentSpec::ColorBalance {
             shadows,
             midtones,
             highlights,
             preserve_luminosity,
-        } => {
-            return crate::adjustments::color_balance(
-                source,
-                crate::adjustments::ColorBalanceParams {
-                    shadows: crate::adjustments::ColorBalanceTriplet {
-                        cyan_red: shadows[0].round() as i32,
-                        magenta_green: shadows[1].round() as i32,
-                        yellow_blue: shadows[2].round() as i32,
-                    },
-                    midtones: crate::adjustments::ColorBalanceTriplet {
-                        cyan_red: midtones[0].round() as i32,
-                        magenta_green: midtones[1].round() as i32,
-                        yellow_blue: midtones[2].round() as i32,
-                    },
-                    highlights: crate::adjustments::ColorBalanceTriplet {
-                        cyan_red: highlights[0].round() as i32,
-                        magenta_green: highlights[1].round() as i32,
-                        yellow_blue: highlights[2].round() as i32,
-                    },
-                    preserve_luminosity: *preserve_luminosity,
+        } => crate::adjustments::color_balance(
+            source,
+            crate::adjustments::ColorBalanceParams {
+                shadows: crate::adjustments::ColorBalanceTriplet {
+                    cyan_red: shadows[0].round() as i32,
+                    magenta_green: shadows[1].round() as i32,
+                    yellow_blue: shadows[2].round() as i32,
                 },
-            );
-        }
+                midtones: crate::adjustments::ColorBalanceTriplet {
+                    cyan_red: midtones[0].round() as i32,
+                    magenta_green: midtones[1].round() as i32,
+                    yellow_blue: midtones[2].round() as i32,
+                },
+                highlights: crate::adjustments::ColorBalanceTriplet {
+                    cyan_red: highlights[0].round() as i32,
+                    magenta_green: highlights[1].round() as i32,
+                    yellow_blue: highlights[2].round() as i32,
+                },
+                preserve_luminosity: *preserve_luminosity,
+            },
+        ),
         AdjustmentSpec::ChannelMixer {
             red,
             green,
@@ -310,33 +302,31 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
             monochrome,
         } => {
             let mix = |a: [f32; 4]| [a[0] as f64, a[1] as f64, a[2] as f64, a[3] as f64];
-            return crate::adjustments::channel_mixer(
+            crate::adjustments::channel_mixer(
                 source,
                 [mix(*red), mix(*green), mix(*blue)],
                 *monochrome,
-            );
+            )
         }
         AdjustmentSpec::GradientMap { stops, reverse } => {
             let gs: Vec<crate::adjustments::GradientStop> = stops
                 .iter()
                 .map(|&(pos, rgb)| crate::adjustments::GradientStop { location: pos, rgb })
                 .collect();
-            return crate::adjustments::gradient_map(source, &gs, *reverse);
+            crate::adjustments::gradient_map(source, &gs, *reverse)
         }
         AdjustmentSpec::ModernColorVibrance {
             temperature,
             tint,
             vibrance,
             saturation,
-        } => {
-            return crate::modern_adjustments::modern_color_vibrance(
-                source,
-                *temperature,
-                *tint,
-                *vibrance,
-                *saturation,
-            );
-        }
+        } => crate::modern_adjustments::modern_color_vibrance(
+            source,
+            *temperature,
+            *tint,
+            *vibrance,
+            *saturation,
+        ),
         AdjustmentSpec::ModernLight {
             exposure,
             contrast,
@@ -344,30 +334,24 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
             shadows,
             whites,
             blacks,
-        } => {
-            return crate::modern_adjustments::modern_light(
-                source,
-                *exposure,
-                *contrast,
-                *highlights,
-                *shadows,
-                *whites,
-                *blacks,
-            );
-        }
+        } => crate::modern_adjustments::modern_light(
+            source,
+            *exposure,
+            *contrast,
+            *highlights,
+            *shadows,
+            *whites,
+            *blacks,
+        ),
         AdjustmentSpec::ModernClarityDehaze { clarity, dehaze } => {
-            return crate::modern_adjustments::modern_clarity_dehaze(source, *clarity, *dehaze);
+            crate::modern_adjustments::modern_clarity_dehaze(source, *clarity, *dehaze)
         }
         AdjustmentSpec::ModernGrain {
             amount,
             size,
             roughness,
             seed,
-        } => {
-            return crate::modern_adjustments::modern_grain(
-                source, *amount, *size, *roughness, *seed,
-            );
-        }
+        } => crate::modern_adjustments::modern_grain(source, *amount, *size, *roughness, *seed),
         AdjustmentSpec::ColorLookup {
             size,
             domain_min,
@@ -472,10 +456,9 @@ fn apply_adjustment(spec: &AdjustmentSpec, source: &Surface) -> Surface {
                     }
                 }
             }
-            return dst;
+            dst
         }
     }
-    out
 }
 
 /// Evaluates effective mask coverage (`0.0..=1.0`) for a layer at `(x, y)` applying `Density` and `Invert`.

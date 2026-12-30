@@ -9,6 +9,7 @@ description = "Photoshop ExtendScript (.jsx), UXP batchPlay, and Adobe .8bf Filt
 [dependencies]
 russet-ai = { path = "../russet-ai" }
 russet-core = { path = "../russet-core" }
+russet-gpu = { path = "../russet-gpu" }
 russet-imaging = { path = "../russet-imaging" }
 russet-io = { path = "../russet-io" }
 libloading = "0.8"

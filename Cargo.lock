@@ -3216,6 +3216,7 @@ dependencies = [
  "libloading",
  "russet-ai",
  "russet-core",
+ "russet-gpu",
  "russet-imaging",
  "russet-io",
  "serde",

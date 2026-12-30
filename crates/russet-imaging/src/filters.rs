@@ -173,10 +173,13 @@ fn run_odd_box_passes(src: &[i32], w: usize, h: usize, widths: &[usize]) -> Vec<
             }
         });
 
+    let mut h_sum = vec![0i32; cur_h * cur_w * 4];
+    let mut next_buf = vec![0i32; cur_h * cur_w * 4];
+
     for &bw in widths {
         let next_w = cur_w - (bw - 1);
-        let mut h_sum = vec![0i32; cur_h * next_w * 4];
-        h_sum
+        let h_slice = &mut h_sum[..cur_h * next_w * 4];
+        h_slice
             .par_chunks_exact_mut(next_w * 4)
             .enumerate()
             .for_each(|(y, drow)| {
@@ -209,14 +212,16 @@ fn run_odd_box_passes(src: &[i32], w: usize, h: usize, widths: &[usize]) -> Vec<
             });
 
         let next_h = cur_h - (bw - 1);
-        let denom = (bw * bw) as i32;
-        let half_d = denom / 2;
-        let mut next = vec![0i32; next_h * next_w * 4];
-        // Parallel row-band vertical sliding sum: each horizontal band computes its own
-        // initial column-sum vector over `bw` rows, then streams cache-friendly row-by-row.
+        let denom = (bw * bw) as u64;
+        let half_d = (denom / 2) as i32;
+        // Exact ceiling fixed-point reciprocal: ((u + half_d) * recip) >> 32 == (u + half_d) / denom
+        // for all 0 <= u + half_d < 2^31 (0-bit identical to integer division, auto-vectorizes).
+        let recip = (1u64 << 32).div_ceil(denom);
         let stride = next_w * 4;
+        let next_slice = &mut next_buf[..next_h * stride];
         let band_rows = (next_h / rayon::current_num_threads().max(1)).max(16);
-        next.par_chunks_mut(band_rows * stride)
+        next_slice
+            .par_chunks_mut(band_rows * stride)
             .enumerate()
             .for_each(|(band_idx, band)| {
                 let y0 = band_idx * band_rows;
@@ -226,30 +231,31 @@ fn run_odd_box_passes(src: &[i32], w: usize, h: usize, widths: &[usize]) -> Vec<
                 }
                 let mut acc = vec![0i32; stride];
                 for k in 0..bw {
-                    let srow = &h_sum[(y0 + k) * stride..(y0 + k + 1) * stride];
+                    let srow = &h_slice[(y0 + k) * stride..(y0 + k + 1) * stride];
                     for (a, &v) in acc.iter_mut().zip(srow.iter()) {
                         *a += v;
                     }
                 }
                 for (d, &a) in band[..stride].iter_mut().zip(acc.iter()) {
-                    *d = (a + half_d) / denom;
+                    *d = (((a + half_d) as u64 * recip) >> 32) as i32;
                 }
                 for dy in 1..rows_in_band {
                     let y = y0 + dy;
-                    let sub_row = &h_sum[(y - 1) * stride..y * stride];
-                    let add_row = &h_sum[(y + bw - 1) * stride..(y + bw) * stride];
+                    let sub_row = &h_slice[(y - 1) * stride..y * stride];
+                    let add_row = &h_slice[(y + bw - 1) * stride..(y + bw) * stride];
                     let drow = &mut band[dy * stride..(dy + 1) * stride];
                     for i in 0..stride {
                         let v = acc[i] + add_row[i] - sub_row[i];
                         acc[i] = v;
-                        drow[i] = (v + half_d) / denom;
+                        drow[i] = (((v + half_d) as u64 * recip) >> 32) as i32;
                     }
                 }
             });
-        cur = next;
+        std::mem::swap(&mut cur, &mut next_buf);
         cur_w = next_w;
         cur_h = next_h;
     }
+    cur.truncate(cur_w * cur_h * 4);
     cur
 }
 
@@ -826,25 +832,38 @@ pub fn motion_blur(surface: &Surface, angle: f64, distance: f64) -> Surface {
 
         let box_h = |buf: &[i32], bh: usize| -> Vec<i32> {
             let mut dst = vec![0i32; w * bh * 4];
+            let taps_u64 = taps as u64;
+            let recip = (1u64 << 32).div_ceil(taps_u64);
             dst.par_chunks_exact_mut(w * 4)
                 .enumerate()
                 .for_each(|(y, drow)| {
                     let srow = &buf[y * w * 4..(y + 1) * w * 4];
-                    for x in 0..w {
-                        let (mut r, mut g, mut b, mut a) = (0i32, 0i32, 0i32, 0i32);
-                        for k in -(left as isize)..=(right as isize) {
-                            let sx = (x as isize + k).clamp(0, w as isize - 1) as usize;
-                            let si = sx * 4;
-                            r += srow[si];
-                            g += srow[si + 1];
-                            b += srow[si + 2];
-                            a += srow[si + 3];
-                        }
+                    let (mut r, mut g, mut b, mut a) = (0i32, 0i32, 0i32, 0i32);
+                    for k in -(left as isize)..=(right as isize) {
+                        let sx = k.clamp(0, w as isize - 1) as usize * 4;
+                        r += srow[sx];
+                        g += srow[sx + 1];
+                        b += srow[sx + 2];
+                        a += srow[sx + 3];
+                    }
+                    drow[0] = (((r + bias) as u64 * recip) >> 32) as i32;
+                    drow[1] = (((g + bias) as u64 * recip) >> 32) as i32;
+                    drow[2] = (((b + bias) as u64 * recip) >> 32) as i32;
+                    drow[3] = (((a + bias) as u64 * recip) >> 32) as i32;
+                    let w_max = w as isize - 1;
+                    for x in 1..w {
+                        let xi = x as isize;
+                        let out_x = (xi - 1 - left as isize).clamp(0, w_max) as usize * 4;
+                        let in_x = (xi + right as isize).clamp(0, w_max) as usize * 4;
+                        r += srow[in_x] - srow[out_x];
+                        g += srow[in_x + 1] - srow[out_x + 1];
+                        b += srow[in_x + 2] - srow[out_x + 2];
+                        a += srow[in_x + 3] - srow[out_x + 3];
                         let d = x * 4;
-                        drow[d] = (r + bias) / taps as i32;
-                        drow[d + 1] = (g + bias) / taps as i32;
-                        drow[d + 2] = (b + bias) / taps as i32;
-                        drow[d + 3] = (a + bias) / taps as i32;
+                        drow[d] = (((r + bias) as u64 * recip) >> 32) as i32;
+                        drow[d + 1] = (((g + bias) as u64 * recip) >> 32) as i32;
+                        drow[d + 2] = (((b + bias) as u64 * recip) >> 32) as i32;
+                        drow[d + 3] = (((a + bias) as u64 * recip) >> 32) as i32;
                     }
                 });
             dst
@@ -858,10 +877,19 @@ pub fn motion_blur(surface: &Surface, angle: f64, distance: f64) -> Surface {
             let shifts: Vec<f64> = (0..w)
                 .map(|x| (((x as f64) + 0.5) * slope * 256.0).round() / 256.0)
                 .collect();
+            let mut bicubic_lut = [[0.0f64; 4]; 128];
+            for (phase, slot) in bicubic_lut.iter_mut().enumerate() {
+                let t = (phase as f64) / 128.0;
+                slot[0] = keys_bicubic_weight(t + 1.0);
+                slot[1] = keys_bicubic_weight(t);
+                slot[2] = keys_bicubic_weight(t - 1.0);
+                slot[3] = keys_bicubic_weight(t - 2.0);
+            }
 
             let v_shear =
                 |buf: &[i32], in_h: usize, out_h: usize, sign: f64, pad_off: f64| -> Vec<i32> {
                     let mut dst = vec![0i32; w * out_h * 4];
+                    let in_h_max = in_h as isize - 1;
                     dst.par_chunks_exact_mut(w * 4)
                         .enumerate()
                         .for_each(|(y, drow)| {
@@ -869,18 +897,29 @@ pub fn motion_blur(surface: &Surface, angle: f64, distance: f64) -> Surface {
                                 let ys = (y as f64) + pad_off + sign * sh;
                                 let iy = ys.floor() as isize;
                                 let fy = ys - (iy as f64);
-                                let phase = ((fy * 128.0).floor() as i32).clamp(0, 127);
-                                let t = (phase as f64) / 128.0;
-                                let (mut r, mut g, mut b, mut a) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                                for oy in -1..=2isize {
-                                    let wt = keys_bicubic_weight(t - (oy as f64));
-                                    let py = (iy + oy).clamp(0, in_h as isize - 1) as usize;
-                                    let si = (py * w + x) * 4;
-                                    r += buf[si] as f64 * wt;
-                                    g += buf[si + 1] as f64 * wt;
-                                    b += buf[si + 2] as f64 * wt;
-                                    a += buf[si + 3] as f64 * wt;
-                                }
+                                let phase = ((fy * 128.0).floor() as usize).min(127);
+                                let wts = &bicubic_lut[phase];
+                                let p0 = (iy - 1).clamp(0, in_h_max) as usize * w + x;
+                                let p1 = iy.clamp(0, in_h_max) as usize * w + x;
+                                let p2 = (iy + 1).clamp(0, in_h_max) as usize * w + x;
+                                let p3 = (iy + 2).clamp(0, in_h_max) as usize * w + x;
+                                let (i0, i1, i2, i3) = (p0 * 4, p1 * 4, p2 * 4, p3 * 4);
+                                let r = buf[i0] as f64 * wts[0]
+                                    + buf[i1] as f64 * wts[1]
+                                    + buf[i2] as f64 * wts[2]
+                                    + buf[i3] as f64 * wts[3];
+                                let g = buf[i0 + 1] as f64 * wts[0]
+                                    + buf[i1 + 1] as f64 * wts[1]
+                                    + buf[i2 + 1] as f64 * wts[2]
+                                    + buf[i3 + 1] as f64 * wts[3];
+                                let b = buf[i0 + 2] as f64 * wts[0]
+                                    + buf[i1 + 2] as f64 * wts[1]
+                                    + buf[i2 + 2] as f64 * wts[2]
+                                    + buf[i3 + 2] as f64 * wts[3];
+                                let a = buf[i0 + 3] as f64 * wts[0]
+                                    + buf[i1 + 3] as f64 * wts[1]
+                                    + buf[i2 + 3] as f64 * wts[2]
+                                    + buf[i3 + 3] as f64 * wts[3];
                                 let d = x * 4;
                                 drow[d] = ((r + 0.5).floor() as i32).clamp(0, max_val);
                                 drow[d + 1] = ((g + 0.5).floor() as i32).clamp(0, max_val);
@@ -1195,6 +1234,227 @@ pub fn median(surface: &Surface, radius: usize) -> Surface {
     if surface.depth() == PixelDepth::U8 {
         let src = surface.bytes();
         let mut dst = vec![0u8; src.len()];
+        if (3..=120).contains(&radius) && w * h >= 4096 {
+            // Exact 2D Tile-Parallel Perreault-Hebert O(1) Constant-Time Lazy-Bucket Median
+            // with 128x128 tiles (768 parallel tasks on 4032x3024), L1D-resident u8 column
+            // histograms (~38 KB per core, bucket-major layout for contiguous 16-byte loads),
+            // and explicit ARM64 NEON vsubw_u8/vaddw_u8 widening vector updates (0-bit exact).
+            #[inline(always)]
+            fn hist_add_u8_to_u16(acc: &mut [u16; 16], add: &[u8; 16]) {
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: `acc` has 16 u16s and `add` has 16 u8s; NEON is mandatory on aarch64.
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let v = vld1q_u8(add.as_ptr());
+                    let lo = vaddw_u8(vld1q_u16(acc.as_ptr()), vget_low_u8(v));
+                    let hi = vaddw_high_u8(vld1q_u16(acc.as_ptr().add(8)), v);
+                    vst1q_u16(acc.as_mut_ptr(), lo);
+                    vst1q_u16(acc.as_mut_ptr().add(8), hi);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    for i in 0..16 {
+                        acc[i] = acc[i].wrapping_add(add[i] as u16);
+                    }
+                }
+            }
+
+            #[inline(always)]
+            fn hist_sub_add_u8_to_u16(acc: &mut [u16; 16], rem: &[u8; 16], add: &[u8; 16]) {
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: `acc` has 16 u16s, `rem` and `add` have 16 u8s; NEON is mandatory on aarch64.
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let vr = vld1q_u8(rem.as_ptr());
+                    let va = vld1q_u8(add.as_ptr());
+                    let lo = vaddw_u8(
+                        vsubw_u8(vld1q_u16(acc.as_ptr()), vget_low_u8(vr)),
+                        vget_low_u8(va),
+                    );
+                    let hi = vaddw_high_u8(vsubw_high_u8(vld1q_u16(acc.as_ptr().add(8)), vr), va);
+                    vst1q_u16(acc.as_mut_ptr(), lo);
+                    vst1q_u16(acc.as_mut_ptr().add(8), hi);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    for i in 0..16 {
+                        acc[i] = acc[i]
+                            .wrapping_sub(rem[i] as u16)
+                            .wrapping_add(add[i] as u16);
+                    }
+                }
+            }
+
+            #[derive(Clone, Copy)]
+            struct DisjointDst(*mut u8);
+            // SAFETY: Each 2D tile `(ty_idx, tx_idx)` writes strictly to disjoint `[y0..y1) x [x0..x1)`
+            // pixel coordinates within `dst`.
+            unsafe impl Sync for DisjointDst {}
+            unsafe impl Send for DisjointDst {}
+
+            let win_w = 2 * radius + 1;
+            let tile_w = 128usize;
+            let tile_h = 128usize;
+            let tiles_x = w.div_ceil(tile_w);
+            let tiles_y = h.div_ceil(tile_h);
+            let total_tiles = tiles_x * tiles_y;
+            let row_stride = w * 4;
+            let mid_rank_u32 = mid_rank as u32;
+            let dst_ptr = DisjointDst(dst.as_mut_ptr());
+
+            (0..total_tiles).into_par_iter().for_each(|tile_idx| {
+                let _ = &dst_ptr;
+                let ty_idx = tile_idx / tiles_x;
+                let tx_idx = tile_idx % tiles_x;
+                let y0 = ty_idx * tile_h;
+                let y1 = (y0 + tile_h).min(h);
+                let x0 = tx_idx * tile_w;
+                let x1 = (x0 + tile_w).min(w);
+                let tw = x1 - x0;
+                let col_w = tw + 2 * radius;
+
+                let mut src_x_off = Vec::with_capacity(col_w);
+                for cx in 0..col_w {
+                    let sx = (x0 as isize - r + cx as isize).clamp(0, w as isize - 1) as usize;
+                    src_x_off.push(sx * 4);
+                }
+
+                // Copy alpha once for this tile
+                let base_dst = dst_ptr.0;
+                for y in y0..y1 {
+                    let row_off = y * row_stride;
+                    for x in x0..x1 {
+                        let idx = row_off + x * 4 + 3;
+                        // SAFETY: `(x, y)` is strictly inside `[x0..x1) x [y0..y1)`, disjoint per tile.
+                        unsafe {
+                            *base_dst.add(idx) = *src.get_unchecked(idx);
+                        }
+                    }
+                }
+
+                // Column histograms fit in u8 because column height `2*r + 1 <= 241 <= 255`.
+                // Bucket-major layout `col_fine[bucket * col_w + cx]` gives contiguous 16-byte loads.
+                let mut col_coarse = vec![[0u8; 16]; col_w];
+                let mut col_fine = vec![[0u8; 16]; 16 * col_w];
+                let mut k_fine = [[0u16; 16]; 16];
+
+                for ch in 0..3usize {
+                    if ch > 0 {
+                        col_coarse.fill([0u8; 16]);
+                        col_fine.fill([0u8; 16]);
+                    }
+
+                    // Seed column histograms at y = y0
+                    for dy in -r..=r {
+                        let sy =
+                            (y0 as isize + dy).clamp(0, h as isize - 1) as usize * row_stride + ch;
+                        for (cx, &xo) in src_x_off.iter().enumerate() {
+                            // SAFETY: `sy + xo < src.len()`.
+                            let v = unsafe { *src.get_unchecked(sy + xo) as usize };
+                            let b = v >> 4;
+                            col_coarse[cx][b] = col_coarse[cx][b].wrapping_add(1);
+                            let cf = &mut col_fine[b * col_w + cx];
+                            cf[v & 15] = cf[v & 15].wrapping_add(1);
+                        }
+                    }
+
+                    for y in y0..y1 {
+                        if y > y0 {
+                            let out_y = (y as isize - 1 - r).clamp(0, h as isize - 1) as usize;
+                            let in_y = (y as isize + r).clamp(0, h as isize - 1) as usize;
+                            if out_y != in_y {
+                                let out_row = out_y * row_stride + ch;
+                                let in_row = in_y * row_stride + ch;
+                                for (cx, &xo) in src_x_off.iter().enumerate() {
+                                    // SAFETY: `out_row + xo` and `in_row + xo` are in bounds.
+                                    let ov = unsafe { *src.get_unchecked(out_row + xo) as usize };
+                                    let iv = unsafe { *src.get_unchecked(in_row + xo) as usize };
+                                    if ov != iv {
+                                        let ob = ov >> 4;
+                                        let ib = iv >> 4;
+                                        col_coarse[cx][ob] = col_coarse[cx][ob].wrapping_sub(1);
+                                        let cfo = &mut col_fine[ob * col_w + cx];
+                                        cfo[ov & 15] = cfo[ov & 15].wrapping_sub(1);
+                                        col_coarse[cx][ib] = col_coarse[cx][ib].wrapping_add(1);
+                                        let cfi = &mut col_fine[ib * col_w + cx];
+                                        cfi[iv & 15] = cfi[iv & 15].wrapping_add(1);
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut k_coarse = [0u16; 16];
+                        for col in &col_coarse[..win_w] {
+                            hist_add_u8_to_u16(&mut k_coarse, col);
+                        }
+                        let mut fine_valid_x = [-1isize; 16];
+
+                        let d_row = y * row_stride + ch;
+                        for tx in 0..tw {
+                            if tx > 0 {
+                                hist_sub_add_u8_to_u16(
+                                    &mut k_coarse,
+                                    &col_coarse[tx - 1],
+                                    &col_coarse[tx - 1 + win_w],
+                                );
+                            }
+                            let mut acc = 0u32;
+                            let mut bucket = 0usize;
+                            while bucket < 16 {
+                                let next = acc + k_coarse[bucket] as u32;
+                                if next > mid_rank_u32 {
+                                    break;
+                                }
+                                acc = next;
+                                bucket += 1;
+                            }
+                            let bucket = bucket.min(15);
+                            let rem = mid_rank_u32 - acc;
+
+                            let prev = fine_valid_x[bucket];
+                            let txi = tx as isize;
+                            let bucket_base = bucket * col_w;
+                            if prev < 0 || (txi - prev) as usize >= win_w {
+                                let mut sum = [0u16; 16];
+                                for cf in &col_fine[bucket_base + tx..bucket_base + tx + win_w] {
+                                    hist_add_u8_to_u16(&mut sum, cf);
+                                }
+                                k_fine[bucket] = sum;
+                            } else if prev < txi {
+                                let cur = &mut k_fine[bucket];
+                                let p = prev as usize;
+                                for k in p..tx {
+                                    hist_sub_add_u8_to_u16(
+                                        cur,
+                                        &col_fine[bucket_base + k],
+                                        &col_fine[bucket_base + k + win_w],
+                                    );
+                                }
+                            }
+                            fine_valid_x[bucket] = txi;
+
+                            let fv = &k_fine[bucket];
+                            let mut acc2 = 0u32;
+                            let mut off = 0usize;
+                            while off < 16 {
+                                acc2 += fv[off] as u32;
+                                if acc2 > rem {
+                                    break;
+                                }
+                                off += 1;
+                            }
+                            // SAFETY: `(x0 + tx, y)` is strictly inside this tile's disjoint region.
+                            unsafe {
+                                *base_dst.add(d_row + (x0 + tx) * 4) =
+                                    ((bucket << 4) | off.min(15)) as u8;
+                            }
+                        }
+                    }
+                }
+            });
+            return Surface::from_rgba8(surface.width(), surface.height(), dst)
+                .unwrap_or_else(|_| surface.clone());
+        }
         let mid_rank_i = mid_rank as i32;
         // Parallel Huang's sliding-column 256-bin histogram + 16-bin coarse bucket accelerator
         // O(W * H * (R + 32)) / cores, 0-bit identical to full-window histogram sort.

@@ -121,11 +121,16 @@ use russet_core::Surface;
 /// Preserves alpha channel unchanged; bit-for-bit exact against PS 27.2.0.
 pub fn invert_rgba8(surface: &mut Surface) {
     if surface.pixel_count() >= 4_096 {
-        surface.bytes_mut().par_chunks_exact_mut(4).for_each(|px| {
-            px[0] = 255 - px[0];
-            px[1] = 255 - px[1];
-            px[2] = 255 - px[2];
-        });
+        surface
+            .bytes_mut()
+            .par_chunks_mut(65_536)
+            .for_each(|chunk| {
+                for px in chunk.chunks_exact_mut(4) {
+                    px[0] = 255 - px[0];
+                    px[1] = 255 - px[1];
+                    px[2] = 255 - px[2];
+                }
+            });
     } else {
         for px in surface.bytes_mut().chunks_exact_mut(4) {
             px[0] = 255 - px[0];

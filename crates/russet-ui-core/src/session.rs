@@ -3250,6 +3250,7 @@ impl RussetSession {
         ctx.bg_rgb = self.bg_color;
         ctx.script_path = script_path;
         ctx.host = self.script_host.clone();
+        ctx.engine = Some(Arc::clone(&self.engine));
         let rep = russet_scripting::run_extendscript(source, &mut ctx);
         self.fg_color = ctx.fg_rgb;
         self.bg_color = ctx.bg_rgb;

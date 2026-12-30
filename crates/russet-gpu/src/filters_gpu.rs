@@ -8,6 +8,124 @@
 use bytemuck::{Pod, Zeroable};
 use russet_core::{PixelDepth, Surface};
 use russet_imaging::{gaussian_box_widths, gaussian_half_kernel, SphereMode};
+use std::sync::Mutex;
+
+/// Reusable high-water-mark GPU scratch buffers so repeated filter calls
+/// (Gaussian blur, Unsharp Mask, High Pass, Motion Blur, LUTs) perform zero
+/// 48 MB - 715 MB Metal buffer allocations after the first pass.
+#[derive(Default)]
+struct GpuScratchPool {
+    orig: Option<(u64, wgpu::Buffer)>,
+    buf_a: Option<(u64, wgpu::Buffer)>,
+    buf_b: Option<(u64, wgpu::Buffer)>,
+    readback: Option<(u64, wgpu::Buffer)>,
+}
+
+impl GpuScratchPool {
+    fn ensure_buf<'a>(
+        slot: &'a mut Option<(u64, wgpu::Buffer)>,
+        device: &wgpu::Device,
+        label: &str,
+        needed: u64,
+        usage: wgpu::BufferUsages,
+    ) -> &'a wgpu::Buffer {
+        let aligned = (needed.max(4) + 3) & !3;
+        let need_alloc = match slot {
+            Some((cap, _)) => *cap < aligned,
+            None => true,
+        };
+        if need_alloc {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: aligned,
+                usage,
+                mapped_at_creation: false,
+            });
+            *slot = Some((aligned, buf));
+        }
+        &slot.as_ref().expect("scratch buffer allocated").1
+    }
+
+    fn ensure_all<'a>(
+        &'a mut self,
+        device: &wgpu::Device,
+        orig_bytes: u64,
+        work_bytes: u64,
+        readback_bytes: u64,
+    ) -> (
+        &'a wgpu::Buffer,
+        &'a wgpu::Buffer,
+        &'a wgpu::Buffer,
+        &'a wgpu::Buffer,
+    ) {
+        let orig = Self::ensure_buf(
+            &mut self.orig,
+            device,
+            "russet_scratch_orig",
+            orig_bytes,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        );
+        let buf_a = Self::ensure_buf(
+            &mut self.buf_a,
+            device,
+            "russet_scratch_a",
+            work_bytes,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let buf_b = Self::ensure_buf(
+            &mut self.buf_b,
+            device,
+            "russet_scratch_b",
+            work_bytes,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let readback = Self::ensure_buf(
+            &mut self.readback,
+            device,
+            "russet_scratch_readback",
+            readback_bytes,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
+        (orig, buf_a, buf_b, readback)
+    }
+
+    fn ensure_readback<'a>(&'a mut self, device: &wgpu::Device, needed: u64) -> &'a wgpu::Buffer {
+        Self::ensure_buf(
+            &mut self.readback,
+            device,
+            "russet_scratch_readback",
+            needed,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        )
+    }
+
+    fn ensure_orig_and_readback<'a>(
+        &'a mut self,
+        device: &wgpu::Device,
+        orig_bytes: u64,
+        readback_bytes: u64,
+    ) -> (&'a wgpu::Buffer, &'a wgpu::Buffer) {
+        let orig = Self::ensure_buf(
+            &mut self.orig,
+            device,
+            "russet_scratch_orig",
+            orig_bytes,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        );
+        let readback = Self::ensure_buf(
+            &mut self.readback,
+            device,
+            "russet_scratch_readback",
+            readback_bytes,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
+        (orig, readback)
+    }
+}
 
 /// Matches `struct FilterUniform` in `filter_shaders.wgsl` (128 bytes, 16-byte aligned).
 #[repr(C)]
@@ -42,6 +160,7 @@ pub(crate) struct FilterPipelines {
     twirl_u8: wgpu::ComputePipeline,
     spherize_u8: wgpu::ComputePipeline,
     pinch_u8: wgpu::ComputePipeline,
+    scratch: Mutex<GpuScratchPool>,
 }
 
 /// Builds the exact Adobe ACE sRGB 256-entry `s2l_u8` + 4,097-entry `l2s` float32 table
@@ -277,6 +396,7 @@ impl FilterPipelines {
             dummy_f32,
             dummy_i32,
             ace_srgb_buf,
+            scratch: Mutex::new(GpuScratchPool::default()),
         }
     }
 
@@ -317,25 +437,19 @@ impl FilterPipelines {
         })
     }
 
-    fn submit_and_readback(
-        &self,
+    fn submit_and_readback_into(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mut encoder: wgpu::CommandEncoder,
         out_buf: &wgpu::Buffer,
+        readback: &wgpu::Buffer,
         surface: &mut Surface,
     ) {
         let byte_len = surface.bytes().len() as u64;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("russet_filter_readback"),
-            size: byte_len,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_buffer_to_buffer(out_buf, 0, &readback, 0, byte_len);
+        encoder.copy_buffer_to_buffer(out_buf, 0, readback, 0, byte_len);
         queue.submit(Some(encoder.finish()));
 
-        let slice = readback.slice(..);
+        let slice = readback.slice(0..byte_len);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -347,6 +461,20 @@ impl FilterPipelines {
             drop(mapped);
             readback.unmap();
         }
+    }
+
+    fn submit_and_readback(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: wgpu::CommandEncoder,
+        out_buf: &wgpu::Buffer,
+        surface: &mut Surface,
+    ) {
+        let byte_len = surface.bytes().len() as u64;
+        let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let readback = pool.ensure_readback(device, byte_len);
+        Self::submit_and_readback_into(device, queue, encoder, out_buf, readback, surface);
     }
 
     /// 1. 3-Channel RGB8 LUT (`Levels`, `Curves`, `Color Balance`, `Brightness/Contrast`).
@@ -369,12 +497,10 @@ impl FilterPipelines {
         lut_i32.extend(g_lut.iter().map(|&v| v as i32));
         lut_i32.extend(b_lut.iter().map(|&v| v as i32));
 
-        let dst_buf = create_buffer_with_data(
-            device,
-            "russet_lut_dst",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            surface.bytes(),
-        );
+        let byte_len = surface.bytes().len() as u64;
+        let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let (dst_buf, readback) = pool.ensure_orig_and_readback(device, byte_len, byte_len);
+        queue.write_buffer(dst_buf, 0, surface.bytes());
         let aux_i32 = create_buffer_with_data(
             device,
             "russet_lut_i32",
@@ -386,7 +512,7 @@ impl FilterPipelines {
         let u_buf = create_uniform_buf(device, &u);
         let bg = self.bind(
             device,
-            &dst_buf,
+            dst_buf,
             &self.dummy_u32,
             &self.dummy_f32,
             &aux_i32,
@@ -403,7 +529,7 @@ impl FilterPipelines {
             let (gx, gy) = dispatch_1d_dims(count);
             pass.dispatch_workgroups(gx, gy, 1);
         }
-        self.submit_and_readback(device, queue, encoder, &dst_buf, surface);
+        Self::submit_and_readback_into(device, queue, encoder, dst_buf, readback, surface);
     }
 
     /// 2. Calibrated Vibrance & Saturation (cached ACE sRGB LUTs).
@@ -570,98 +696,10 @@ impl FilterPipelines {
         let h = surface.height() as usize;
         let count = (w * h) as u32;
         let max_binding = device.limits().max_storage_buffer_binding_size as u64;
+        let orig_bytes = surface.bytes().len() as u64;
 
-        let orig_buf = create_buffer_with_data(
-            device,
-            "russet_gauss_orig",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            surface.bytes(),
-        );
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("russet_gauss_chain_enc"),
-        });
-
-        let (final_i32_buf, _keep_alive_a, _keep_alive_k, _keep_bgs, _keep_us) = if radius <= 2.0 {
-            let buf_bytes = (w * h * 16) as u64;
-            if buf_bytes > max_binding {
-                return false;
-            }
-            let buf_a = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("russet_fir_a"),
-                size: buf_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let buf_b = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("russet_fir_b"),
-                size: buf_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let (half, sum) = gaussian_half_kernel(radius);
-            let rad = half.len() - 1;
-            let mut full = vec![0i32; 2 * rad + 1];
-            for i in 0..=rad {
-                full[rad + i] = half[i];
-                full[rad - i] = half[i];
-            }
-            let k_buf = create_buffer_with_data(
-                device,
-                "russet_fir_kernel",
-                wgpu::BufferUsages::STORAGE,
-                bytemuck::cast_slice(&full),
-            );
-
-            let mut u_pad = FilterUniform::zeroed();
-            u_pad.i[0] = w as i32;
-            u_pad.i[1] = h as i32;
-            u_pad.i[2] = 0;
-            u_pad.i[3] = w as i32;
-            u_pad.i[4] = h as i32;
-            u_pad.i[5] = 0;
-            let ub_pad = create_uniform_buf(device, &u_pad);
-            let bg_pad = self.bind(
-                device,
-                &buf_a,
-                &orig_buf,
-                &self.dummy_f32,
-                &self.dummy_i32,
-                &ub_pad,
-            );
-
-            let mut u_fir = FilterUniform::zeroed();
-            u_fir.i[0] = w as i32;
-            u_fir.i[1] = h as i32;
-            u_fir.i[2] = rad as i32;
-            u_fir.i[3] = sum;
-            u_fir.i[4] = sum / 2;
-            let ub_fir = create_uniform_buf(device, &u_fir);
-            let bg_h = self.bind(device, &buf_b, &buf_a, &self.dummy_f32, &k_buf, &ub_fir);
-            let bg_v = self.bind(device, &buf_a, &buf_b, &self.dummy_f32, &k_buf, &ub_fir);
-
-            let (gx, gy) = dispatch_2d_dims(w as u32, h as u32);
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                pass.set_pipeline(&self.pad_u8_to_i32);
-                pass.set_bind_group(0, &bg_pad, &[]);
-                pass.dispatch_workgroups(gx, gy, 1);
-
-                pass.set_pipeline(&self.fir_h_i32);
-                pass.set_bind_group(0, &bg_h, &[]);
-                pass.dispatch_workgroups(gx, gy, 1);
-
-                pass.set_pipeline(&self.fir_v_i32);
-                pass.set_bind_group(0, &bg_v, &[]);
-                pass.dispatch_workgroups(gx, gy, 1);
-            }
-            (
-                buf_a,
-                buf_b,
-                Some(k_buf),
-                vec![bg_pad, bg_h, bg_v],
-                vec![ub_pad, ub_fir],
-            )
+        let (work_bytes, box_widths) = if radius <= 2.0 {
+            ((w * h * 16) as u64, None)
         } else {
             let widths = if radius <= 40.0 {
                 gaussian_box_widths(radius)
@@ -670,110 +708,185 @@ impl FilterPipelines {
                 vec![bw, bw, bw]
             };
             let pad: usize = widths.iter().map(|&bw| bw / 2).sum();
-            let mut cur_w = w + 2 * pad;
-            let mut cur_h = h + 2 * pad;
-            let buf_bytes = (cur_w * cur_h * 16) as u64;
-            if buf_bytes > max_binding {
-                return false;
-            }
-            let buf_a = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("russet_box_a"),
-                size: buf_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let buf_b = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("russet_box_b"),
-                size: buf_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
+            let cur_w = w + 2 * pad;
+            let cur_h = h + 2 * pad;
+            (
+                (cur_w * cur_h * 16) as u64,
+                Some((widths, pad, cur_w, cur_h)),
+            )
+        };
+        if work_bytes > max_binding || orig_bytes > max_binding {
+            return false;
+        }
 
-            let mut bgs = Vec::with_capacity(1 + widths.len() * 2);
-            let mut us = Vec::with_capacity(1 + widths.len() * 2);
+        let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let (orig_buf, buf_a, buf_b, readback) =
+            pool.ensure_all(device, orig_bytes, work_bytes, orig_bytes);
+        queue.write_buffer(orig_buf, 0, surface.bytes());
 
-            let mut u_pad = FilterUniform::zeroed();
-            u_pad.i[0] = w as i32;
-            u_pad.i[1] = h as i32;
-            u_pad.i[2] = pad as i32;
-            u_pad.i[3] = cur_w as i32;
-            u_pad.i[4] = cur_h as i32;
-            u_pad.i[5] = 0;
-            let ub_pad = create_uniform_buf(device, &u_pad);
-            let bg_pad = self.bind(
-                device,
-                &buf_a,
-                &orig_buf,
-                &self.dummy_f32,
-                &self.dummy_i32,
-                &ub_pad,
-            );
-            us.push(ub_pad);
-            bgs.push(bg_pad);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("russet_gauss_chain_enc"),
+        });
 
-            let mut dispatches = Vec::with_capacity(1 + widths.len() * 2);
-            dispatches.push((0usize, dispatch_2d_dims(cur_w as u32, cur_h as u32)));
+        let (_keep_alive_k, _keep_bgs, _keep_us) =
+            if let Some((widths, pad, mut cur_w, mut cur_h)) = box_widths {
+                let mut bgs = Vec::with_capacity(1 + widths.len() * 2);
+                let mut us = Vec::with_capacity(1 + widths.len() * 2);
 
-            for &bw in &widths {
-                let next_w = cur_w - (bw - 1);
-                let mut uh = FilterUniform::zeroed();
-                uh.i[0] = cur_w as i32;
-                uh.i[1] = next_w as i32;
-                uh.i[2] = cur_h as i32;
-                uh.i[3] = bw as i32;
-                let ub_h = create_uniform_buf(device, &uh);
-                let bg_h = self.bind(
+                let mut u_pad = FilterUniform::zeroed();
+                u_pad.i[0] = w as i32;
+                u_pad.i[1] = h as i32;
+                u_pad.i[2] = pad as i32;
+                u_pad.i[3] = cur_w as i32;
+                u_pad.i[4] = cur_h as i32;
+                u_pad.i[5] = 0;
+                let ub_pad = create_uniform_buf(device, &u_pad);
+                let bg_pad = self.bind(
                     device,
-                    &buf_b,
-                    &buf_a,
+                    buf_a,
+                    orig_buf,
                     &self.dummy_f32,
                     &self.dummy_i32,
-                    &ub_h,
+                    &ub_pad,
                 );
-                us.push(ub_h);
-                bgs.push(bg_h);
-                dispatches.push((1usize, dispatch_2d_dims(next_w as u32, cur_h as u32)));
+                us.push(ub_pad);
+                bgs.push(bg_pad);
 
-                let next_h = cur_h - (bw - 1);
-                let denom = (bw * bw) as i32;
-                let mut uv = FilterUniform::zeroed();
-                uv.i[0] = next_w as i32;
-                uv.i[1] = cur_h as i32;
-                uv.i[2] = next_h as i32;
-                uv.i[3] = bw as i32;
-                uv.i[4] = denom;
-                uv.i[5] = denom / 2;
-                let ub_v = create_uniform_buf(device, &uv);
-                let bg_v = self.bind(
-                    device,
-                    &buf_a,
-                    &buf_b,
-                    &self.dummy_f32,
-                    &self.dummy_i32,
-                    &ub_v,
-                );
-                us.push(ub_v);
-                bgs.push(bg_v);
-                dispatches.push((2usize, dispatch_2d_dims(next_w as u32, next_h as u32)));
+                let mut dispatches = Vec::with_capacity(1 + widths.len() * 2);
+                dispatches.push((0usize, dispatch_2d_dims(cur_w as u32, cur_h as u32)));
 
-                cur_w = next_w;
-                cur_h = next_h;
-            }
+                const BOX_CHUNK: usize = 256;
+                for &bw in &widths {
+                    let next_w = cur_w - (bw - 1);
+                    let mut uh = FilterUniform::zeroed();
+                    uh.i[0] = cur_w as i32;
+                    uh.i[1] = next_w as i32;
+                    uh.i[2] = cur_h as i32;
+                    uh.i[3] = bw as i32;
+                    uh.i[4] = BOX_CHUNK as i32;
+                    let ub_h = create_uniform_buf(device, &uh);
+                    let bg_h = self.bind(
+                        device,
+                        buf_b,
+                        buf_a,
+                        &self.dummy_f32,
+                        &self.dummy_i32,
+                        &ub_h,
+                    );
+                    us.push(ub_h);
+                    bgs.push(bg_h);
+                    dispatches.push((
+                        1usize,
+                        (next_w.div_ceil(BOX_CHUNK) as u32, cur_h.div_ceil(64) as u32),
+                    ));
 
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                for (idx, &(kind, (gx, gy))) in dispatches.iter().enumerate() {
-                    match kind {
-                        0 => pass.set_pipeline(&self.pad_u8_to_i32),
-                        1 => pass.set_pipeline(&self.box_h_i32),
-                        _ => pass.set_pipeline(&self.box_v_i32_div),
+                    let next_h = cur_h - (bw - 1);
+                    let denom = (bw * bw) as i32;
+                    let mut uv = FilterUniform::zeroed();
+                    uv.i[0] = next_w as i32;
+                    uv.i[1] = cur_h as i32;
+                    uv.i[2] = next_h as i32;
+                    uv.i[3] = bw as i32;
+                    uv.i[4] = denom;
+                    uv.i[5] = denom / 2;
+                    uv.i[6] = BOX_CHUNK as i32;
+                    let ub_v = create_uniform_buf(device, &uv);
+                    let bg_v = self.bind(
+                        device,
+                        buf_a,
+                        buf_b,
+                        &self.dummy_f32,
+                        &self.dummy_i32,
+                        &ub_v,
+                    );
+                    us.push(ub_v);
+                    bgs.push(bg_v);
+                    dispatches.push((
+                        2usize,
+                        (
+                            next_w.div_ceil(64) as u32,
+                            next_h.div_ceil(BOX_CHUNK) as u32,
+                        ),
+                    ));
+
+                    cur_w = next_w;
+                    cur_h = next_h;
+                }
+
+                {
+                    let mut pass =
+                        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    for (idx, &(kind, (gx, gy))) in dispatches.iter().enumerate() {
+                        match kind {
+                            0 => pass.set_pipeline(&self.pad_u8_to_i32),
+                            1 => pass.set_pipeline(&self.box_h_i32),
+                            _ => pass.set_pipeline(&self.box_v_i32_div),
+                        }
+                        pass.set_bind_group(0, &bgs[idx], &[]);
+                        pass.dispatch_workgroups(gx, gy, 1);
                     }
-                    pass.set_bind_group(0, &bgs[idx], &[]);
+                }
+                (None, bgs, us)
+            } else {
+                let (half, sum) = gaussian_half_kernel(radius);
+                let rad = half.len() - 1;
+                let mut full = vec![0i32; 2 * rad + 1];
+                for i in 0..=rad {
+                    full[rad + i] = half[i];
+                    full[rad - i] = half[i];
+                }
+                let k_buf = create_buffer_with_data(
+                    device,
+                    "russet_fir_kernel",
+                    wgpu::BufferUsages::STORAGE,
+                    bytemuck::cast_slice(&full),
+                );
+
+                let mut u_pad = FilterUniform::zeroed();
+                u_pad.i[0] = w as i32;
+                u_pad.i[1] = h as i32;
+                u_pad.i[2] = 0;
+                u_pad.i[3] = w as i32;
+                u_pad.i[4] = h as i32;
+                u_pad.i[5] = 0;
+                let ub_pad = create_uniform_buf(device, &u_pad);
+                let bg_pad = self.bind(
+                    device,
+                    buf_a,
+                    orig_buf,
+                    &self.dummy_f32,
+                    &self.dummy_i32,
+                    &ub_pad,
+                );
+
+                let mut u_fir = FilterUniform::zeroed();
+                u_fir.i[0] = w as i32;
+                u_fir.i[1] = h as i32;
+                u_fir.i[2] = rad as i32;
+                u_fir.i[3] = sum;
+                u_fir.i[4] = sum / 2;
+                let ub_fir = create_uniform_buf(device, &u_fir);
+                let bg_h = self.bind(device, buf_b, buf_a, &self.dummy_f32, &k_buf, &ub_fir);
+                let bg_v = self.bind(device, buf_a, buf_b, &self.dummy_f32, &k_buf, &ub_fir);
+
+                let (gx, gy) = dispatch_2d_dims(w as u32, h as u32);
+                {
+                    let mut pass =
+                        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    pass.set_pipeline(&self.pad_u8_to_i32);
+                    pass.set_bind_group(0, &bg_pad, &[]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+
+                    pass.set_pipeline(&self.fir_h_i32);
+                    pass.set_bind_group(0, &bg_h, &[]);
+                    pass.dispatch_workgroups(gx, gy, 1);
+
+                    pass.set_pipeline(&self.fir_v_i32);
+                    pass.set_bind_group(0, &bg_v, &[]);
                     pass.dispatch_workgroups(gx, gy, 1);
                 }
-            }
-            (buf_a, buf_b, None, bgs, us)
-        };
+                (Some(k_buf), vec![bg_pad, bg_h, bg_v], vec![ub_pad, ub_fir])
+            };
 
         let mut u_fin = FilterUniform::zeroed();
         let (fin_pipeline, fin_dims) = match mode {
@@ -797,8 +910,8 @@ impl FilterPipelines {
         let ub_fin = create_uniform_buf(device, &u_fin);
         let bg_fin = self.bind(
             device,
-            &orig_buf,
-            &final_i32_buf,
+            orig_buf,
+            buf_a,
             &self.dummy_f32,
             &self.dummy_i32,
             &ub_fin,
@@ -810,7 +923,7 @@ impl FilterPipelines {
             pass.dispatch_workgroups(fin_dims.0, fin_dims.1, 1);
         }
 
-        self.submit_and_readback(device, queue, encoder, &orig_buf, surface);
+        Self::submit_and_readback_into(device, queue, encoder, orig_buf, readback, surface);
         true
     }
 
@@ -941,24 +1054,11 @@ impl FilterPipelines {
             return;
         }
 
-        let orig_buf = create_buffer_with_data(
-            device,
-            "russet_mb_orig",
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            surface.bytes(),
-        );
-        let buf_a = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("russet_mb_a"),
-            size: max_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let buf_b = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("russet_mb_b"),
-            size: max_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
+        let orig_bytes = surface.bytes().len() as u64;
+        let mut pool = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let (orig_buf, buf_a, buf_b, readback) =
+            pool.ensure_all(device, orig_bytes, max_bytes, orig_bytes);
+        queue.write_buffer(orig_buf, 0, surface.bytes());
 
         let mut u_pad = FilterUniform::zeroed();
         u_pad.i[0] = w as i32;
@@ -970,8 +1070,8 @@ impl FilterPipelines {
         let ub_pad = create_uniform_buf(device, &u_pad);
         let bg_pad = self.bind(
             device,
-            &buf_a,
-            &orig_buf,
+            buf_a,
+            orig_buf,
             &self.dummy_f32,
             &self.dummy_i32,
             &ub_pad,
@@ -987,6 +1087,7 @@ impl FilterPipelines {
             label: Some("russet_mb_enc"),
         });
 
+        const MB_BOX_CHUNK: usize = 256;
         if !is_oblique {
             let mut u_box = FilterUniform::zeroed();
             u_box.i[0] = w as i32;
@@ -995,24 +1096,26 @@ impl FilterPipelines {
             u_box.i[3] = right;
             u_box.i[4] = taps;
             u_box.i[5] = bias;
+            u_box.i[6] = MB_BOX_CHUNK as i32;
             let ub_box = create_uniform_buf(device, &u_box);
             let bg_box = self.bind(
                 device,
-                &buf_b,
-                &buf_a,
+                buf_b,
+                buf_a,
                 &self.dummy_f32,
                 &self.dummy_i32,
                 &ub_box,
             );
             let bg_pack = self.bind(
                 device,
-                &orig_buf,
-                &buf_b,
+                orig_buf,
+                buf_b,
                 &self.dummy_f32,
                 &self.dummy_i32,
                 &ub_pack,
             );
             let (gx, gy) = dispatch_2d_dims(w as u32, h as u32);
+            let (mb_gx, mb_gy) = (w.div_ceil(MB_BOX_CHUNK) as u32, h.div_ceil(64) as u32);
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 pass.set_pipeline(&self.pad_u8_to_i32);
@@ -1021,7 +1124,7 @@ impl FilterPipelines {
 
                 pass.set_pipeline(&self.motion_blur_box_h_i32);
                 pass.set_bind_group(0, &bg_box, &[]);
-                pass.dispatch_workgroups(gx, gy, 1);
+                pass.dispatch_workgroups(mb_gx, mb_gy, 1);
 
                 pass.set_pipeline(&self.i32_to_u8);
                 pass.set_bind_group(0, &bg_pack, &[]);
@@ -1046,14 +1149,7 @@ impl FilterPipelines {
             u_sh1.i[4] = 255;
             u_sh1.f[0] = -1.0;
             let ub_sh1 = create_uniform_buf(device, &u_sh1);
-            let bg_sh1 = self.bind(
-                device,
-                &buf_b,
-                &buf_a,
-                &shifts_buf,
-                &self.dummy_i32,
-                &ub_sh1,
-            );
+            let bg_sh1 = self.bind(device, buf_b, buf_a, &shifts_buf, &self.dummy_i32, &ub_sh1);
 
             let mut u_box = FilterUniform::zeroed();
             u_box.i[0] = w as i32;
@@ -1062,11 +1158,12 @@ impl FilterPipelines {
             u_box.i[3] = right;
             u_box.i[4] = taps;
             u_box.i[5] = bias;
+            u_box.i[6] = MB_BOX_CHUNK as i32;
             let ub_box = create_uniform_buf(device, &u_box);
             let bg_box = self.bind(
                 device,
-                &buf_a,
-                &buf_b,
+                buf_a,
+                buf_b,
                 &self.dummy_f32,
                 &self.dummy_i32,
                 &ub_box,
@@ -1080,19 +1177,12 @@ impl FilterPipelines {
             u_sh2.i[4] = 255;
             u_sh2.f[0] = 1.0;
             let ub_sh2 = create_uniform_buf(device, &u_sh2);
-            let bg_sh2 = self.bind(
-                device,
-                &buf_b,
-                &buf_a,
-                &shifts_buf,
-                &self.dummy_i32,
-                &ub_sh2,
-            );
+            let bg_sh2 = self.bind(device, buf_b, buf_a, &shifts_buf, &self.dummy_i32, &ub_sh2);
 
             let bg_pack = self.bind(
                 device,
-                &orig_buf,
-                &buf_b,
+                orig_buf,
+                buf_b,
                 &self.dummy_f32,
                 &self.dummy_i32,
                 &ub_pack,
@@ -1100,6 +1190,7 @@ impl FilterPipelines {
 
             let (gx, gy) = dispatch_2d_dims(w as u32, h as u32);
             let (gx_s, gy_s) = dispatch_2d_dims(w as u32, hs as u32);
+            let (mb_gx, mb_gy) = (w.div_ceil(MB_BOX_CHUNK) as u32, hs.div_ceil(64) as u32);
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 pass.set_pipeline(&self.pad_u8_to_i32);
@@ -1112,7 +1203,7 @@ impl FilterPipelines {
 
                 pass.set_pipeline(&self.motion_blur_box_h_i32);
                 pass.set_bind_group(0, &bg_box, &[]);
-                pass.dispatch_workgroups(gx_s, gy_s, 1);
+                pass.dispatch_workgroups(mb_gx, mb_gy, 1);
 
                 pass.set_pipeline(&self.motion_blur_v_shear_i32);
                 pass.set_bind_group(0, &bg_sh2, &[]);
@@ -1124,7 +1215,7 @@ impl FilterPipelines {
             }
         }
 
-        self.submit_and_readback(device, queue, encoder, &orig_buf, surface);
+        Self::submit_and_readback_into(device, queue, encoder, orig_buf, readback, surface);
     }
 
     /// 8. Bilateral Surface Blur (`radius` px, `threshold` 1..=255).
