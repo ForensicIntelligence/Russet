@@ -362,27 +362,20 @@ fn open_external_files_from_macos(paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
+    dismiss_splash_now();
     let handled = with_mac_app(|app| {
-        let mut opened_any = false;
         for p in &paths {
-            if is_extendscript_path(p) {
-                let hints = app.session.run_extendscript_file(p);
-                app.apply_hints(hints);
-                opened_any = true;
-            } else if app.session.open_file(p).is_ok() {
-                opened_any = true;
-            }
+            let hints = app.session.open_any_external_file(p);
+            app.apply_hints(hints);
         }
-        if opened_any {
-            if !app.session.tabs.is_empty() {
-                app.session.set_home_visible(false);
-            }
-            app.sync_floating_windows();
-            app.refresh_chrome();
-            app.invalidate_all_canvases();
-            app.main_window.makeKeyAndOrderFront(None);
-            app.restore_active_canvas_focus();
+        if !app.session.tabs.is_empty() {
+            app.session.set_home_visible(false);
         }
+        app.sync_floating_windows();
+        app.refresh_chrome();
+        app.invalidate_all_canvases();
+        app.main_window.makeKeyAndOrderFront(None);
+        app.restore_active_canvas_focus();
         true
     })
     .unwrap_or(false);

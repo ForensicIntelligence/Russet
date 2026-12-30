@@ -859,6 +859,198 @@ impl RussetSession {
         self.active_tab
     }
 
+    /// Unified file opener for Desktop/Dock icon drag-and-drop, Finder Open With, CLI args,
+    /// and File > Open: routes documents, images, RAW, scripts (.jsx/.js/.jsxbin), actions (.atn),
+    /// plugins (.8bf/.plugin/.ccx/manifest.json), presets (.aco/.ase/.acb/.abr/.grd/.pat),
+    /// 3D LUTs (.cube/.3dl/.look/.csp), and ICC profiles (.icc/.icm).
+    pub fn open_any_external_file(&mut self, path: &Path) -> UpdateHints {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+
+        match ext.as_str() {
+            "jsx" | "jsxbin" | "js" => return self.run_extendscript_file(path),
+            "atn" => return self.actions_load_atn_file(path),
+            "8bf" | "plugin" | "ccx" => return self.load_and_run_plugin_file(path),
+            "json" if file_name.eq_ignore_ascii_case("manifest.json") => {
+                return self.load_and_run_plugin_file(path);
+            }
+            "aco" => {
+                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+                    russet_io::decode_aco(&b).map_err(|e| format!("{e}"))
+                }) {
+                    Ok(swatches) => {
+                        if let Some(first) = swatches.first() {
+                            self.fg_color = first.rgb;
+                        }
+                        self.status_message =
+                            format!("Loaded {} swatch(es) from {file_name}", swatches.len());
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to load {file_name}: {e}");
+                    }
+                }
+                return UpdateHints::all();
+            }
+            "ase" => {
+                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+                    russet_io::decode_ase(&b).map_err(|e| format!("{e}"))
+                }) {
+                    Ok(swatches) => {
+                        if let Some(first) = swatches.first() {
+                            self.fg_color = first.rgb;
+                        }
+                        self.status_message =
+                            format!("Loaded {} swatch(es) from {file_name}", swatches.len());
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to load {file_name}: {e}");
+                    }
+                }
+                return UpdateHints::all();
+            }
+            "acb" => {
+                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+                    russet_io::presets::decode_acb(&b).map_err(|e| format!("{e}"))
+                }) {
+                    Ok(book) => {
+                        if let Some(first) = book.entries.first() {
+                            self.fg_color = first.rgb;
+                        }
+                        self.status_message = format!(
+                            "Loaded Color Book '{}' ({} colors)",
+                            book.title,
+                            book.entries.len()
+                        );
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to load {file_name}: {e}");
+                    }
+                }
+                return UpdateHints::all();
+            }
+            "abr" => {
+                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+                    russet_io::decode_abr(&b).map_err(|e| format!("{e}"))
+                }) {
+                    Ok(brushes) => {
+                        if let Some(first) = brushes.first() {
+                            self.brush.size = first.diameter.clamp(1.0, 2000.0);
+                            self.brush.hardness = first.hardness.clamp(0.0, 1.0);
+                        }
+                        self.status_message =
+                            format!("Loaded {} brush(es) from {file_name}", brushes.len());
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to load {file_name}: {e}");
+                    }
+                }
+                return UpdateHints::all();
+            }
+            "grd" => {
+                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+                    russet_io::decode_grd(&b).map_err(|e| format!("{e}"))
+                }) {
+                    Ok(grads) => {
+                        self.status_message =
+                            format!("Loaded {} gradient(s) from {file_name}", grads.len());
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to load {file_name}: {e}");
+                    }
+                }
+                return UpdateHints::all();
+            }
+            "pat" => {
+                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+                    russet_io::decode_pat(&b).map_err(|e| format!("{e}"))
+                }) {
+                    Ok(pats) => {
+                        self.status_message =
+                            format!("Loaded {} pattern(s) from {file_name}", pats.len());
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to load {file_name}: {e}");
+                    }
+                }
+                return UpdateHints::all();
+            }
+            "cube" | "3dl" | "look" | "csp" => {
+                match std::fs::read_to_string(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|txt| {
+                        russet_io::parse_lut_auto(&txt, &file_name).map_err(|e| format!("{e}"))
+                    }) {
+                    Ok(lut) => {
+                        let title = lut.title().to_string();
+                        let gsz = lut.grid_size();
+                        let tab_idx = self.active_tab;
+                        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                            let active_id = tab.doc.active_layer_id;
+                            let target_id = active_id.or_else(|| tab.doc.layers.first().map(|l| l.id));
+                            if let Some(layer) = target_id.and_then(|id| tab.doc.layer_mut(id)) {
+                                if let LayerContent::Raster(ref mut surf_arc) = layer.content {
+                                    let surf = Arc::make_mut(surf_arc);
+                                    russet_io::apply_color_lut(surf, &lut, 1.0);
+                                    tab.commit_state(format!("Apply 3D LUT: {title}"));
+                                    self.status_message =
+                                        format!("Applied 3D LUT '{title}' ({gsz}^3)");
+                                } else {
+                                    self.status_message = format!(
+                                        "Loaded 3D LUT '{title}' ({gsz}^3); select a raster layer to apply"
+                                    );
+                                }
+                            }
+                        } else {
+                            self.status_message = format!(
+                                "Validated 3D LUT '{title}' ({gsz}^3); open an image to apply"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to load LUT {file_name}: {e}");
+                    }
+                }
+                return UpdateHints::all();
+            }
+            "icc" | "icm" => {
+                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+                    russet_io::parse_icc_profile(&b, None)
+                        .map(|p| (b, p))
+                        .map_err(|e| format!("{e}"))
+                }) {
+                    Ok((bytes, prof)) => {
+                        let desc = prof
+                            .description
+                            .clone()
+                            .unwrap_or_else(|| file_name.clone());
+                        if let Some(tab) = self.active_tab_mut() {
+                            tab.doc.icc_profile = Some(Arc::new(bytes));
+                            tab.commit_state(format!("Assign ICC Profile: {desc}"));
+                        }
+                        self.status_message = format!("Loaded ICC color profile '{desc}'");
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to load ICC profile {file_name}: {e}");
+                    }
+                }
+                return UpdateHints::all();
+            }
+            _ => {}
+        }
+
+        if let Err(e) = self.open_file(path) {
+            self.status_message = format!("Failed to open {file_name}: {e}");
+        }
+        UpdateHints::all()
+    }
+
     pub fn open_file(&mut self, path: &Path) -> Result<usize, String> {
         let doc = open_document(path).map_err(|e| format!("{e}"))?;
         let (w, h) = (doc.width, doc.height);
