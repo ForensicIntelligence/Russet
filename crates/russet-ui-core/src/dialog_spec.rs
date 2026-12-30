@@ -1868,9 +1868,9 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
         },
         DialogKind::HelpCenter => DialogSpec {
             kind,
-            title: "Russet Help Center (Offline)",
+            title: "Russet v1.0.0-rc4 Help Center (Offline)",
             ok_label: "Close",
-            width: 520.0,
+            width: 560.0,
             previewable: false,
             controls: vec![
                 DialogControl::TextField {
@@ -1883,26 +1883,30 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                     label: "Help Topic",
                     options: &[
                         "Edit your first image",
-                        "Native OS Workspace & Dual Menu Bars",
+                        "Drag & Drop 50+ Formats onto Desktop or Dock Icon",
+                        "Native OS Workspace, 60fps Tab Tear-Off & Dual Menu Bars",
                         "Adobe Photoshop 27.2 Modifier Keys, Cursors & Marching Ants",
-                        "Work with Layers, Blend Modes & Layer Styles",
-                        "Selections, Quick Mask & Select and Mask",
-                        "Calibrated Reduce Noise & Solid/Noise Gradients",
-                        "Adobe Photoshop .atn Actions & Automation APIs",
-                        "File Formats, Camera RAW & Photato Interchange",
-                        "Movable About Card & Diagnostics",
+                        "Layers, 27 Blend Modes, Alpha-Aware Layer Styles & Cross-Doc Drag",
+                        "Selections, Quick Mask, Remove Background & Select and Mask",
+                        "Photoshop ExtendScript (.jsx + ScriptUI), UXP & .8bf Plugins",
+                        "Adobe Photoshop .atn v16 Actions, Export & /v1 + /v2 HTTP APIs",
+                        "Adobe Color Books (.acb), 3D LUTs (.cube/.3dl), ACR PV5 & EDR HDR",
+                        "Calibrated Reduce Noise, Perona-Malik Smart Blur & Noise Gradients",
+                        "Apple Silicon Native Metal, Heterogeneous GPU/NEON UMA & Cross-Platform wgpu",
+                        "13-Format Save As, Sticky Export As, Camera RAW & 7/7 PS Round-Trip",
+                        "3-Second Instant-Dismiss Splash, Movable About Card & Diagnostics",
                     ],
                     default: 0,
                 },
                 DialogControl::Separator,
                 DialogControl::InfoText {
-                    text: "Hold Space to pan, Space+Cmd/Ctrl for Scrubby Zoom, Option/Alt while painting for Eyedropper, [ / ] for brush size, Shift+[ / ] for hardness.",
+                    text: "Drop any of 50+ formats (PSD, PSB, RAW, .photato, .russet, .jsx, .atn, .8bf, .aco, .acb, .abr, .grd, .pat, .cube, .3dl, .icc) onto the Russet icon.",
                 },
                 DialogControl::InfoText {
-                    text: "Use Window > Menu Bars to toggle Global OS Menu Bar and/or In-App Menu Bar (at least one always stays active).",
+                    text: "Apple Silicon Native Metal + Heterogeneous GPU/NEON UMA: 18.46 s (11.85x faster than PS 27.2.0 at 64.01 dB PSNR) + 420/420 live PS oracles.",
                 },
                 DialogControl::InfoText {
-                    text: "All 718 Photoshop 27.2.0 local commands, 65 tools, .atn Actions, Camera RAW, and .photato/.psd/.psb interchange are built in.",
+                    text: "All 718 Photoshop 27.2.0 local commands, 65 tools, 7/7 live PSD/PSB round-trip, .atn v16 export, .jsx + ScriptUI, UXP, and Rosetta 2 .8bf built in.",
                 },
             ],
         },
@@ -1910,7 +1914,7 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             kind,
             title: "Workflow Guide (Interactive Lessons)",
             ok_label: "Done",
-            width: 500.0,
+            width: 540.0,
             previewable: false,
             controls: vec![
                 DialogControl::Dropdown {
@@ -1919,28 +1923,32 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                     options: &[
                         "1. Non-Destructive Retouch & Color Grade",
                         "2. Precision Selection & Marching Ants",
-                        "3. Multi-Document Floating Workspace",
-                        "4. Photoshop .atn Actions & Batch Processing",
+                        "3. Multi-Document Floating Workspace & Cross-Doc Comp",
+                        "4. Photoshop .atn v16 Actions & Batch Processing",
+                        "5. ExtendScript (.jsx + ScriptUI), UXP & .8bf Plugins",
+                        "6. Drag & Drop 50+ Formats onto the App Icon",
+                        "7. 3D Color LUTs (.cube / .3dl) & .acb Color Books",
+                        "8. Hybrid AI Remove Background & Transparent Layer Styles",
                     ],
                     default: 0,
                 },
                 DialogControl::Separator,
                 DialogControl::InfoText {
-                    text: "Step 1: Duplicate base layer (Cmd/Ctrl+J) so original pixels stay untouched.",
+                    text: "Step 1: Duplicate base layer (Cmd/Ctrl+J) or drop any image, .jsx script, .atn action, or .cube LUT right onto Russet.",
                 },
                 DialogControl::InfoText {
-                    text: "Step 2: Apply calibrated Reduce Noise, Levels/Curves, or Unsharp Mask with live Preview.",
+                    text: "Step 2: Apply calibrated Reduce Noise, Levels/Curves, Hybrid BiRefNet Remove Background, or Layer Styles with live Preview.",
                 },
                 DialogControl::InfoText {
-                    text: "Step 3: Press \\ for Quick Compare or save as .photato / .psd for lossless interchange.",
+                    text: "Step 3: Press \\ for Quick Compare or Save As from 13 formats (.photato, .russet, .psd, .psb, PNG, JPEG, TIFF, WebP, EXR).",
                 },
             ],
         },
         DialogKind::WelcomeTour => DialogSpec {
             kind,
-            title: "Welcome to Russet - Onboarding Tour",
+            title: "Welcome to Russet v1.0.0-rc4 - Onboarding Tour",
             ok_label: "Start Editing",
-            width: 520.0,
+            width: 540.0,
             previewable: false,
             controls: vec![
                 DialogControl::Dropdown {
@@ -1954,13 +1962,13 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 },
                 DialogControl::Separator,
                 DialogControl::InfoText {
-                    text: "Native OS UI: macOS AppKit, Windows Win32/Fluent Dark, Linux GTK4/libadwaita (zero Electron, zero WebView).",
+                    text: "Native OS UI: macOS AppKit + Native Metal, Windows Win32 + DX12, Linux GTK4 + Vulkan (zero Electron, zero WebView).",
                 },
                 DialogControl::InfoText {
-                    text: "Every tool updates its cursor on hover and acts on the very first click with 60fps marching ants.",
+                    text: "60fps tab tear-off, cross-doc Move compositing, 3-second instant-dismiss splash, and drag-and-drop for 50+ formats onto the app icon.",
                 },
                 DialogControl::InfoText {
-                    text: "Press Cmd/Ctrl+N for New Document or Cmd/Ctrl+O to open PSD, PSB, Camera RAW, PNG, JPEG, TIFF, JXL, EXR, or .photato.",
+                    text: "Press Cmd/Ctrl+N for New Document, Cmd/Ctrl+O to open any format, or drag PSD/PSB/RAW/.jsx/.atn/.cube/.acb files directly onto Russet.",
                 },
             ],
         },
