@@ -412,7 +412,7 @@ pub fn close_about_panel_safe() {
     }
 }
 
-const SPLASH_FADE_DURATION_SECS: f64 = 1.5;
+const SPLASH_PERSIST_DURATION_SECS: f64 = 3.0;
 
 /// Immediately dismisses the startup splash (e.g. on any keystroke, click, or tap), never quitting.
 pub fn dismiss_splash_now() {
@@ -2985,17 +2985,14 @@ impl MacAppState {
     }
 
     pub fn tick_splash_fade(&mut self) -> Option<(Retained<RussetAboutPanel>, Retained<NSWindow>)> {
-        let panel = self.splash_panel.as_ref()?;
+        let _panel = self.splash_panel.as_ref()?;
         if self.splash_fade_started.is_none() {
             if let Some(ready_at) = self.splash_ready_at {
                 self.splash_fade_started = Some(ready_at);
             }
         }
         if let Some(t0) = self.splash_fade_started {
-            let p = (t0.elapsed().as_secs_f64() / SPLASH_FADE_DURATION_SECS).clamp(0.0, 1.0);
-            let alpha = 1.0 - p;
-            panel.setAlphaValue(alpha);
-            if p >= 1.0 {
+            if t0.elapsed().as_secs_f64() >= SPLASH_PERSIST_DURATION_SECS {
                 self.splash_ready_at = None;
                 self.splash_fade_started = None;
                 return self

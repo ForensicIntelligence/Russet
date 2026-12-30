@@ -2772,20 +2772,17 @@ unsafe extern "system" fn main_wnd_proc(
             } else if wparam.0 == TIMER_SPLASH {
                 let mut destroy_splash: Option<HWND> = None;
                 with_win_app(|app| {
-                    let Some(sh) = app.splash_hwnd else {
+                    if app.splash_hwnd.is_none() {
                         let _ = KillTimer(hwnd, TIMER_SPLASH);
                         return;
-                    };
+                    }
                     if app.splash_fade_started.is_none() {
                         if let Some(ready_at) = app.splash_ready_at {
                             app.splash_fade_started = Some(ready_at);
                         }
                     }
                     if let Some(t0) = app.splash_fade_started {
-                        let p = (t0.elapsed().as_secs_f64() / 1.5).clamp(0.0, 1.0);
-                        let alpha = ((1.0 - p) * 255.0).round() as u8;
-                        let _ = SetLayeredWindowAttributes(sh, COLORREF(0), alpha, LWA_ALPHA);
-                        if p >= 1.0 {
+                        if t0.elapsed().as_secs_f64() >= 3.0 {
                             app.splash_ready_at = None;
                             app.splash_fade_started = None;
                             destroy_splash = app.splash_hwnd.take();
