@@ -2782,7 +2782,7 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
                     if let Some(t0) = app.splash_fade_started {
-                        let p = (t0.elapsed().as_secs_f64() / 3.0).clamp(0.0, 1.0);
+                        let p = (t0.elapsed().as_secs_f64() / 1.5).clamp(0.0, 1.0);
                         let alpha = ((1.0 - p) * 255.0).round() as u8;
                         let _ = SetLayeredWindowAttributes(sh, COLORREF(0), alpha, LWA_ALPHA);
                         if p >= 1.0 {

@@ -2826,7 +2826,7 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
                     splash_win.close();
                     return glib::ControlFlow::Break;
                 }
-                let p = (ready_at.elapsed().as_secs_f64() / 3.0).clamp(0.0, 1.0);
+                let p = (ready_at.elapsed().as_secs_f64() / 1.5).clamp(0.0, 1.0);
                 let alpha = 1.0 - p;
                 splash_win.set_opacity(alpha);
                 if p >= 1.0 {

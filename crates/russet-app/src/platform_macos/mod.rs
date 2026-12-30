@@ -412,7 +412,7 @@ pub fn close_about_panel_safe() {
     }
 }
 
-const SPLASH_FADE_DURATION_SECS: f64 = 3.0;
+const SPLASH_FADE_DURATION_SECS: f64 = 1.5;
 
 /// Immediately dismisses the startup splash (e.g. on any keystroke, click, or tap), never quitting.
 pub fn dismiss_splash_now() {
