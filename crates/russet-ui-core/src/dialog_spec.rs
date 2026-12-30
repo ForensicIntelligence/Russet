@@ -90,6 +90,18 @@ pub fn settings_controls_for_category(cat: usize) -> Vec<DialogControl> {
                 toggle("legacy_new_doc", "Use Legacy New Document Interface", false),
                 toggle("export_clipboard", "Export Clipboard", true),
                 toggle("resize_on_place", "Resize Image During Place", true),
+                Separator,
+                toggle(
+                    "auto_check_updates",
+                    "Automatically Check for Updates on Launch (GitHub Releases)",
+                    true,
+                ),
+                toggle(
+                    "auto_install_updates",
+                    "Automatically Download & Install Updates",
+                    false,
+                ),
+                toggle("include_prereleases", "Include Pre-Release (RC) Builds", true),
             ]);
         }
         // 1: Interface

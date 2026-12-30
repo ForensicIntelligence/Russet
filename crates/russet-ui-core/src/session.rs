@@ -54,6 +54,7 @@ pub enum CommandOutcome {
     RequestSaveFile { save_as: bool },
     OpenDialog(DialogKind),
     OpenAbout,
+    CheckForUpdates,
     SwitchDockTab(usize),
     RequestLoadAtn,
     RequestRunScript,
@@ -2340,6 +2341,18 @@ impl RussetSession {
                 "quick_export_metadata".into(),
                 ControlValue::Bool(self.menu_prefs.quick_export_metadata),
             );
+            state.values.insert(
+                "auto_check_updates".into(),
+                ControlValue::Bool(self.menu_prefs.auto_check_updates),
+            );
+            state.values.insert(
+                "auto_install_updates".into(),
+                ControlValue::Bool(self.menu_prefs.auto_install_updates),
+            );
+            state.values.insert(
+                "include_prereleases".into(),
+                ControlValue::Bool(self.menu_prefs.include_prereleases),
+            );
         } else if kind == DialogKind::ExportAs {
             state.values.insert(
                 "format".into(),
@@ -4515,6 +4528,14 @@ impl RussetSession {
                     "quick_export_metadata",
                     self.menu_prefs.quick_export_metadata,
                 );
+                self.menu_prefs.auto_check_updates =
+                    dlg.bool("auto_check_updates", self.menu_prefs.auto_check_updates);
+                self.menu_prefs.auto_install_updates = dlg.bool(
+                    "auto_install_updates",
+                    self.menu_prefs.auto_install_updates,
+                );
+                self.menu_prefs.include_prereleases =
+                    dlg.bool("include_prereleases", self.menu_prefs.include_prereleases);
                 self.menu_prefs.enforce_invariant();
                 self.menu_prefs.save();
                 self.show_contextual_task_bar =

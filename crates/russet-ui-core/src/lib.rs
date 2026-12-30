@@ -14,6 +14,7 @@ pub mod overlays;
 pub mod session;
 pub mod theme;
 pub mod tools;
+pub mod updates;
 
 pub use canvas_gizmos::{
     FreeTransformState, LiquifyLiveState, PenDragKind, PenPathState, TransformHandle, TypeEditState,
@@ -55,6 +56,11 @@ pub use tools::{
     ActiveTool, BrushOptions, CursorBadge, CursorKind, GradientOptions, GradientStyleUi, KeyCode,
     Modifiers, PointerButton, ScreenMode, SelectionCombineMode, SelectionOptions, ShapeOptions,
     TypeOptions,
+};
+pub use updates::{
+    can_self_replace_macos_bundle, check_github_releases, compare_semver, install_release_update,
+    open_url_in_browser, parse_latest_github_release, GitHubRelease, InstallAction,
+    UpdateCheckResult, GITHUB_RELEASES_API, GITHUB_RELEASES_PAGE,
 };
 
 #[cfg(test)]

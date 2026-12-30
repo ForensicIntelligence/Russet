@@ -325,6 +325,28 @@ impl WinAppState {
             CommandOutcome::OpenAbout => {
                 self.show_about_window();
             }
+            CommandOutcome::CheckForUpdates => {
+                let res = russet_ui_core::check_github_releases(
+                    env!("CARGO_PKG_VERSION"),
+                    self.session.menu_prefs.include_prereleases,
+                );
+                match res {
+                    russet_ui_core::UpdateCheckResult::Available(rel) => {
+                        self.session.status_message = format!(
+                            "Update available: Russet {} on GitHub Releases",
+                            rel.tag_name
+                        );
+                        let _ = russet_ui_core::open_url_in_browser(&rel.html_url);
+                    }
+                    russet_ui_core::UpdateCheckResult::UpToDate { installed } => {
+                        self.session.status_message =
+                            format!("Russet v{installed} is up to date.");
+                    }
+                    russet_ui_core::UpdateCheckResult::Error(err) => {
+                        self.session.status_message = err;
+                    }
+                }
+            }
             CommandOutcome::OpenDialog(kind) => {
                 if self.session.active_dialog.as_ref().map(|d| d.spec.kind) != Some(kind) {
                     let dh = self.session.open_dialog(kind);

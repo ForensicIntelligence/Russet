@@ -69,6 +69,151 @@ thread_local! {
     static PENDING_OPEN_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
+static PENDING_UPDATE_RESULT: std::sync::Mutex<Option<(bool, russet_ui_core::UpdateCheckResult)>> =
+    std::sync::Mutex::new(None);
+static UPDATE_CHECK_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn spawn_github_update_check(manual: bool, include_prereleases: bool) {
+    use std::sync::atomic::Ordering;
+    if UPDATE_CHECK_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = russet_ui_core::check_github_releases(
+            env!("CARGO_PKG_VERSION"),
+            include_prereleases,
+        );
+        if let Ok(mut guard) = PENDING_UPDATE_RESULT.lock() {
+            *guard = Some((manual, result));
+        }
+        UPDATE_CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+}
+
+fn handle_completed_update_check(
+    mtm: MainThreadMarker,
+    manual: bool,
+    result: russet_ui_core::UpdateCheckResult,
+) {
+    use russet_ui_core::{
+        can_self_replace_macos_bundle, install_release_update, open_url_in_browser, InstallAction,
+        UpdateCheckResult,
+    };
+
+    let auto_install = with_mac_app(|app| app.session.menu_prefs.auto_install_updates)
+        .unwrap_or(false);
+
+    match result {
+        UpdateCheckResult::Available(rel) => {
+            let tag = rel.tag_name.clone();
+            with_mac_app(|app| {
+                app.session.status_message =
+                    format!("Update available: Russet {tag} on GitHub Releases");
+                app.refresh_chrome();
+            });
+            let can_inplace = can_self_replace_macos_bundle().is_some()
+                && rel
+                    .asset_url
+                    .as_deref()
+                    .is_some_and(|u| u.to_ascii_lowercase().ends_with(".zip"));
+            if !manual && auto_install && can_inplace {
+                match install_release_update(&rel) {
+                    Ok(InstallAction::Relaunching(_)) => {
+                        let ns_app = NSApplication::sharedApplication(mtm);
+                        ns_app.terminate(None);
+                    }
+                    Ok(InstallAction::OpenedBrowser(_)) => {}
+                    Err(err) => {
+                        with_mac_app(|app| {
+                            app.session.status_message = format!("Auto-update failed: {err}");
+                            app.refresh_chrome();
+                        });
+                    }
+                }
+                return;
+            }
+            if manual {
+                let alert = NSAlert::new(mtm);
+                alert.setAlertStyle(NSAlertStyle::Informational);
+                alert.setMessageText(&NSString::from_str(&format!(
+                    "Russet {} is Available",
+                    rel.tag_name
+                )));
+                let snippet: String = rel.notes.trim().chars().take(380).collect();
+                let body = if snippet.is_empty() {
+                    "A newer GitHub Release of Russet is ready to install.".to_string()
+                } else {
+                    snippet
+                };
+                alert.setInformativeText(&NSString::from_str(&body));
+                if can_inplace {
+                    alert.addButtonWithTitle(&NSString::from_str("Install & Relaunch"));
+                    alert.addButtonWithTitle(&NSString::from_str("View on GitHub"));
+                    alert.addButtonWithTitle(&NSString::from_str("Later"));
+                    let resp = alert.runModal();
+                    if resp == NSAlertFirstButtonReturn {
+                        match install_release_update(&rel) {
+                            Ok(InstallAction::Relaunching(_)) => {
+                                let ns_app = NSApplication::sharedApplication(mtm);
+                                ns_app.terminate(None);
+                            }
+                            Ok(InstallAction::OpenedBrowser(_)) => {}
+                            Err(err) => {
+                                let err_alert = NSAlert::new(mtm);
+                                err_alert.setAlertStyle(NSAlertStyle::Warning);
+                                err_alert.setMessageText(&NSString::from_str("Update Failed"));
+                                err_alert.setInformativeText(&NSString::from_str(&err));
+                                err_alert.addButtonWithTitle(&NSString::from_str("OK"));
+                                let _ = err_alert.runModal();
+                            }
+                        }
+                    } else if resp == NSAlertSecondButtonReturn {
+                        let _ = open_url_in_browser(&rel.html_url);
+                    }
+                } else {
+                    alert.addButtonWithTitle(&NSString::from_str("Download from GitHub"));
+                    alert.addButtonWithTitle(&NSString::from_str("Later"));
+                    if alert.runModal() == NSAlertFirstButtonReturn {
+                        let _ = open_url_in_browser(&rel.html_url);
+                    }
+                }
+            }
+        }
+        UpdateCheckResult::UpToDate { installed } => {
+            if manual {
+                let msg = format!(
+                    "You are up to date (Russet v{installed} is the latest GitHub Release)."
+                );
+                with_mac_app(|app| {
+                    app.session.status_message = msg.clone();
+                    app.refresh_chrome();
+                });
+                let alert = NSAlert::new(mtm);
+                alert.setAlertStyle(NSAlertStyle::Informational);
+                alert.setMessageText(&NSString::from_str("Russet is Up to Date"));
+                alert.setInformativeText(&NSString::from_str(&msg));
+                alert.addButtonWithTitle(&NSString::from_str("OK"));
+                let _ = alert.runModal();
+            }
+        }
+        UpdateCheckResult::Error(err) => {
+            if manual {
+                with_mac_app(|app| {
+                    app.session.status_message = err.clone();
+                    app.refresh_chrome();
+                });
+                let alert = NSAlert::new(mtm);
+                alert.setAlertStyle(NSAlertStyle::Warning);
+                alert.setMessageText(&NSString::from_str("Update Check Failed"));
+                alert.setInformativeText(&NSString::from_str(&err));
+                alert.addButtonWithTitle(&NSString::from_str("OK"));
+                let _ = alert.runModal();
+            }
+        }
+    }
+}
+
 fn is_extendscript_path(p: &std::path::Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
@@ -2728,6 +2873,15 @@ define_class!(
                 panel.orderOut(None);
                 main_window.makeKeyAndOrderFront(None);
             }
+            let pending_update = PENDING_UPDATE_RESULT
+                .try_lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some((manual, result)) = pending_update {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    handle_completed_update_check(mtm, manual, result);
+                }
+            }
         }
     }
 );
@@ -3312,6 +3466,11 @@ impl MacAppState {
             }
             CommandOutcome::OpenAbout => {
                 self.show_about_panel();
+            }
+            CommandOutcome::CheckForUpdates => {
+                self.session.status_message = "Checking GitHub Releases for updates…".to_string();
+                self.refresh_chrome();
+                spawn_github_update_check(true, self.session.menu_prefs.include_prereleases);
             }
             CommandOutcome::OpenDialog(kind) => {
                 if self.session.active_dialog.as_ref().map(|d| d.spec.kind) != Some(kind) {
@@ -8332,6 +8491,8 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
 
     // Application is now ready: keep splash floating on top for a brief settle frame, then fade out.
     let show_tour_on_launch = cfg.show_tour;
+    let should_auto_check = cfg.open_paths.iter().all(|p| !is_extendscript_path(p));
+    let mut auto_check_params: Option<bool> = None;
     with_mac_app(|st| {
         if let Some(splash) = st.splash_panel.as_ref() {
             splash.orderFrontRegardless();
@@ -8340,7 +8501,13 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         if show_tour_on_launch {
             st.dispatch_command("ps.help.welcome_tour");
         }
+        if should_auto_check && st.session.menu_prefs.auto_check_updates {
+            auto_check_params = Some(st.session.menu_prefs.include_prereleases);
+        }
     });
+    if let Some(include_pre) = auto_check_params {
+        spawn_github_update_check(false, include_pre);
+    }
 
     app.run();
     Ok(())

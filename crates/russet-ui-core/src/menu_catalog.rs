@@ -68,6 +68,7 @@ pub fn build_full_menu_tree() -> Vec<MenuNode> {
             "Russet",
             vec![
                 MenuNode::item("ps.russet.about_photato", "About Russet…", ""),
+                MenuNode::item("ps.russet.check_for_updates", "Check for Updates…", ""),
                 MenuNode::item("ps.russet.about_plugins", "About Plugins…", ""),
                 MenuNode::Separator,
                 MenuNode::item("ps.russet.generated_results", "Generated Results…", ""),

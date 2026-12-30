@@ -79,6 +79,9 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "ps.russet.about_photato" | "ps.russet.about_russet" | "help.about" => {
             return (CommandOutcome::OpenAbout, UpdateHints::default());
         }
+        "ps.russet.check_for_updates" => {
+            return (CommandOutcome::CheckForUpdates, UpdateHints::default());
+        }
         "ps.russet.about_plugins" => return open_dlg(session, DialogKind::PluginManager),
         "file.clear_recent" => {
             session.recent_files.items.clear();

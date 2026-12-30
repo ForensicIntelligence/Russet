@@ -100,6 +100,12 @@ pub struct MenuBarPrefs {
     pub quick_export_srgb: bool,
     #[serde(default)]
     pub quick_export_metadata: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub auto_install_updates: bool,
+    #[serde(default = "default_true")]
+    pub include_prereleases: bool,
 }
 
 impl Default for MenuBarPrefs {
@@ -114,6 +120,9 @@ impl Default for MenuBarPrefs {
                 quick_export_quality: 92,
                 quick_export_srgb: true,
                 quick_export_metadata: false,
+                auto_check_updates: true,
+                auto_install_updates: false,
+                include_prereleases: true,
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -126,6 +135,9 @@ impl Default for MenuBarPrefs {
                 quick_export_quality: 92,
                 quick_export_srgb: true,
                 quick_export_metadata: false,
+                auto_check_updates: true,
+                auto_install_updates: false,
+                include_prereleases: true,
             }
         }
     }
