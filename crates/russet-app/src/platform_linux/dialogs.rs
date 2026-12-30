@@ -88,43 +88,21 @@ pub fn build_gtk_splash_window(gpu_summary: &str) -> (Window, Rc<Cell<bool>>) {
 
     let key_ctrl = EventControllerKey::new();
     let dn_key = dismiss_now.clone();
-    key_ctrl.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape {
-            dn_key.set(true);
-            return gtk4::glib::Propagation::Stop;
-        }
-        gtk4::glib::Propagation::Proceed
+    let win_key = win.clone();
+    key_ctrl.connect_key_pressed(move |_, _, _, _| {
+        dn_key.set(true);
+        win_key.close();
+        gtk4::glib::Propagation::Stop
     });
     win.add_controller(key_ctrl);
 
-    let dragged = Rc::new(Cell::new(false));
-    let drag = GestureDrag::new();
-    let d_begin = dragged.clone();
-    drag.connect_drag_begin(move |_, _, _| {
-        d_begin.set(false);
-    });
-    let d_upd = dragged.clone();
-    let win_move = win.clone();
-    drag.connect_drag_update(move |g, ox, oy| {
-        if !d_upd.get() && ox.hypot(oy) >= 3.0 {
-            d_upd.set(true);
-            if let (Some(surface), Some(dev)) = (win_move.surface(), g.device()) {
-                if let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() {
-                    let (sx, sy) = g.start_point().unwrap_or((0.0, 0.0));
-                    toplevel.begin_move(&dev, 1, sx, sy, g.current_event_time());
-                }
-            }
-        }
-    });
-    win.add_controller(drag);
-
     let click = GestureClick::new();
-    let d_clk = dragged.clone();
+    click.set_button(0);
     let dn_clk = dismiss_now.clone();
-    click.connect_released(move |_, _, _, _| {
-        if !d_clk.get() {
-            dn_clk.set(true);
-        }
+    let win_clk = win.clone();
+    click.connect_pressed(move |_, _, _, _| {
+        dn_clk.set(true);
+        win_clk.close();
     });
     win.add_controller(click);
 

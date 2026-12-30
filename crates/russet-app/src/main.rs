@@ -91,6 +91,7 @@ fn print_usage() {
     println!("      --cpu-bench           Run 2400x1600 benchmark on deterministic CPU backend");
     println!("      --serve [PORT]        Run headless loopback /v1 + /v2 API & Web Studios");
     println!("      --open <PATH>         Open image/PSD/PSB/Photato file on startup (repeatable)");
+    println!("      --run-script <PATH>   Execute an ExtendScript (.jsx) or UXP script and exit");
     println!("      --api-port <PORT>     Start live loopback API alongside the GUI");
     println!("      --api-token <TOKEN>   Bearer token for live loopback API");
     println!("      --window-pos X,Y      Initial desktop window position");
@@ -152,6 +153,39 @@ fn main() {
             println!("  Press Ctrl-C to stop.");
             let _ = handle.await;
         });
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--run-script") {
+        let Some(path_str) = args.get(pos + 1) else {
+            eprintln!("Usage: russet-app --run-script <PATH>");
+            std::process::exit(1);
+        };
+        let path = std::path::PathBuf::from(path_str);
+        let source = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[russet] Failed to read script {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        };
+        let mut docs = Vec::new();
+        let mut ctx = russet_scripting::ScriptContext::new(&mut docs, 0);
+        ctx.script_path = Some(path.clone());
+        let rep = russet_scripting::run_extendscript(&source, &mut ctx);
+        if !rep.ok {
+            eprintln!(
+                "[russet] ExtendScript error ({}): {}",
+                path.display(),
+                rep.error.unwrap_or_else(|| "unknown error".into())
+            );
+            std::process::exit(1);
+        }
+        eprintln!(
+            "[russet] ExtendScript OK ({}, {} actions)",
+            path.display(),
+            rep.actions_executed
+        );
         return;
     }
 

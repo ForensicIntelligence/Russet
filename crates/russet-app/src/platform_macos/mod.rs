@@ -412,13 +412,37 @@ pub fn close_about_panel_safe() {
     }
 }
 
-/// Immediately starts fading out the startup splash (e.g. on click or Esc), never quitting.
+const SPLASH_FADE_DURATION_SECS: f64 = 3.0;
+
+/// Immediately dismisses the startup splash (e.g. on any keystroke, click, or tap), never quitting.
 pub fn dismiss_splash_now() {
-    with_mac_app(|app| {
-        if app.splash_panel.is_some() && app.splash_fade_started.is_none() {
-            app.splash_fade_started = Some(Instant::now());
-        }
-    });
+    let pair = with_mac_app(|app| {
+        app.splash_ready_at = None;
+        app.splash_fade_started = None;
+        app.splash_panel
+            .take()
+            .map(|p| (p, app.main_window.clone()))
+    })
+    .flatten();
+    if let Some((panel, main_window)) = pair {
+        panel.ivars().is_closing.set(true);
+        panel.setAlphaValue(0.0);
+        panel.orderOut(None);
+        main_window.makeKeyAndOrderFront(None);
+    }
+}
+
+#[inline]
+fn event_dismisses_splash(event: &NSEvent) -> bool {
+    matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown
+            | NSEventType::RightMouseDown
+            | NSEventType::OtherMouseDown
+            | NSEventType::KeyDown
+            | NSEventType::Pressure
+            | NSEventType::DirectTouch
+    )
 }
 
 /// Safely closes the `New Document` window outside `MAC_APP`'s `RefCell` borrow.
@@ -596,6 +620,14 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), becomeMainWindow] };
             with_mac_app(|app| app.keep_floating_windows_above_main());
         }
+
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            if event_dismisses_splash(event) {
+                dismiss_splash_now();
+            }
+            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+        }
     }
 );
 
@@ -628,6 +660,9 @@ define_class!(
 
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
+            if event_dismisses_splash(event) {
+                dismiss_splash_now();
+            }
             // Detach from `main_window` right BEFORE AppKit begins a titlebar drag so macOS
             // WindowServer uses its native 60/120fps GPU window-move path instead of the ~12fps
             // child-window move loop. Re-attaches automatically on mouse-up!
@@ -2953,14 +2988,12 @@ impl MacAppState {
         let panel = self.splash_panel.as_ref()?;
         if self.splash_fade_started.is_none() {
             if let Some(ready_at) = self.splash_ready_at {
-                if ready_at.elapsed().as_secs_f64() >= 0.16 {
-                    self.splash_fade_started = Some(Instant::now());
-                }
+                self.splash_fade_started = Some(ready_at);
             }
         }
         if let Some(t0) = self.splash_fade_started {
-            let p = (t0.elapsed().as_secs_f64() / 0.30).clamp(0.0, 1.0);
-            let alpha = (1.0 - p) * (1.0 - p);
+            let p = (t0.elapsed().as_secs_f64() / SPLASH_FADE_DURATION_SECS).clamp(0.0, 1.0);
+            let alpha = 1.0 - p;
             panel.setAlphaValue(alpha);
             if p >= 1.0 {
                 self.splash_ready_at = None;
@@ -7441,6 +7474,13 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     for p in &cfg.open_paths {
         if is_extendscript_path(p) {
             let _ = session.run_extendscript_file(p);
+            if !session.status_message.is_empty() {
+                eprintln!(
+                    "[russet] ExtendScript ({}): {}",
+                    p.display(),
+                    session.status_message
+                );
+            }
         } else {
             let _ = session.open_file(p);
         }

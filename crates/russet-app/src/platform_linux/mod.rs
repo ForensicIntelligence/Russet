@@ -2802,24 +2802,36 @@ pub fn run_native_linux(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         window.present();
         if let Some((splash_win, dismiss_now)) = startup_splash {
             splash_win.set_transient_for(Some(&window));
+            let dn_main_key = dismiss_now.clone();
+            let main_key_dismiss = EventControllerKey::new();
+            main_key_dismiss.connect_key_pressed(move |_, _, _, _| {
+                dn_main_key.set(true);
+                glib::Propagation::Proceed
+            });
+            window.add_controller(main_key_dismiss);
+            let dn_main_click = dismiss_now.clone();
+            let main_click_dismiss = GestureClick::new();
+            main_click_dismiss.set_button(0);
+            main_click_dismiss.connect_pressed(move |_, _, _, _| {
+                dn_main_click.set(true);
+            });
+            window.add_controller(main_click_dismiss);
+
             let ready_at = Instant::now();
-            let fade_started: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
             glib::timeout_add_local(Duration::from_millis(16), move || {
                 if !splash_win.is_visible() {
                     return glib::ControlFlow::Break;
                 }
-                let mut fs = fade_started.borrow_mut();
-                if fs.is_none() && (dismiss_now.get() || ready_at.elapsed().as_secs_f64() >= 0.16) {
-                    *fs = Some(Instant::now());
+                if dismiss_now.get() {
+                    splash_win.close();
+                    return glib::ControlFlow::Break;
                 }
-                if let Some(t0) = *fs {
-                    let p = (t0.elapsed().as_secs_f64() / 0.30).clamp(0.0, 1.0);
-                    let alpha = (1.0 - p) * (1.0 - p);
-                    splash_win.set_opacity(alpha);
-                    if p >= 1.0 {
-                        splash_win.close();
-                        return glib::ControlFlow::Break;
-                    }
+                let p = (ready_at.elapsed().as_secs_f64() / 3.0).clamp(0.0, 1.0);
+                let alpha = 1.0 - p;
+                splash_win.set_opacity(alpha);
+                if p >= 1.0 {
+                    splash_win.close();
+                    return glib::ControlFlow::Break;
                 }
                 glib::ControlFlow::Continue
             });

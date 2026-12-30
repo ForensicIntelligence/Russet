@@ -65,12 +65,12 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            if self.ivars().is_splash {
+                dismiss_splash_now();
+                return;
+            }
             if event.keyCode() == 53 {
-                if self.ivars().is_splash {
-                    dismiss_splash_now();
-                } else {
-                    close_about_panel_safe();
-                }
+                close_about_panel_safe();
                 return;
             }
             let _: () = unsafe { msg_send![super(self), keyDown: event] };
@@ -78,6 +78,22 @@ define_class!(
 
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
+            if self.ivars().is_splash {
+                match event.r#type() {
+                    NSEventType::LeftMouseDown
+                    | NSEventType::RightMouseDown
+                    | NSEventType::OtherMouseDown
+                    | NSEventType::KeyDown
+                    | NSEventType::Pressure
+                    | NSEventType::DirectTouch => {
+                        dismiss_splash_now();
+                        return;
+                    }
+                    _ => {}
+                }
+                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+                return;
+            }
             match event.r#type() {
                 NSEventType::LeftMouseDown => {
                     *self.ivars().pending_drag_down.borrow_mut() = Some(event.retain());
@@ -106,11 +122,7 @@ define_class!(
                 NSEventType::LeftMouseUp => {
                     let was_plain_click = self.ivars().pending_drag_down.borrow_mut().take().is_some();
                     if was_plain_click {
-                        if self.ivars().is_splash {
-                            dismiss_splash_now();
-                        } else {
-                            close_about_panel_safe();
-                        }
+                        close_about_panel_safe();
                         return;
                     }
                 }

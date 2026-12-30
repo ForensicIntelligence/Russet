@@ -214,50 +214,8 @@ pub unsafe extern "system" fn splash_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_KEYDOWN => {
-            if (wparam.0 & 0xFFFF) as u16 == VK_ESCAPE.0 {
-                dismiss_splash_now();
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            with_win_app(|app| {
-                app.about_drag.down_pt = Some((x, y));
-            });
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let start_drag = with_win_app(|app| {
-                if let Some((dx, dy)) = app.about_drag.down_pt {
-                    if ((x - dx).abs() >= 3) || ((y - dy).abs() >= 3) {
-                        app.about_drag.down_pt = None;
-                        return true;
-                    }
-                }
-                false
-            })
-            .unwrap_or(false);
-            if start_drag {
-                let _ = ReleaseCapture();
-                SendMessageW(
-                    hwnd,
-                    WM_NCLBUTTONDOWN,
-                    WPARAM(HTCAPTION as usize),
-                    LPARAM(0),
-                );
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let was_click =
-                with_win_app(|app| app.about_drag.down_pt.take().is_some()).unwrap_or(true);
-            if was_click {
-                dismiss_splash_now();
-            }
+        WM_KEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            dismiss_splash_now();
             LRESULT(0)
         }
         WM_PAINT => {

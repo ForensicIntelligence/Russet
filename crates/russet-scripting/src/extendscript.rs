@@ -1371,6 +1371,7 @@ enum HostKind {
     Dollar,
     Math,
     Json,
+    DateClass,
     Documents,
     Document(usize),
     ArtLayers(usize),
@@ -1589,6 +1590,7 @@ impl Interpreter {
         globals.insert("$".into(), JsVal::HostRef(HostKind::Dollar));
         globals.insert("Math".into(), JsVal::HostRef(HostKind::Math));
         globals.insert("JSON".into(), JsVal::HostRef(HostKind::Json));
+        globals.insert("Date".into(), JsVal::HostRef(HostKind::DateClass));
         globals.insert("File".into(), JsVal::HostRef(HostKind::FileClass));
         globals.insert("Folder".into(), JsVal::HostRef(HostKind::FolderClass));
         // Standard Photoshop ExtendScript enum objects
@@ -1628,6 +1630,7 @@ impl Interpreter {
         ] {
             bm.insert(name.into(), JsVal::Str(name.into()));
         }
+        globals.insert("ColorBlendMode".into(), JsVal::Object(bm.clone()));
         globals.insert("BlendMode".into(), JsVal::Object(bm));
 
         let mut so = BTreeMap::new();
@@ -1666,7 +1669,7 @@ impl Interpreter {
             history_states: vec![None],
             doc_history_token: HashMap::new(),
             ruler_units: 1.0,
-            step_budget: 250_000,
+            step_budget: 2_000_000,
         }
     }
 
@@ -2245,6 +2248,15 @@ impl Interpreter {
                 });
                 Ok(JsVal::HostRef(HostKind::ScriptUiWindow(wid)))
             }
+            "Date" => {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                let mut m = BTreeMap::new();
+                m.insert("__date_ms".into(), JsVal::Num(ms));
+                Ok(JsVal::Object(m))
+            }
             "PNGSaveOptions" | "JPEGSaveOptions" | "PhotoshopSaveOptions" | "TiffSaveOptions" => {
                 let mut m = BTreeMap::new();
                 m.insert("__type".into(), JsVal::Str(name.into()));
@@ -2390,6 +2402,13 @@ impl Interpreter {
                 JsVal::Num(n)
             }
             "isNaN" => JsVal::Bool(args.first().map(|v| v.as_num().is_nan()).unwrap_or(true)),
+            "Number" => JsVal::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0)),
+            "String" => JsVal::Str(
+                args.first()
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default(),
+            ),
+            "Boolean" => JsVal::Bool(args.first().map(|v| v.is_truthy()).unwrap_or(false)),
             "UnitValue" => {
                 let v = args.first().map(|x| x.as_num()).unwrap_or(0.0);
                 JsVal::Num(v)
@@ -3562,6 +3581,41 @@ impl Interpreter {
                 "close" | "center" => Ok(JsVal::Undefined),
                 _ => Ok(JsVal::Undefined),
             },
+            JsVal::HostRef(HostKind::DateClass) => match method {
+                "now" => {
+                    let ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64() * 1000.0)
+                        .unwrap_or(0.0);
+                    Ok(JsVal::Num(ms))
+                }
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::Num(n) => match method {
+                "toFixed" => {
+                    let prec = args
+                        .first()
+                        .map(|v| v.as_num().round().clamp(0.0, 20.0) as usize)
+                        .unwrap_or(0);
+                    Ok(JsVal::Str(format!("{n:.prec$}")))
+                }
+                "toString" => Ok(JsVal::Str(JsVal::Num(n).to_display_string())),
+                "valueOf" => Ok(JsVal::Num(n)),
+                _ => Ok(JsVal::Undefined),
+            },
+            JsVal::Object(ref m) => match method {
+                "getTime" | "valueOf" => {
+                    if let Some(ms) = m.get("__date_ms") {
+                        Ok(ms.clone())
+                    } else if let Some(val) = m.get("value") {
+                        Ok(val.clone())
+                    } else {
+                        Ok(JsVal::Num(0.0))
+                    }
+                }
+                "toString" => Ok(JsVal::Str(JsVal::Object(m.clone()).to_display_string())),
+                _ => Ok(JsVal::Undefined),
+            },
             JsVal::HostRef(HostKind::ScriptUiControl(wid, cid)) => match method {
                 "add" => Ok(self.add_script_ui_control(wid, Some(cid), &args)),
                 _ => Ok(JsVal::Undefined),
@@ -3735,12 +3789,13 @@ impl Interpreter {
         };
         match method {
             "duplicate" => {
-                if let Some(mut copy) = doc.layer(lid).cloned() {
+                if let Some(pos) = doc.layers.iter().position(|l| l.id == lid) {
+                    let mut copy = doc.layers[pos].clone();
                     let new_id = doc.alloc_layer_id();
                     copy.id = new_id;
                     copy.name = format!("{} copy", copy.name);
                     copy.is_background = false;
-                    doc.layers.push(copy);
+                    doc.layers.insert(pos + 1, copy);
                     doc.active_layer_id = Some(new_id);
                     doc.revision += 1;
                     return Ok(JsVal::HostRef(HostKind::ArtLayer(didx, new_id)));
@@ -4065,6 +4120,11 @@ impl Interpreter {
                     .first()
                     .map(|v| extract_rgb(v, ctx.fg_rgb))
                     .unwrap_or(ctx.fg_rgb);
+                let opacity_pct = args
+                    .get(2)
+                    .map(|v| v.as_num().clamp(0.0, 100.0))
+                    .unwrap_or(100.0);
+                let op_u8 = ((opacity_pct * 255.0 / 100.0).round() as u32).min(255);
                 let lid = doc
                     .active_layer_id
                     .or_else(|| doc.layers.last().map(|l| l.id));
@@ -4088,7 +4148,7 @@ impl Interpreter {
                                     .unwrap_or(255);
                                 if cov > 0 {
                                     let idx = ((y * w + x) * 4) as usize;
-                                    let a = cov as u32;
+                                    let a = (cov as u32 * op_u8 + 127) / 255;
                                     let inv = 255 - a;
                                     let px = &mut surf.bytes_mut()[idx..idx + 4];
                                     px[0] = ((rgb[0] as u32 * a + px[0] as u32 * inv + 127) / 255)

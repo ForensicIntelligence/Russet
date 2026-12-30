@@ -39,9 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDNO, IDYES, LWA_ALPHA, MB_ICONWARNING, MB_YESNO, MB_YESNOCANCEL, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONDOWN, WM_SETFONT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 
 const TBM_GETPOS: u32 = WM_USER;
@@ -142,13 +142,20 @@ pub fn close_about_window_safe() {
     }
 }
 
-/// Starts fading out the startup splash immediately (e.g. on click or Esc), never quitting.
+/// Immediately dismisses the startup splash (e.g. on any keystroke, click, or tap), never quitting.
 pub fn dismiss_splash_now() {
-    with_win_app(|app| {
-        if app.splash_hwnd.is_some() && app.splash_fade_started.is_none() {
-            app.splash_fade_started = Some(Instant::now());
+    let pair = with_win_app(|app| {
+        app.splash_ready_at = None;
+        app.splash_fade_started = None;
+        app.splash_hwnd.take().map(|h| (h, app.main_hwnd))
+    })
+    .flatten();
+    if let Some((sh, main_hwnd)) = pair {
+        unsafe {
+            let _ = KillTimer(main_hwnd, TIMER_SPLASH);
+            let _ = DestroyWindow(sh);
         }
-    });
+    }
 }
 
 pub fn utf16_null(s: &str) -> Vec<u16> {
@@ -2747,6 +2754,10 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_KEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            dismiss_splash_now();
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_SIZE => {
             with_win_app(|app| app.layout_all());
             LRESULT(0)
@@ -2767,14 +2778,12 @@ unsafe extern "system" fn main_wnd_proc(
                     };
                     if app.splash_fade_started.is_none() {
                         if let Some(ready_at) = app.splash_ready_at {
-                            if ready_at.elapsed().as_secs_f64() >= 0.16 {
-                                app.splash_fade_started = Some(Instant::now());
-                            }
+                            app.splash_fade_started = Some(ready_at);
                         }
                     }
                     if let Some(t0) = app.splash_fade_started {
-                        let p = (t0.elapsed().as_secs_f64() / 0.30).clamp(0.0, 1.0);
-                        let alpha = ((1.0 - p) * (1.0 - p) * 255.0).round() as u8;
+                        let p = (t0.elapsed().as_secs_f64() / 3.0).clamp(0.0, 1.0);
+                        let alpha = ((1.0 - p) * 255.0).round() as u8;
                         let _ = SetLayeredWindowAttributes(sh, COLORREF(0), alpha, LWA_ALPHA);
                         if p >= 1.0 {
                             app.splash_ready_at = None;
@@ -3255,6 +3264,10 @@ unsafe extern "system" fn floating_wnd_proc(
 ) -> LRESULT {
     let uid = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u64;
     match msg {
+        WM_KEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            dismiss_splash_now();
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_SIZE => {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
