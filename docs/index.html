@@ -470,6 +470,23 @@
     .asset-foot { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
     .asset-foot .dl-go { color: var(--accent2); font-weight: 700; }
 
+    /* Beyond Parity Highlight Strip */
+    .better-strip {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 26px;
+    }
+    .better-pill {
+      background: linear-gradient(155deg, rgba(var(--accent-rgb), 0.08), rgba(10, 15, 25, 0.86));
+      border: 1px solid rgba(var(--accent-rgb), 0.24);
+      border-radius: 15px; padding: 16px 18px;
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+    .better-pill:hover { border-color: rgba(var(--accent-rgb), 0.48); transform: translateY(-2px); }
+    .better-pill .bp-t {
+      font-family: var(--mono); font-size: 12px; font-weight: 800; color: var(--accent);
+      margin-bottom: 6px; letter-spacing: -0.01em;
+    }
+    .better-pill .bp-d { font-size: 12.8px; color: var(--muted); line-height: 1.52; }
+
     /* Download & Footer */
     .dl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; margin-bottom: 42px; }
     .dl-card {
@@ -492,7 +509,7 @@
     .reveal.visible { opacity: 1; transform: translateY(0); }
 
     @media (max-width: 960px) {
-      .hero-grid, .oracle-panel, .cap-grid, .unique-grid, .bench-grid, .dl-grid, .pipe-compare, .mem-grid { grid-template-columns: 1fr; }
+      .hero-grid, .oracle-panel, .cap-grid, .unique-grid, .bench-grid, .dl-grid, .pipe-compare, .mem-grid, .better-strip { grid-template-columns: 1fr; }
       .chapter-rail { grid-template-columns: 1fr 1fr; }
       .kpi-strip { grid-template-columns: 1fr 1fr; }
       .kpi { border-bottom: 1px solid var(--border); }
@@ -1042,10 +1059,29 @@
       <div class="container">
         <div class="sec-head reveal">
           <div>
-            <div class="sec-eyebrow">04 // Beyond Parity: Unique Additions</div>
-            <h2>Built for modern creators, engineers, and AI workflows.</h2>
+            <div class="sec-eyebrow">04 // Beyond Parity: Why Stop at Cloning?</div>
+            <h2>Photoshop, only a lot better.</h2>
           </div>
-          <p>Parity is only the floor. Photato and Russet ship four major capabilities that Adobe either gates behind enterprise cloud billing or doesn't offer at all.</p>
+          <p>Matching Photoshop 27.2 pixel for pixel was just the starting line. Photato and Russet strip away the monthly subscriptions, background telemetry daemons, and paywalled cloud APIs, then add native GPU-resident speed, an offline live Workflow Guide, dual local automation APIs, and &ldquo;your way&rdquo; local or BYOK AI that runs entirely on your terms.</p>
+        </div>
+
+        <div class="better-strip reveal">
+          <div class="better-pill">
+            <div class="bp-t">Zero Subscriptions · Zero Telemetry</div>
+            <div class="bp-d">Dual-licensed MIT OR Apache-2.0. Runs 100% offline with zero sign-in walls or background updater bloat.</div>
+          </div>
+          <div class="better-pill">
+            <div class="bp-t">Up to 40.4&times; Faster Native Silicon</div>
+            <div class="bp-d">Zero-copy Metal UMA compute and native Swift/Rust UI shells that launch cold in a fraction of a second.</div>
+          </div>
+          <div class="better-pill">
+            <div class="bp-t">Dual Local APIs ($0 per Call)</div>
+            <div class="bp-d">Drive 348 native <code>/v1</code> commands or Adobe <code>/v2</code> wire-compatible jobs directly over loopback HTTP.</div>
+          </div>
+          <div class="better-pill">
+            <div class="bp-t">&ldquo;Your Way&rdquo; Local &amp; BYOK AI</div>
+            <div class="bp-d">On-device BiRefNet matting and linear-RAW Denoise/2&times; SR, plus your own API key sealed in OS Keychain.</div>
+          </div>
         </div>
 
         <div class="unique-grid">
