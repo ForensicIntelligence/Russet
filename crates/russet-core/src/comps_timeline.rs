@@ -165,6 +165,25 @@ impl VideoLayerTrack {
     }
 }
 
+/// Transition applied between adjacent clips or frames on a Video Timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoTransitionKind {
+    #[default]
+    Cut,
+    CrossFade,
+    FadeWithBlack,
+    FadeWithWhite,
+    FadeWithColor([u8; 3]),
+}
+
+/// Transition specification at a timeline cut point (`after_frame`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoTransition {
+    pub after_frame: usize,
+    pub kind: VideoTransitionKind,
+    pub duration_frames: usize,
+}
+
 /// Audio track attached to the multi-track Video Timeline (`TimelineAudio`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineAudioTrack {
@@ -174,6 +193,8 @@ pub struct TimelineAudioTrack {
     pub duration_frames: usize,
     pub volume: f32,
     pub muted: bool,
+    pub fade_in_ms: u32,
+    pub fade_out_ms: u32,
 }
 
 /// Multi-track keyframed Video & Audio Timeline matching Photato's `VideoTimeline`.
@@ -182,6 +203,7 @@ pub struct VideoTimeline {
     pub fps: u32,
     pub total_frames: usize,
     pub tracks: Vec<VideoLayerTrack>,
+    pub transitions: Vec<VideoTransition>,
     pub audio_tracks: Vec<TimelineAudioTrack>,
 }
 
@@ -191,6 +213,7 @@ impl Default for VideoTimeline {
             fps: 24,
             total_frames: 72,
             tracks: Vec::new(),
+            transitions: Vec::new(),
             audio_tracks: Vec::new(),
         }
     }

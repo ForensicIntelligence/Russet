@@ -15,6 +15,8 @@
 //!   `Dot Gain 20%`, `SWOP CMYK v2`).
 //! - **Photoshop Presets:** `.aco` & `.ase` swatch interchange.
 
+pub mod dcp_profile;
+pub mod dng_writer;
 pub mod error;
 pub mod icc;
 pub mod luts;
@@ -24,6 +26,7 @@ pub mod presets;
 pub mod psd;
 pub mod psd_tags;
 pub mod raster;
+pub mod xmp_sidecar;
 
 use std::fs;
 use std::path::Path;
@@ -31,10 +34,20 @@ use std::sync::Arc;
 
 use russet_core::{Document, Surface};
 
+pub use dcp_profile::{
+    apply_dcp_profile, parse_dcp_profile, BuiltinCameraProfile, DngCameraProfile,
+};
+pub use dng_writer::encode_linear_dng;
+pub use xmp_sidecar::{
+    parse_camera_raw_xmp, write_camera_raw_xmp, CameraRawXmpSidecar, XmpLocalMaskGroup,
+    XmpMaskCombine, XmpMaskComponent, XmpMaskKind,
+};
 pub use error::{IoError, IoResult};
 pub use icc::{
-    build_icc_v2_profile, convert_surface_profile, identify_working_space, parse_icc_profile,
-    validate_working_rgb_icc, ParsedIccProfile, RenderingIntent, WorkingSpace,
+    build_cmyk_clut_icc, build_icc_v2_profile, convert_surface_icc_bytes, convert_surface_profile,
+    identify_working_space, parse_icc_profile, simulate_cmyk_overprint, soft_proof_surface,
+    validate_working_rgb_icc, ParsedIccProfile, PressProfile, RenderingIntent, SoftProofOptions,
+    WorkingSpace,
 };
 pub use luts::{
     apply_color_lut, encode_cube_lut, parse_3dl_lut, parse_cube_lut, parse_lut_auto, ColorLut,
@@ -50,10 +63,12 @@ pub use psd::{
     PsdWriteOptions,
 };
 pub use raster::{
-    decode_camera_raw, decode_exr, decode_heif_or_avif, decode_jxl, decode_png, decode_standard,
-    decode_tiff, decode_video_frames, encode_animated_gif, encode_exr, encode_heif_or_avif,
-    encode_jpeg, encode_pdf, encode_png, encode_raster, encode_tiff, encode_video_frames,
-    encode_webp, DecodedRaster, ImageFormat, RasterEncodeOptions,
+    blend_video_transition, decode_camera_raw, decode_exr, decode_heif_or_avif, decode_jxl,
+    decode_png, decode_raw_linear_f32, decode_standard, decode_tiff, decode_video_frames,
+    encode_animated_gif, encode_exr, encode_heif_or_avif, encode_jpeg, encode_pdf, encode_pdf_x,
+    encode_png, encode_raster, encode_tiff, encode_video_frames,
+    encode_video_with_transitions_and_audio, encode_webp, DecodedRaster, ImageFormat,
+    PdfXExportOptions, PdfXStandard, RasterEncodeOptions,
 };
 
 /// Opens any supported document or raster file from disk into a `Document`.
@@ -738,5 +753,68 @@ LUT_3D_SIZE 2
         assert_eq!(opened.layers.len(), 1);
         assert_eq!(opened.layers[0].name, "Portrait");
         assert_eq!(opened.layers[0].blend_mode, BlendMode::SoftLight);
+    }
+
+    #[test]
+    fn pdf_x1a_and_pdf_x4_prepress_and_video_transitions() {
+        let s_red = Surface::filled(16, 12, [220, 60, 40, 255]);
+        let s_blue = Surface::filled(16, 12, [40, 80, 220, 255]);
+
+        let x1a = encode_pdf_x(
+            &s_red,
+            &PdfXExportOptions {
+                standard: PdfXStandard::PdfX1a2001,
+                dpi: 300.0,
+                bleed_mm: 3.0,
+                press_profile: PressProfile::SwopV2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let x1a_str = String::from_utf8_lossy(&x1a);
+        assert!(x1a_str.starts_with("%PDF-1.4"));
+        assert!(x1a_str.contains("/ColorSpace /DeviceCMYK"));
+        assert!(x1a_str.contains("/S /GTS_PDFX"));
+        assert!(x1a_str.contains("/GTS_PDFXVersion (PDF/X-1a:2001)"));
+        assert!(x1a_str.contains("/TrimBox"));
+        assert!(x1a_str.contains("/BleedBox"));
+        assert!(x1a_str.contains("/Trapped /False"));
+        assert!(x1a_str.ends_with("%%EOF\n"));
+
+        let x4 = encode_pdf_x(
+            &s_red,
+            &PdfXExportOptions {
+                standard: PdfXStandard::PdfX4,
+                dpi: 300.0,
+                bleed_mm: 3.0,
+                press_profile: PressProfile::Fogra39,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let x4_str = String::from_utf8_lossy(&x4);
+        assert!(x4_str.starts_with("%PDF-1.6"));
+        assert!(x4_str.contains("/GTS_PDFXVersion (PDF/X-4)"));
+        assert!(x4_str.contains("/OutputConditionIdentifier (FOGRA39)"));
+
+        // Verify crossfade & fade-to-black transitions
+        let mid_cf = blend_video_transition(
+            &s_red,
+            &s_blue,
+            russet_core::VideoTransitionKind::CrossFade,
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(mid_cf.bytes()[0], 130);
+        assert_eq!(mid_cf.bytes()[2], 130);
+
+        let mid_blk = blend_video_transition(
+            &s_red,
+            &s_blue,
+            russet_core::VideoTransitionKind::FadeWithBlack,
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(&mid_blk.bytes()[0..3], &[0, 0, 0]);
     }
 }

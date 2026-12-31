@@ -4472,12 +4472,14 @@ impl RussetSession {
                 });
             }
             DialogKind::ExportAs => {
-                let fmt_idx = dlg.choice("format", self.menu_prefs.quick_export_format.min(4));
+                let fmt_idx = dlg.choice("format", self.menu_prefs.quick_export_format.min(7));
                 let ext = match fmt_idx {
                     1 => "jpg",
                     2 => "webp",
                     3 => "tiff",
                     4 => "psd",
+                    5 | 6 => "pdf",
+                    7 => "dng",
                     _ => "png",
                 };
                 let quality = dlg

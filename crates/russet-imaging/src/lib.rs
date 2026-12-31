@@ -1,6 +1,7 @@
 //! Photoshop 2026 (27.2.0)-calibrated imaging kernels and multi-depth compositor
 //! ported from Photato Build 1089.
 
+pub mod acr_studio;
 pub mod adjustments;
 pub mod atn_descriptors;
 pub mod atn_geometry;
@@ -24,10 +25,13 @@ pub mod filters_stylize;
 pub mod gradients;
 pub mod knockout;
 pub mod layer_styles;
+pub mod lens_optics;
 pub mod liquify;
 pub mod modern_adjustments;
 pub mod pro_workflows;
 pub mod procedural_render;
+pub mod raw_demosaic;
+pub mod raw_enhance;
 pub mod resample;
 pub mod smart_object_engine;
 pub mod text_engine;
@@ -55,11 +59,23 @@ pub use blend_if::{
     blend_if_factor_continuous, evaluate_blend_if_continuous, evaluate_native_mode_blend_if,
     integer_blend_if_coverage,
 };
+pub use acr_studio::{
+    apply_acr_local_masks, apply_depth_lens_blur, apply_upright_transform, estimate_auto_upright,
+    evaluate_acr_mask_component, merge_hdr_brackets_f32, stitch_panorama, AcrLocalAdjustments,
+    AcrLocalMaskLayer, AcrMaskComponent, AcrMaskKind, AcrMaskOp, DepthLensBlurParams,
+    HdrMergeOptions, PanoramaOptions, PanoramaProjection, UprightMode, UprightParams,
+};
+pub use raw_enhance::{
+    enhance_raw_denoise_f32, enhance_raw_pipeline_f32, enhance_raw_super_resolution_2x_f32,
+    RawEnhanceOptions,
+};
 pub use blur_gallery::*;
 pub use brush_engine::{
     expand_symmetry_points, stamp_dynamic_brush_dab, MixerReservoir, SampledBrushTip,
 };
 pub use camera_raw::*;
+pub use lens_optics::{apply_lens_optics, parse_lcp_xml, parse_lensfun_xml, LensOpticsParams};
+pub use raw_demosaic::{demosaic_rcd_f32, demosaic_xtrans_f32, CfaPattern, RawSensorPlane};
 pub use color_modes_matting::*;
 pub use compositor::composite_document;
 pub use distort::{

@@ -30,6 +30,7 @@ pub use color::{
 pub use comps_timeline::{
     AnimationFrame, BrushDynamicsSpec, BrushSymmetryMode, EvaluatedLayerTrack, KeyframeEasing,
     LayerComp, LayerCompEntry, LayerKeyframe, TimelineAudioTrack, VideoLayerTrack, VideoTimeline,
+    VideoTransition, VideoTransitionKind,
 };
 pub use document::{
     AdjustmentSpec, AlphaChannel, Artboard, Document, Guide, Layer, LayerContent, LayerId,

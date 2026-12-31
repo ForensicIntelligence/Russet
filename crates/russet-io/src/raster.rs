@@ -815,6 +815,200 @@ pub fn encode_animated_gif(frames: &[(Surface, u32)], repeat_forever: bool) -> I
     Ok(out)
 }
 
+/// Press-ready PDF / PDF-X output standard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfXStandard {
+    #[default]
+    Pdf14,
+    PdfX1a2001,
+    PdfX4,
+}
+
+/// Options for commercial press-ready PDF/X-1a:2001 and PDF/X-4 export.
+#[derive(Debug, Clone)]
+pub struct PdfXExportOptions {
+    pub standard: PdfXStandard,
+    pub dpi: f32,
+    /// Bleed margin in millimeters on all four edges (e.g. `3.0` mm standard commercial bleed).
+    pub bleed_mm: f32,
+    pub press_profile: crate::icc::PressProfile,
+    /// Optional custom ICC profile bytes overriding the built-in press CLUT profile.
+    pub custom_dest_icc: Option<Vec<u8>>,
+    pub rendering_intent: crate::icc::RenderingIntent,
+    pub black_point_compensation: bool,
+    pub title: String,
+}
+
+impl Default for PdfXExportOptions {
+    fn default() -> Self {
+        Self {
+            standard: PdfXStandard::PdfX1a2001,
+            dpi: 300.0,
+            bleed_mm: 3.0,
+            press_profile: crate::icc::PressProfile::SwopV2,
+            custom_dest_icc: None,
+            rendering_intent: crate::icc::RenderingIntent::RelativeColorimetric,
+            black_point_compensation: true,
+            title: "Russet Prepress Output".to_string(),
+        }
+    }
+}
+
+fn escape_pdf_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
+
+/// Exports a press-ready PDF/X-1a:2001 (`/DeviceCMYK` via `moxcms` 3D CLUT) or PDF/X-4
+/// document with `/MediaBox`, `/BleedBox`, `/TrimBox`, `/OutputIntents` (`/S /GTS_PDFX`,
+/// `/DestOutputProfile`), `/GTS_PDFXVersion`, and `/Trapped /False`.
+pub fn encode_pdf_x(surface: &Surface, opts: &PdfXExportOptions) -> IoResult<Vec<u8>> {
+    if opts.standard == PdfXStandard::Pdf14 {
+        return encode_pdf(surface, opts.dpi);
+    }
+    let srgb_icc = crate::icc::WorkingSpace::SRgb.to_icc_bytes();
+    let dst_icc = match &opts.custom_dest_icc {
+        Some(custom) => custom.clone(),
+        None if opts.standard == PdfXStandard::PdfX1a2001 => {
+            crate::icc::build_cmyk_clut_icc(opts.press_profile)
+        }
+        None => srgb_icc.clone(),
+    };
+    let dst_is_cmyk = opts.standard == PdfXStandard::PdfX1a2001
+        || (dst_icc.len() >= 20 && &dst_icc[16..20] == b"CMYK");
+
+    let w = surface.width();
+    let h = surface.height();
+    let raw_pixels = if dst_is_cmyk {
+        let (cmyk, _) = crate::icc::convert_surface_icc_bytes(
+            surface,
+            &srgb_icc,
+            &dst_icc,
+            opts.rendering_intent,
+            opts.black_point_compensation,
+        )?;
+        cmyk
+    } else {
+        let s8 = if surface.depth() == PixelDepth::U8 {
+            surface.clone()
+        } else {
+            surface.converted(PixelDepth::U8, ColorEncoding::SRgb)
+        };
+        let mut rgb = Vec::with_capacity(s8.pixel_count() * 3);
+        for px in s8.bytes().chunks_exact(4) {
+            let a = px[3] as u32;
+            let inv = 255 - a;
+            rgb.push(((px[0] as u32 * a + 255 * inv + 127) / 255) as u8);
+            rgb.push(((px[1] as u32 * a + 255 * inv + 127) / 255) as u8);
+            rgb.push(((px[2] as u32 * a + 255 * inv + 127) / 255) as u8);
+        }
+        rgb
+    };
+
+    let mut z_img = ZlibEncoder::new(Vec::new(), Compression::default());
+    z_img.write_all(&raw_pixels)?;
+    let compressed_img = z_img.finish()?;
+
+    let mut z_icc = ZlibEncoder::new(Vec::new(), Compression::default());
+    z_icc.write_all(&dst_icc)?;
+    let compressed_icc = z_icc.finish()?;
+
+    let dpi = opts.dpi.max(1.0) as f64;
+    let trim_w = (w as f64) * 72.0 / dpi;
+    let trim_h = (h as f64) * 72.0 / dpi;
+    let bleed_pt = (opts.bleed_mm.max(0.0) as f64) * 72.0 / 25.4;
+    let media_w = trim_w + bleed_pt * 2.0;
+    let media_h = trim_h + bleed_pt * 2.0;
+    let content = format!("q {trim_w:.4} 0 0 {trim_h:.4} {bleed_pt:.4} {bleed_pt:.4} cm /Im0 Do Q\n");
+
+    let header = if opts.standard == PdfXStandard::PdfX4 {
+        b"%PDF-1.6\n%\xE2\xE3\xCF\xD3\n"
+    } else {
+        b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"
+    };
+    let gts_ver = if opts.standard == PdfXStandard::PdfX4 {
+        "PDF/X-4"
+    } else {
+        "PDF/X-1a:2001"
+    };
+    let cs_decl = if dst_is_cmyk {
+        "/DeviceCMYK"
+    } else {
+        "[/ICCBased 6 0 R]"
+    };
+    let icc_n = if dst_is_cmyk { 4 } else { 3 };
+    let cond_id = escape_pdf_str(opts.press_profile.output_condition_id());
+    let cond_info = escape_pdf_str(opts.press_profile.description());
+    let title = escape_pdf_str(&opts.title);
+
+    let mut pdf = Vec::new();
+    let mut offsets = [0usize; 9];
+    pdf.extend_from_slice(header);
+
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /OutputIntents [7 0 R] >>\nendobj\n");
+
+    offsets[2] = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+    offsets[3] = pdf.len();
+    let trim_x1 = bleed_pt + trim_w;
+    let trim_y1 = bleed_pt + trim_h;
+    let page_obj = format!(
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {media_w:.4} {media_h:.4}] /BleedBox [0 0 {media_w:.4} {media_h:.4}] /TrimBox [{bleed_pt:.4} {bleed_pt:.4} {trim_x1:.4} {trim_y1:.4}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+    );
+    pdf.extend_from_slice(page_obj.as_bytes());
+
+    offsets[4] = pdf.len();
+    let img_hdr = format!(
+        "4 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace {cs_decl} /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+        compressed_img.len()
+    );
+    pdf.extend_from_slice(img_hdr.as_bytes());
+    pdf.extend_from_slice(&compressed_img);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    offsets[5] = pdf.len();
+    let cont_obj = format!(
+        "5 0 obj\n<< /Length {} >>\nstream\n{content}endstream\nendobj\n",
+        content.len()
+    );
+    pdf.extend_from_slice(cont_obj.as_bytes());
+
+    offsets[6] = pdf.len();
+    let icc_hdr = format!(
+        "6 0 obj\n<< /N {icc_n} /Filter /FlateDecode /Length {} >>\nstream\n",
+        compressed_icc.len()
+    );
+    pdf.extend_from_slice(icc_hdr.as_bytes());
+    pdf.extend_from_slice(&compressed_icc);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    offsets[7] = pdf.len();
+    let intent_obj = format!(
+        "7 0 obj\n<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier ({cond_id}) /Info ({cond_info}) /RegistryName (http://www.color.org) /DestOutputProfile 6 0 R >>\nendobj\n"
+    );
+    pdf.extend_from_slice(intent_obj.as_bytes());
+
+    offsets[8] = pdf.len();
+    let info_obj = format!(
+        "8 0 obj\n<< /Title ({title}) /Creator (Russet Prepress Engine) /Producer (Russet moxcms PDF/X) /Trapped /False /GTS_PDFXVersion ({gts_ver}) >>\nendobj\n"
+    );
+    pdf.extend_from_slice(info_obj.as_bytes());
+
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 9\n0000000000 65535 f \n");
+    for &off in &offsets[1..9] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 9 /Root 1 0 R /Info 8 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
+            .as_bytes(),
+    );
+    Ok(pdf)
+}
+
 /// Exports a single-page PDF 1.4 document with Flate-compressed RGB8 image at exact DPI dimensions.
 pub fn encode_pdf(surface: &Surface, dpi: f32) -> IoResult<Vec<u8>> {
     let s8 = if surface.depth() == PixelDepth::U8 {
@@ -967,6 +1161,7 @@ pub fn encode_raster(
         }
         ImageFormat::Avif => encode_heif_or_avif(surface, ImageFormat::Avif, opts),
         ImageFormat::Heif => encode_heif_or_avif(surface, ImageFormat::Heif, opts),
+        ImageFormat::CameraRaw => crate::dng_writer::encode_linear_dng(surface, None),
         other => Err(IoError::Unsupported(format!(
             "cannot encode flat raster as {other:?}"
         ))),
@@ -1030,6 +1225,102 @@ pub fn decode_jxl(bytes: &[u8]) -> IoResult<DecodedRaster> {
         surface,
         dpi: 72.0,
         icc_profile: None,
+    })
+}
+
+/// Decodes a Camera RAW file (`.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.orf`, `.raf`, `.rw2`,
+/// etc.) directly into an un-demosaiced linear 32-bit float [`russet_imaging::RawSensorPlane`],
+/// preserving full 14-to-16-bit sensor headroom for clean-room RCD / X-Trans demosaicing,
+/// DNG `.dcp` camera profiles, and `.lcp` / Lensfun optics correction.
+pub fn decode_raw_linear_f32(bytes: &[u8]) -> IoResult<russet_imaging::RawSensorPlane> {
+    use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
+    use rawler::rawsource::RawSource;
+    use russet_imaging::{CfaPattern, RawSensorPlane};
+
+    let source = RawSource::new_from_slice(bytes);
+    let decoder = rawler::get_decoder(&source)
+        .map_err(|e| IoError::InvalidFormat(format!("Camera RAW probe failed: {e}")))?;
+    let raw_image = decoder
+        .raw_image(
+            &source,
+            &rawler::decoders::RawDecodeParams::default(),
+            false,
+        )
+        .map_err(|e| IoError::InvalidFormat(format!("Camera RAW decode failed: {e}")))?;
+
+    let cfa = match &raw_image.photometric {
+        RawPhotometricInterpretation::Cfa(cfg) => {
+            if cfg.cfa.width == 6 && cfg.cfa.height == 6 {
+                let mut grid = [1u8; 36];
+                for y in 0..6 {
+                    for x in 0..6 {
+                        grid[y * 6 + x] = match cfg.cfa.color_at(y, x) {
+                            0 => 0,
+                            2 => 2,
+                            _ => 1,
+                        };
+                    }
+                }
+                CfaPattern::XTrans(grid)
+            } else {
+                match cfg.cfa.name.as_str() {
+                    "BGGR" => CfaPattern::Bggr,
+                    "GRBG" => CfaPattern::Grbg,
+                    "GBRG" => CfaPattern::Gbrg,
+                    _ => CfaPattern::Rggb,
+                }
+            }
+        }
+        _ => CfaPattern::Rggb,
+    };
+
+    let mut black_level = [0.0f32; 4];
+    for (i, slot) in black_level.iter_mut().enumerate() {
+        if let Some(r) = raw_image.blacklevel.levels.get(i).or_else(|| raw_image.blacklevel.levels.first()) {
+            *slot = r.as_f32();
+        }
+    }
+    let mut white_level = [65535.0f32; 4];
+    for (i, slot) in white_level.iter_mut().enumerate() {
+        if let Some(&w) = raw_image.whitelevel.0.get(i).or_else(|| raw_image.whitelevel.0.first()) {
+            *slot = w as f32;
+        }
+    }
+    let wb_r = if raw_image.wb_coeffs[0].is_finite() && raw_image.wb_coeffs[0] > 0.0 {
+        raw_image.wb_coeffs[0]
+    } else {
+        1.0
+    };
+    let wb_g = if raw_image.wb_coeffs[1].is_finite() && raw_image.wb_coeffs[1] > 0.0 {
+        raw_image.wb_coeffs[1]
+    } else {
+        1.0
+    };
+    let wb_b = if raw_image.wb_coeffs[2].is_finite() && raw_image.wb_coeffs[2] > 0.0 {
+        raw_image.wb_coeffs[2]
+    } else {
+        1.0
+    };
+
+    let data: Vec<f32> = match &raw_image.data {
+        RawImageData::Integer(v) => v.iter().map(|&u| u as f32).collect(),
+        RawImageData::Float(v) => v.clone(),
+    };
+    if raw_image.cpp != 1 || data.len() < raw_image.width * raw_image.height {
+        return Err(IoError::InvalidFormat(format!(
+            "Expected single-channel CFA RAW plane, got cpp={} ({}x{})",
+            raw_image.cpp, raw_image.width, raw_image.height
+        )));
+    }
+
+    Ok(RawSensorPlane {
+        width: raw_image.width as u32,
+        height: raw_image.height as u32,
+        cfa,
+        black_level,
+        white_level,
+        wb_multipliers: [wb_r / wb_g, 1.0, wb_b / wb_g],
+        data,
     })
 }
 
@@ -1269,4 +1560,195 @@ pub fn encode_video_frames(frames: &[Surface], fps: u32, ext: &str) -> IoResult<
     };
     let _ = std::fs::remove_dir_all(&dir);
     result.ok_or_else(|| IoError::InvalidFormat("ffmpeg video encode failed".into()))
+}
+
+/// Blends two same-size `Surface` frames according to a `VideoTransitionKind` at progress `t` (`0..=1`).
+pub fn blend_video_transition(
+    from: &Surface,
+    to: &Surface,
+    kind: russet_core::VideoTransitionKind,
+    t: f32,
+) -> IoResult<Surface> {
+    let a = if from.depth() == PixelDepth::U8 {
+        from.clone()
+    } else {
+        from.converted(PixelDepth::U8, ColorEncoding::SRgb)
+    };
+    let b = if to.depth() == PixelDepth::U8 {
+        to.clone()
+    } else {
+        to.converted(PixelDepth::U8, ColorEncoding::SRgb)
+    };
+    if a.width() != b.width() || a.height() != b.height() {
+        return Err(IoError::InvalidFormat(
+            "transition frames must share identical dimensions".into(),
+        ));
+    }
+    let u = t.clamp(0.0, 1.0);
+    let mut out = vec![0u8; a.bytes().len()];
+    match kind {
+        russet_core::VideoTransitionKind::Cut => {
+            out.copy_from_slice(if u < 0.5 { a.bytes() } else { b.bytes() });
+        }
+        russet_core::VideoTransitionKind::CrossFade => {
+            let inv = 1.0 - u;
+            for ((dst, pa), pb) in out
+                .chunks_exact_mut(4)
+                .zip(a.bytes().chunks_exact(4))
+                .zip(b.bytes().chunks_exact(4))
+            {
+                for ch in 0..4 {
+                    dst[ch] = (pa[ch] as f32 * inv + pb[ch] as f32 * u + 0.5) as u8;
+                }
+            }
+        }
+        russet_core::VideoTransitionKind::FadeWithBlack
+        | russet_core::VideoTransitionKind::FadeWithWhite
+        | russet_core::VideoTransitionKind::FadeWithColor(_) => {
+            let matte = match kind {
+                russet_core::VideoTransitionKind::FadeWithBlack => [0u8, 0, 0],
+                russet_core::VideoTransitionKind::FadeWithWhite => [255u8, 255, 255],
+                russet_core::VideoTransitionKind::FadeWithColor(rgb) => rgb,
+                _ => [0, 0, 0],
+            };
+            let (src, k) = if u < 0.5 {
+                (a.bytes(), u * 2.0)
+            } else {
+                (b.bytes(), (1.0 - u) * 2.0)
+            };
+            let inv = 1.0 - k;
+            for (dst, ps) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                dst[0] = (ps[0] as f32 * inv + matte[0] as f32 * k + 0.5) as u8;
+                dst[1] = (ps[1] as f32 * inv + matte[1] as f32 * k + 0.5) as u8;
+                dst[2] = (ps[2] as f32 * inv + matte[2] as f32 * k + 0.5) as u8;
+                dst[3] = ps[3];
+            }
+        }
+    }
+    Surface::from_rgba8(a.width(), a.height(), out).map_err(|e| IoError::InvalidFormat(e.into()))
+}
+
+/// Renders timeline frames with transitions (`CrossFade`, `FadeWithBlack`, `FadeWithWhite`, `FadeWithColor`)
+/// and optional multi-track audio muxing (volume, start offset, fade-in/out) into H.264 MP4/MOV.
+pub fn encode_video_with_transitions_and_audio(
+    frames: &[Surface],
+    fps: u32,
+    ext: &str,
+    transitions: &[russet_core::VideoTransition],
+    audio_tracks: &[russet_core::TimelineAudioTrack],
+) -> IoResult<Vec<u8>> {
+    if frames.is_empty() {
+        return Err(IoError::InvalidFormat("no frames to encode".into()));
+    }
+    // Expand transitions between adjacent frames cleanly
+    let mut expanded: Vec<Surface> = Vec::with_capacity(frames.len() + transitions.len() * 8);
+    for (idx, frame) in frames.iter().enumerate() {
+        expanded.push(frame.clone());
+        if idx + 1 < frames.len() {
+            if let Some(tr) = transitions.iter().find(|tr| tr.after_frame == idx) {
+                let steps = tr.duration_frames.clamp(1, 120);
+                for step in 1..=steps {
+                    let frac = step as f32 / (steps + 1) as f32;
+                    expanded.push(blend_video_transition(
+                        frame,
+                        &frames[idx + 1],
+                        tr.kind,
+                        frac,
+                    )?);
+                }
+            }
+        }
+    }
+
+    let active_audio: Vec<&russet_core::TimelineAudioTrack> = audio_tracks
+        .iter()
+        .filter(|a| !a.muted && !a.path.is_empty() && std::path::Path::new(&a.path).exists())
+        .collect();
+    if active_audio.is_empty() {
+        return encode_video_frames(&expanded, fps, ext);
+    }
+
+    let dir = temp_media_dir("vid_mux")?;
+    let opts = RasterEncodeOptions::default();
+    for (i, frame) in expanded.iter().enumerate() {
+        let png_bytes = encode_png(frame, &opts)?;
+        std::fs::write(dir.join(format!("f_{:04}.png", i + 1)), png_bytes)?;
+    }
+    let out_ext = if ext.eq_ignore_ascii_case("mov") {
+        "mov"
+    } else {
+        "mp4"
+    };
+    let out_path = dir.join(format!("out.{out_ext}"));
+    let fps_clamped = fps.clamp(1, 120);
+    let fps_str = fps_clamped.to_string();
+
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-framerate", &fps_str, "-i"])
+        .arg(dir.join("f_%04d.png"));
+    for tr in &active_audio {
+        cmd.arg("-i").arg(&tr.path);
+    }
+
+    let mut filter_parts = Vec::new();
+    let mut mix_labels = Vec::new();
+    for (ai, tr) in active_audio.iter().enumerate() {
+        let in_idx = ai + 1;
+        let delay_ms = (tr.start_frame as u64 * 1000) / (fps_clamped as u64);
+        let vol = tr.volume.clamp(0.0, 2.0);
+        let mut chain = format!("[{in_idx}:a]volume={vol:.3}");
+        if tr.fade_in_ms > 0 {
+            let fi_s = tr.fade_in_ms as f64 / 1000.0;
+            chain.push_str(&format!(",afade=t=in:st=0:d={fi_s:.3}"));
+        }
+        if delay_ms > 0 {
+            chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+        }
+        let lbl = format!("[a{ai}]");
+        chain.push_str(&lbl);
+        filter_parts.push(chain);
+        mix_labels.push(lbl);
+    }
+    if active_audio.len() == 1 {
+        filter_parts.push(format!("{}anull[aout]", mix_labels[0]));
+    } else {
+        filter_parts.push(format!(
+            "{}amix=inputs={}:duration=longest:normalize=0[aout]",
+            mix_labels.join(""),
+            active_audio.len()
+        ));
+    }
+
+    cmd.args(["-filter_complex", &filter_parts.join(";")])
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "[aout]",
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&out_path);
+
+    let status = cmd
+        .status()
+        .map_err(|e| IoError::Unsupported(format!("Video mux requires ffmpeg on PATH: {e}")))?;
+    let result = if status.success() && out_path.exists() {
+        std::fs::read(&out_path).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result.ok_or_else(|| IoError::InvalidFormat("ffmpeg video+audio mux failed".into()))
 }

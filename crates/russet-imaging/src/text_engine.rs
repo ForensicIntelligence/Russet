@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use russet_core::{
-    BezierKnot, ColorEncoding, PixelDepth, SubPath, Surface, TextAlignment, TextLayerData,
-    TextWarp, TextWarpStyle, VectorFill, VectorPath, VectorShapeData, VectorStroke,
+    BezierKnot, ColorEncoding, OpenTypeFeatures, PixelDepth, SubPath, Surface, TextAlignment,
+    TextLayerData, TextWarp, TextWarpStyle, VectorFill, VectorPath, VectorShapeData, VectorStroke,
 };
-use ttf_parser::{Face, OutlineBuilder};
+use ttf_parser::{Face, GlyphId, OutlineBuilder};
+use unicode_bidi::{BidiInfo, Level};
 
 use crate::vector_engine::render_vector_shape;
 
@@ -408,7 +409,160 @@ fn sample_polyline(pts: &[[f32; 2]], s: f32) -> ([f32; 2], [f32; 2]) {
     )
 }
 
-/// Applies OpenType ligatures, fractions, digits, RTL, and Kashidas shaping transforms before outline layout.
+/// Builds HarfBuzz (`rustybuzz`) OpenType feature list from Photoshop's 20 OpenType flags.
+pub fn build_rustybuzz_features(ot: &OpenTypeFeatures) -> Vec<rustybuzz::Feature> {
+    let flags: [([u8; 4], bool); 21] = [
+        (*b"kern", true),
+        (*b"liga", ot.standard_ligatures),
+        (*b"calt", ot.contextual_alternates),
+        (*b"dlig", ot.discretionary_ligatures),
+        (*b"swsh", ot.swash),
+        (*b"onum", ot.oldstyle),
+        (*b"salt", ot.stylistic_alternates),
+        (*b"titl", ot.titling_alternates),
+        (*b"ornm", ot.ornaments),
+        (*b"ordn", ot.ordinals),
+        (*b"frac", ot.fractions),
+        (*b"jalt", ot.justification_alternates),
+        (*b"jp78", ot.japanese_78),
+        (*b"expt", ot.japanese_expert),
+        (*b"trad", ot.japanese_traditional),
+        (*b"palt", ot.proportional_metrics),
+        (*b"hkna", ot.kana),
+        (*b"ital", ot.roman_italics),
+        (*b"smcp", ot.small_caps),
+        (*b"sups", ot.superscript),
+        (*b"subs", ot.subscript),
+    ];
+    flags
+        .into_iter()
+        .map(|(tag, on)| {
+            rustybuzz::Feature::new(
+                rustybuzz::ttf_parser::Tag::from_bytes(&tag),
+                u32::from(on),
+                ..,
+            )
+        })
+        .collect()
+}
+
+/// Shaped glyph output produced by Unicode BiDi + `rustybuzz` HarfBuzz GSUB/GPOS shaping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapedGlyph {
+    pub glyph_id: u16,
+    pub x_advance: f32,
+    pub y_advance: f32,
+    pub x_offset: f32,
+    pub y_offset: f32,
+    pub cluster: u32,
+    pub is_space: bool,
+    pub rtl: bool,
+}
+
+/// Applies text preprocessing (case, digit localization, kashidas) before HarfBuzz shaping.
+fn preprocess_text_for_shaping(text_data: &TextLayerData) -> String {
+    let mut s = if text_data.all_caps {
+        text_data.text.to_uppercase()
+    } else {
+        text_data.text.clone()
+    };
+    match text_data.language.digit_style {
+        2 => {
+            s = s
+                .chars()
+                .map(|c| match c {
+                    '0'..='9' => char::from_u32(0x0660 + (c as u32 - '0' as u32)).unwrap_or(c),
+                    _ => c,
+                })
+                .collect();
+        }
+        3 => {
+            s = s
+                .chars()
+                .map(|c| match c {
+                    '0'..='9' => char::from_u32(0x06F0 + (c as u32 - '0' as u32)).unwrap_or(c),
+                    _ => c,
+                })
+                .collect();
+        }
+        _ => {}
+    }
+    if text_data.language.kashidas {
+        let chars: Vec<char> = s.chars().collect();
+        let mut out = String::with_capacity(s.len() + 8);
+        for (idx, &ch) in chars.iter().enumerate() {
+            out.push(ch);
+            if ('\u{0621}'..='\u{064A}').contains(&ch)
+                && idx + 1 < chars.len()
+                && ('\u{0621}'..='\u{064A}').contains(&chars[idx + 1])
+            {
+                out.push('\u{0640}');
+            }
+        }
+        s = out;
+    }
+    s
+}
+
+/// Shapes a single logical line with UAX #9 Unicode BiDi visual run reordering + `rustybuzz` HarfBuzz
+/// GSUB/GPOS shaping (real OpenType ligatures, kerning, diacritics, Arabic/Hebrew RTL, Indic & CJK).
+pub fn shape_line_rustybuzz(
+    line: &str,
+    font_bytes: &[u8],
+    text_data: &TextLayerData,
+    scale_x: f32,
+    scale_y: f32,
+    tracking_px: f32,
+) -> Option<Vec<ShapedGlyph>> {
+    let rb_face = rustybuzz::Face::from_slice(font_bytes, 0)?;
+    let features = build_rustybuzz_features(&text_data.opentype);
+    let default_level = if text_data.language.rtl {
+        Some(Level::rtl())
+    } else {
+        None
+    };
+    let bidi = BidiInfo::new(line, default_level);
+    let mut shaped = Vec::new();
+    if bidi.paragraphs.is_empty() {
+        return Some(shaped);
+    }
+    for para in &bidi.paragraphs {
+        let range = para.range.clone();
+        let (levels, runs) = bidi.visual_runs(para, range);
+        for run in runs {
+            let run_str = &line[run.clone()];
+            if run_str.is_empty() {
+                continue;
+            }
+            let is_rtl = levels[run.start].is_rtl();
+            let mut buf = rustybuzz::UnicodeBuffer::new();
+            buf.push_str(run_str);
+            buf.set_direction(if is_rtl {
+                rustybuzz::Direction::RightToLeft
+            } else {
+                rustybuzz::Direction::LeftToRight
+            });
+            let gb = rustybuzz::shape(&rb_face, &features, buf);
+            for (info, pos) in gb.glyph_infos().iter().zip(gb.glyph_positions().iter()) {
+                let cluster_byte = info.cluster as usize;
+                let ch = run_str.get(cluster_byte..).and_then(|s| s.chars().next());
+                shaped.push(ShapedGlyph {
+                    glyph_id: info.glyph_id as u16,
+                    x_advance: (pos.x_advance as f32) * scale_x + tracking_px,
+                    y_advance: (pos.y_advance as f32) * scale_y,
+                    x_offset: (pos.x_offset as f32) * scale_x,
+                    y_offset: (pos.y_offset as f32) * scale_y,
+                    cluster: run.start as u32 + info.cluster,
+                    is_space: ch == Some(' '),
+                    rtl: is_rtl,
+                });
+            }
+        }
+    }
+    Some(shaped)
+}
+
+/// Applies OpenType ligatures, fractions, digits, RTL, and Kashidas shaping transforms for fallback stroke font.
 fn shape_text_for_opentype(text_data: &TextLayerData) -> String {
     let mut s = if text_data.all_caps {
         text_data.text.to_uppercase()
@@ -536,44 +690,50 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
                 adv * scale_x + tracking_px
             };
 
+            let shaped_input = preprocess_text_for_shaping(text_data);
             // Wrap lines if Area Text (`box_size: Some([w, _])`) is configured.
-            let lines = layout_lines(&raw_text, text_data.box_size.map(|b| b[0]), &measure_char);
+            let lines = layout_lines(&shaped_input, text_data.box_size.map(|b| b[0]), &measure_char);
 
             let mut out = VectorPath::empty();
 
-            // Type-on-a-Path layout mode.
+            // Type-on-a-Path layout mode (HarfBuzz-shaped glyph IDs + advances).
             if let Some(path_pts) = &text_data.path_points {
                 if path_pts.len() >= 2 {
+                    let flat_line = shaped_input.replace('\n', " ");
+                    let glyphs = shape_line_rustybuzz(
+                        &flat_line,
+                        &font_bytes,
+                        text_data,
+                        scale_x,
+                        scale_y,
+                        tracking_px,
+                    )
+                    .unwrap_or_default();
                     let mut dist = 0.0f32;
-                    for ch in raw_text.chars() {
-                        if ch == '\n' {
-                            continue;
-                        }
-                        let adv = measure_char(ch);
-                        if let Some(gid) = face.glyph_index(ch) {
-                            let (pos, tang) = sample_polyline(path_pts, dist + adv * 0.5);
-                            let mut builder = GlyphPathBuilder {
-                                subpaths: Vec::new(),
-                                current: Vec::new(),
-                                pen: [0.0, 0.0],
-                                scale_x,
-                                scale_y,
-                                ox: -adv * 0.5,
-                                oy: -text_data.baseline_shift,
-                                oblique,
-                            };
-                            face.outline_glyph(gid, &mut builder);
-                            let (cos_a, sin_a) = (tang[0], tang[1]);
-                            for mut sp in builder.subpaths {
-                                for k in &mut sp.knots {
-                                    for p in [&mut k.anchor, &mut k.handle_in, &mut k.handle_out] {
-                                        let rx = p[0] * cos_a - p[1] * sin_a + pos[0];
-                                        let ry = p[0] * sin_a + p[1] * cos_a + pos[1];
-                                        *p = [rx, ry];
-                                    }
+                    for g in glyphs {
+                        let adv = g.x_advance;
+                        let (pos, tang) = sample_polyline(path_pts, dist + adv * 0.5);
+                        let mut builder = GlyphPathBuilder {
+                            subpaths: Vec::new(),
+                            current: Vec::new(),
+                            pen: [0.0, 0.0],
+                            scale_x,
+                            scale_y,
+                            ox: -adv * 0.5 + g.x_offset,
+                            oy: -effective_baseline - g.y_offset,
+                            oblique,
+                        };
+                        face.outline_glyph(GlyphId(g.glyph_id), &mut builder);
+                        let (cos_a, sin_a) = (tang[0], tang[1]);
+                        for mut sp in builder.subpaths {
+                            for k in &mut sp.knots {
+                                for p in [&mut k.anchor, &mut k.handle_in, &mut k.handle_out] {
+                                    let rx = p[0] * cos_a - p[1] * sin_a + pos[0];
+                                    let ry = p[0] * sin_a + p[1] * cos_a + pos[1];
+                                    *p = [rx, ry];
                                 }
-                                out.subpaths.push(sp);
                             }
+                            out.subpaths.push(sp);
                         }
                         dist += adv;
                     }
@@ -581,15 +741,29 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
                 }
             }
 
+            let shaped_lines: Vec<Vec<ShapedGlyph>> = lines
+                .iter()
+                .map(|line| {
+                    shape_line_rustybuzz(line, &font_bytes, text_data, scale_x, scale_y, tracking_px)
+                        .unwrap_or_default()
+                })
+                .collect();
+
             let box_w = text_data.box_size.map(|b| b[0]).unwrap_or_else(|| {
-                lines
+                shaped_lines
                     .iter()
-                    .map(|l| l.chars().map(&measure_char).sum::<f32>())
+                    .map(|gs| gs.iter().map(|g| g.x_advance).sum::<f32>())
                     .fold(0.0f32, f32::max)
             });
 
+            let vertical_mode = text_data.language.vertical_orientation;
             for (line_idx, line) in lines.iter().enumerate() {
-                let line_w: f32 = line.chars().map(&measure_char).sum();
+                let glyphs = &shaped_lines[line_idx];
+                let line_w: f32 = if vertical_mode {
+                    line.chars().map(&measure_char).sum()
+                } else {
+                    glyphs.iter().map(|g| g.x_advance).sum()
+                };
                 let start_x = match text_data.alignment {
                     TextAlignment::Left | TextAlignment::Justify => text_data.position[0],
                     TextAlignment::Center => text_data.position[0] + (box_w - line_w) * 0.5,
@@ -603,7 +777,7 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
                     && line_idx + 1 < lines.len()
                     && box_w > line_w
                 {
-                    let spaces = line.chars().filter(|&c| c == ' ').count();
+                    let spaces = glyphs.iter().filter(|g| g.is_space).count();
                     if spaces > 0 {
                         (box_w - line_w) / spaces as f32
                     } else {
@@ -615,66 +789,69 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
 
                 let mut pen_x = start_x;
                 let mut pen_y = baseline_y;
-                let vertical_mode = text_data.language.vertical_orientation;
-                let mut prev_was_tcy = false;
-                for ch in line.chars() {
-                    let (render_ch, small_cap_scale) =
-                        if text_data.opentype.small_caps && ch.is_ascii_lowercase() {
-                            (ch.to_ascii_uppercase(), 0.78f32)
-                        } else {
-                            (ch, 1.0f32)
-                        };
-                    let adv = measure_char(render_ch) * small_cap_scale
-                        + if ch == ' ' { extra_space } else { 0.0 };
-                    let use_tcy =
-                        vertical_mode && text_data.language.tate_chu_yoko && ch.is_ascii_digit();
-                    let glyph_x = if vertical_mode {
-                        if use_tcy && prev_was_tcy {
+                if vertical_mode {
+                    let mut prev_was_tcy = false;
+                    for ch in line.chars() {
+                        let (render_ch, small_cap_scale) =
+                            if text_data.opentype.small_caps && ch.is_ascii_lowercase() {
+                                (ch.to_ascii_uppercase(), 0.78f32)
+                            } else {
+                                (ch, 1.0f32)
+                            };
+                        let use_tcy =
+                            text_data.language.tate_chu_yoko && ch.is_ascii_digit();
+                        let glyph_x = if use_tcy && prev_was_tcy {
                             pen_x + font_size * 0.45
                         } else {
                             start_x
-                        }
-                    } else {
-                        pen_x
-                    };
-                    let glyph_y = if vertical_mode {
-                        if use_tcy && prev_was_tcy {
+                        };
+                        let glyph_y = if use_tcy && prev_was_tcy {
                             pen_y - font_size * 1.05
                         } else {
                             pen_y
-                        }
-                    } else {
-                        baseline_y
-                    };
-                    if let Some(gid) = face.glyph_index(render_ch).or_else(|| face.glyph_index(ch))
-                    {
-                        let mut builder = GlyphPathBuilder {
-                            subpaths: Vec::new(),
-                            current: Vec::new(),
-                            pen: [0.0, 0.0],
-                            scale_x: scale_x * small_cap_scale,
-                            scale_y: scale_y * small_cap_scale,
-                            ox: glyph_x,
-                            oy: glyph_y,
-                            oblique: if text_data.opentype.roman_italics && ch.is_ascii_alphabetic()
-                            {
-                                oblique.max(0.2)
-                            } else {
-                                oblique
-                            },
                         };
-                        face.outline_glyph(gid, &mut builder);
-                        out.subpaths.extend(builder.subpaths);
-                    }
-                    if vertical_mode {
+                        if let Some(gid) = face.glyph_index(render_ch).or_else(|| face.glyph_index(ch))
+                        {
+                            let mut builder = GlyphPathBuilder {
+                                subpaths: Vec::new(),
+                                current: Vec::new(),
+                                pen: [0.0, 0.0],
+                                scale_x: scale_x * small_cap_scale,
+                                scale_y: scale_y * small_cap_scale,
+                                ox: glyph_x,
+                                oy: glyph_y,
+                                oblique: if text_data.opentype.roman_italics && ch.is_ascii_alphabetic()
+                                {
+                                    oblique.max(0.2)
+                                } else {
+                                    oblique
+                                },
+                            };
+                            face.outline_glyph(gid, &mut builder);
+                            out.subpaths.extend(builder.subpaths);
+                        }
                         if use_tcy && prev_was_tcy {
                             prev_was_tcy = false;
                         } else {
                             pen_y += font_size * 1.05;
                             prev_was_tcy = use_tcy;
                         }
-                    } else {
-                        pen_x += adv;
+                    }
+                } else {
+                    for g in glyphs {
+                        let mut builder = GlyphPathBuilder {
+                            subpaths: Vec::new(),
+                            current: Vec::new(),
+                            pen: [0.0, 0.0],
+                            scale_x,
+                            scale_y,
+                            ox: pen_x + g.x_offset,
+                            oy: baseline_y - g.y_offset,
+                            oblique,
+                        };
+                        face.outline_glyph(GlyphId(g.glyph_id), &mut builder);
+                        out.subpaths.extend(builder.subpaths);
+                        pen_x += g.x_advance + if g.is_space { extra_space } else { 0.0 };
                     }
                 }
 
@@ -1304,4 +1481,41 @@ pub fn match_fonts_in_surface(
     });
     ranked.truncate(limit.max(1));
     ranked
+}
+
+#[cfg(test)]
+mod rustybuzz_tests {
+    use super::*;
+
+    #[test]
+    fn rustybuzz_opentype_kerning_and_bidi_shaping() {
+        let td = TextLayerData::new(
+            "AV office Hello \u{0645}\u{0631}\u{062D}\u{0628}\u{0627} 2026",
+            "Helvetica",
+            48.0,
+            russet_core::Pixel::WHITE,
+            [16.0, 16.0],
+        );
+        let feats = build_rustybuzz_features(&td.opentype);
+        assert_eq!(feats.len(), 21);
+
+        if let Some(font_bytes) = load_font_bytes(&td.font_family, false, false) {
+            let shaped = shape_line_rustybuzz(&td.text, &font_bytes, &td, 0.05, 0.05, 0.0)
+                .expect("rustybuzz should shape system font");
+            assert!(!shaped.is_empty());
+            // Verify Unicode BiDi detected the RTL Arabic run inside the mixed LTR sentence
+            assert!(
+                shaped.iter().any(|g| g.rtl),
+                "expected RTL visual run for Arabic characters in mixed BiDi line"
+            );
+            assert!(
+                shaped.iter().any(|g| !g.rtl),
+                "expected LTR visual run for Latin/digit characters in mixed BiDi line"
+            );
+            // Verify full vector path rendering produces outlines without panic
+            let (vp, used_real_font) = text_to_vector_path(&td);
+            assert!(used_real_font);
+            assert!(!vp.subpaths.is_empty());
+        }
+    }
 }

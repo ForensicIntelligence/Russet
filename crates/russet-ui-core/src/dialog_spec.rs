@@ -13,18 +13,20 @@ use crate::interactive_studios::{
 use russet_core::{GradientInterpolationMethod, PixelDepth, Surface};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{
-    apply_calculations, apply_trap, apply_vanishing_point_plane, black_and_white_calibrated,
-    blur_gallery, box_blur, brightness_contrast, build_levels_lut8, channel_mixer, color_balance,
-    color_halftone, crystallize, curves, develop_camera_raw, dust_and_scratches, emboss, exposure,
-    find_edges, gradient_map, hue_saturation, lens_blur, levels, median, oil_paint, pointillize,
-    polar_coordinates, reduce_noise, render_flame, render_picture_frame, render_tree, ripple,
-    selective_color, shadows_highlights, smart_blur, smart_sharpen, wave, zigzag,
-    BlackWhiteWeights, BlurGalleryParams, CalcChannel, CalculationsParams, CameraRawParams,
-    ColorBalanceParams, ColorBalanceTriplet, FlameParams, HueSatRange, HueSatValues,
-    HueSaturationParams, LensBlurParams, LevelsChannel, OilPaintParams, PictureFrameParams,
-    PolarMode, ReduceNoiseParams, RippleSize, ShadowsHighlightsParams, SmartBlurMode,
-    SmartBlurQuality, SmartSharpenParams, SphereMode, TreeParams, VanishingPointParams, WaveParams,
-    WaveType, ZigZagStyle,
+    apply_calculations, apply_depth_lens_blur, apply_lens_optics, apply_trap,
+    apply_upright_transform, apply_vanishing_point_plane, black_and_white_calibrated, blur_gallery,
+    box_blur, brightness_contrast, build_levels_lut8, channel_mixer, color_balance, color_halftone,
+    crystallize, curves, develop_camera_raw, dust_and_scratches, emboss, enhance_raw_pipeline_f32,
+    estimate_auto_upright, exposure, find_edges, gradient_map, hue_saturation, lens_blur, levels,
+    median, oil_paint, pointillize, polar_coordinates, reduce_noise, render_flame,
+    render_picture_frame, render_tree, ripple, selective_color, shadows_highlights, smart_blur,
+    smart_sharpen, wave, zigzag, BlackWhiteWeights, BlurGalleryParams, CalcChannel,
+    CalculationsParams, CameraRawParams, ColorBalanceParams, ColorBalanceTriplet,
+    DepthLensBlurParams, FlameParams, HueSatRange, HueSatValues, HueSaturationParams,
+    LensBlurParams, LensOpticsParams, LevelsChannel, OilPaintParams, PictureFrameParams, PolarMode,
+    RawEnhanceOptions, ReduceNoiseParams, RippleSize, ShadowsHighlightsParams, SmartBlurMode,
+    SmartBlurQuality, SmartSharpenParams, SphereMode, TreeParams, UprightMode,
+    VanishingPointParams, WaveParams, WaveType, ZigZagStyle,
 };
 
 /// All 21 Photoshop 27.2.0 Settings / Preferences categories.
@@ -1852,7 +1854,16 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 dropdown(
                     "format",
                     "Format",
-                    &["PNG", "JPEG", "WebP", "TIFF", "PSD"],
+                    &[
+                        "PNG",
+                        "JPEG",
+                        "WebP",
+                        "TIFF",
+                        "PSD",
+                        "PDF/X-1a (CMYK Press)",
+                        "PDF/X-4 (Press)",
+                        "Linear DNG (16-bit)",
+                    ],
                     0,
                 ),
                 slider("quality", "Quality", 1.0, 100.0, 92.0, "%", 0),
@@ -2402,14 +2413,25 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
         },
         DialogKind::CameraRaw => DialogSpec {
             kind,
-            title: "Camera Raw Filter",
+            title: "Camera Raw Studio",
             ok_label: "OK",
-            width: 440.0,
+            width: 460.0,
             previewable: true,
             controls: vec![
                 InfoText {
-                    text: "Basic Light & Color",
+                    text: "Camera Profile & Basic Light / Color",
                 },
+                dropdown(
+                    "camera_profile",
+                    "Profile",
+                    &[
+                        "Neutral Linear",
+                        "Standard Vivid",
+                        "Portrait Soft",
+                        "Monochrome",
+                    ],
+                    0,
+                ),
                 slider("temperature", "Temperature", -100.0, 100.0, 0.0, "", 0),
                 slider("tint", "Tint", -100.0, 100.0, 0.0, "", 0),
                 slider("exposure", "Exposure", -5.0, 5.0, 0.0, "EV", 2),
@@ -2420,7 +2442,7 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 slider("blacks", "Blacks", -100.0, 100.0, 0.0, "", 0),
                 Separator,
                 InfoText {
-                    text: "Presence & Detail",
+                    text: "Presence, Detail & Optics",
                 },
                 slider("texture", "Texture", -100.0, 100.0, 0.0, "", 0),
                 slider("clarity", "Clarity", -100.0, 100.0, 0.0, "", 0),
@@ -2430,6 +2452,22 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 slider("sharpening", "Sharpening", 0.0, 150.0, 0.0, "", 0),
                 slider("noise_reduction", "Noise Reduction", 0.0, 100.0, 0.0, "", 0),
                 slider("vignette_amount", "Vignetting", -100.0, 100.0, 0.0, "", 0),
+                slider("lens_distortion", "Lens Distortion", -100.0, 100.0, 0.0, "", 0),
+                toggle("remove_ca", "Remove Chromatic Aberration", false),
+                dropdown(
+                    "upright_mode",
+                    "Geometry Upright",
+                    &["Off", "Auto", "Level", "Vertical", "Full"],
+                    0,
+                ),
+                Separator,
+                InfoText {
+                    text: "Lens Blur & On-Device RAW Enhance",
+                },
+                slider("depth_lens_blur", "Depth Lens Blur", 0.0, 32.0, 0.0, "px", 0),
+                slider("focal_distance", "Focal Distance", 0.0, 100.0, 25.0, "%", 0),
+                slider("raw_ai_denoise", "RAW AI Denoise", 0.0, 100.0, 0.0, "%", 0),
+                toggle("super_res_2x", "2x Super Resolution", false),
             ],
         },
         DialogKind::Liquify => DialogSpec {
@@ -3378,6 +3416,67 @@ pub fn apply_dialog_surface_op(
             true
         }
         DialogKind::CameraRaw => {
+            let orig_depth = surface.depth();
+            let orig_enc = surface.color_encoding();
+            let mut work = surface.clone();
+
+            // 1. Optional On-Device Linear-RAW AI Denoise + 2x Super Resolution
+            let ai_denoise = dlg.float("raw_ai_denoise", 0.0) as f32;
+            let super_res = dlg.bool("super_res_2x", false);
+            if ai_denoise > 0.5 || super_res {
+                let enhanced = enhance_raw_pipeline_f32(
+                    &work,
+                    &RawEnhanceOptions {
+                        denoise_amount: ai_denoise,
+                        color_denoise: ai_denoise * 0.85,
+                        super_resolution_2x: super_res,
+                        detail_preservation: 60.0,
+                    },
+                );
+                work = enhanced.converted(orig_depth, orig_enc);
+            }
+
+            // 2. Optional DNG Camera Profile preset
+            let prof_idx = dlg.choice("camera_profile", 0);
+            if prof_idx > 0 {
+                let builtin = match prof_idx {
+                    1 => russet_io::BuiltinCameraProfile::StandardVivid,
+                    2 => russet_io::BuiltinCameraProfile::PortraitSoft,
+                    _ => russet_io::BuiltinCameraProfile::Monochrome,
+                };
+                let prof = russet_io::DngCameraProfile::builtin(builtin);
+                work = russet_io::apply_dcp_profile(&work, &prof, 5500.0)
+                    .converted(orig_depth, orig_enc);
+            }
+
+            // 3. Optional Lens Optics (Distortion + Lateral CA)
+            let distort = dlg.float("lens_distortion", 0.0) as f32;
+            let remove_ca = dlg.bool("remove_ca", false);
+            if distort.abs() > 0.1 || remove_ca {
+                let optics = LensOpticsParams {
+                    k1: (distort / 100.0) * 0.18,
+                    ca_enabled: remove_ca,
+                    ca_red_scale: if remove_ca { 1.0004 } else { 1.0 },
+                    ca_blue_scale: if remove_ca { 0.9996 } else { 1.0 },
+                    ..Default::default()
+                };
+                work = apply_lens_optics(&work, &optics);
+            }
+
+            // 4. Optional Auto Upright Perspective Geometry
+            let upright = match dlg.choice("upright_mode", 0) {
+                1 => UprightMode::Auto,
+                2 => UprightMode::Level,
+                3 => UprightMode::Vertical,
+                4 => UprightMode::Full,
+                _ => UprightMode::Off,
+            };
+            if upright != UprightMode::Off {
+                let up_params = estimate_auto_upright(&work, upright);
+                work = apply_upright_transform(&work, &up_params);
+            }
+
+            // 5. Core Camera Raw Develop stages
             let p = CameraRawParams {
                 temperature: dlg.float("temperature", 0.0) as f32,
                 tint: dlg.float("tint", 0.0) as f32,
@@ -3397,7 +3496,23 @@ pub fn apply_dialog_surface_op(
                 vignette_amount: dlg.float("vignette_amount", 0.0) as f32,
                 ..Default::default()
             };
-            *surface = develop_camera_raw(surface, &p);
+            work = develop_camera_raw(&work, &p);
+
+            // 6. Optional Depth-Map Lens Blur
+            let blur_amt = dlg.float("depth_lens_blur", 0.0) as f32;
+            if blur_amt > 0.25 {
+                let focal = (dlg.float("focal_distance", 25.0) as f32 / 100.0).clamp(0.0, 1.0);
+                work = apply_depth_lens_blur(
+                    &work,
+                    None,
+                    &DepthLensBlurParams {
+                        focal_distance: focal,
+                        blur_amount: blur_amt,
+                        ..Default::default()
+                    },
+                );
+            }
+            *surface = work;
             true
         }
         DialogKind::FieldBlur | DialogKind::IrisBlur | DialogKind::TiltShiftBlur => {

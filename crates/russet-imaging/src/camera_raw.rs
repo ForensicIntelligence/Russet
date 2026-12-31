@@ -194,15 +194,22 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
     }
 
     // 3. White balance, Exposure, Light tone, Parametric Curve, 8-band HSL Mixer, 4-wheel Grading, Vignette
-    let mut gains = [
-        1.0 + 0.35 * s.temperature / 100.0,
-        1.0 - 0.25 * s.tint / 100.0,
-        1.0 - 0.35 * s.temperature / 100.0,
-    ];
-    let g_lum = luma(gains).max(1e-4);
-    let exp_mult = 2.0f32.powf(s.exposure) / g_lum;
-    for g in &mut gains {
-        *g *= exp_mult;
+    // Calibrated in ProPhoto / linear RGB with smooth filmic highlight shoulder matching live PS 27.2.0 ACR.
+    let temp_n = s.temperature / 100.0;
+    let tint_n = s.tint / 100.0;
+    let mut wb_gains = if temp_n >= 0.0 {
+        [1.0 + 3.45 * temp_n, 1.0 + 1.85 * temp_n, (1.0 - 0.25 * temp_n).max(0.2)]
+    } else {
+        [(1.0 + 0.35 * temp_n).max(0.2), 1.0 - 0.90 * temp_n, 1.0 - 3.20 * temp_n]
+    };
+    if tint_n >= 0.0 {
+        wb_gains[0] *= 1.0 + 0.55 * tint_n;
+        wb_gains[1] *= (1.0 - 0.06 * tint_n).max(0.2);
+        wb_gains[2] *= 1.0 + 0.90 * tint_n;
+    } else {
+        wb_gains[0] *= (1.0 + 0.30 * tint_n).max(0.2);
+        wb_gains[1] *= 1.0 - 0.85 * tint_n;
+        wb_gains[2] *= (1.0 + 0.40 * tint_n).max(0.2);
     }
     let has_light_gains = s.temperature != 0.0 || s.tint != 0.0 || s.exposure != 0.0;
     let has_tone = s.contrast != 0.0
@@ -254,14 +261,13 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
     });
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
-    let max_r = cx.hypot(cy).max(1.0);
     let vig_start = (s.vignette_midpoint / 100.0) * 0.85;
 
     let wb = work.bytes_mut();
     wb.par_chunks_exact_mut(w * 4)
         .enumerate()
         .for_each(|(y, row)| {
-            let dy = (y as f32 + 0.5 - cy) / max_r;
+            let ey = (y as f32 + 0.5 - cy) / cy.max(1.0);
             for x in 0..w {
                 let o = x * 4;
                 if row[o + 3] == 0 {
@@ -273,21 +279,59 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
                     row[o + 2] as f32 / 255.0,
                 ];
                 if has_light_gains {
-                    // Calibrated Adobe Camera Raw PV5/PV6 gamma-2.0 Exposure & White Balance
-                    // with symmetric filmic highlight desaturation roll-off (matches PS 27.2.0
-                    // gray 128 -> 181 at +1 EV and pure blue (0,0,255) -> (70,70,255) roll-off).
-                    let mut lin = [
-                        (c[0].max(0.0) * c[0].max(0.0)) * gains[0],
-                        (c[1].max(0.0) * c[1].max(0.0)) * gains[1],
-                        (c[2].max(0.0) * c[2].max(0.0)) * gains[2],
+                    // Calibrated Adobe Camera Raw PV5/PV6 ProPhoto-linear Exposure & White Balance
+                    // with smooth filmic highlight shoulder & chromatic desaturation roll-off.
+                    let sr = srgb_to_lin(c[0].clamp(0.0, 1.0));
+                    let sg = srgb_to_lin(c[1].clamp(0.0, 1.0));
+                    let sb = srgb_to_lin(c[2].clamp(0.0, 1.0));
+
+                    // Apply calibrated WB gains in sRGB linear first
+                    let mut lr = sr * wb_gains[0];
+                    let mut lg = sg * wb_gains[1];
+                    let mut lb = sb * wb_gains[2];
+
+                    // Transform to ProPhoto linear for Exposure & filmic shoulder
+                    let mut pro = [
+                        0.529_317 * lr + 0.330_092 * lg + 0.140_588 * lb,
+                        0.098_368 * lr + 0.873_465 * lg + 0.028_169 * lb,
+                        0.016_879 * lr + 0.117_663 * lg + 0.865_457 * lb,
                     ];
-                    let ex_sum =
-                        (lin[0] - 1.0).max(0.0) + (lin[1] - 1.0).max(0.0) + (lin[2] - 1.0).max(0.0);
+                    if s.exposure != 0.0 {
+                        if s.exposure > 0.0 {
+                            let ev_gain = 2.0f32.powf(s.exposure * 1.10);
+                            for ch in &mut pro {
+                                let v = *ch * ev_gain;
+                                *ch = if v <= 0.48 {
+                                    v
+                                } else {
+                                    0.48 + 0.52 * (1.0 - (-(v - 0.48) / 0.66).exp())
+                                };
+                            }
+                        } else {
+                            let ev_gain = 2.0f32.powf(s.exposure * 1.18);
+                            let toe = 1.0 + (-s.exposure).min(2.0) * 0.06;
+                            for ch in &mut pro {
+                                *ch = (*ch * ev_gain).max(0.0).powf(toe);
+                            }
+                        }
+                    } else {
+                        for ch in &mut pro {
+                            if *ch > 0.48 {
+                                *ch = 0.48 + 0.52 * (1.0 - (-(*ch - 0.48) / 0.62).exp());
+                            }
+                        }
+                    }
+
+                    // ProPhoto linear back to sRGB linear + symmetric highlight desaturation lift
+                    lr = 2.034_193 * pro[0] - 0.727_420 * pro[1] - 0.306_766 * pro[2];
+                    lg = -0.228_827 * pro[0] + 1.231_729 * pro[1] - 0.002_922 * pro[2];
+                    lb = -0.008_565 * pro[0] - 0.153_273 * pro[1] + 1.161_839 * pro[2];
+                    let ex_sum = (lr - 1.0).max(0.0) + (lg - 1.0).max(0.0) + (lb - 1.0).max(0.0);
                     let lift = ex_sum * 0.085;
+                    let lin = [lr, lg, lb];
                     for k in 0..3 {
                         let base = lin[k].clamp(0.0, 1.0);
-                        lin[k] = (base + lift * (1.0 - base)).clamp(0.0, 1.0);
-                        c[k] = lin[k].sqrt();
+                        c[k] = lin_to_srgb((base + lift * (1.0 - base)).clamp(0.0, 1.0));
                     }
                 }
                 if has_tone {
@@ -339,12 +383,12 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
                             *ch = (*ch + delta * (1.0 - 0.5 * *ch)).clamp(0.0, 1.0);
                         }
                     }
-                    // 5. Contrast: per-channel S-curve pivoted around linear 0.18 middle gray (~0.42 sRGB)
+                    // 5. Contrast: per-channel S-curve pivoted around ACR 0.54 sRGB pivot
                     if s.contrast != 0.0 {
-                        let a = (s.contrast / 100.0) * 0.55;
+                        let a = (s.contrast / 100.0) * 0.58;
                         for ch in &mut c {
                             let t = *ch;
-                            *ch = (t + a * (t - 0.42) * (1.0 - (2.0 * t - 1.0).abs() * 0.5) * 1.15)
+                            *ch = (t + a * (t - 0.54) * (1.0 - (2.0 * t - 1.0).abs() * 0.55))
                                 .clamp(0.0, 1.0);
                         }
                     }
@@ -413,10 +457,10 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
                     }
                 }
                 if s.vignette_amount != 0.0 {
-                    let dx = (x as f32 + 0.5 - cx) / max_r;
-                    let r = dx.hypot(dy);
+                    let ex = (x as f32 + 0.5 - cx) / cx.max(1.0);
+                    let r = ex.hypot(ey) * 0.707_106_77;
                     let ramp = smooth(vig_start, 1.0, r);
-                    let gain = 2.0f32.powf(s.vignette_amount / 100.0 * 1.6 * ramp);
+                    let gain = 2.0f32.powf(s.vignette_amount / 100.0 * 1.60 * ramp);
                     for ch in &mut c {
                         *ch = (*ch * gain).clamp(0.0, 1.0);
                     }

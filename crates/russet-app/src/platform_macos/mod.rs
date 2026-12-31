@@ -9231,7 +9231,8 @@ const SAVE_FORMAT_CHOICES: &[(&str, &str)] = &[
     ("Large Document Format (*.psb)", "psb"),
     ("TIFF (*.tiff)", "tiff"),
     ("WebP (*.webp)", "webp"),
-    ("Photoshop PDF (*.pdf)", "pdf"),
+    ("Photoshop PDF / PDF/X (*.pdf)", "pdf"),
+    ("Linear DNG (*.dng)", "dng"),
     ("OpenEXR (*.exr)", "exr"),
     ("CompuServe GIF (*.gif)", "gif"),
     ("BMP (*.bmp)", "bmp"),
@@ -9245,8 +9246,8 @@ fn stem_without_ext(name: &str) -> String {
     if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
         let known = [
-            "png", "jpg", "jpeg", "psd", "psb", "tif", "tiff", "webp", "pdf", "exr", "gif", "bmp",
-            "tga", "photato", "russet", "hdr", "avif", "heic", "svg",
+            "png", "jpg", "jpeg", "psd", "psb", "tif", "tiff", "webp", "pdf", "dng", "exr", "gif",
+            "bmp", "tga", "photato", "russet", "hdr", "avif", "heic", "svg",
         ];
         if known.contains(&lower.as_str()) {
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {

@@ -10,3 +10,5 @@ russet-core = { path = "../russet-core" }
 rayon = "1.10"
 serde_json = "1"
 ttf-parser = "0.25"
+rustybuzz = "0.20"
+unicode-bidi = "0.3"
