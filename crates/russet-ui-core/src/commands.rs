@@ -256,8 +256,10 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
                 );
                 doc.add_background_layer(hdr);
                 session.add_document_tab(doc);
-                session.status_message =
-                    format!("Merged {} brackets into 32-bit Linear HDR document", frames.len());
+                session.status_message = format!(
+                    "Merged {} brackets into 32-bit Linear HDR document",
+                    frames.len()
+                );
                 return (CommandOutcome::Handled, UpdateHints::all());
             }
             return open_dlg(session, DialogKind::BatchProcessor);
@@ -290,8 +292,10 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
                         russet_core::Document::new("Panorama", pano.width(), pano.height());
                     doc.add_background_layer(pano);
                     session.add_document_tab(doc);
-                    session.status_message =
-                        format!("Stitched {} frames into Panorama with Edge Fill", frames.len());
+                    session.status_message = format!(
+                        "Stitched {} frames into Panorama with Edge Fill",
+                        frames.len()
+                    );
                     return (CommandOutcome::Handled, UpdateHints::all());
                 }
             }

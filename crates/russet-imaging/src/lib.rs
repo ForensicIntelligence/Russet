@@ -38,6 +38,12 @@ pub mod text_engine;
 pub mod vector_engine;
 pub mod warp;
 
+pub use acr_studio::{
+    apply_acr_local_masks, apply_depth_lens_blur, apply_upright_transform, estimate_auto_upright,
+    evaluate_acr_mask_component, merge_hdr_brackets_f32, stitch_panorama, AcrLocalAdjustments,
+    AcrLocalMaskLayer, AcrMaskComponent, AcrMaskKind, AcrMaskOp, DepthLensBlurParams,
+    HdrMergeOptions, PanoramaOptions, PanoramaProjection, UprightMode, UprightParams,
+};
 pub use adjustments::{
     apply_lut_rgb16, apply_lut_rgb8, black_and_white_calibrated, brightness_contrast,
     brightness_contrast_lut_rgb8, build_brightness_contrast_lut4097, build_curve_lut4097,
@@ -59,23 +65,11 @@ pub use blend_if::{
     blend_if_factor_continuous, evaluate_blend_if_continuous, evaluate_native_mode_blend_if,
     integer_blend_if_coverage,
 };
-pub use acr_studio::{
-    apply_acr_local_masks, apply_depth_lens_blur, apply_upright_transform, estimate_auto_upright,
-    evaluate_acr_mask_component, merge_hdr_brackets_f32, stitch_panorama, AcrLocalAdjustments,
-    AcrLocalMaskLayer, AcrMaskComponent, AcrMaskKind, AcrMaskOp, DepthLensBlurParams,
-    HdrMergeOptions, PanoramaOptions, PanoramaProjection, UprightMode, UprightParams,
-};
-pub use raw_enhance::{
-    enhance_raw_denoise_f32, enhance_raw_pipeline_f32, enhance_raw_super_resolution_2x_f32,
-    RawEnhanceOptions,
-};
 pub use blur_gallery::*;
 pub use brush_engine::{
     expand_symmetry_points, stamp_dynamic_brush_dab, MixerReservoir, SampledBrushTip,
 };
 pub use camera_raw::*;
-pub use lens_optics::{apply_lens_optics, parse_lcp_xml, parse_lensfun_xml, LensOpticsParams};
-pub use raw_demosaic::{demosaic_rcd_f32, demosaic_xtrans_f32, CfaPattern, RawSensorPlane};
 pub use color_modes_matting::*;
 pub use compositor::composite_document;
 pub use distort::{
@@ -103,6 +97,7 @@ pub use gradients::{
 };
 pub use knockout::{composite_knockout_pixel, KnockoutScope};
 pub use layer_styles::*;
+pub use lens_optics::{apply_lens_optics, parse_lcp_xml, parse_lensfun_xml, LensOpticsParams};
 pub use liquify::*;
 pub use modern_adjustments::*;
 pub use pro_workflows::{
@@ -114,6 +109,11 @@ pub use procedural_render::{
     apply_vanishing_point_plane, render_flame, render_picture_frame, render_tree, CalcChannel,
     CalculationsParams, FlameParams, PictureFrameParams, ProofSetupMode, TreeParams,
     VanishingPointParams,
+};
+pub use raw_demosaic::{demosaic_rcd_f32, demosaic_xtrans_f32, CfaPattern, RawSensorPlane};
+pub use raw_enhance::{
+    enhance_raw_denoise_f32, enhance_raw_pipeline_f32, enhance_raw_super_resolution_2x_f32,
+    RawEnhanceOptions,
 };
 pub use resample::{resize, ResamplingMethod};
 pub use russet_core::BlendMode;

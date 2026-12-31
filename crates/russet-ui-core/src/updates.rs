@@ -9,8 +9,7 @@ use std::process::Command;
 
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/ForensicIntelligence/Russet/releases?per_page=15";
-pub const GITHUB_RELEASES_PAGE: &str =
-    "https://github.com/ForensicIntelligence/Russet/releases";
+pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/ForensicIntelligence/Russet/releases";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubRelease {
@@ -135,7 +134,8 @@ fn select_platform_asset(
         let lower = name.to_ascii_lowercase();
         let score = match target_os {
             "macos" => {
-                if lower.ends_with(".zip") && lower.contains("macos") && lower.contains("universal") {
+                if lower.ends_with(".zip") && lower.contains("macos") && lower.contains("universal")
+                {
                     100
                 } else if lower.ends_with(".zip")
                     && lower.contains("macos")
@@ -154,8 +154,7 @@ fn select_platform_asset(
                 }
             }
             "windows" => {
-                if (lower.ends_with(".exe") || lower.ends_with(".msi"))
-                    && lower.contains("windows")
+                if (lower.ends_with(".exe") || lower.ends_with(".msi")) && lower.contains("windows")
                 {
                     100
                 } else if lower.ends_with(".zip") && lower.contains("windows") {
@@ -266,9 +265,9 @@ pub fn parse_latest_github_release_for(
             asset_url,
             asset_name,
         };
-        let is_newer = best
-            .as_ref()
-            .is_none_or(|cur| compare_semver(&candidate.version, &cur.version) == Ordering::Greater);
+        let is_newer = best.as_ref().is_none_or(|cur| {
+            compare_semver(&candidate.version, &cur.version) == Ordering::Greater
+        });
         if is_newer {
             best = Some(candidate);
         }
@@ -429,8 +428,9 @@ pub fn install_release_update(release: &GitHubRelease) -> Result<InstallAction, 
                     return Err("Failed to unpack downloaded update archive.".to_string());
                 }
 
-                let new_app = find_app_bundle(&extract_dir, "Russet.app")
-                    .ok_or_else(|| "No Russet.app bundle found inside release archive.".to_string())?;
+                let new_app = find_app_bundle(&extract_dir, "Russet.app").ok_or_else(|| {
+                    "No Russet.app bundle found inside release archive.".to_string()
+                })?;
 
                 let verify = Command::new("/usr/bin/codesign")
                     .args(["--verify", "--deep", "--strict", &new_app.to_string_lossy()])

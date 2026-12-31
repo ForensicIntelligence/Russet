@@ -390,8 +390,7 @@ pub fn estimate_auto_upright(surface: &Surface, mode: UprightMode) -> UprightPar
     let step = (w.max(h) / 160).max(1);
     for y in (1..h - 1).step_by(step) {
         for x in (1..w - 1).step_by(step) {
-            let gx = -luma_at(x - 1, y - 1) + luma_at(x + 1, y - 1)
-                - 2.0 * luma_at(x - 1, y)
+            let gx = -luma_at(x - 1, y - 1) + luma_at(x + 1, y - 1) - 2.0 * luma_at(x - 1, y)
                 + 2.0 * luma_at(x + 1, y)
                 - luma_at(x - 1, y + 1)
                 + luma_at(x + 1, y + 1);

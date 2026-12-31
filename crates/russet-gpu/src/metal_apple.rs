@@ -2112,7 +2112,13 @@ impl AppleMetalEngine {
                         let ch = plane.cfa.color_at(x, y);
                         let phase = match ch {
                             0 => 0,
-                            1 => if (y & 1) == 0 { 1 } else { 2 },
+                            1 => {
+                                if (y & 1) == 0 {
+                                    1
+                                } else {
+                                    2
+                                }
+                            }
                             _ => 3,
                         };
                         let bl = plane.black_level[phase];
@@ -2165,7 +2171,13 @@ impl AppleMetalEngine {
                     n * 4,
                 );
             }
-            Surface::from_rgba32f(plane.width, plane.height, out, russet_core::ColorEncoding::LinearRgb).ok()
+            Surface::from_rgba32f(
+                plane.width,
+                plane.height,
+                out,
+                russet_core::ColorEncoding::LinearRgb,
+            )
+            .ok()
         })
     }
 
@@ -2242,11 +2254,7 @@ impl AppleMetalEngine {
             // After 3 scales (0: a->b, 1: b->a, 2: a->b), final result is in buf_b.
             let mut out = vec![0.0f32; n4];
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    buf_b.contents() as *const f32,
-                    out.as_mut_ptr(),
-                    n4,
-                );
+                std::ptr::copy_nonoverlapping(buf_b.contents() as *const f32, out.as_mut_ptr(), n4);
             }
             Surface::from_rgba32f(
                 surface.width(),

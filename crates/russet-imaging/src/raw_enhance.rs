@@ -25,20 +25,14 @@ static GPU_RAW_SUPERRES_HOOK: OnceLock<GpuRawSuperResHook> = OnceLock::new();
 
 /// Registers optional opt-in neural ONNX hooks (NAFNet MIT / Swin2SR Apache-2.0 via `russet-ai`)
 /// invoked automatically when those weights are installed locally.
-pub fn register_neural_raw_enhance_hooks(
-    denoise: GpuRawDenoiseHook,
-    superres: GpuRawSuperResHook,
-) {
+pub fn register_neural_raw_enhance_hooks(denoise: GpuRawDenoiseHook, superres: GpuRawSuperResHook) {
     let _ = NEURAL_RAW_DENOISE_HOOK.set(denoise);
     let _ = NEURAL_RAW_SUPERRES_HOOK.set(superres);
 }
 
 /// Registers optional GPU compute hooks (e.g. Apple Silicon Metal via `russet-gpu`) for
 /// transparent Linear-RAW Enhance acceleration across all callers.
-pub fn register_gpu_raw_enhance_hooks(
-    denoise: GpuRawDenoiseHook,
-    superres: GpuRawSuperResHook,
-) {
+pub fn register_gpu_raw_enhance_hooks(denoise: GpuRawDenoiseHook, superres: GpuRawSuperResHook) {
     let _ = GPU_RAW_DENOISE_HOOK.set(denoise);
     let _ = GPU_RAW_SUPERRES_HOOK.set(superres);
 }
@@ -180,7 +174,8 @@ pub fn enhance_raw_denoise_f32_cpu(surface: &Surface, opts: &RawEnhanceOptions) 
                                 w_y += wy_r;
                             }
                             if opts.color_denoise > 0.1 {
-                                let dc2 = (ncb_v - ccb).powi(2) + (ncr_v - ccr).powi(2)
+                                let dc2 = (ncb_v - ccb).powi(2)
+                                    + (ncr_v - ccr).powi(2)
                                     + (dy_v * dy_v) * 0.35;
                                 let wc_r = sp * (-dc2 * inv_2sc2).exp();
                                 acc_cb += ncb_v * wc_r;
@@ -232,7 +227,10 @@ pub fn enhance_raw_super_resolution_2x_f32(surface: &Surface, detail_preservatio
 }
 
 /// Pure CPU (`rayon`) reference directional 2x linear-RAW Super Resolution.
-pub fn enhance_raw_super_resolution_2x_f32_cpu(surface: &Surface, detail_preservation: f32) -> Surface {
+pub fn enhance_raw_super_resolution_2x_f32_cpu(
+    surface: &Surface,
+    detail_preservation: f32,
+) -> Surface {
     let sw = surface.width() as usize;
     let sh = surface.height() as usize;
     if sw == 0 || sh == 0 {

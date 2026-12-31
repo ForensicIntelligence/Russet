@@ -1,0 +1,182 @@
+name: Cross-Platform Three-Way Benchmark Parity (Windows / Linux / macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      passes:
+        description: "Passes per chapter (default 155 = full unmodified ThreeWay_Photoshop_Benchmark.jsx)"
+        required: false
+        default: "155"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  benchmark-parity:
+    name: Benchmark Parity (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            bin_name: russet-app.exe
+          - label: linux-x64
+            os: ubuntu-latest
+            bin_name: russet-app
+          - label: macos-arm64
+            os: macos-latest
+            bin_name: russet-app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev libgtk-4-dev libadwaita-1-dev libasound2-dev libwayland-dev python3-pip python3-numpy python3-pil
+
+      - name: Setup Python & Pillow/NumPy (Windows / macOS)
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install numpy & pillow (Windows / macOS)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: python -m pip install --quiet numpy pillow
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release russet-app (${{ matrix.label }})
+        shell: bash
+        run: cargo build --release -p russet-app
+
+      - name: Hardware & Backend Diagnostics
+        shell: bash
+        run: ./target/release/${{ matrix.bin_name }} --info
+
+      - name: Download 12.2 MP Three-Way Benchmark Corpus
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p bench_work
+          gh release download benchmark-corpus-v1 -R "${{ github.repository }}" -D bench_work
+          ls -lh bench_work
+
+      - name: Run ThreeWay_Photoshop_Benchmark.jsx on ${{ matrix.label }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PASSES="${{ inputs.passes || '155' }}"
+          BENCH_DIR="$(pwd)/bench_work"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            BENCH_DIR="$(cygpath -m "$BENCH_DIR")"
+          fi
+          PYBIN="python3"
+          command -v python3 >/dev/null 2>&1 || PYBIN="python"
+          "$PYBIN" - "$BENCH_DIR" "$PASSES" <<'PY'
+          import pathlib, sys
+          bdir, passes = sys.argv[1], sys.argv[2]
+          src = pathlib.Path(bdir) / "ThreeWay_Photoshop_Benchmark.jsx"
+          txt = src.read_text(encoding="utf-8")
+          txt = txt.replace(
+              'var baseDir = "/Users/johnczlonka/Desktop/psb/ThreeWay_Benchmark";',
+              f'var baseDir = "{bdir}";',
+          )
+          txt = txt.replace(
+              'var PASSES_PER_CHAPTER = 155;',
+              f'var PASSES_PER_CHAPTER = {passes};',
+          )
+          (pathlib.Path(bdir) / "run_bench.jsx").write_text(txt, encoding="utf-8")
+          print(f"Prepared {bdir}/run_bench.jsx with PASSES_PER_CHAPTER={passes}")
+          PY
+          ./target/release/${{ matrix.bin_name }} --run-script "$BENCH_DIR/run_bench.jsx"
+          echo "=== TIMINGS (${{ matrix.label }}) ==="
+          cat "$BENCH_DIR/timings_russet.txt"
+
+      - name: Verify Pixel Parity vs macOS M3 Ultra Russet & Adobe Photoshop 27.2.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYBIN="python3"
+          command -v python3 >/dev/null 2>&1 || PYBIN="python"
+          "$PYBIN" - "${{ matrix.label }}" <<'PY'
+          import hashlib, json, math, pathlib, sys
+          import numpy as np
+          from PIL import Image
+
+          label = sys.argv[1]
+          bdir = pathlib.Path("bench_work")
+
+          def load_rgb(p):
+              return np.asarray(Image.open(p).convert("RGB"), dtype=np.int16)
+
+          def sha256(p):
+              h = hashlib.sha256()
+              h.update(p.read_bytes())
+              return h.hexdigest()
+
+          def stats(ref, cand):
+              diff = np.abs(ref - cand)
+              mpx = diff.max(axis=2)
+              mse = float(np.mean(diff.astype(np.float64) ** 2))
+              return {
+                  "exact_pct": float(100.0 * np.mean(mpx == 0)),
+                  "le1_pct": float(100.0 * np.mean(mpx <= 1)),
+                  "le2_pct": float(100.0 * np.mean(mpx <= 2)),
+                  "le4_pct": float(100.0 * np.mean(mpx <= 4)),
+                  "mae": float(diff.mean()),
+                  "max_err": int(diff.max()),
+                  "psnr_db": float("inf") if mse == 0.0 else float(10.0 * math.log10((255.0 ** 2) / mse)),
+              }
+
+          cand_p = bdir / "output_russet.png"
+          mac_p = bdir / "output_russet_macos_m3_ultra.png"
+          ps_p = bdir / "output_photoshop.png"
+
+          cand = load_rgb(cand_p)
+          mac = load_rgb(mac_p)
+          ps = load_rgb(ps_p)
+
+          vs_mac = stats(mac, cand)
+          vs_ps = stats(ps, cand)
+          report = {
+              "platform": label,
+              "output_sha256": sha256(cand_p),
+              "macos_m3_ultra_sha256": sha256(mac_p),
+              "dimensions": [int(cand.shape[1]), int(cand.shape[0])],
+              "vs_macos_russet": vs_mac,
+              "vs_photoshop_27_2": vs_ps,
+          }
+          (bdir / f"parity_report_{label}.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          print(f"=== CROSS-PLATFORM PARITY REPORT ({label}) ===")
+          print(json.dumps(report, indent=2))
+
+          # Strict parity gates: must match macOS M3 Ultra Russet and Adobe Photoshop 27.2.0!
+          assert cand.shape == ps.shape, f"Shape mismatch: {cand.shape} vs {ps.shape}"
+          assert vs_mac["exact_pct"] >= 99.90, f"macOS parity exact_pct too low: {vs_mac}"
+          assert vs_mac["le1_pct"] >= 99.99, f"macOS parity le1_pct too low: {vs_mac}"
+          assert vs_ps["psnr_db"] >= 63.95, f"Photoshop 27.2 PSNR too low: {vs_ps}"
+          assert vs_ps["le1_pct"] >= 99.40, f"Photoshop 27.2 <=1 LSB too low: {vs_ps}"
+          assert vs_ps["max_err"] <= 4, f"Photoshop 27.2 max_err too high: {vs_ps}"
+          print(f"PASS: {label} verified at full parity with macOS Russet and Adobe Photoshop 27.2.0!")
+          PY
+
+      - name: Upload Benchmark Parity Report & Timings
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-parity-${{ matrix.label }}
+          path: |
+            bench_work/timings_russet.txt
+            bench_work/parity_report_${{ matrix.label }}.json

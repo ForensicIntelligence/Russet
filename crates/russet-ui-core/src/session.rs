@@ -895,9 +895,10 @@ impl RussetSession {
                 return self.load_and_run_plugin_file(path);
             }
             "aco" => {
-                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
-                    russet_io::decode_aco(&b).map_err(|e| format!("{e}"))
-                }) {
+                match std::fs::read(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| russet_io::decode_aco(&b).map_err(|e| format!("{e}")))
+                {
                     Ok(swatches) => {
                         if let Some(first) = swatches.first() {
                             self.fg_color = first.rgb;
@@ -912,9 +913,10 @@ impl RussetSession {
                 return UpdateHints::all();
             }
             "ase" => {
-                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
-                    russet_io::decode_ase(&b).map_err(|e| format!("{e}"))
-                }) {
+                match std::fs::read(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| russet_io::decode_ase(&b).map_err(|e| format!("{e}")))
+                {
                     Ok(swatches) => {
                         if let Some(first) = swatches.first() {
                             self.fg_color = first.rgb;
@@ -929,9 +931,10 @@ impl RussetSession {
                 return UpdateHints::all();
             }
             "acb" => {
-                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
-                    russet_io::presets::decode_acb(&b).map_err(|e| format!("{e}"))
-                }) {
+                match std::fs::read(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| russet_io::presets::decode_acb(&b).map_err(|e| format!("{e}")))
+                {
                     Ok(book) => {
                         if let Some(first) = book.entries.first() {
                             self.fg_color = first.rgb;
@@ -949,9 +952,10 @@ impl RussetSession {
                 return UpdateHints::all();
             }
             "abr" => {
-                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
-                    russet_io::decode_abr(&b).map_err(|e| format!("{e}"))
-                }) {
+                match std::fs::read(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| russet_io::decode_abr(&b).map_err(|e| format!("{e}")))
+                {
                     Ok(brushes) => {
                         if let Some(first) = brushes.first() {
                             self.brush.size = first.diameter.clamp(1.0, 2000.0);
@@ -967,9 +971,10 @@ impl RussetSession {
                 return UpdateHints::all();
             }
             "grd" => {
-                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
-                    russet_io::decode_grd(&b).map_err(|e| format!("{e}"))
-                }) {
+                match std::fs::read(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| russet_io::decode_grd(&b).map_err(|e| format!("{e}")))
+                {
                     Ok(grads) => {
                         self.status_message =
                             format!("Loaded {} gradient(s) from {file_name}", grads.len());
@@ -981,9 +986,10 @@ impl RussetSession {
                 return UpdateHints::all();
             }
             "pat" => {
-                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
-                    russet_io::decode_pat(&b).map_err(|e| format!("{e}"))
-                }) {
+                match std::fs::read(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| russet_io::decode_pat(&b).map_err(|e| format!("{e}")))
+                {
                     Ok(pats) => {
                         self.status_message =
                             format!("Loaded {} pattern(s) from {file_name}", pats.len());
@@ -1006,7 +1012,8 @@ impl RussetSession {
                         let tab_idx = self.active_tab;
                         if let Some(tab) = self.tabs.get_mut(tab_idx) {
                             let active_id = tab.doc.active_layer_id;
-                            let target_id = active_id.or_else(|| tab.doc.layers.first().map(|l| l.id));
+                            let target_id =
+                                active_id.or_else(|| tab.doc.layers.first().map(|l| l.id));
                             if let Some(layer) = target_id.and_then(|id| tab.doc.layer_mut(id)) {
                                 if let LayerContent::Raster(ref mut surf_arc) = layer.content {
                                     let surf = Arc::make_mut(surf_arc);
@@ -1033,11 +1040,13 @@ impl RussetSession {
                 return UpdateHints::all();
             }
             "icc" | "icm" => {
-                match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
-                    russet_io::parse_icc_profile(&b, None)
-                        .map(|p| (b, p))
-                        .map_err(|e| format!("{e}"))
-                }) {
+                match std::fs::read(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| {
+                        russet_io::parse_icc_profile(&b, None)
+                            .map(|p| (b, p))
+                            .map_err(|e| format!("{e}"))
+                    }) {
                     Ok((bytes, prof)) => {
                         let desc = prof
                             .description
@@ -1050,7 +1059,8 @@ impl RussetSession {
                         self.status_message = format!("Loaded ICC color profile '{desc}'");
                     }
                     Err(e) => {
-                        self.status_message = format!("Failed to load ICC profile {file_name}: {e}");
+                        self.status_message =
+                            format!("Failed to load ICC profile {file_name}: {e}");
                     }
                 }
                 return UpdateHints::all();
@@ -1129,13 +1139,8 @@ impl RussetSession {
             let scaled = if (req.scale_pct - 100.0).abs() > 0.5 {
                 let nw = ((tab.doc.width as f32 * req.scale_pct / 100.0).round() as u32).max(1);
                 let nh = ((tab.doc.height as f32 * req.scale_pct / 100.0).round() as u32).max(1);
-                russet_imaging::resize(
-                    &comp,
-                    nw,
-                    nh,
-                    russet_imaging::ResamplingMethod::Bicubic,
-                )
-                .map_err(|e| e.to_string())?
+                russet_imaging::resize(&comp, nw, nh, russet_imaging::ResamplingMethod::Bicubic)
+                    .map_err(|e| e.to_string())?
             } else {
                 comp
             };
@@ -4614,10 +4619,8 @@ impl RussetSession {
                 );
                 self.menu_prefs.auto_check_updates =
                     dlg.bool("auto_check_updates", self.menu_prefs.auto_check_updates);
-                self.menu_prefs.auto_install_updates = dlg.bool(
-                    "auto_install_updates",
-                    self.menu_prefs.auto_install_updates,
-                );
+                self.menu_prefs.auto_install_updates =
+                    dlg.bool("auto_install_updates", self.menu_prefs.auto_install_updates);
                 self.menu_prefs.include_prereleases =
                     dlg.bool("include_prereleases", self.menu_prefs.include_prereleases);
                 self.menu_prefs.enforce_invariant();
@@ -4633,7 +4636,8 @@ impl RussetSession {
                 }
                 if dlg.bool("install_lensfun", false) {
                     self.status_message =
-                        "Downloading Open Lensfun camera & lens optics database in background…".to_string();
+                        "Downloading Open Lensfun camera & lens optics database in background…"
+                            .to_string();
                     std::thread::spawn(|| {
                         let _ = russet_ai::install_lensfun_database();
                     });

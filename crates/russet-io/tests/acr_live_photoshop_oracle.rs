@@ -201,13 +201,14 @@ fn ps27_2_0_live_camera_raw_filter_pixel_oracle() {
         let ps_ref = open_surface(dir.join(format!("{name}.png"))).expect("open PS ACR ref");
         let got = develop_camera_raw(&base, params);
         let (mae, psnr, max_e) = mae_and_psnr(&got, &ps_ref);
-        println!(
-            "ACR_ORACLE {name:18} MAE={mae:5.2} LSB  PSNR={psnr:5.2} dB  MAX={max_e:3}"
-        );
+        println!("ACR_ORACLE {name:18} MAE={mae:5.2} LSB  PSNR={psnr:5.2} dB  MAX={max_e:3}");
         total_mae += mae;
     }
     let avg_mae = total_mae / cases.len() as f64;
-    println!("ACR_ORACLE AVERAGE_MAE={avg_mae:.2} LSB across {} live PS 27.2.0 ACR cases", cases.len());
+    println!(
+        "ACR_ORACLE AVERAGE_MAE={avg_mae:.2} LSB across {} live PS 27.2.0 ACR cases",
+        cases.len()
+    );
     assert!(
         avg_mae < 4.0,
         "Average ACR oracle MAE too high: {avg_mae:.2} LSB (expected < 4.0 LSB in ProPhoto PV6)"

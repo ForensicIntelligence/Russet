@@ -118,7 +118,13 @@ impl RawSensorPlane {
                     let ch = self.cfa.color_at(x, y);
                     let phase = match ch {
                         0 => 0,
-                        1 => if (y & 1) == 0 { 1 } else { 2 },
+                        1 => {
+                            if (y & 1) == 0 {
+                                1
+                            } else {
+                                2
+                            }
+                        }
                         _ => 3,
                     };
                     let bl = self.black_level[phase];
@@ -469,14 +475,27 @@ mod tests {
     #[test]
     fn rcd_bayer_and_xtrans_recover_exact_linear_color() {
         let target = [0.62f32, 0.41, 0.28];
-        for cfa in [CfaPattern::Rggb, CfaPattern::Bggr, CfaPattern::FUJI_XTRANS_DEFAULT] {
+        for cfa in [
+            CfaPattern::Rggb,
+            CfaPattern::Bggr,
+            CfaPattern::FUJI_XTRANS_DEFAULT,
+        ] {
             let plane = synthetic_mosaic(24, 24, cfa, target);
             let surf = demosaic_rcd_f32(&plane);
             assert_eq!(surf.depth(), PixelDepth::F32);
             let px = surf.get_pixel_f32(12, 12);
-            assert!((px.r - target[0]).abs() < 1e-3, "R mismatch for {cfa:?}: {px:?}");
-            assert!((px.g - target[1]).abs() < 1e-3, "G mismatch for {cfa:?}: {px:?}");
-            assert!((px.b - target[2]).abs() < 1e-3, "B mismatch for {cfa:?}: {px:?}");
+            assert!(
+                (px.r - target[0]).abs() < 1e-3,
+                "R mismatch for {cfa:?}: {px:?}"
+            );
+            assert!(
+                (px.g - target[1]).abs() < 1e-3,
+                "G mismatch for {cfa:?}: {px:?}"
+            );
+            assert!(
+                (px.b - target[2]).abs() < 1e-3,
+                "B mismatch for {cfa:?}: {px:?}"
+            );
         }
     }
 }

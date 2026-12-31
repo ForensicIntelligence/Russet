@@ -456,18 +456,18 @@ pub fn parse_camera_raw_xmp(xml: &str) -> IoResult<CameraRawXmpSidecar> {
         // Convert absolute Kelvin (2000..12000, neutral 5500) to relative -100..100 scale
         p.temperature = ((k - 5500.0) / 45.0).clamp(-100.0, 100.0);
     }
-    if let Some(v) = extract_attr_f32(xml, "crs:IncrementalTint")
-        .or_else(|| extract_attr_f32(xml, "crs:Tint"))
+    if let Some(v) =
+        extract_attr_f32(xml, "crs:IncrementalTint").or_else(|| extract_attr_f32(xml, "crs:Tint"))
     {
         p.tint = v;
     }
-    if let Some(v) = extract_attr_f32(xml, "crs:Exposure2012")
-        .or_else(|| extract_attr_f32(xml, "crs:Exposure"))
+    if let Some(v) =
+        extract_attr_f32(xml, "crs:Exposure2012").or_else(|| extract_attr_f32(xml, "crs:Exposure"))
     {
         p.exposure = v;
     }
-    if let Some(v) = extract_attr_f32(xml, "crs:Contrast2012")
-        .or_else(|| extract_attr_f32(xml, "crs:Contrast"))
+    if let Some(v) =
+        extract_attr_f32(xml, "crs:Contrast2012").or_else(|| extract_attr_f32(xml, "crs:Contrast"))
     {
         p.contrast = v;
     }
@@ -486,8 +486,8 @@ pub fn parse_camera_raw_xmp(xml: &str) -> IoResult<CameraRawXmpSidecar> {
     if let Some(v) = extract_attr_f32(xml, "crs:Texture") {
         p.texture = v;
     }
-    if let Some(v) = extract_attr_f32(xml, "crs:Clarity2012")
-        .or_else(|| extract_attr_f32(xml, "crs:Clarity"))
+    if let Some(v) =
+        extract_attr_f32(xml, "crs:Clarity2012").or_else(|| extract_attr_f32(xml, "crs:Clarity"))
     {
         p.clarity = v;
     }

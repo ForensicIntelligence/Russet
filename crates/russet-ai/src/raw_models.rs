@@ -83,12 +83,16 @@ pub fn installed_lensfun_xml_count() -> usize {
 
 /// Returns `true` when the MIT NAFNet RAW Denoise ONNX weights are installed locally.
 pub fn is_neural_raw_denoise_installed() -> bool {
-    shared_raw_models_dir().join("nafnet_denoise.onnx").is_file()
+    shared_raw_models_dir()
+        .join("nafnet_denoise.onnx")
+        .is_file()
 }
 
 /// Returns `true` when the Apache-2.0 Swin2SR 2x Super-Resolution ONNX weights are installed locally.
 pub fn is_neural_raw_superres_installed() -> bool {
-    shared_raw_models_dir().join("swin2sr_x2_fp16.onnx").is_file()
+    shared_raw_models_dir()
+        .join("swin2sr_x2_fp16.onnx")
+        .is_file()
 }
 
 /// Downloads and extracts the official open Lensfun XML optics database (`data/db/*.xml`) into
@@ -97,8 +101,7 @@ pub fn install_lensfun_database() -> Result<String, String> {
     let dst_dir = shared_lensfun_dir();
     std::fs::create_dir_all(&dst_dir).map_err(|e| format!("create lensfun dir: {e}"))?;
     let tmp_tar = std::env::temp_dir().join(format!("lensfun_db_{}.tar.gz", std::process::id()));
-    let tmp_extract =
-        std::env::temp_dir().join(format!("lensfun_extract_{}", std::process::id()));
+    let tmp_extract = std::env::temp_dir().join(format!("lensfun_extract_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_extract);
     std::fs::create_dir_all(&tmp_extract).map_err(|e| format!("create tmp dir: {e}"))?;
 
@@ -290,7 +293,11 @@ out = arr.copy()
 out[..., :3] = np.maximum(0.0, arr[..., :3] * (1.0 - mix) + pred_lin * mix)
 out.astype(np.float32).tofile(out_p)
 "#;
-    let py = if cfg!(target_os = "windows") { "python" } else { "python3" };
+    let py = if cfg!(target_os = "windows") {
+        "python"
+    } else {
+        "python3"
+    };
     let mix = (opts.denoise_amount / 100.0).clamp(0.0, 1.0);
     let ok = std::process::Command::new(py)
         .args([
@@ -375,7 +382,11 @@ out = np.ones((h * 2, w * 2, 4), dtype=np.float32)
 out[..., :3] = pred_lin
 out.tofile(out_p)
 "#;
-    let py = if cfg!(target_os = "windows") { "python" } else { "python3" };
+    let py = if cfg!(target_os = "windows") {
+        "python"
+    } else {
+        "python3"
+    };
     let ok = std::process::Command::new(py)
         .args([
             "-c",

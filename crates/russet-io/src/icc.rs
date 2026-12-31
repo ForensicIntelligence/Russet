@@ -702,7 +702,9 @@ fn xyz_d50_to_srgb_unit(x: f64, y: f64, z: f64) -> [f64; 3] {
 /// Builds a valid standards-compliant ICC v2 `prtr` / `CMYK` profile with real `A2B0` (4D->3D)
 /// and `B2A0` (3D->4D) `mft2` 16-bit CLUT tables accepted natively by `moxcms`, ColorSync, and Photoshop.
 pub fn build_cmyk_clut_icc(press: PressProfile) -> Vec<u8> {
-    let encode_u16_xyz = |v: f64| -> u16 { ((v / (1.0 + 32767.0 / 32768.0)).clamp(0.0, 1.0) * 65535.0 + 0.5).floor() as u16 };
+    let encode_u16_xyz = |v: f64| -> u16 {
+        ((v / (1.0 + 32767.0 / 32768.0)).clamp(0.0, 1.0) * 65535.0 + 0.5).floor() as u16
+    };
     let decode_u16_xyz = |u: f64| -> f64 { u * (1.0 + 32767.0 / 32768.0) };
 
     let make_mft2_header = |in_ch: u8, out_ch: u8, grid: u8| -> Vec<u8> {
@@ -913,7 +915,9 @@ pub fn convert_surface_icc_bytes(
         }
         let xform = src_p
             .create_transform_8bit(moxcms::Layout::Rgb, &dst_p, moxcms::Layout::Rgba, opts)
-            .map_err(|e| IoError::IccInvalid(format!("moxcms RGB->CMYK transform failed: {e:?}")))?;
+            .map_err(|e| {
+                IoError::IccInvalid(format!("moxcms RGB->CMYK transform failed: {e:?}"))
+            })?;
         let mut cmyk_out = vec![0u8; npix * 4];
         xform
             .transform(&rgb_in, &mut cmyk_out)
@@ -1122,7 +1126,10 @@ mod clut_prepress_tests {
             },
         )
         .unwrap();
-        assert!(oog_count >= 1, "neon green must trigger CMYK out-of-gamut warning");
+        assert!(
+            oog_count >= 1,
+            "neon green must trigger CMYK out-of-gamut warning"
+        );
         assert_eq!(&proofed.bytes()[0..3], &[255, 0, 255]);
 
         let ov = simulate_cmyk_overprint([200, 0, 0, 0], [0, 0, 0, 255]);

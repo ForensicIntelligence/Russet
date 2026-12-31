@@ -120,7 +120,7 @@ fn main() {
         println!("Russet {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let pref = if args.iter().any(|a| a == "--cpu-bench") {
+    let pref = if args.iter().any(|a| a == "--cpu-bench" || a == "--cpu") {
         BackendPreference::CpuOnly
     } else {
         BackendPreference::AutoHardware

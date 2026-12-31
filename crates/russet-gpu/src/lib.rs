@@ -1118,7 +1118,10 @@ impl ComputeEngine {
                 }
             }
         }
-        russet_imaging::raw_enhance::enhance_raw_super_resolution_2x_f32(surface, detail_preservation)
+        russet_imaging::raw_enhance::enhance_raw_super_resolution_2x_f32(
+            surface,
+            detail_preservation,
+        )
     }
 
     /// GPU-accelerated Median filter on Apple Silicon (`1 <= r <= 40` via 32 KB threadgroup SRAM),

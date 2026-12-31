@@ -145,7 +145,10 @@ pub fn parse_lensfun_xml(xml: &str) -> Option<LensOpticsParams> {
         ..Default::default()
     };
     if let Some(pos) = xml.find("<distortion") {
-        let end = xml[pos..].find('>').map(|e| pos + e + 1).unwrap_or(xml.len());
+        let end = xml[pos..]
+            .find('>')
+            .map(|e| pos + e + 1)
+            .unwrap_or(xml.len());
         let tag = &xml[pos..end];
         if let Some(f) = extract_f32(tag, "focal") {
             p.focal_length_mm = f;
@@ -164,15 +167,25 @@ pub fn parse_lensfun_xml(xml: &str) -> Option<LensOpticsParams> {
         }
     }
     if let Some(pos) = xml.find("<tca") {
-        let end = xml[pos..].find('>').map(|e| pos + e + 1).unwrap_or(xml.len());
+        let end = xml[pos..]
+            .find('>')
+            .map(|e| pos + e + 1)
+            .unwrap_or(xml.len());
         let tag = &xml[pos..end];
-        p.ca_red_scale = extract_f32(tag, "kr").or_else(|| extract_f32(tag, "vr")).unwrap_or(1.0);
-        p.ca_blue_scale = extract_f32(tag, "kb").or_else(|| extract_f32(tag, "vb")).unwrap_or(1.0);
+        p.ca_red_scale = extract_f32(tag, "kr")
+            .or_else(|| extract_f32(tag, "vr"))
+            .unwrap_or(1.0);
+        p.ca_blue_scale = extract_f32(tag, "kb")
+            .or_else(|| extract_f32(tag, "vb"))
+            .unwrap_or(1.0);
         p.ca_red_k2 = extract_f32(tag, "cr").unwrap_or(0.0);
         p.ca_blue_k2 = extract_f32(tag, "cb").unwrap_or(0.0);
     }
     if let Some(pos) = xml.find("<vignetting") {
-        let end = xml[pos..].find('>').map(|e| pos + e + 1).unwrap_or(xml.len());
+        let end = xml[pos..]
+            .find('>')
+            .map(|e| pos + e + 1)
+            .unwrap_or(xml.len());
         let tag = &xml[pos..end];
         p.vig_v1 = extract_f32(tag, "k1").unwrap_or(0.0);
         p.vig_v2 = extract_f32(tag, "k2").unwrap_or(0.0);
@@ -193,14 +206,7 @@ fn catmull_rom_w(t: f32) -> [f32; 4] {
     ]
 }
 
-fn sample_bicubic_channel(
-    src_f32: &[f32],
-    w: usize,
-    h: usize,
-    sx: f32,
-    sy: f32,
-    ch: usize,
-) -> f32 {
+fn sample_bicubic_channel(src_f32: &[f32], w: usize, h: usize, sx: f32, sy: f32, ch: usize) -> f32 {
     let fx = sx.floor();
     let fy = sy.floor();
     let ix = fx as isize;
@@ -294,9 +300,12 @@ pub fn apply_lens_optics(surface: &Surface, params: &LensOpticsParams) -> Surfac
                 let vig_denom = (1.0 + v1 * r2 + v2 * r4 + v3 * r6).clamp(0.2, 4.0);
                 let vig_gain = 1.0 / vig_denom;
 
-                let r = (sample_bicubic_channel(&src_floats, w, h, r_sx, r_sy, 0) * vig_gain).max(0.0);
-                let g = (sample_bicubic_channel(&src_floats, w, h, g_sx, g_sy, 1) * vig_gain).max(0.0);
-                let b = (sample_bicubic_channel(&src_floats, w, h, b_sx, b_sy, 2) * vig_gain).max(0.0);
+                let r =
+                    (sample_bicubic_channel(&src_floats, w, h, r_sx, r_sy, 0) * vig_gain).max(0.0);
+                let g =
+                    (sample_bicubic_channel(&src_floats, w, h, g_sx, g_sy, 1) * vig_gain).max(0.0);
+                let b =
+                    (sample_bicubic_channel(&src_floats, w, h, b_sx, b_sy, 2) * vig_gain).max(0.0);
                 let a = sample_bicubic_channel(&src_floats, w, h, g_sx, g_sy, 3).clamp(0.0, 1.0);
 
                 let base = x * 4;
@@ -351,6 +360,9 @@ mod tests {
         let out = apply_lens_optics(&s, &plf);
         let center = out.get_pixel(16, 16);
         let corner = out.get_pixel(0, 0);
-        assert!(corner[0] > center[0], "corner {corner:?} should brighten over center {center:?}");
+        assert!(
+            corner[0] > center[0],
+            "corner {corner:?} should brighten over center {center:?}"
+        );
     }
 }

@@ -161,28 +161,34 @@ fn blur_f32_plane(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
         *v /= sum;
     }
     let mut tmp = vec![0.0f32; w * h];
-    tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        let base = y * w;
-        for (x, dst) in row.iter_mut().enumerate() {
-            let mut acc = 0.0f32;
-            for (ki, &kv) in k.iter().enumerate() {
-                let sx = (x as isize + ki as isize - rad as isize).clamp(0, w as isize - 1) as usize;
-                acc += src[base + sx] * kv;
+    tmp.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let base = y * w;
+            for (x, dst) in row.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for (ki, &kv) in k.iter().enumerate() {
+                    let sx =
+                        (x as isize + ki as isize - rad as isize).clamp(0, w as isize - 1) as usize;
+                    acc += src[base + sx] * kv;
+                }
+                *dst = acc;
             }
-            *dst = acc;
-        }
-    });
+        });
     let mut out = vec![0.0f32; w * h];
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, dst) in row.iter_mut().enumerate() {
-            let mut acc = 0.0f32;
-            for (ki, &kv) in k.iter().enumerate() {
-                let sy = (y as isize + ki as isize - rad as isize).clamp(0, h as isize - 1) as usize;
-                acc += tmp[sy * w + x] * kv;
+    out.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for (x, dst) in row.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for (ki, &kv) in k.iter().enumerate() {
+                    let sy =
+                        (y as isize + ki as isize - rad as isize).clamp(0, h as isize - 1) as usize;
+                    acc += tmp[sy * w + x] * kv;
+                }
+                *dst = acc;
             }
-            *dst = acc;
-        }
-    });
+        });
     out
 }
 
@@ -463,8 +469,9 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
                             if s.blacks != 0.0 {
                                 let bn = s.blacks / 40.0;
                                 for ch in &mut m {
-                                    *ch = (*ch + 0.0489 * bn * (1.0 - *ch).clamp(0.0, 1.0).powf(1.0963))
-                                        .clamp(0.0, 1.0);
+                                    *ch = (*ch
+                                        + 0.0489 * bn * (1.0 - *ch).clamp(0.0, 1.0).powf(1.0963))
+                                    .clamp(0.0, 1.0);
                                 }
                             }
                             if s.highlights != 0.0 {
@@ -631,7 +638,11 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
         wb.par_chunks_exact_mut(4)
             .zip(bb.par_chunks_exact(4))
             .for_each(|(p, b)| {
-                let mut rgb = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0];
+                let mut rgb = [
+                    p[0] as f32 / 255.0,
+                    p[1] as f32 / 255.0,
+                    p[2] as f32 / 255.0,
+                ];
                 let lb = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
                 let mw = 1.0 - (2.0 * lb - 1.0).abs() * 0.88;
                 for c in 0..3 {

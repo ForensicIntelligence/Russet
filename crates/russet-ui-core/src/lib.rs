@@ -1812,7 +1812,10 @@ mod tests {
             .pending_export_request
             .take()
             .expect("ExportAs PDF/X-1a should emit PendingExportRequest");
-        assert_eq!(req.pdf_x_standard, Some(russet_io::PdfXStandard::PdfX1a2001));
+        assert_eq!(
+            req.pdf_x_standard,
+            Some(russet_io::PdfXStandard::PdfX1a2001)
+        );
         let pdf_path = std::env::temp_dir().join("russet_ui_parity_x1a.pdf");
         s.export_active_with_request(&pdf_path, &req)
             .expect("PDF/X-1a export must succeed");

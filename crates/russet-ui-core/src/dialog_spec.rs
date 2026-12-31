@@ -104,7 +104,11 @@ pub fn settings_controls_for_category(cat: usize) -> Vec<DialogControl> {
                     "Automatically Download & Install Updates",
                     false,
                 ),
-                toggle("include_prereleases", "Include Pre-Release (RC) Builds", true),
+                toggle(
+                    "include_prereleases",
+                    "Include Pre-Release (RC) Builds",
+                    true,
+                ),
             ]);
         }
         // 1: Interface

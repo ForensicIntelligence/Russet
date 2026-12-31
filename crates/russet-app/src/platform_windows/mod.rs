@@ -339,8 +339,7 @@ impl WinAppState {
                         let _ = russet_ui_core::open_url_in_browser(&rel.html_url);
                     }
                     russet_ui_core::UpdateCheckResult::UpToDate { installed } => {
-                        self.session.status_message =
-                            format!("Russet v{installed} is up to date.");
+                        self.session.status_message = format!("Russet v{installed} is up to date.");
                     }
                     russet_ui_core::UpdateCheckResult::Error(err) => {
                         self.session.status_message = err;

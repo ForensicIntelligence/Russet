@@ -920,7 +920,8 @@ pub fn encode_pdf_x(surface: &Surface, opts: &PdfXExportOptions) -> IoResult<Vec
     let bleed_pt = (opts.bleed_mm.max(0.0) as f64) * 72.0 / 25.4;
     let media_w = trim_w + bleed_pt * 2.0;
     let media_h = trim_h + bleed_pt * 2.0;
-    let content = format!("q {trim_w:.4} 0 0 {trim_h:.4} {bleed_pt:.4} {bleed_pt:.4} cm /Im0 Do Q\n");
+    let content =
+        format!("q {trim_w:.4} 0 0 {trim_h:.4} {bleed_pt:.4} {bleed_pt:.4} cm /Im0 Do Q\n");
 
     let header = if opts.standard == PdfXStandard::PdfX4 {
         b"%PDF-1.6\n%\xE2\xE3\xCF\xD3\n"
@@ -947,7 +948,9 @@ pub fn encode_pdf_x(surface: &Surface, opts: &PdfXExportOptions) -> IoResult<Vec
     pdf.extend_from_slice(header);
 
     offsets[1] = pdf.len();
-    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /OutputIntents [7 0 R] >>\nendobj\n");
+    pdf.extend_from_slice(
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /OutputIntents [7 0 R] >>\nendobj\n",
+    );
 
     offsets[2] = pdf.len();
     pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
@@ -1276,13 +1279,23 @@ pub fn decode_raw_linear_f32(bytes: &[u8]) -> IoResult<russet_imaging::RawSensor
 
     let mut black_level = [0.0f32; 4];
     for (i, slot) in black_level.iter_mut().enumerate() {
-        if let Some(r) = raw_image.blacklevel.levels.get(i).or_else(|| raw_image.blacklevel.levels.first()) {
+        if let Some(r) = raw_image
+            .blacklevel
+            .levels
+            .get(i)
+            .or_else(|| raw_image.blacklevel.levels.first())
+        {
             *slot = r.as_f32();
         }
     }
     let mut white_level = [65535.0f32; 4];
     for (i, slot) in white_level.iter_mut().enumerate() {
-        if let Some(&w) = raw_image.whitelevel.0.get(i).or_else(|| raw_image.whitelevel.0.first()) {
+        if let Some(&w) = raw_image
+            .whitelevel
+            .0
+            .get(i)
+            .or_else(|| raw_image.whitelevel.0.first())
+        {
             *slot = w as f32;
         }
     }
@@ -1339,7 +1352,9 @@ fn camera_rgb_to_linear_srgb_matrix(bytes: &[u8]) -> Option<[[f32; 3]; 3]> {
         .ok()?;
     let c2x = raw_image.cam_to_xyz_normalized();
     // Verify matrix is non-degenerate
-    let norm: f32 = (0..3).flat_map(|r| (0..3).map(move |c| c2x[r][c].abs())).sum();
+    let norm: f32 = (0..3)
+        .flat_map(|r| (0..3).map(move |c| c2x[r][c].abs()))
+        .sum();
     if !norm.is_finite() || norm < 0.05 {
         return None;
     }

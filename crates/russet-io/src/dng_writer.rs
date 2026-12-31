@@ -32,9 +32,15 @@ pub fn encode_linear_dng(surface: &Surface, xmp_packet: Option<&str>) -> IoResul
 
     let mut pixel_bytes = Vec::with_capacity((w as usize) * (h as usize) * 6);
     for px in floats.chunks_exact(4) {
-        let r = (px[0].max(0.0) * scale * 65535.0).round().clamp(0.0, 65535.0) as u16;
-        let g = (px[1].max(0.0) * scale * 65535.0).round().clamp(0.0, 65535.0) as u16;
-        let b = (px[2].max(0.0) * scale * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        let r = (px[0].max(0.0) * scale * 65535.0)
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        let g = (px[1].max(0.0) * scale * 65535.0)
+            .round()
+            .clamp(0.0, 65535.0) as u16;
+        let b = (px[2].max(0.0) * scale * 65535.0)
+            .round()
+            .clamp(0.0, 65535.0) as u16;
         pixel_bytes.extend_from_slice(&r.to_le_bytes());
         pixel_bytes.extend_from_slice(&g.to_le_bytes());
         pixel_bytes.extend_from_slice(&b.to_le_bytes());

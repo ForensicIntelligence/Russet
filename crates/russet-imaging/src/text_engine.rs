@@ -692,7 +692,11 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
 
             let shaped_input = preprocess_text_for_shaping(text_data);
             // Wrap lines if Area Text (`box_size: Some([w, _])`) is configured.
-            let lines = layout_lines(&shaped_input, text_data.box_size.map(|b| b[0]), &measure_char);
+            let lines = layout_lines(
+                &shaped_input,
+                text_data.box_size.map(|b| b[0]),
+                &measure_char,
+            );
 
             let mut out = VectorPath::empty();
 
@@ -744,8 +748,15 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
             let shaped_lines: Vec<Vec<ShapedGlyph>> = lines
                 .iter()
                 .map(|line| {
-                    shape_line_rustybuzz(line, &font_bytes, text_data, scale_x, scale_y, tracking_px)
-                        .unwrap_or_default()
+                    shape_line_rustybuzz(
+                        line,
+                        &font_bytes,
+                        text_data,
+                        scale_x,
+                        scale_y,
+                        tracking_px,
+                    )
+                    .unwrap_or_default()
                 })
                 .collect();
 
@@ -798,8 +809,7 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
                             } else {
                                 (ch, 1.0f32)
                             };
-                        let use_tcy =
-                            text_data.language.tate_chu_yoko && ch.is_ascii_digit();
+                        let use_tcy = text_data.language.tate_chu_yoko && ch.is_ascii_digit();
                         let glyph_x = if use_tcy && prev_was_tcy {
                             pen_x + font_size * 0.45
                         } else {
@@ -810,7 +820,8 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
                         } else {
                             pen_y
                         };
-                        if let Some(gid) = face.glyph_index(render_ch).or_else(|| face.glyph_index(ch))
+                        if let Some(gid) =
+                            face.glyph_index(render_ch).or_else(|| face.glyph_index(ch))
                         {
                             let mut builder = GlyphPathBuilder {
                                 subpaths: Vec::new(),
@@ -820,7 +831,8 @@ pub fn text_to_vector_path(text_data: &TextLayerData) -> (VectorPath, bool) {
                                 scale_y: scale_y * small_cap_scale,
                                 ox: glyph_x,
                                 oy: glyph_y,
-                                oblique: if text_data.opentype.roman_italics && ch.is_ascii_alphabetic()
+                                oblique: if text_data.opentype.roman_italics
+                                    && ch.is_ascii_alphabetic()
                                 {
                                     oblique.max(0.2)
                                 } else {

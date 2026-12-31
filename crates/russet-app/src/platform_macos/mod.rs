@@ -80,10 +80,8 @@ fn spawn_github_update_check(manual: bool, include_prereleases: bool) {
         return;
     }
     std::thread::spawn(move || {
-        let result = russet_ui_core::check_github_releases(
-            env!("CARGO_PKG_VERSION"),
-            include_prereleases,
-        );
+        let result =
+            russet_ui_core::check_github_releases(env!("CARGO_PKG_VERSION"), include_prereleases);
         if let Ok(mut guard) = PENDING_UPDATE_RESULT.lock() {
             *guard = Some((manual, result));
         }
@@ -101,8 +99,8 @@ fn handle_completed_update_check(
         UpdateCheckResult,
     };
 
-    let auto_install = with_mac_app(|app| app.session.menu_prefs.auto_install_updates)
-        .unwrap_or(false);
+    let auto_install =
+        with_mac_app(|app| app.session.menu_prefs.auto_install_updates).unwrap_or(false);
 
     match result {
         UpdateCheckResult::Available(rel) => {

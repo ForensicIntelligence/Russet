@@ -105,7 +105,13 @@ impl DngCameraProfile {
                 look_table_dims: [6, 2, 1],
                 // Gentle chroma pop in LookTable (deltaHue=0, satScale=1.12, valScale=1.0)
                 look_table_data: vec![[0.0, 1.12, 1.0]; 12],
-                tone_curve: vec![[0.0, 0.0], [0.25, 0.21], [0.5, 0.52], [0.75, 0.80], [1.0, 1.0]],
+                tone_curve: vec![
+                    [0.0, 0.0],
+                    [0.25, 0.21],
+                    [0.5, 0.52],
+                    [0.75, 0.80],
+                    [1.0, 1.0],
+                ],
                 monochrome: false,
             },
             BuiltinCameraProfile::PortraitSoft => Self {
@@ -122,7 +128,13 @@ impl DngCameraProfile {
                 hue_sat_data2: Vec::new(),
                 look_table_dims: [6, 2, 1],
                 look_table_data: vec![[0.0, 0.94, 1.01]; 12],
-                tone_curve: vec![[0.0, 0.0], [0.25, 0.27], [0.5, 0.53], [0.75, 0.77], [1.0, 1.0]],
+                tone_curve: vec![
+                    [0.0, 0.0],
+                    [0.25, 0.27],
+                    [0.5, 0.53],
+                    [0.75, 0.77],
+                    [1.0, 1.0],
+                ],
                 monochrome: false,
             },
             BuiltinCameraProfile::Monochrome => Self {
@@ -139,7 +151,13 @@ impl DngCameraProfile {
                 hue_sat_data2: Vec::new(),
                 look_table_dims: [0, 0, 0],
                 look_table_data: Vec::new(),
-                tone_curve: vec![[0.0, 0.0], [0.25, 0.20], [0.5, 0.50], [0.75, 0.82], [1.0, 1.0]],
+                tone_curve: vec![
+                    [0.0, 0.0],
+                    [0.25, 0.20],
+                    [0.5, 0.50],
+                    [0.75, 0.82],
+                    [1.0, 1.0],
+                ],
                 monochrome: true,
             },
         }
@@ -167,7 +185,11 @@ pub fn parse_dcp_profile(bytes: &[u8]) -> IoResult<DngCameraProfile> {
     let le = match &bytes[0..2] {
         b"II" => true,
         b"MM" => false,
-        _ => return Err(IoError::InvalidFormat("DCP missing II/MM byte-order header".into())),
+        _ => {
+            return Err(IoError::InvalidFormat(
+                "DCP missing II/MM byte-order header".into(),
+            ))
+        }
     };
     let r_u16 = |off: usize| -> u16 {
         if le {
@@ -194,7 +216,9 @@ pub fn parse_dcp_profile(bytes: &[u8]) -> IoResult<DngCameraProfile> {
     }
     let ifd_off = r_u32(4) as usize;
     if ifd_off + 2 > bytes.len() {
-        return Err(IoError::InvalidFormat("DCP IFD offset out of bounds".into()));
+        return Err(IoError::InvalidFormat(
+            "DCP IFD offset out of bounds".into(),
+        ));
     }
     let count = r_u16(ifd_off) as usize;
 
@@ -306,7 +330,12 @@ pub fn parse_dcp_profile(bytes: &[u8]) -> IoResult<DngCameraProfile> {
                 let pairs = cnt / 2;
                 if inline_or_off + pairs * 8 <= bytes.len() {
                     profile.tone_curve = (0..pairs)
-                        .map(|k| [r_f32(inline_or_off + k * 8), r_f32(inline_or_off + k * 8 + 4)])
+                        .map(|k| {
+                            [
+                                r_f32(inline_or_off + k * 8),
+                                r_f32(inline_or_off + k * 8 + 4),
+                            ]
+                        })
                         .collect();
                 }
             }
@@ -496,7 +525,7 @@ mod tests {
         dcp.extend_from_slice(&0x4352u16.to_le_bytes());
         dcp.extend_from_slice(&8u32.to_le_bytes()); // IFD at offset 8
         dcp.extend_from_slice(&2u16.to_le_bytes()); // 2 entries
-        // Entry 1: ProfileName (0xC6F8) = "Test" (4 bytes inline)
+                                                    // Entry 1: ProfileName (0xC6F8) = "Test" (4 bytes inline)
         dcp.extend_from_slice(&0xC6F8u16.to_le_bytes());
         dcp.extend_from_slice(&2u16.to_le_bytes());
         dcp.extend_from_slice(&4u32.to_le_bytes());
@@ -520,11 +549,19 @@ mod tests {
             ColorEncoding::LinearRgb,
             russet_core::Pixel::new(0.5, 0.3, 0.2, 1.0),
         );
-        let mono = apply_dcp_profile(&lin, &DngCameraProfile::builtin(BuiltinCameraProfile::Monochrome), 5500.0);
+        let mono = apply_dcp_profile(
+            &lin,
+            &DngCameraProfile::builtin(BuiltinCameraProfile::Monochrome),
+            5500.0,
+        );
         let p = mono.get_pixel_f32(4, 4);
         assert!((p.r - p.g).abs() < 1e-5 && (p.g - p.b).abs() < 1e-5);
 
-        let vivid = apply_dcp_profile(&lin, &DngCameraProfile::builtin(BuiltinCameraProfile::StandardVivid), 5500.0);
+        let vivid = apply_dcp_profile(
+            &lin,
+            &DngCameraProfile::builtin(BuiltinCameraProfile::StandardVivid),
+            5500.0,
+        );
         let pv = vivid.get_pixel_f32(4, 4);
         assert!(pv.r > pv.b);
     }

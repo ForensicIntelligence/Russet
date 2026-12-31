@@ -31,10 +31,9 @@ pub use local_ai::{
 pub use onnx_matting::{discover_onnx_model_path, install_birefnet_model, shared_models_dir};
 pub use raw_models::{
     find_lensfun_profile, install_lensfun_database, install_neural_raw_enhance_models,
-    installed_lensfun_xml_count, is_neural_raw_denoise_installed,
-    is_neural_raw_superres_installed, register_neural_raw_enhance_hooks,
-    run_onnx_raw_denoise_f32, run_onnx_raw_superres_2x_f32, shared_lensfun_dir,
-    shared_raw_models_dir,
+    installed_lensfun_xml_count, is_neural_raw_denoise_installed, is_neural_raw_superres_installed,
+    register_neural_raw_enhance_hooks, run_onnx_raw_denoise_f32, run_onnx_raw_superres_2x_f32,
+    shared_lensfun_dir, shared_raw_models_dir,
 };
 
 #[cfg(test)]

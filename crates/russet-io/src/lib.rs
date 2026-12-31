@@ -38,10 +38,6 @@ pub use dcp_profile::{
     apply_dcp_profile, parse_dcp_profile, BuiltinCameraProfile, DngCameraProfile,
 };
 pub use dng_writer::encode_linear_dng;
-pub use xmp_sidecar::{
-    parse_camera_raw_xmp, write_camera_raw_xmp, CameraRawXmpSidecar, XmpLocalMaskGroup,
-    XmpMaskCombine, XmpMaskComponent, XmpMaskKind,
-};
 pub use error::{IoError, IoResult};
 pub use icc::{
     build_cmyk_clut_icc, build_icc_v2_profile, convert_surface_icc_bytes, convert_surface_profile,
@@ -70,6 +66,10 @@ pub use raster::{
     encode_video_with_transitions_and_audio, encode_webp, DecodedRaster, ImageFormat,
     PdfXExportOptions, PdfXStandard, RasterEncodeOptions,
 };
+pub use xmp_sidecar::{
+    parse_camera_raw_xmp, write_camera_raw_xmp, CameraRawXmpSidecar, XmpLocalMaskGroup,
+    XmpMaskCombine, XmpMaskComponent, XmpMaskKind,
+};
 
 /// Opens any supported document or raster file from disk into a `Document`.
 /// Automatically loads and applies an adjacent `.xmp` Camera Raw sidecar when opening RAW files.
@@ -87,10 +87,8 @@ pub fn open_document(path: impl AsRef<Path>) -> IoResult<Document> {
             if let Ok(sidecar) = parse_camera_raw_xmp(&xmp_xml) {
                 if let Some(layer) = doc.layers.first_mut() {
                     if let Some(surf) = layer.raster_surface() {
-                        let developed = russet_imaging::camera_raw::develop_camera_raw(
-                            surf,
-                            &sidecar.params,
-                        );
+                        let developed =
+                            russet_imaging::camera_raw::develop_camera_raw(surf, &sidecar.params);
                         layer.content = russet_core::LayerContent::Raster(Arc::new(developed));
                     }
                 }
