@@ -1561,7 +1561,13 @@ mod tests {
     #[test]
     fn apple_metal_native_sram_median_and_batched_chain_0bit_parity() {
         let engine = ComputeEngine::auto_detect();
-        assert!(engine.supports_gpu_batch_op(&GpuBatchOp::Median(12)));
+        if !engine.supports_gpu_batch_op(&GpuBatchOp::Median(12)) {
+            if std::env::var_os("CI").is_some() {
+                eprintln!("Skipping Apple Metal SRAM test on headless CI runner without Metal GPU");
+                return;
+            }
+            panic!("Apple Metal SRAM Median/Batch must be active on local macOS hardware");
+        }
 
         let mut base = Surface::new(197, 143);
         for y in 0..143u32 {

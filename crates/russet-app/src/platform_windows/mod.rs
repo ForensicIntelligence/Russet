@@ -2777,7 +2777,7 @@ unsafe extern "system" fn main_wnd_proc(
     match msg {
         WM_KEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             dismiss_splash_now();
-            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SIZE => {
             with_win_app(|app| app.layout_all());
@@ -3284,7 +3284,7 @@ unsafe extern "system" fn floating_wnd_proc(
     match msg {
         WM_KEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             dismiss_splash_now();
-            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SIZE => {
             let mut rc = RECT::default();
