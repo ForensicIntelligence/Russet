@@ -615,6 +615,7 @@ impl RussetSession {
 
 impl RussetSession {
     pub fn new(engine: Arc<ComputeEngine>) -> Self {
+        russet_ai::register_neural_raw_enhance_hooks();
         let mut remembered_tools = HashMap::new();
         for (gi, g) in ActiveTool::GROUPS.iter().enumerate() {
             remembered_tools.insert(gi, g[0]);

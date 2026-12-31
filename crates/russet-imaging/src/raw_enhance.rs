@@ -18,8 +18,20 @@ use russet_core::{ColorEncoding, PixelDepth, Surface};
 
 type GpuRawDenoiseHook = fn(&Surface, &RawEnhanceOptions) -> Option<Surface>;
 type GpuRawSuperResHook = fn(&Surface, f32) -> Option<Surface>;
+static NEURAL_RAW_DENOISE_HOOK: OnceLock<GpuRawDenoiseHook> = OnceLock::new();
+static NEURAL_RAW_SUPERRES_HOOK: OnceLock<GpuRawSuperResHook> = OnceLock::new();
 static GPU_RAW_DENOISE_HOOK: OnceLock<GpuRawDenoiseHook> = OnceLock::new();
 static GPU_RAW_SUPERRES_HOOK: OnceLock<GpuRawSuperResHook> = OnceLock::new();
+
+/// Registers optional opt-in neural ONNX hooks (NAFNet MIT / Swin2SR Apache-2.0 via `russet-ai`)
+/// invoked automatically when those weights are installed locally.
+pub fn register_neural_raw_enhance_hooks(
+    denoise: GpuRawDenoiseHook,
+    superres: GpuRawSuperResHook,
+) {
+    let _ = NEURAL_RAW_DENOISE_HOOK.set(denoise);
+    let _ = NEURAL_RAW_SUPERRES_HOOK.set(superres);
+}
 
 /// Registers optional GPU compute hooks (e.g. Apple Silicon Metal via `russet-gpu`) for
 /// transparent Linear-RAW Enhance acceleration across all callers.
@@ -71,8 +83,14 @@ fn ycbcr_to_rgb(y: f32, cb: f32, cr: f32) -> (f32, f32, f32) {
 }
 
 /// Multi-scale à-trous edge-stopping linear-RAW denoiser operating in 32-bit `LinearRgb`
-/// (uses Apple Silicon Metal GPU when registered, with transparent `rayon` CPU fallback).
+/// (uses installed NAFNet MIT ONNX neural weights if present, else Apple Silicon Metal GPU,
+/// with transparent `rayon` CPU fallback).
 pub fn enhance_raw_denoise_f32(surface: &Surface, opts: &RawEnhanceOptions) -> Surface {
+    if let Some(hook) = NEURAL_RAW_DENOISE_HOOK.get() {
+        if let Some(s) = hook(surface, opts) {
+            return s;
+        }
+    }
     if let Some(hook) = GPU_RAW_DENOISE_HOOK.get() {
         if let Some(s) = hook(surface, opts) {
             return s;
@@ -200,6 +218,11 @@ pub fn enhance_raw_denoise_f32_cpu(surface: &Surface, opts: &RawEnhanceOptions) 
 /// Uses local gradient structure-tensor directional interpolation + halo-free micro-contrast
 /// recovery to preserve sharp diagonals and textures without ringing.
 pub fn enhance_raw_super_resolution_2x_f32(surface: &Surface, detail_preservation: f32) -> Surface {
+    if let Some(hook) = NEURAL_RAW_SUPERRES_HOOK.get() {
+        if let Some(s) = hook(surface, detail_preservation) {
+            return s;
+        }
+    }
     if let Some(hook) = GPU_RAW_SUPERRES_HOOK.get() {
         if let Some(s) = hook(surface, detail_preservation) {
             return s;

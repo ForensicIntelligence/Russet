@@ -242,6 +242,187 @@ pub fn install_neural_raw_enhance_models() -> Result<String, String> {
     ))
 }
 
+/// Runs installed NAFNet (MIT) ONNX neural denoising on a linear 32-bit float surface, blending
+/// by `opts.denoise_amount / 100.0` so the user retains exact strength control. Returns `None`
+/// cleanly when weights or ONNX Runtime are not installed (falling back to Metal GPU wavelet).
+pub fn run_onnx_raw_denoise_f32(
+    surface: &russet_core::Surface,
+    opts: &russet_imaging::raw_enhance::RawEnhanceOptions,
+) -> Option<russet_core::Surface> {
+    let model = shared_raw_models_dir().join("nafnet_denoise.onnx");
+    if !model.is_file() || opts.denoise_amount <= 0.1 {
+        return None;
+    }
+    let w = surface.width() as usize;
+    let h = surface.height() as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let lin = surface.converted(
+        russet_core::PixelDepth::F32,
+        russet_core::ColorEncoding::LinearRgb,
+    );
+    let src = lin.f32_slice()?;
+    let tmp = std::env::temp_dir();
+    let stamp = std::process::id();
+    let in_p = tmp.join(format!("russet_naf_in_{stamp}.f32"));
+    let out_p = tmp.join(format!("russet_naf_out_{stamp}.f32"));
+    let raw_bytes: Vec<u8> = src.iter().flat_map(|f| f.to_le_bytes()).collect();
+    std::fs::write(&in_p, &raw_bytes).ok()?;
+
+    let py_script = r#"
+import sys, numpy as np, onnxruntime as ort
+model_p, in_p, out_p, w, h, mix = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), float(sys.argv[6])
+arr = np.fromfile(in_p, dtype=np.float32).reshape((h, w, 4))
+lin = np.clip(arr[..., :3], 0.0, 1.0)
+srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.maximum(lin, 1e-8), 1.0/2.4) - 0.055).astype(np.float32)
+# Pad to multiple of 16 for NAFNet encoder-decoder strides
+ph = (16 - (h % 16)) % 16
+pw = (16 - (w % 16)) % 16
+pad = np.pad(srgb, ((0, ph), (0, pw), (0, 0)), mode="reflect")
+inp = pad.transpose(2, 0, 1)[None, ...]
+provs = [p for p in ("CoreMLExecutionProvider", "DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider") if p in ort.get_available_providers()]
+sess = ort.InferenceSession(model_p, providers=provs or ["CPUExecutionProvider"])
+pred = sess.run(None, {sess.get_inputs()[0].name: inp})[0][0].transpose(1, 2, 0)[:h, :w, :]
+pred = np.clip(pred, 0.0, 1.0)
+pred_lin = np.where(pred <= 0.04045, pred / 12.92, np.power((pred + 0.055) / 1.055, 2.4)).astype(np.float32)
+out = arr.copy()
+out[..., :3] = np.maximum(0.0, arr[..., :3] * (1.0 - mix) + pred_lin * mix)
+out.astype(np.float32).tofile(out_p)
+"#;
+    let py = if cfg!(target_os = "windows") { "python" } else { "python3" };
+    let mix = (opts.denoise_amount / 100.0).clamp(0.0, 1.0);
+    let ok = std::process::Command::new(py)
+        .args([
+            "-c",
+            py_script,
+            model.to_str()?,
+            in_p.to_str()?,
+            out_p.to_str()?,
+            &w.to_string(),
+            &h.to_string(),
+            &format!("{mix:.4}"),
+        ])
+        .status()
+        .ok()
+        .is_some_and(|s| s.success());
+    let _ = std::fs::remove_file(&in_p);
+    if !ok {
+        let _ = std::fs::remove_file(&out_p);
+        return None;
+    }
+    let out_bytes = std::fs::read(&out_p).ok()?;
+    let _ = std::fs::remove_file(&out_p);
+    if out_bytes.len() != w * h * 4 * 4 {
+        return None;
+    }
+    let floats: Vec<f32> = out_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    russet_core::Surface::from_rgba32f(
+        surface.width(),
+        surface.height(),
+        floats,
+        russet_core::ColorEncoding::LinearRgb,
+    )
+    .ok()
+}
+
+/// Runs installed Swin2SR 2x (Apache-2.0) ONNX Super-Resolution on a linear 32-bit float surface.
+/// Returns `None` cleanly when weights or ONNX Runtime are absent (falling back to Metal GPU 2x SR).
+pub fn run_onnx_raw_superres_2x_f32(
+    surface: &russet_core::Surface,
+    _detail_preservation: f32,
+) -> Option<russet_core::Surface> {
+    let model = shared_raw_models_dir().join("swin2sr_x2_fp16.onnx");
+    if !model.is_file() {
+        return None;
+    }
+    let sw = surface.width() as usize;
+    let sh = surface.height() as usize;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let lin = surface.converted(
+        russet_core::PixelDepth::F32,
+        russet_core::ColorEncoding::LinearRgb,
+    );
+    let src = lin.f32_slice()?;
+    let tmp = std::env::temp_dir();
+    let stamp = std::process::id();
+    let in_p = tmp.join(format!("russet_sr_in_{stamp}.f32"));
+    let out_p = tmp.join(format!("russet_sr_out_{stamp}.f32"));
+    let raw_bytes: Vec<u8> = src.iter().flat_map(|f| f.to_le_bytes()).collect();
+    std::fs::write(&in_p, &raw_bytes).ok()?;
+
+    let py_script = r#"
+import sys, numpy as np, onnxruntime as ort
+model_p, in_p, out_p, w, h = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+arr = np.fromfile(in_p, dtype=np.float32).reshape((h, w, 4))
+lin = np.clip(arr[..., :3], 0.0, 1.0)
+srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.maximum(lin, 1e-8), 1.0/2.4) - 0.055).astype(np.float32)
+ph = (8 - (h % 8)) % 8
+pw = (8 - (w % 8)) % 8
+pad = np.pad(srgb, ((0, ph), (0, pw), (0, 0)), mode="reflect")
+inp = pad.transpose(2, 0, 1)[None, ...]
+provs = [p for p in ("CoreMLExecutionProvider", "DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider") if p in ort.get_available_providers()]
+sess = ort.InferenceSession(model_p, providers=provs or ["CPUExecutionProvider"])
+pred = sess.run(None, {sess.get_inputs()[0].name: inp})[0][0].transpose(1, 2, 0)[:h*2, :w*2, :]
+pred = np.clip(pred, 0.0, 1.0)
+pred_lin = np.where(pred <= 0.04045, pred / 12.92, np.power((pred + 0.055) / 1.055, 2.4)).astype(np.float32)
+out = np.ones((h * 2, w * 2, 4), dtype=np.float32)
+out[..., :3] = pred_lin
+out.tofile(out_p)
+"#;
+    let py = if cfg!(target_os = "windows") { "python" } else { "python3" };
+    let ok = std::process::Command::new(py)
+        .args([
+            "-c",
+            py_script,
+            model.to_str()?,
+            in_p.to_str()?,
+            out_p.to_str()?,
+            &sw.to_string(),
+            &sh.to_string(),
+        ])
+        .status()
+        .ok()
+        .is_some_and(|s| s.success());
+    let _ = std::fs::remove_file(&in_p);
+    if !ok {
+        let _ = std::fs::remove_file(&out_p);
+        return None;
+    }
+    let out_bytes = std::fs::read(&out_p).ok()?;
+    let _ = std::fs::remove_file(&out_p);
+    let dw = sw * 2;
+    let dh = sh * 2;
+    if out_bytes.len() != dw * dh * 4 * 4 {
+        return None;
+    }
+    let floats: Vec<f32> = out_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    russet_core::Surface::from_rgba32f(
+        dw as u32,
+        dh as u32,
+        floats,
+        russet_core::ColorEncoding::LinearRgb,
+    )
+    .ok()
+}
+
+/// Registers the optional local ONNX neural RAW Enhance hooks with `russet-imaging` so any
+/// installed NAFNet (MIT) / Swin2SR 2x (Apache-2.0) weights activate automatically.
+pub fn register_neural_raw_enhance_hooks() {
+    russet_imaging::raw_enhance::register_neural_raw_enhance_hooks(
+        run_onnx_raw_denoise_f32,
+        run_onnx_raw_superres_2x_f32,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
