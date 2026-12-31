@@ -1120,6 +1120,7 @@
         if (n.includes('sha256')) return 'Checksums (SHA-256)';
         if (n.endsWith('.dmg')) return 'macOS Installer (.dmg)';
         if (n.includes('macos') && n.endsWith('.zip')) return 'macOS App Bundle (.app.zip)';
+        if (n.includes('universal') && n.endsWith('.zip')) return 'macOS Universal (.zip)';
         if (n.includes('windows') || n.endsWith('.exe')) return 'Windows Installer / Portable';
         if (n.endsWith('.deb')) return 'Linux Debian / Ubuntu (.deb)';
         if (n.endsWith('.appimage')) return 'Linux AppImage';
@@ -1128,8 +1129,9 @@
       }
       function fmtBytes(b) {
         if (!b || b <= 0) return '';
-        if (b > 1048576) return (b / 1048576).toFixed(1) + ' MB';
-        return (b / 1024).toFixed(0) + ' KB';
+        if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+        if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+        return b + ' B';
       }
 
       try {
