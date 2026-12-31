@@ -96,7 +96,6 @@ impl Default for CameraRawParams {
 }
 
 #[inline]
-#[allow(dead_code)]
 fn srgb_to_lin(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
@@ -106,7 +105,6 @@ fn srgb_to_lin(c: f32) -> f32 {
 }
 
 #[inline]
-#[allow(dead_code)]
 fn lin_to_srgb(c: f32) -> f32 {
     let v = c.clamp(0.0, 1.0);
     if v <= 0.003_130_8 {
@@ -114,6 +112,78 @@ fn lin_to_srgb(c: f32) -> f32 {
     } else {
         1.055 * v.powf(1.0 / 2.4) - 0.055
     }
+}
+
+/// Exact sRGB (D65) linear -> ProPhoto RGB (ROMM RGB D50, Bradford chromatic adaptation).
+#[inline]
+fn srgb_to_prophoto_lin(c: [f32; 3]) -> [f32; 3] {
+    let r = srgb_to_lin(c[0].clamp(0.0, 1.0));
+    let g = srgb_to_lin(c[1].clamp(0.0, 1.0));
+    let b = srgb_to_lin(c[2].clamp(0.0, 1.0));
+    [
+        (0.529317 * r + 0.330092 * g + 0.140588 * b).max(0.0),
+        (0.098368 * r + 0.873465 * g + 0.028169 * b).max(0.0),
+        (0.016879 * r + 0.117663 * g + 0.865457 * b).max(0.0),
+    ]
+}
+
+/// Exact ProPhoto RGB (ROMM RGB D50) linear -> sRGB (D65) gamma-encoded.
+#[inline]
+fn prophoto_lin_to_srgb(pp: [f32; 3]) -> [f32; 3] {
+    let r = 2.034193 * pp[0] - 0.727420 * pp[1] - 0.306766 * pp[2];
+    let g = -0.228811 * pp[0] + 1.231729 * pp[1] - 0.002922 * pp[2];
+    let b = -0.008565 * pp[0] - 0.153273 * pp[1] + 1.161839 * pp[2];
+    [lin_to_srgb(r), lin_to_srgb(g), lin_to_srgb(b)]
+}
+
+/// ProPhoto RGB luminance weights (ROMM RGB D50 Y row).
+#[inline]
+fn prophoto_luma(pp: [f32; 3]) -> f32 {
+    0.288_040_2 * pp[0] + 0.711_874_1 * pp[1] + 0.000_085_7 * pp[2]
+}
+
+/// Fast separable Gaussian blur on a single-channel f32 plane (used for Melissa-ProPhoto Dehaze).
+fn blur_f32_plane(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    if sigma <= 0.05 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let rad = (sigma * 2.5).ceil().max(1.0) as usize;
+    let mut k = vec![0.0f32; rad * 2 + 1];
+    let inv2s2 = 0.5 / (sigma * sigma);
+    let mut sum = 0.0f32;
+    for (i, slot) in k.iter_mut().enumerate() {
+        let d = i as f32 - rad as f32;
+        let v = (-d * d * inv2s2).exp();
+        *slot = v;
+        sum += v;
+    }
+    for v in &mut k {
+        *v /= sum;
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let base = y * w;
+        for (x, dst) in row.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for (ki, &kv) in k.iter().enumerate() {
+                let sx = (x as isize + ki as isize - rad as isize).clamp(0, w as isize - 1) as usize;
+                acc += src[base + sx] * kv;
+            }
+            *dst = acc;
+        }
+    });
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, dst) in row.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for (ki, &kv) in k.iter().enumerate() {
+                let sy = (y as isize + ki as isize - rad as isize).clamp(0, h as isize - 1) as usize;
+                acc += tmp[sy * w + x] * kv;
+            }
+            *dst = acc;
+        }
+    });
+    out
 }
 
 #[inline]
@@ -171,52 +241,71 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
         let u8_in = surface.converted(PixelDepth::U8, ColorEncoding::SRgb);
         return develop_camera_raw(&u8_in, s).converted(surface.depth(), surface.color_encoding());
     }
-    // 1. Optional Dehaze & Clarity via modern_clarity_dehaze
-    let mut work = if s.clarity != 0.0 || s.dehaze != 0.0 {
-        crate::modern_adjustments::modern_clarity_dehaze(surface, s.clarity, s.dehaze)
-    } else {
-        surface.clone()
-    };
-    // 2. Optional Texture micro-contrast
-    if s.texture != 0.0 {
-        let blr = crate::filters::gaussian_blur(&work, 2.5);
-        let bb = blr.bytes();
-        let amt = s.texture / 100.0 * 0.65;
-        let wb = work.bytes_mut();
-        wb.par_chunks_exact_mut(4)
-            .zip(bb.par_chunks_exact(4))
-            .for_each(|(p, b)| {
-                for c in 0..3 {
-                    let v = p[c] as f32 + (p[c] as f32 - b[c] as f32) * amt;
-                    p[c] = v.round().clamp(0.0, 255.0) as u8;
-                }
-            });
-    }
 
-    // 3. White balance, Exposure, Light tone, Parametric Curve, 8-band HSL Mixer, 4-wheel Grading, Vignette
-    // Calibrated in ProPhoto / linear RGB with smooth filmic highlight shoulder matching live PS 27.2.0 ACR.
+    let mut work = surface.clone();
+
+    // Precompute Melissa-ProPhoto dark-channel blur only when Dehaze != 0
+    let dehaze_dc: Option<Vec<f32>> = if s.dehaze != 0.0 {
+        let sb = surface.bytes();
+        let mut dc = vec![0.0f32; w * h];
+        dc.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+            let base = y * w * 4;
+            for (x, dst) in row.iter_mut().enumerate() {
+                let o = base + x * 4;
+                let pp = srgb_to_prophoto_lin([
+                    sb[o] as f32 / 255.0,
+                    sb[o + 1] as f32 / 255.0,
+                    sb[o + 2] as f32 / 255.0,
+                ]);
+                let mn = pp[0].min(pp[1]).min(pp[2]).max(0.0).powf(0.45);
+                *dst = mn;
+            }
+        });
+        let sigma = (w.max(h) as f32 * 0.095).clamp(4.0, 24.0);
+        Some(blur_f32_plane(&dc, w, h, sigma))
+    } else {
+        None
+    };
+
+    // ProPhoto RGB White Balance diagonal gains (calibrated to live PS 27.2.0 ACR)
+    let has_wb = s.temperature != 0.0 || s.tint != 0.0;
     let temp_n = s.temperature / 100.0;
     let tint_n = s.tint / 100.0;
     let mut wb_gains = if temp_n >= 0.0 {
-        [1.0 + 3.45 * temp_n, 1.0 + 1.85 * temp_n, (1.0 - 0.25 * temp_n).max(0.2)]
+        [
+            1.0 + 2.48 * temp_n,
+            1.0 + 1.99 * temp_n,
+            (1.0 + 0.17 * temp_n).max(0.2),
+        ]
     } else {
-        [(1.0 + 0.35 * temp_n).max(0.2), 1.0 - 0.90 * temp_n, 1.0 - 3.20 * temp_n]
+        [
+            (1.0 + 0.25 * temp_n).max(0.2),
+            1.0 - 0.90 * temp_n,
+            1.0 - 2.40 * temp_n,
+        ]
     };
     if tint_n >= 0.0 {
-        wb_gains[0] *= 1.0 + 0.55 * tint_n;
-        wb_gains[1] *= (1.0 - 0.06 * tint_n).max(0.2);
-        wb_gains[2] *= 1.0 + 0.90 * tint_n;
+        wb_gains[0] *= 1.0 + 0.376 * tint_n;
+        wb_gains[1] *= (1.0 + 0.009 * tint_n).max(0.2);
+        wb_gains[2] *= 1.0 + 0.719 * tint_n;
     } else {
         wb_gains[0] *= (1.0 + 0.30 * tint_n).max(0.2);
-        wb_gains[1] *= 1.0 - 0.85 * tint_n;
-        wb_gains[2] *= (1.0 + 0.40 * tint_n).max(0.2);
+        wb_gains[1] *= 1.0 - 0.65 * tint_n;
+        wb_gains[2] *= (1.0 + 0.35 * tint_n).max(0.2);
     }
-    let has_light_gains = s.temperature != 0.0 || s.tint != 0.0 || s.exposure != 0.0;
-    let has_tone = s.contrast != 0.0
+
+    let has_melissa = s.dehaze != 0.0
+        || s.whites != 0.0
+        || s.blacks != 0.0
         || s.highlights != 0.0
         || s.shadows != 0.0
-        || s.whites != 0.0
-        || s.blacks != 0.0;
+        || s.contrast != 0.0;
+    let needs_prophoto = has_wb
+        || s.exposure != 0.0
+        || has_melissa
+        || s.saturation != 0.0
+        || s.vibrance != 0.0
+        || s.vignette_amount != 0.0;
 
     let splits = [0.0f32, 0.25, 0.5, 0.75, 1.0];
     let amounts = [
@@ -252,7 +341,7 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
         s.grade_highlights,
         s.grade_global,
     ];
-    let has_grading = wheels.iter().any(|w| w.sat != 0.0 || w.lum != 0.0);
+    let has_grading = wheels.iter().any(|wh| wh.sat != 0.0 || wh.lum != 0.0);
     let tints: [[f32; 3]; 4] = wheels.map(|wh| {
         let c = hsv_to_rgb(wh.hue, 1.0, 1.0);
         let l = luma(c);
@@ -261,204 +350,322 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
     });
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
-    let vig_start = (s.vignette_midpoint / 100.0) * 0.85;
+    let vig_r0 = (s.vignette_midpoint / 50.0) * 0.3981;
+    let vig_r1 = 1.3763f32;
+    let dc_ref = dehaze_dc.as_deref();
 
-    let wb = work.bytes_mut();
-    wb.par_chunks_exact_mut(w * 4)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let ey = (y as f32 + 0.5 - cy) / cy.max(1.0);
-            for x in 0..w {
-                let o = x * 4;
-                if row[o + 3] == 0 {
-                    continue;
-                }
-                let mut c = [
-                    row[o] as f32 / 255.0,
-                    row[o + 1] as f32 / 255.0,
-                    row[o + 2] as f32 / 255.0,
-                ];
-                if has_light_gains {
-                    // Calibrated Adobe Camera Raw PV5/PV6 sRGB-linear Exposure & White Balance
-                    // with smooth filmic highlight shoulder & chromatic desaturation roll-off
-                    // (matches live PS 27.2.0: gray 128 -> 181 & pure blue (0,0,255) -> (71,71,251)).
-                    let lin = [
-                        srgb_to_lin(c[0].clamp(0.0, 1.0)) * wb_gains[0],
-                        srgb_to_lin(c[1].clamp(0.0, 1.0)) * wb_gains[1],
-                        srgb_to_lin(c[2].clamp(0.0, 1.0)) * wb_gains[2],
+    if needs_prophoto || has_curve || has_hsl || has_grading {
+        let wb = work.bytes_mut();
+        wb.par_chunks_exact_mut(w * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let ey = (y as f32 + 0.5 - cy) / cy.max(1.0);
+                let row_idx = y * w;
+                for x in 0..w {
+                    let o = x * 4;
+                    if row[o + 3] == 0 {
+                        continue;
+                    }
+                    let mut c = [
+                        row[o] as f32 / 255.0,
+                        row[o + 1] as f32 / 255.0,
+                        row[o + 2] as f32 / 255.0,
                     ];
-                    if s.exposure > 0.0 {
-                        let ev_gain = 2.0f32.powf(s.exposure * 1.10);
-                        let raw = [lin[0] * ev_gain, lin[1] * ev_gain, lin[2] * ev_gain];
-                        let ex_sum = (raw[0] - 1.0).max(0.0)
-                            + (raw[1] - 1.0).max(0.0)
-                            + (raw[2] - 1.0).max(0.0);
-                        let lift = ex_sum * 0.055;
-                        for k in 0..3 {
-                            let v = raw[k];
-                            let rolled = if v <= 0.48 {
-                                v
-                            } else {
-                                0.48 + 0.52 * (1.0 - (-(v - 0.48) / 0.66).exp())
-                            };
-                            c[k] = lin_to_srgb((rolled + lift * (1.0 - rolled)).clamp(0.0, 1.0));
-                        }
-                    } else if s.exposure < 0.0 {
-                        let ev_gain = 2.0f32.powf(s.exposure * 1.18);
-                        let toe = 1.0 + (-s.exposure).min(2.0) * 0.06;
-                        for k in 0..3 {
-                            c[k] = lin_to_srgb((lin[k] * ev_gain).max(0.0).powf(toe).clamp(0.0, 1.0));
-                        }
-                    } else {
-                        for k in 0..3 {
-                            let v = lin[k];
-                            let rolled = if v <= 0.48 {
-                                v
-                            } else {
-                                0.48 + 0.52 * (1.0 - (-(v - 0.48) / 0.62).exp())
-                            };
-                            c[k] = lin_to_srgb(rolled.clamp(0.0, 1.0));
-                        }
-                    }
-                }
-                if has_tone {
-                    // 1. Whites: linear highlight gain + symmetric roll-off
-                    if s.whites != 0.0 {
-                        let k = (1.0 + (s.whites / 100.0) * 0.55).max(0.05);
-                        let mut lin = [
-                            (c[0].max(0.0) * c[0].max(0.0)) * k,
-                            (c[1].max(0.0) * c[1].max(0.0)) * k,
-                            (c[2].max(0.0) * c[2].max(0.0)) * k,
-                        ];
-                        let ex_sum = (lin[0] - 1.0).max(0.0)
-                            + (lin[1] - 1.0).max(0.0)
-                            + (lin[2] - 1.0).max(0.0);
-                        let lift = ex_sum * 0.07;
-                        for ch in 0..3 {
-                            let base = lin[ch].clamp(0.0, 1.0);
-                            lin[ch] = (base + lift * (1.0 - base)).clamp(0.0, 1.0);
-                            c[ch] = lin[ch].sqrt();
-                        }
-                    }
-                    // 2. Blacks: per-channel black-point toe shift
-                    if s.blacks != 0.0 {
-                        let b = (s.blacks / 100.0) * 0.14;
-                        for ch in &mut c {
-                            *ch = if b < 0.0 {
-                                ((*ch + b) / (1.0 + b)).clamp(0.0, 1.0)
-                            } else {
-                                let inv = 1.0 - *ch;
-                                (*ch + b * inv * inv).clamp(0.0, 1.0)
-                            };
-                        }
-                    }
-                    // 3. Highlights: soft tone-weighted highlight recovery / boost
-                    if s.highlights != 0.0 {
-                        let l = (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]).clamp(0.0, 1.0);
-                        let w_hi = ((l - 0.30) / 0.70).clamp(0.0, 1.0).powf(1.2);
-                        let delta = (s.highlights / 100.0) * 0.14 * w_hi;
-                        for ch in &mut c {
-                            *ch = (*ch + delta * (0.3 + 0.7 * *ch)).clamp(0.0, 1.0);
-                        }
-                    }
-                    // 4. Shadows: soft tone-weighted shadow lift / deepen
-                    if s.shadows != 0.0 {
-                        let l = (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]).clamp(0.0, 1.0);
-                        let w_sh = (1.0 - (l / 0.75).clamp(0.0, 1.0)).powf(1.3);
-                        let delta = (s.shadows / 100.0) * 0.14 * w_sh;
-                        for ch in &mut c {
-                            *ch = (*ch + delta * (1.0 - 0.5 * *ch)).clamp(0.0, 1.0);
-                        }
-                    }
-                    // 5. Contrast: per-channel S-curve pivoted around ACR 0.54 sRGB pivot
-                    if s.contrast != 0.0 {
-                        let a = (s.contrast / 100.0) * 0.58;
-                        for ch in &mut c {
-                            let t = *ch;
-                            *ch = (t + a * (t - 0.54) * (1.0 - (2.0 * t - 1.0).abs() * 0.55))
-                                .clamp(0.0, 1.0);
-                        }
-                    }
-                }
-                if s.vibrance != 0.0 || s.saturation != 0.0 {
-                    let hsv = rgb_to_hsv(c);
-                    let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-                    let skin = (1.0 - (hsv[0] - 25.0).abs() / 25.0).max(0.0) * 0.35;
-                    let k = (1.0
-                        + (s.saturation / 100.0) * 0.65
-                        + (s.vibrance / 100.0) * 0.65 * (1.0 - hsv[1] * 0.7) * (1.0 - skin))
-                        .max(0.0);
-                    for ch in &mut c {
-                        *ch = (l + (*ch - l) * k).clamp(0.0, 1.0);
-                    }
-                }
-                if has_curve {
-                    for ch in &mut c {
-                        let idx = (ch.clamp(0.0, 1.0) * 1023.0).round() as usize;
-                        *ch = curve_lut[idx];
-                    }
-                }
-                if has_hsl {
-                    let hsv = rgb_to_hsv(c);
-                    let mut j = 7usize;
-                    for band in 0..8 {
-                        if hsv[0] < centers[band + 1] {
-                            j = band;
-                            break;
-                        }
-                    }
-                    let k = (j + 1) % 8;
-                    let t = (hsv[0] - centers[j]) / (centers[j + 1] - centers[j]);
-                    let dh = s.hsl_hue[j] * (1.0 - t) + s.hsl_hue[k] * t;
-                    let ds = s.hsl_sat[j] * (1.0 - t) + s.hsl_sat[k] * t;
-                    let dl = s.hsl_lum[j] * (1.0 - t) + s.hsl_lum[k] * t;
-                    let mut adj = hsv_to_rgb(
-                        hsv[0] + dh / 100.0 * 30.0,
-                        (hsv[1] * (1.0 + ds / 100.0)).clamp(0.0, 1.0),
-                        hsv[2],
-                    );
-                    let l_adj = luma(adj);
-                    if l_adj > 1e-6 {
-                        let ratio = luma(c) / l_adj;
-                        for ch in &mut adj {
-                            *ch *= ratio;
-                        }
-                    }
-                    let l_gain = 2.0f32.powf(dl / 100.0 * hsv[1]);
-                    for i in 0..3 {
-                        c[i] = (adj[i] * l_gain).clamp(0.0, 1.0);
-                    }
-                }
-                if has_grading {
-                    let l = luma(c).clamp(0.0, 1.0);
-                    let blend = 0.15 + s.grade_blending / 100.0 * 0.35;
-                    let bal = s.grade_balance / 100.0 * 0.25;
-                    let sh = 1.0 - smooth(0.0, 0.5 + bal + blend, l);
-                    let hi = smooth(0.5 + bal - blend, 1.0, l);
-                    let masks = [sh, (1.0 - sh - hi).max(0.0), hi, 1.0];
-                    for j in 0..4 {
-                        let g_lum = 2.0f32.powf(masks[j] * wheels[j].lum / 100.0 * 0.6);
-                        for k in 0..3 {
-                            c[k] = ((c[k] + tints[j][k] * masks[j]) * g_lum).clamp(0.0, 1.0);
-                        }
-                    }
-                }
-                if s.vignette_amount != 0.0 {
-                    let ex = (x as f32 + 0.5 - cx) / cx.max(1.0);
-                    let r = ex.hypot(ey) * 0.707_106_77;
-                    let ramp = smooth(vig_start, 1.0, r);
-                    let gain = 2.0f32.powf(s.vignette_amount / 100.0 * 1.60 * ramp);
-                    for ch in &mut c {
-                        *ch = (*ch * gain).clamp(0.0, 1.0);
-                    }
-                }
-                row[o] = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
-                row[o + 1] = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
-                row[o + 2] = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
-            }
-        });
 
-    // 4. Detail Noise Reduction & Sharpening + Film Grain
+                    if needs_prophoto {
+                        let mut pp = srgb_to_prophoto_lin(c);
+
+                        // 1. White Balance in linear ProPhoto RGB + smooth highlight shoulder
+                        if has_wb {
+                            for k in 0..3 {
+                                let v = pp[k] * wb_gains[k];
+                                pp[k] = if v <= 0.42 {
+                                    v
+                                } else {
+                                    0.42 + 0.58 * (1.0 - (-(v - 0.42) / 0.64).exp())
+                                };
+                            }
+                        }
+
+                        // 2. Exposure in Melissa ProPhoto power space (anchored at 0 & 1 for +EV and -EV)
+                        if s.exposure != 0.0 {
+                            let g = 0.547f32;
+                            let inv_g = 1.0 / g;
+                            if s.exposure > 0.0 {
+                                let k = 2.0f32.powf(s.exposure * 0.8475);
+                                let lin_k = 2.0f32.powf(s.exposure * 0.5085);
+                                for ch in &mut pp {
+                                    let m = ch.max(0.0).powf(g);
+                                    let denom = 1.0 + (k - 1.0) * m.clamp(0.0, 1.0).powf(1.6642);
+                                    let rat = ((k * m) / denom).clamp(0.0, 1.0);
+                                    let lb = (m * lin_k).min(1.0);
+                                    let out_m = (rat * 0.9038 + lb * 0.0962).clamp(0.0, 1.0);
+                                    *ch = out_m.powf(inv_g);
+                                }
+                            } else {
+                                let k = 2.0f32.powf(-s.exposure * 0.8340);
+                                for ch in &mut pp {
+                                    let m = ch.max(0.0).powf(g);
+                                    let mb = m.clamp(0.0, 1.0).powf(2.3552);
+                                    let out_m = (m / (k - (k - 1.0) * mb)).clamp(0.0, 1.0);
+                                    *ch = out_m.powf(inv_g);
+                                }
+                            }
+                        }
+
+                        // 3. Tone controls + Dehaze in Melissa ProPhoto RGB (gamma 0.45)
+                        if has_melissa {
+                            let mut m = [
+                                pp[0].max(0.0).powf(0.45),
+                                pp[1].max(0.0).powf(0.45),
+                                pp[2].max(0.0).powf(0.45),
+                            ];
+                            if s.dehaze != 0.0 {
+                                let dh = s.dehaze / 45.0;
+                                let dcv = dc_ref.map(|v| v[row_idx + x]).unwrap_or(0.0);
+                                if dh > 0.0 {
+                                    let sc = 1.0 + 0.025 * dh;
+                                    let g_d = 1.0 + 0.115 * dh;
+                                    for ch in &mut m {
+                                        *ch = ((*ch - 0.0132 * dh - 0.0731 * dh * dcv) * sc)
+                                            .clamp(0.0, 1.0)
+                                            .powf(g_d);
+                                    }
+                                    let lum = prophoto_luma(m);
+                                    let sk = 1.0 + 0.1728 * dh;
+                                    for ch in &mut m {
+                                        *ch = (lum + (*ch - lum) * sk).clamp(0.0, 1.0);
+                                    }
+                                } else {
+                                    let kh = -dh;
+                                    let g_d = (1.0 - 0.10 * kh).max(0.5);
+                                    for ch in &mut m {
+                                        *ch = (*ch + (0.04 + 0.06 * dcv) * kh)
+                                            .clamp(0.0, 1.0)
+                                            .powf(g_d);
+                                    }
+                                    let lum = prophoto_luma(m);
+                                    let sk = (1.0 - 0.15 * kh).max(0.2);
+                                    for ch in &mut m {
+                                        *ch = (lum + (*ch - lum) * sk).clamp(0.0, 1.0);
+                                    }
+                                }
+                            }
+                            if s.whites != 0.0 {
+                                let wn = s.whites / 40.0;
+                                for ch in &mut m {
+                                    let w_hi = ((*ch - 0.1642) / (1.0 - 0.1642))
+                                        .clamp(0.0, 1.0)
+                                        .powf(0.9244);
+                                    *ch = (*ch + 0.1038 * wn * w_hi).clamp(0.0, 1.0);
+                                }
+                            }
+                            if s.blacks != 0.0 {
+                                let bn = s.blacks / 40.0;
+                                for ch in &mut m {
+                                    *ch = (*ch + 0.0489 * bn * (1.0 - *ch).clamp(0.0, 1.0).powf(1.0963))
+                                        .clamp(0.0, 1.0);
+                                }
+                            }
+                            if s.highlights != 0.0 {
+                                let hn = s.highlights / 60.0;
+                                let lum = prophoto_luma(m);
+                                let w_hi = ((lum - 0.1879) / (1.0 - 0.1879))
+                                    .clamp(0.0, 1.0)
+                                    .powf(0.8943);
+                                for ch in &mut m {
+                                    *ch = (*ch + 0.0988 * hn * w_hi * (0.3 + 0.7 * *ch))
+                                        .clamp(0.0, 1.0);
+                                }
+                            }
+                            if s.shadows != 0.0 {
+                                let sn = s.shadows / 60.0;
+                                let lum = prophoto_luma(m);
+                                let w_sh = (1.0 - (lum / 0.9142).clamp(0.0, 1.0)).powf(1.6774);
+                                for ch in &mut m {
+                                    *ch = (*ch + 0.0917 * sn * w_sh * (1.0 - 0.5 * *ch))
+                                        .clamp(0.0, 1.0);
+                                }
+                            }
+                            if s.contrast != 0.0 {
+                                let cn = s.contrast / 50.0;
+                                for ch in &mut m {
+                                    let t = *ch;
+                                    *ch = (t + 0.256 * cn * (t - 0.5691) * t * (1.0 - t) * 4.0)
+                                        .clamp(0.0, 1.0);
+                                }
+                            }
+                            let inv_m = 1.0 / 0.45;
+                            pp = [m[0].powf(inv_m), m[1].powf(inv_m), m[2].powf(inv_m)];
+                        }
+
+                        // 4. Saturation & Skin-Protected Vibrance in ProPhoto RGB
+                        if s.saturation != 0.0 {
+                            let sn = s.saturation / 40.0;
+                            let g = 0.666f32;
+                            let inv_g = 1.0 / g;
+                            let m = [
+                                pp[0].max(0.0).powf(g),
+                                pp[1].max(0.0).powf(g),
+                                pp[2].max(0.0).powf(g),
+                            ];
+                            let lum = prophoto_luma(m);
+                            let k = (1.0 + 0.3764 * sn).max(0.0);
+                            for ch in 0..3 {
+                                let v = (lum + (m[ch] - lum) * k).max(0.0).powf(inv_g);
+                                pp[ch] = if v <= 0.93 {
+                                    v
+                                } else {
+                                    0.93 + 0.07 * (1.0 - (-(v - 0.93) / 0.35).exp())
+                                };
+                            }
+                        }
+                        if s.vibrance != 0.0 {
+                            let vn = s.vibrance / 60.0;
+                            let g = 0.655f32;
+                            let inv_g = 1.0 / g;
+                            let m = [
+                                pp[0].max(0.0).powf(g),
+                                pp[1].max(0.0).powf(g),
+                                pp[2].max(0.0).powf(g),
+                            ];
+                            let mx = m[0].max(m[1]).max(m[2]);
+                            let mn = m[0].min(m[1]).min(m[2]);
+                            let sat = if mx > 1e-6 { (mx - mn) / mx } else { 0.0 };
+                            let lum = prophoto_luma(m);
+                            let skin = ((m[0] - m[2]) / (mx + 1e-5)).clamp(0.0, 1.0);
+                            let cool = ((m[2] - m[0]) / (mx + 1e-5)).clamp(0.0, 1.0);
+                            let boost = (1.0
+                                + vn * (0.4125 + 0.3995 * cool)
+                                    * (1.0 - sat).max(0.0).powf(0.535)
+                                    * (1.0 - skin * 0.6438))
+                                .max(0.0);
+                            let lum_adj = lum * (1.0 - 0.08 * vn * sat);
+                            for ch in 0..3 {
+                                pp[ch] = (lum_adj + (m[ch] - lum) * boost).max(0.0).powf(inv_g);
+                            }
+                        }
+
+                        // 5. Post-Crop Vignette in linear ProPhoto RGB
+                        if s.vignette_amount != 0.0 {
+                            let ex = (x as f32 + 0.5 - cx) / cx.max(1.0);
+                            let rad = ex.hypot(ey);
+                            let t = ((rad - vig_r0) / (vig_r1 - vig_r0).max(0.05)).clamp(0.0, 1.0);
+                            let ramp = (t * t * (3.0 - 2.0 * t)).powf(1.7734);
+                            let gain = 2.0f32.powf((s.vignette_amount / 50.0) * 3.0476 * ramp);
+                            for ch in &mut pp {
+                                *ch *= gain;
+                            }
+                        }
+
+                        c = prophoto_lin_to_srgb(pp);
+                    }
+
+                    if has_curve {
+                        for ch in &mut c {
+                            let idx = (ch.clamp(0.0, 1.0) * 1023.0).round() as usize;
+                            *ch = curve_lut[idx];
+                        }
+                    }
+                    if has_hsl {
+                        let hsv = rgb_to_hsv(c);
+                        let mut j = 7usize;
+                        for band in 0..8 {
+                            if hsv[0] < centers[band + 1] {
+                                j = band;
+                                break;
+                            }
+                        }
+                        let k = (j + 1) % 8;
+                        let t = (hsv[0] - centers[j]) / (centers[j + 1] - centers[j]);
+                        let dh = s.hsl_hue[j] * (1.0 - t) + s.hsl_hue[k] * t;
+                        let ds = s.hsl_sat[j] * (1.0 - t) + s.hsl_sat[k] * t;
+                        let dl = s.hsl_lum[j] * (1.0 - t) + s.hsl_lum[k] * t;
+                        let mut adj = hsv_to_rgb(
+                            hsv[0] + dh / 100.0 * 30.0,
+                            (hsv[1] * (1.0 + ds / 100.0)).clamp(0.0, 1.0),
+                            hsv[2],
+                        );
+                        let l_adj = luma(adj);
+                        if l_adj > 1e-6 {
+                            let ratio = luma(c) / l_adj;
+                            for ch in &mut adj {
+                                *ch *= ratio;
+                            }
+                        }
+                        let l_gain = 2.0f32.powf(dl / 100.0 * hsv[1]);
+                        for i in 0..3 {
+                            c[i] = (adj[i] * l_gain).clamp(0.0, 1.0);
+                        }
+                    }
+                    if has_grading {
+                        let l = luma(c).clamp(0.0, 1.0);
+                        let blend = 0.15 + s.grade_blending / 100.0 * 0.35;
+                        let bal = s.grade_balance / 100.0 * 0.25;
+                        let sh = 1.0 - smooth(0.0, 0.5 + bal + blend, l);
+                        let hi = smooth(0.5 + bal - blend, 1.0, l);
+                        let masks = [sh, (1.0 - sh - hi).max(0.0), hi, 1.0];
+                        for j in 0..4 {
+                            let g_lum = 2.0f32.powf(masks[j] * wheels[j].lum / 100.0 * 0.6);
+                            for k in 0..3 {
+                                c[k] = ((c[k] + tints[j][k] * masks[j]) * g_lum).clamp(0.0, 1.0);
+                            }
+                        }
+                    }
+                    row[o] = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+                    row[o + 1] = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+                    row[o + 2] = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+                }
+            });
+    }
+
+    // 6. Local Midtone Clarity & Edge-Bounded Texture
+    if s.clarity != 0.0 {
+        let cn = s.clarity / 50.0;
+        let sigma = (w.max(h) as f32 * 0.11).clamp(6.0, 28.0);
+        let blr = crate::filters::gaussian_blur(&work, sigma as f64);
+        let bb = blr.bytes();
+        let wb = work.bytes_mut();
+        let g_c = (1.0 + 0.05 * cn).max(0.6);
+        let sat_c = (1.0 - 0.10 * cn).max(0.4);
+        wb.par_chunks_exact_mut(4)
+            .zip(bb.par_chunks_exact(4))
+            .for_each(|(p, b)| {
+                let mut rgb = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0];
+                let lb = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                let mw = 1.0 - (2.0 * lb - 1.0).abs() * 0.88;
+                for c in 0..3 {
+                    let bc = b[c] as f32 / 255.0;
+                    rgb[c] = (rgb[c] + (rgb[c] - bc) * (0.24 * cn) * mw)
+                        .clamp(0.0, 1.0)
+                        .powf(g_c);
+                }
+                let l = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                for c in 0..3 {
+                    let v = (l + (rgb[c] - l) * sat_c).clamp(0.0, 1.0);
+                    p[c] = (v * 255.0 + 0.5).floor() as u8;
+                }
+            });
+    }
+    if s.texture != 0.0 {
+        let tn = s.texture / 50.0;
+        let blr = crate::filters::gaussian_blur(&work, 4.5);
+        let bb = blr.bytes();
+        let wb = work.bytes_mut();
+        wb.par_chunks_exact_mut(4)
+            .zip(bb.par_chunks_exact(4))
+            .for_each(|(p, b)| {
+                for c in 0..3 {
+                    let pc = p[c] as f32 / 255.0;
+                    let bc = b[c] as f32 / 255.0;
+                    let diff = (pc - bc).clamp(-0.18, 0.18);
+                    let v = (pc + diff * (0.28 * tn)).clamp(0.0, 1.0);
+                    p[c] = (v * 255.0 + 0.5).floor() as u8;
+                }
+            });
+    }
+
+    // 7. Detail Noise Reduction & Sharpening + Film Grain
     if s.noise_reduction > 0.0 {
         work = crate::filters_detail::reduce_noise(
             &work,

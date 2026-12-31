@@ -16,6 +16,7 @@ use crate::error::{IoError, IoResult};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltinCameraProfile {
     NeutralLinear,
+    DngStandardDefault,
     StandardVivid,
     PortraitSoft,
     Monochrome,
@@ -62,6 +63,31 @@ impl DngCameraProfile {
                 look_table_dims: [0, 0, 0],
                 look_table_data: Vec::new(),
                 tone_curve: vec![[0.0, 0.0], [1.0, 1.0]],
+                monochrome: false,
+            },
+            BuiltinCameraProfile::DngStandardDefault => Self {
+                name: "Russet DNG Standard Default".into(),
+                camera_restriction: None,
+                illuminant1: 21, // D65
+                illuminant2: 21,
+                color_matrix1: id,
+                color_matrix2: None,
+                forward_matrix1: None,
+                forward_matrix2: None,
+                hue_sat_dims: [0, 0, 0],
+                hue_sat_data1: Vec::new(),
+                hue_sat_data2: Vec::new(),
+                look_table_dims: [0, 0, 0],
+                look_table_data: Vec::new(),
+                // Clean-room DNG Standard baseline tone curve matching live PS 27.2.0 ACR default
+                tone_curve: vec![
+                    [0.0, 0.0],
+                    [0.05, 0.0666],
+                    [0.18, 0.3813],
+                    [0.45, 0.7605],
+                    [0.78, 0.9560],
+                    [1.0, 1.0],
+                ],
                 monochrome: false,
             },
             BuiltinCameraProfile::StandardVivid => Self {

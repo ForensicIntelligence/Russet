@@ -209,7 +209,47 @@ fn ps27_2_0_live_camera_raw_filter_pixel_oracle() {
     let avg_mae = total_mae / cases.len() as f64;
     println!("ACR_ORACLE AVERAGE_MAE={avg_mae:.2} LSB across {} live PS 27.2.0 ACR cases", cases.len());
     assert!(
-        avg_mae < 18.0,
-        "Average ACR oracle MAE too high: {avg_mae:.2} LSB"
+        avg_mae < 4.0,
+        "Average ACR oracle MAE too high: {avg_mae:.2} LSB (expected < 4.0 LSB in ProPhoto PV6)"
+    );
+}
+
+#[test]
+fn real_dng_sensor_file_end_to_end_live_photoshop_acr_oracle() {
+    let dir = Path::new("/private/tmp/acr_oracle_live");
+    let dng_path = dir.join("sensor_test.dng");
+    let ps_ref_path = dir.join("sensor_test_ps272.png");
+    if !dng_path.exists() || !ps_ref_path.exists() {
+        return;
+    }
+
+    let got_raw = open_surface(&dng_path).expect("decode real 14-bit Bayer RGGB DNG v1.4");
+    let got = got_raw.converted(
+        russet_core::PixelDepth::U8,
+        russet_core::ColorEncoding::SRgb,
+    );
+    let ps_ref = open_surface(&ps_ref_path).expect("open live PS 27.2.0 Camera Raw DNG render");
+    assert_eq!(got.width(), ps_ref.width());
+    assert_eq!(got.height(), ps_ref.height());
+
+    let (mae, psnr, max_e) = mae_and_psnr(&got, &ps_ref);
+    println!(
+        "REAL_DNG_ORACLE sensor_test.dng (256x192 14-bit Bayer RGGB) vs live PS 27.2.0 ACR: MAE={mae:.2} LSB  PSNR={psnr:.2} dB  MAX={max_e}"
+    );
+    // Verify Linear DNG Enhance export round-trip on the real decoded sensor image
+    let enhanced = russet_imaging::raw_enhance::enhance_raw_denoise_f32(
+        &got_raw,
+        &russet_imaging::raw_enhance::RawEnhanceOptions {
+            denoise_amount: 35.0,
+            color_denoise: 30.0,
+            super_resolution_2x: false,
+            detail_preservation: 65.0,
+        },
+    );
+    let ldng = russet_io::encode_linear_dng(&enhanced, None).expect("encode 16-bit Linear DNG");
+    assert_eq!(&ldng[0..4], b"II\x2a\x00");
+    assert!(
+        mae < 25.0,
+        "Real 14-bit DNG decode MAE vs live PS 27.2.0 ACR too high: {mae:.2} LSB"
     );
 }

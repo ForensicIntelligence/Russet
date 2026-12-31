@@ -928,6 +928,39 @@ pub enum ComputeEngine {
     Cpu(CpuBackend),
 }
 
+#[cfg(target_os = "macos")]
+static GLOBAL_METAL_RAW: std::sync::OnceLock<Option<metal_apple::AppleMetalEngine>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn ensure_metal_raw_hooks_registered() {
+    if GLOBAL_METAL_RAW
+        .get_or_init(metal_apple::AppleMetalEngine::try_new)
+        .is_some()
+    {
+        russet_imaging::raw_demosaic::register_gpu_demosaic_hook(|plane| {
+            GLOBAL_METAL_RAW
+                .get()
+                .and_then(|o| o.as_ref())
+                .and_then(|m| m.demosaic_rcd_f32(plane))
+        });
+        russet_imaging::raw_enhance::register_gpu_raw_enhance_hooks(
+            |surf, opts| {
+                GLOBAL_METAL_RAW
+                    .get()
+                    .and_then(|o| o.as_ref())
+                    .and_then(|m| m.enhance_raw_denoise_f32(surf, opts))
+            },
+            |surf, detail| {
+                GLOBAL_METAL_RAW
+                    .get()
+                    .and_then(|o| o.as_ref())
+                    .and_then(|m| m.enhance_raw_superres_2x_f32(surf, detail))
+            },
+        );
+    }
+}
+
 impl ComputeEngine {
     /// Auto-detects the best hardware GPU on this machine (Metal / Vulkan / DX12 / GL),
     /// falling back to `CpuBackend` if no hardware GPU is available.
@@ -936,6 +969,10 @@ impl ComputeEngine {
     }
 
     pub fn with_preference(pref: BackendPreference) -> Self {
+        #[cfg(target_os = "macos")]
+        if !matches!(pref, BackendPreference::CpuOnly) {
+            ensure_metal_raw_hooks_registered();
+        }
         match pref {
             BackendPreference::CpuOnly => Self::Cpu(CpuBackend),
             BackendPreference::AutoHardware => {
@@ -1029,6 +1066,59 @@ impl ComputeEngine {
         }
         let _ = (src, ops, writeback);
         None
+    }
+
+    /// GPU-accelerated Linear 32-bit Float Bayer RCD Demosaicing + Chromatic Highlight Recovery
+    /// on Apple Silicon Metal (`StorageModeShared` UMA), falling back transparently to `rayon` CPU.
+    pub fn demosaic_raw_f32(
+        &self,
+        plane: &russet_imaging::raw_demosaic::RawSensorPlane,
+    ) -> Surface {
+        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        if let Self::Wgpu(g) = self {
+            if let Some(ref mtl) = g.apple_metal {
+                if let Some(s) = mtl.demosaic_rcd_f32(plane) {
+                    return s;
+                }
+            }
+        }
+        russet_imaging::raw_demosaic::demosaic_rcd_f32(plane)
+    }
+
+    /// GPU-accelerated Linear-RAW 3-scale à-trous wavelet Denoise (single `MTLCommandBuffer`
+    /// ping-pong in `StorageModeShared` UMA), falling back transparently to `rayon` CPU.
+    pub fn enhance_raw_denoise_f32(
+        &self,
+        surface: &Surface,
+        opts: &russet_imaging::raw_enhance::RawEnhanceOptions,
+    ) -> Surface {
+        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        if let Self::Wgpu(g) = self {
+            if let Some(ref mtl) = g.apple_metal {
+                if let Some(s) = mtl.enhance_raw_denoise_f32(surface, opts) {
+                    return s;
+                }
+            }
+        }
+        russet_imaging::raw_enhance::enhance_raw_denoise_f32(surface, opts)
+    }
+
+    /// GPU-accelerated Linear-RAW Directional 2x Super Resolution (`2W x 2H`) on Apple Silicon
+    /// Metal, falling back transparently to `rayon` CPU.
+    pub fn enhance_raw_superres_2x_f32(
+        &self,
+        surface: &Surface,
+        detail_preservation: f32,
+    ) -> Surface {
+        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        if let Self::Wgpu(g) = self {
+            if let Some(ref mtl) = g.apple_metal {
+                if let Some(s) = mtl.enhance_raw_superres_2x_f32(surface, detail_preservation) {
+                    return s;
+                }
+            }
+        }
+        russet_imaging::raw_enhance::enhance_raw_super_resolution_2x_f32(surface, detail_preservation)
     }
 
     /// GPU-accelerated Median filter on Apple Silicon (`1 <= r <= 40` via 32 KB threadgroup SRAM),
@@ -1571,6 +1661,88 @@ mod tests {
         assert!(
             max_e <= 1 && pct >= 99.8,
             "13-op Apple Metal batch max_err={max_e} exact={pct:.3}%"
+        );
+    }
+
+    #[test]
+    fn metal_gpu_raw_demosaic_and_enhance_match_cpu_f32() {
+        use russet_imaging::raw_demosaic::{CfaPattern, RawSensorPlane};
+        use russet_imaging::raw_enhance::RawEnhanceOptions;
+
+        let engine = ComputeEngine::auto_detect();
+        let w = 256u32;
+        let h = 192u32;
+        let mut raw = vec![0.0f32; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let ch = CfaPattern::Rggb.color_at(x, y);
+                let base = ((x as f32 / w as f32) * 0.7 + (y as f32 / h as f32) * 0.25) * 14000.0;
+                let ch_off = match ch {
+                    0 => 900.0,
+                    1 => 450.0,
+                    _ => 200.0,
+                };
+                raw[y * w as usize + x] = 512.0 + base + ch_off + (((x * 17 + y * 31) % 97) as f32);
+            }
+        }
+        let plane = RawSensorPlane {
+            width: w,
+            height: h,
+            cfa: CfaPattern::Rggb,
+            black_level: [512.0; 4],
+            white_level: [16383.0; 4],
+            wb_multipliers: [1.85, 1.0, 1.45],
+            data: raw,
+        };
+        let gpu_dem = engine.demosaic_raw_f32(&plane);
+        let cpu_dem = russet_imaging::raw_demosaic::demosaic_rcd_f32_cpu(&plane);
+        let max_dem_err = gpu_dem
+            .f32_slice()
+            .unwrap()
+            .iter()
+            .zip(cpu_dem.f32_slice().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_dem_err < 1e-4,
+            "GPU Metal Bayer RCD demosaic must match CPU F32 (<1e-4), got {max_dem_err}"
+        );
+
+        let opts = RawEnhanceOptions {
+            denoise_amount: 55.0,
+            color_denoise: 45.0,
+            super_resolution_2x: false,
+            detail_preservation: 60.0,
+        };
+        let gpu_dn = engine.enhance_raw_denoise_f32(&gpu_dem, &opts);
+        let cpu_dn = russet_imaging::raw_enhance::enhance_raw_denoise_f32_cpu(&cpu_dem, &opts);
+        let max_dn_err = gpu_dn
+            .f32_slice()
+            .unwrap()
+            .iter()
+            .zip(cpu_dn.f32_slice().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_dn_err < 2e-3,
+            "GPU Metal Linear-RAW Enhance Denoise must match CPU F32 (<2e-3), got {max_dn_err}"
+        );
+
+        let gpu_sr = engine.enhance_raw_superres_2x_f32(&gpu_dem, 60.0);
+        let cpu_sr =
+            russet_imaging::raw_enhance::enhance_raw_super_resolution_2x_f32_cpu(&cpu_dem, 60.0);
+        assert_eq!(gpu_sr.width(), w * 2);
+        assert_eq!(gpu_sr.height(), h * 2);
+        let max_sr_err = gpu_sr
+            .f32_slice()
+            .unwrap()
+            .iter()
+            .zip(cpu_sr.f32_slice().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_sr_err < 1e-3,
+            "GPU Metal Linear-RAW 2x Super-Res must match CPU F32 (<1e-3), got {max_sr_err}"
         );
     }
 }

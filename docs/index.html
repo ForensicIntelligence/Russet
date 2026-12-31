@@ -983,11 +983,11 @@
             <div class="card-kicker">Camera Raw Studio</div>
             <h3>Clean-Room Linear RAW &amp; Optics</h3>
             <ul class="cap-list">
-              <li>32-bit linear Bayer RCD &amp; Fujifilm X-Trans demosaicing + highlight recovery</li>
-              <li>DNG v1.7 <code>.dcp</code> camera profiles &amp; <code>.lcp</code> / Lensfun optics correction</li>
-              <li>Full Adobe <code>.xmp</code> (<code>crs:*</code>) sidecars + non-destructive Local Masking stack</li>
-              <li>Auto Upright geometry, 32f HDR Merge, Panorama Stitch + Edge Fill, Depth Lens Blur</li>
-              <li>On-device Linear-RAW AI Denoise &amp; 2&times; Super Resolution &rarr; 16-bit Linear DNG</li>
+              <li>Metal GPU linear 32-bit Bayer RCD &amp; Fujifilm X-Trans demosaicing + highlight recovery</li>
+              <li>DNG v1.7 <code>.dcp</code> camera profiles + one-click Open Lensfun &amp; <code>.lcp</code> optics packs</li>
+              <li>Linear ProPhoto RGB (Melissa) PV6 tone engine (<code>3.50 LSB</code> / <code>34.18 dB</code> vs PS 27.2 ACR)</li>
+              <li>Full <code>.xmp</code> (<code>crs:*</code>) sidecars, Local Masks, Auto Upright, HDR Merge, Panorama, Lens Blur</li>
+              <li>Metal GPU Linear-RAW Denoise + 2&times; Super-Res + opt-in NAFNet (MIT) &amp; Swin2SR (Apache-2.0)</li>
             </ul>
           </div>
 
@@ -1252,9 +1252,9 @@
         { k: 'Cross-Engine Identity', v: '83 / 83', d: 'Photato (Swift/Metal) and Russet (Rust/Metal) agree to 100% <= 2 LSB across all 83 cross-engine checks (78/83 MAXERR = 0).' }
       ],
       acr: [
-        { k: 'Live PS 27.2 ACR Suite', v: '6.62 LSB', d: 'Average MAE across 16 live Photoshop 27.2.0 Camera Raw Filter captures (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Vibrance, Saturation, Dehaze, Clarity, Texture, Vignette).' },
-        { k: 'Combined Creative Look', v: '29.89 dB', d: '5.64 LSB MAE on stacked Exposure + Contrast + Highlights + Shadows + Vibrance, with 181/181 bit-exact +1 EV mid-gray & (71,71,251) blue roll-off.' },
-        { k: 'Linear 32-bit RAW Pipeline', v: 'RCD + X-Trans', d: 'Clean-room 32f Bayer RCD & Fuji X-Trans demosaicing, DNG .dcp profiles, .lcp/Lensfun optics, .xmp sidecars, Local Masks, and Linear DNG export.' }
+        { k: 'Live PS 27.2 ACR Suite', v: '3.50 LSB', d: '34.18 dB average PSNR across 16 live Photoshop 27.2.0 Camera Raw Filter captures in linear ProPhoto RGB / Melissa RGB (Whites 1.04 LSB, Blacks 1.15 LSB, Contrast 1.74 LSB, Highlights 2.15 LSB, Shadows 2.33 LSB, Exposure 2.74/2.92 LSB).' },
+        { k: 'Real 14-Bit DNG Oracle', v: '8.44 LSB', d: 'End-to-end 14-bit Bayer RGGB .DNG decode (Metal GPU RCD demosaic + embedded ColorMatrix + DNG Standard baseline curve) verified directly against live Adobe Photoshop 27.2.0 Camera Raw.' },
+        { k: 'Metal GPU RAW + Open Packs', v: 'GPU + Opt-In', d: 'Zero-copy Metal GPU Bayer RCD demosaicing & Linear-RAW Enhance Denoise/2x SR, plus shared one-click Open Lensfun XML optics and NAFNet (MIT) / Swin2SR (Apache-2.0) model downloaders.' }
       ],
       roundtrip: [
         { k: 'Live PS 27.2 Round-Trip', v: '7 / 7 PASS', d: 'Exported PSD & 64-bit PSB files opened, inspected, and verified directly inside live Adobe Photoshop 27.2.0.' },

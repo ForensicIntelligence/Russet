@@ -288,8 +288,18 @@ pub fn settings_controls_for_category(cat: usize) -> Vec<DialogControl> {
                     "Download / Install Local BiRefNet-Lite (MIT) Model on OK",
                     false,
                 ),
+                toggle(
+                    "install_lensfun",
+                    "Download / Update Open Lensfun Camera & Lens Optics Database on OK",
+                    false,
+                ),
+                toggle(
+                    "install_raw_neural",
+                    "Download / Install Neural RAW Denoise (NAFNet MIT) + 2x Super-Res (Swin2SR Apache-2.0) on OK",
+                    false,
+                ),
                 InfoText {
-                    text: "Model status is detected automatically from shared Application Support / Models.",
+                    text: "Installed models and Lensfun XML profiles are shared automatically across Photato and Russet.",
                 },
             ]);
         }

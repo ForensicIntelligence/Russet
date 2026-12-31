@@ -536,6 +536,266 @@ kernel void desaturate_rgb8(
     uchar v = uchar((int(mx) + int(mn)) >> 1);
     px[gid] = uchar4(v, v, v, p.w);
 }
+
+// ---------------------------------------------------------------------------
+// 11. Linear 32-bit Float Bayer RCD Demosaicing + Chromatic Highlight Recovery
+// ---------------------------------------------------------------------------
+struct RawRcdParams { int w, h, cfa_pat, pad; };
+
+inline int bayer_color(int x, int y, int pat) {
+    int rx = x & 1, ry = y & 1;
+    if (pat == 0) return (ry == 0 && rx == 0) ? 0 : ((ry == 1 && rx == 1) ? 2 : 1); // RGGB
+    if (pat == 1) return (ry == 0 && rx == 0) ? 2 : ((ry == 1 && rx == 1) ? 0 : 1); // BGGR
+    if (pat == 2) return (ry == 0 && rx == 1) ? 0 : ((ry == 1 && rx == 0) ? 2 : 1); // GRBG
+    return (ry == 0 && rx == 1) ? 2 : ((ry == 1 && rx == 0) ? 0 : 1);               // GBRG
+}
+
+inline float sample_f32_clamped(device const float* buf, int w, int h, int x, int y) {
+    int cx = clamp(x, 0, w - 1);
+    int cy = clamp(y, 0, h - 1);
+    return buf[cy * w + cx];
+}
+
+kernel void raw_rcd_green_f32(
+    device const float* cfa [[buffer(0)]],
+    device float* green [[buffer(1)]],
+    constant RawRcdParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= p.w || y >= p.h) return;
+    int idx = y * p.w + x;
+    if (bayer_color(x, y, p.cfa_pat) == 1) {
+        green[idx] = cfa[idx];
+        return;
+    }
+    const float eps = 1e-5f;
+    float c0 = sample_f32_clamped(cfa, p.w, p.h, x, y);
+    float gn = sample_f32_clamped(cfa, p.w, p.h, x, y - 1);
+    float gs = sample_f32_clamped(cfa, p.w, p.h, x, y + 1);
+    float gw = sample_f32_clamped(cfa, p.w, p.h, x - 1, y);
+    float ge = sample_f32_clamped(cfa, p.w, p.h, x + 1, y);
+    float cn = sample_f32_clamped(cfa, p.w, p.h, x, y - 2);
+    float cs = sample_f32_clamped(cfa, p.w, p.h, x, y + 2);
+    float cw = sample_f32_clamped(cfa, p.w, p.h, x - 2, y);
+    float ce = sample_f32_clamped(cfa, p.w, p.h, x + 2, y);
+
+    float v_grad = fabs(gn - gs) + fabs(2.0f * c0 - cn - cs)
+        + 0.5f * (fabs(sample_f32_clamped(cfa, p.w, p.h, x, y - 3) - gn)
+                + fabs(sample_f32_clamped(cfa, p.w, p.h, x, y + 3) - gs));
+    float h_grad = fabs(gw - ge) + fabs(2.0f * c0 - cw - ce)
+        + 0.5f * (fabs(sample_f32_clamped(cfa, p.w, p.h, x - 3, y) - gw)
+                + fabs(sample_f32_clamped(cfa, p.w, p.h, x + 3, y) - ge));
+
+    float v_est = 0.5f * (gn + gs) + 0.25f * (2.0f * c0 - cn - cs);
+    float h_est = 0.5f * (gw + ge) + 0.25f * (2.0f * c0 - cw - ce);
+    float wv = 1.0f / (v_grad * v_grad + eps);
+    float wh = 1.0f / (h_grad * h_grad + eps);
+    float est = (wv * v_est + wh * h_est) / (wv + wh);
+    float g_min = min(min(gn, gs), min(gw, ge));
+    float g_max = max(max(gn, gs), max(gw, ge));
+    green[idx] = max(clamp(est, g_min * 0.85f, g_max * 1.15f), 0.0f);
+}
+
+kernel void raw_rcd_chroma_f32(
+    device const float* cfa [[buffer(0)]],
+    device const float* green [[buffer(1)]],
+    device const uchar* clipped [[buffer(2)]],
+    device float4* dst [[buffer(3)]],
+    constant RawRcdParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= p.w || y >= p.h) return;
+    int idx = y * p.w + x;
+    int ch = bayer_color(x, y, p.cfa_pat);
+    float g0 = green[idx];
+    const float eps = 1e-5f;
+
+    float r = g0, g = g0, b = g0;
+    if (ch == 0 || ch == 2) {
+        float d_nw = sample_f32_clamped(cfa, p.w, p.h, x - 1, y - 1) - sample_f32_clamped(green, p.w, p.h, x - 1, y - 1);
+        float d_ne = sample_f32_clamped(cfa, p.w, p.h, x + 1, y - 1) - sample_f32_clamped(green, p.w, p.h, x + 1, y - 1);
+        float d_sw = sample_f32_clamped(cfa, p.w, p.h, x - 1, y + 1) - sample_f32_clamped(green, p.w, p.h, x - 1, y + 1);
+        float d_se = sample_f32_clamped(cfa, p.w, p.h, x + 1, y + 1) - sample_f32_clamped(green, p.w, p.h, x + 1, y + 1);
+        float dp = d_nw - d_se;
+        float dq = d_ne - d_sw;
+        float wp = 1.0f / (dp * dp + eps);
+        float wq = 1.0f / (dq * dq + eps);
+        float opp_diff = (wp * 0.5f * (d_nw + d_se) + wq * 0.5f * (d_ne + d_sw)) / (wp + wq);
+        if (ch == 0) {
+            r = cfa[idx];
+            b = max(g0 + opp_diff, 0.0f);
+        } else {
+            b = cfa[idx];
+            r = max(g0 + opp_diff, 0.0f);
+        }
+    } else {
+        float dh_l = sample_f32_clamped(cfa, p.w, p.h, x - 1, y) - sample_f32_clamped(green, p.w, p.h, x - 1, y);
+        float dh_r = sample_f32_clamped(cfa, p.w, p.h, x + 1, y) - sample_f32_clamped(green, p.w, p.h, x + 1, y);
+        float dv_u = sample_f32_clamped(cfa, p.w, p.h, x, y - 1) - sample_f32_clamped(green, p.w, p.h, x, y - 1);
+        float dv_d = sample_f32_clamped(cfa, p.w, p.h, x, y + 1) - sample_f32_clamped(green, p.w, p.h, x, y + 1);
+        float h_val = max(g0 + 0.5f * (dh_l + dh_r), 0.0f);
+        float v_val = max(g0 + 0.5f * (dv_u + dv_d), 0.0f);
+        int horiz_ch = bayer_color(min(x + 1, p.w - 1), y, p.cfa_pat);
+        if (horiz_ch == 0) {
+            r = h_val; b = v_val;
+        } else {
+            b = h_val; r = v_val;
+        }
+    }
+
+    // Chromatic highlight reconstruction
+    if (clipped[idx] != 0) {
+        float max_c = max(r, max(g, b));
+        float min_c = min(r, min(g, b));
+        if (max_c > 0.98f) {
+            float blend = clamp((max_c - 0.98f) / 0.35f, 0.0f, 1.0f);
+            float lum = max(r * 0.2126f + g * 0.7152f + b * 0.0722f, min_c);
+            float target = max(lum, max_c * 0.96f);
+            r = r * (1.0f - blend) + target * blend;
+            g = g * (1.0f - blend) + target * blend;
+            b = b * (1.0f - blend) + target * blend;
+        }
+    }
+    dst[idx] = float4(r, g, b, 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Linear-RAW Multi-Scale A-Trous Edge-Stopping Denoise (GPU Ping-Pong F32)
+// ---------------------------------------------------------------------------
+struct RawDenoiseParams {
+    int w, h, step, do_luma;
+    int do_chroma;
+    float inv_2sy2, inv_2sc2, pad;
+};
+
+inline float3 lin_rgb_to_ycbcr(float3 c) {
+    float y = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+    return float3(y, (c.z - y) * 0.5389f, (c.x - y) * 0.6350f);
+}
+
+inline float3 ycbcr_to_lin_rgb(float3 ycc) {
+    float r = ycc.x + ycc.z / 0.6350f;
+    float b = ycc.x + ycc.y / 0.5389f;
+    float g = (ycc.x - 0.2126f * r - 0.0722f * b) / 0.7152f;
+    return max(float3(r, g, b), float3(0.0f));
+}
+
+kernel void raw_enhance_denoise_step_f32(
+    device const float4* src [[buffer(0)]],
+    device float4* dst [[buffer(1)]],
+    constant RawDenoiseParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int x = int(gid.x), y = int(gid.y);
+    if (x >= p.w || y >= p.h) return;
+    int idx = y * p.w + x;
+    float4 c_rgba = src[idx];
+    float3 c_ycc = lin_rgb_to_ycbcr(c_rgba.xyz);
+
+    const float kw[3] = { 0.25f, 0.5f, 0.25f };
+    float acc_y = 0.0f, w_y = 0.0f;
+    float acc_cb = 0.0f, acc_cr = 0.0f, w_c = 0.0f;
+    float adaptive = 1.0f + sqrt(max(c_ycc.x, 0.0f)) * 2.0f;
+
+    for (int ky = 0; ky < 3; ky++) {
+        int ny = clamp(y + (ky - 1) * p.step, 0, p.h - 1);
+        for (int kx = 0; kx < 3; kx++) {
+            int nx = clamp(x + (kx - 1) * p.step, 0, p.w - 1);
+            float sp = kw[kx] * kw[ky];
+            float3 n_ycc = lin_rgb_to_ycbcr(src[ny * p.w + nx].xyz);
+            float dy = n_ycc.x - c_ycc.x;
+            if (p.do_luma != 0) {
+                float wr = sp * exp(-(dy * dy) * p.inv_2sy2 / adaptive);
+                acc_y += n_ycc.x * wr;
+                w_y += wr;
+            }
+            if (p.do_chroma != 0) {
+                float dcb = n_ycc.y - c_ycc.y;
+                float dcr = n_ycc.z - c_ycc.z;
+                float dc2 = dcb * dcb + dcr * dcr + dy * dy * 0.35f;
+                float wc = sp * exp(-dc2 * p.inv_2sc2);
+                acc_cb += n_ycc.y * wc;
+                acc_cr += n_ycc.z * wc;
+                w_c += wc;
+            }
+        }
+    }
+    float out_y = (p.do_luma != 0 && w_y > 1e-6f) ? (acc_y / w_y) : c_ycc.x;
+    float out_cb = (p.do_chroma != 0 && w_c > 1e-6f) ? (acc_cb / w_c) : c_ycc.y;
+    float out_cr = (p.do_chroma != 0 && w_c > 1e-6f) ? (acc_cr / w_c) : c_ycc.z;
+    float3 out_rgb = ycbcr_to_lin_rgb(float3(out_y, out_cb, out_cr));
+    dst[idx] = float4(out_rgb, c_rgba.w);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Linear-RAW Directional 2x Super Resolution (Anisotropic + Catmull-Rom)
+// ---------------------------------------------------------------------------
+struct RawSuperResParams { int sw, sh, dw, dh; float boost, pad0, pad1, pad2; };
+
+inline float4 sample_f4_clamped(device const float4* src, int w, int h, int x, int y) {
+    return src[clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1)];
+}
+
+inline float4 catmull4(float t, float4 p0, float4 p1, float4 p2, float4 p3) {
+    float t2 = t * t, t3 = t2 * t;
+    return 0.5f * ((2.0f * p1) + (-p0 + p2) * t + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2
+        + (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+}
+
+kernel void raw_enhance_superres_2x_f32(
+    device const float4* src [[buffer(0)]],
+    device float4* dst [[buffer(1)]],
+    constant RawSuperResParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int dx = int(gid.x), dy = int(gid.y);
+    if (dx >= p.dw || dy >= p.dh) return;
+    float sx_f = (float(dx) + 0.5f) * 0.5f - 0.5f;
+    float sy_f = (float(dy) + 0.5f) * 0.5f - 0.5f;
+    int x0 = int(floor(sx_f));
+    int y0 = int(floor(sy_f));
+    float fx = sx_f - float(x0);
+    float fy = sy_f - float(y0);
+
+    float4 p00 = sample_f4_clamped(src, p.sw, p.sh, x0, y0);
+    float4 p10 = sample_f4_clamped(src, p.sw, p.sh, x0 + 1, y0);
+    float4 p01 = sample_f4_clamped(src, p.sw, p.sh, x0, y0 + 1);
+    float4 p11 = sample_f4_clamped(src, p.sw, p.sh, x0 + 1, y0 + 1);
+
+    float l00 = 0.2126f * p00.x + 0.7152f * p00.y + 0.0722f * p00.z;
+    float l10 = 0.2126f * p10.x + 0.7152f * p10.y + 0.0722f * p10.z;
+    float l01 = 0.2126f * p01.x + 0.7152f * p01.y + 0.0722f * p01.z;
+    float l11 = 0.2126f * p11.x + 0.7152f * p11.y + 0.0722f * p11.z;
+    float dA = fabs(l00 - l11);
+    float dB = fabs(l10 - l01);
+    float wA = 1.0f / (dA * dA + 1e-4f);
+    float wB = 1.0f / (dB * dB + 1e-4f);
+    float aniso = clamp(fabs(dA - dB) / (dA + dB + 0.02f), 0.0f, 1.0f);
+
+    float4 col[4];
+    for (int j = 0; j < 4; j++) {
+        int yy = y0 + j - 1;
+        col[j] = catmull4(
+            fx,
+            sample_f4_clamped(src, p.sw, p.sh, x0 - 1, yy),
+            sample_f4_clamped(src, p.sw, p.sh, x0, yy),
+            sample_f4_clamped(src, p.sw, p.sh, x0 + 1, yy),
+            sample_f4_clamped(src, p.sw, p.sh, x0 + 2, yy)
+        );
+    }
+    float4 bicubic = catmull4(fy, col[0], col[1], col[2], col[3]);
+    float4 diag = (wA * 0.5f * (p00 + p11) + wB * 0.5f * (p10 + p01)) / (wA + wB);
+    float4 blended = mix(bicubic, diag, aniso * 0.45f);
+
+    float4 cmin = min(min(p00, p10), min(p01, p11));
+    float4 cmax = max(max(p00, p10), max(p01, p11));
+    float3 clamped = clamp(blended.xyz, cmin.xyz * 0.96f, cmax.xyz * 1.04f + 1e-4f);
+    float3 avg = 0.25f * (p00.xyz + p10.xyz + p01.xyz + p11.xyz);
+    float3 rgb_out = max(clamped + (clamped - avg) * p.boost, float3(0.0f));
+    dst[dy * p.dw + dx] = float4(rgb_out, clamp(blended.w, 0.0f, 1.0f));
+}
 "#;
 
 #[repr(C)]
@@ -645,6 +905,38 @@ struct Conv3x3Params {
     bias: i32,
 }
 
+#[repr(C)]
+struct RawRcdParams {
+    w: i32,
+    h: i32,
+    cfa_pat: i32,
+    pad: i32,
+}
+
+#[repr(C)]
+struct RawDenoiseParams {
+    w: i32,
+    h: i32,
+    step: i32,
+    do_luma: i32,
+    do_chroma: i32,
+    inv_2sy2: f32,
+    inv_2sc2: f32,
+    pad: f32,
+}
+
+#[repr(C)]
+struct RawSuperResParams {
+    sw: i32,
+    sh: i32,
+    dw: i32,
+    dh: i32,
+    boost: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+}
+
 #[derive(Default)]
 struct MetalPool {
     /// Two ping-pong active image buffers (RGBA8, StorageModeShared).
@@ -695,6 +987,10 @@ pub(crate) struct AppleMetalEngine {
     convolve3x3_cross_u8: ComputePipelineState,
     invert_rgb8: ComputePipelineState,
     desaturate_rgb8: ComputePipelineState,
+    raw_rcd_green_f32: ComputePipelineState,
+    raw_rcd_chroma_f32: ComputePipelineState,
+    raw_enhance_denoise_step_f32: ComputePipelineState,
+    raw_enhance_superres_2x_f32: ComputePipelineState,
     pool: Mutex<MetalPool>,
 }
 
@@ -733,6 +1029,10 @@ impl AppleMetalEngine {
                 convolve3x3_cross_u8: pso("convolve3x3_cross_u8")?,
                 invert_rgb8: pso("invert_rgb8")?,
                 desaturate_rgb8: pso("desaturate_rgb8")?,
+                raw_rcd_green_f32: pso("raw_rcd_green_f32")?,
+                raw_rcd_chroma_f32: pso("raw_rcd_chroma_f32")?,
+                raw_enhance_denoise_step_f32: pso("raw_enhance_denoise_step_f32")?,
+                raw_enhance_superres_2x_f32: pso("raw_enhance_superres_2x_f32")?,
                 device,
                 queue,
                 pool: Mutex::new(MetalPool::default()),
@@ -1753,5 +2053,284 @@ impl AppleMetalEngine {
         let gy = (y_end - y_start).div_ceil(tile_h) as u64;
         let tg_threads = col_w.next_multiple_of(32).max(64) as u64;
         enc.dispatch_thread_groups(MTLSize::new(gx, gy, 1), MTLSize::new(tg_threads, 1, 1));
+    }
+
+    /// Native Apple Silicon Metal GPU linear 32-bit float Bayer RCD demosaicing + chromatic
+    /// highlight reconstruction in zero-copy `StorageModeShared` UMA (single `MTLCommandBuffer`).
+    pub(crate) fn demosaic_rcd_f32(
+        &self,
+        plane: &russet_imaging::raw_demosaic::RawSensorPlane,
+    ) -> Option<Surface> {
+        use russet_imaging::raw_demosaic::CfaPattern;
+        let pat = match plane.cfa {
+            CfaPattern::Rggb => 0i32,
+            CfaPattern::Bggr => 1i32,
+            CfaPattern::Grbg => 2i32,
+            CfaPattern::Gbrg => 3i32,
+            CfaPattern::XTrans(_) => return None,
+        };
+        let w = plane.width as usize;
+        let h = plane.height as usize;
+        let n = w * h;
+        if w == 0 || h == 0 || plane.data.len() < n {
+            return None;
+        }
+        // Normalize & WB on CPU into zero-copy Metal StorageModeShared buffers
+        let wb_min = plane.wb_multipliers[0]
+            .min(plane.wb_multipliers[1])
+            .min(plane.wb_multipliers[2])
+            .max(1e-5);
+        let wb = [
+            plane.wb_multipliers[0] / wb_min,
+            plane.wb_multipliers[1] / wb_min,
+            plane.wb_multipliers[2] / wb_min,
+        ];
+        autoreleasepool(|| {
+            let cfa_bytes = (n * size_of::<f32>()) as u64;
+            let clip_bytes = n as u64;
+            let dst_bytes = (n * 4 * size_of::<f32>()) as u64;
+
+            let cfa_buf = self
+                .device
+                .new_buffer(cfa_bytes.max(64), MTLResourceOptions::StorageModeShared);
+            let green_buf = self
+                .device
+                .new_buffer(cfa_bytes.max(64), MTLResourceOptions::StorageModeShared);
+            let clip_buf = self
+                .device
+                .new_buffer(clip_bytes.max(64), MTLResourceOptions::StorageModeShared);
+            let dst_buf = self
+                .device
+                .new_buffer(dst_bytes.max(64), MTLResourceOptions::StorageModeShared);
+
+            unsafe {
+                let cfa_ptr = cfa_buf.contents() as *mut f32;
+                let clip_ptr = clip_buf.contents() as *mut u8;
+                for y in 0..h {
+                    let row = y * w;
+                    for x in 0..w {
+                        let ch = plane.cfa.color_at(x, y);
+                        let phase = match ch {
+                            0 => 0,
+                            1 => if (y & 1) == 0 { 1 } else { 2 },
+                            _ => 3,
+                        };
+                        let bl = plane.black_level[phase];
+                        let wl = plane.white_level[phase].max(bl + 1.0);
+                        let lin = ((plane.data[row + x] - bl) / (wl - bl)).max(0.0);
+                        *clip_ptr.add(row + x) = u8::from(lin >= 0.985);
+                        *cfa_ptr.add(row + x) = lin * wb[ch];
+                    }
+                }
+            }
+
+            let params = RawRcdParams {
+                w: w as i32,
+                h: h as i32,
+                cfa_pat: pat,
+                pad: 0,
+            };
+            let cmd = self.queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&self.raw_rcd_green_f32);
+            enc.set_buffer(0, Some(&cfa_buf), 0);
+            enc.set_buffer(1, Some(&green_buf), 0);
+            enc.set_bytes(
+                2,
+                size_of::<RawRcdParams>() as u64,
+                &params as *const RawRcdParams as *const c_void,
+            );
+            Self::dispatch_2d(enc, &self.raw_rcd_green_f32, w, h);
+
+            enc.set_compute_pipeline_state(&self.raw_rcd_chroma_f32);
+            enc.set_buffer(0, Some(&cfa_buf), 0);
+            enc.set_buffer(1, Some(&green_buf), 0);
+            enc.set_buffer(2, Some(&clip_buf), 0);
+            enc.set_buffer(3, Some(&dst_buf), 0);
+            enc.set_bytes(
+                4,
+                size_of::<RawRcdParams>() as u64,
+                &params as *const RawRcdParams as *const c_void,
+            );
+            Self::dispatch_2d(enc, &self.raw_rcd_chroma_f32, w, h);
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+
+            let mut out = vec![0.0f32; n * 4];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    dst_buf.contents() as *const f32,
+                    out.as_mut_ptr(),
+                    n * 4,
+                );
+            }
+            Surface::from_rgba32f(plane.width, plane.height, out, russet_core::ColorEncoding::LinearRgb).ok()
+        })
+    }
+
+    /// Native Apple Silicon Metal GPU 3-scale ping-pong linear-RAW à-trous wavelet denoiser
+    /// (single `MTLCommandBuffer`, zero intermediate CPU readbacks).
+    pub(crate) fn enhance_raw_denoise_f32(
+        &self,
+        surface: &Surface,
+        opts: &russet_imaging::raw_enhance::RawEnhanceOptions,
+    ) -> Option<Surface> {
+        let w = surface.width() as usize;
+        let h = surface.height() as usize;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let lin = surface.converted(PixelDepth::F32, russet_core::ColorEncoding::LinearRgb);
+        let src = lin.f32_slice()?;
+        if opts.denoise_amount <= 0.1 && opts.color_denoise <= 0.1 {
+            return Some(lin);
+        }
+        let n4 = w * h * 4;
+        let bytes = (n4 * size_of::<f32>()) as u64;
+        let luma_sigma = (opts.denoise_amount / 100.0).clamp(0.0, 1.0)
+            * (0.14 - 0.06 * (opts.detail_preservation / 100.0).clamp(0.0, 1.0));
+        let chroma_sigma = (opts.color_denoise / 100.0).clamp(0.0, 1.0) * 0.18;
+
+        autoreleasepool(|| {
+            let buf_a = self
+                .device
+                .new_buffer(bytes.max(64), MTLResourceOptions::StorageModeShared);
+            let buf_b = self
+                .device
+                .new_buffer(bytes.max(64), MTLResourceOptions::StorageModeShared);
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), buf_a.contents() as *mut f32, n4);
+            }
+
+            let cmd = self.queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&self.raw_enhance_denoise_step_f32);
+            for scale in 0..3 {
+                let step = 1i32 << scale;
+                let scale_att = 1.0 / (1.0 + scale as f32 * 0.55);
+                let sig_y = (luma_sigma * scale_att).max(1e-5);
+                let sig_c = (chroma_sigma * (1.0 + scale as f32 * 0.35)).max(1e-5);
+                let params = RawDenoiseParams {
+                    w: w as i32,
+                    h: h as i32,
+                    step,
+                    do_luma: i32::from(opts.denoise_amount > 0.1),
+                    do_chroma: i32::from(opts.color_denoise > 0.1),
+                    inv_2sy2: 1.0 / (2.0 * sig_y * sig_y),
+                    inv_2sc2: 1.0 / (2.0 * sig_c * sig_c),
+                    pad: 0.0,
+                };
+                let (s_buf, d_buf) = if scale % 2 == 0 {
+                    (&buf_a, &buf_b)
+                } else {
+                    (&buf_b, &buf_a)
+                };
+                enc.set_buffer(0, Some(s_buf), 0);
+                enc.set_buffer(1, Some(d_buf), 0);
+                enc.set_bytes(
+                    2,
+                    size_of::<RawDenoiseParams>() as u64,
+                    &params as *const RawDenoiseParams as *const c_void,
+                );
+                Self::dispatch_2d(enc, &self.raw_enhance_denoise_step_f32, w, h);
+            }
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+
+            // After 3 scales (0: a->b, 1: b->a, 2: a->b), final result is in buf_b.
+            let mut out = vec![0.0f32; n4];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    buf_b.contents() as *const f32,
+                    out.as_mut_ptr(),
+                    n4,
+                );
+            }
+            Surface::from_rgba32f(
+                surface.width(),
+                surface.height(),
+                out,
+                russet_core::ColorEncoding::LinearRgb,
+            )
+            .ok()
+        })
+    }
+
+    /// Native Apple Silicon Metal GPU linear-RAW directional 2x Super Resolution (`2W x 2H`).
+    pub(crate) fn enhance_raw_superres_2x_f32(
+        &self,
+        surface: &Surface,
+        detail_preservation: f32,
+    ) -> Option<Surface> {
+        let sw = surface.width() as usize;
+        let sh = surface.height() as usize;
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let lin = surface.converted(PixelDepth::F32, russet_core::ColorEncoding::LinearRgb);
+        let src = lin.f32_slice()?;
+        let dw = sw * 2;
+        let dh = sh * 2;
+        let src_bytes = (sw * sh * 4 * size_of::<f32>()) as u64;
+        let dst_bytes = (dw * dh * 4 * size_of::<f32>()) as u64;
+        let boost = (detail_preservation / 100.0).clamp(0.0, 1.0) * 0.28;
+
+        autoreleasepool(|| {
+            let src_buf = self
+                .device
+                .new_buffer(src_bytes.max(64), MTLResourceOptions::StorageModeShared);
+            let dst_buf = self
+                .device
+                .new_buffer(dst_bytes.max(64), MTLResourceOptions::StorageModeShared);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    src_buf.contents() as *mut f32,
+                    sw * sh * 4,
+                );
+            }
+            let params = RawSuperResParams {
+                sw: sw as i32,
+                sh: sh as i32,
+                dw: dw as i32,
+                dh: dh as i32,
+                boost,
+                pad0: 0.0,
+                pad1: 0.0,
+                pad2: 0.0,
+            };
+            let cmd = self.queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&self.raw_enhance_superres_2x_f32);
+            enc.set_buffer(0, Some(&src_buf), 0);
+            enc.set_buffer(1, Some(&dst_buf), 0);
+            enc.set_bytes(
+                2,
+                size_of::<RawSuperResParams>() as u64,
+                &params as *const RawSuperResParams as *const c_void,
+            );
+            Self::dispatch_2d(enc, &self.raw_enhance_superres_2x_f32, dw, dh);
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+
+            let mut out = vec![0.0f32; dw * dh * 4];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    dst_buf.contents() as *const f32,
+                    out.as_mut_ptr(),
+                    dw * dh * 4,
+                );
+            }
+            Surface::from_rgba32f(
+                dw as u32,
+                dh as u32,
+                out,
+                russet_core::ColorEncoding::LinearRgb,
+            )
+            .ok()
+        })
     }
 }

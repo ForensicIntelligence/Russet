@@ -4630,6 +4630,20 @@ impl RussetSession {
                         let _ = russet_ai::install_birefnet_model();
                     });
                 }
+                if dlg.bool("install_lensfun", false) {
+                    self.status_message =
+                        "Downloading Open Lensfun camera & lens optics database in background…".to_string();
+                    std::thread::spawn(|| {
+                        let _ = russet_ai::install_lensfun_database();
+                    });
+                }
+                if dlg.bool("install_raw_neural", false) {
+                    self.status_message =
+                        "Installing NAFNet (MIT) + Swin2SR 2x (Apache-2.0) RAW Enhance models in background…".to_string();
+                    std::thread::spawn(|| {
+                        let _ = russet_ai::install_neural_raw_enhance_models();
+                    });
+                }
             }
             _ => {
                 self.status_message = format!("Applied {}", dlg.spec.title);

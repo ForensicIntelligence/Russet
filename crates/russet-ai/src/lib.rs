@@ -15,6 +15,7 @@ pub mod credentials;
 pub mod error;
 pub mod local_ai;
 pub mod onnx_matting;
+pub mod raw_models;
 
 pub use assistant::{plan_edits_offline, EditPlan, PlannedStep};
 pub use cloud::{
@@ -28,6 +29,11 @@ pub use local_ai::{
     uniform_backdrop_matte, OnDeviceRuntimeInfo,
 };
 pub use onnx_matting::{discover_onnx_model_path, install_birefnet_model, shared_models_dir};
+pub use raw_models::{
+    find_lensfun_profile, install_lensfun_database, install_neural_raw_enhance_models,
+    installed_lensfun_xml_count, is_neural_raw_denoise_installed,
+    is_neural_raw_superres_installed, shared_lensfun_dir, shared_raw_models_dir,
+};
 
 #[cfg(test)]
 mod tests {

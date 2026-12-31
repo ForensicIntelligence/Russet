@@ -1324,17 +1324,62 @@ pub fn decode_raw_linear_f32(bytes: &[u8]) -> IoResult<russet_imaging::RawSensor
     })
 }
 
+/// Computes the row-normalized 3x3 `CameraRGB -> linear sRGB` color matrix from a decoded
+/// `rawler::RawImage`'s embedded DNG/camera `ColorMatrix` (`cam_to_xyz_normalized`).
+fn camera_rgb_to_linear_srgb_matrix(bytes: &[u8]) -> Option<[[f32; 3]; 3]> {
+    use rawler::rawsource::RawSource;
+    let source = RawSource::new_from_slice(bytes);
+    let decoder = rawler::get_decoder(&source).ok()?;
+    let raw_image = decoder
+        .raw_image(
+            &source,
+            &rawler::decoders::RawDecodeParams::default(),
+            false,
+        )
+        .ok()?;
+    let c2x = raw_image.cam_to_xyz_normalized();
+    // Verify matrix is non-degenerate
+    let norm: f32 = (0..3).flat_map(|r| (0..3).map(move |c| c2x[r][c].abs())).sum();
+    if !norm.is_finite() || norm < 0.05 {
+        return None;
+    }
+    // CIE XYZ (D65) -> linear sRGB
+    const XYZ_TO_SRGB: [[f32; 3]; 3] = [
+        [3.2406, -1.5372, -0.4986],
+        [-0.9689, 1.8758, 0.0415],
+        [0.0557, -0.2040, 1.0570],
+    ];
+    let mut m = [[0.0f32; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            m[r][c] = XYZ_TO_SRGB[r][0] * c2x[0][c]
+                + XYZ_TO_SRGB[r][1] * c2x[1][c]
+                + XYZ_TO_SRGB[r][2] * c2x[2][c];
+        }
+        let row_sum = m[r][0] + m[r][1] + m[r][2];
+        if row_sum.abs() > 1e-4 {
+            for cell in &mut m[r] {
+                *cell /= row_sum;
+            }
+        }
+    }
+    Some(m)
+}
+
 /// Decodes Camera RAW files (`.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.orf`, `.raf`, `.rw2`, etc.)
-/// using Russet's clean-room linear 32-bit float Bayer RCD / Fujifilm X-Trans demosaic + DNG
-/// Neutral Linear profile pipeline first, with automatic fallback to `rawler::RawDevelop` for
-/// non-CFA / LinearRaw containers.
+/// using Russet's clean-room linear 32-bit float Bayer RCD / Fujifilm X-Trans demosaic (GPU Metal
+/// accelerated on macOS) + embedded camera `ColorMatrix` + DNG Standard Default tone profile, with
+/// automatic fallback to `rawler::RawDevelop` for non-CFA / LinearRaw containers.
 pub fn decode_camera_raw(bytes: &[u8]) -> IoResult<DecodedRaster> {
     if let Ok(plane) = decode_raw_linear_f32(bytes) {
         let lin_rgb = russet_imaging::demosaic_rcd_f32(&plane);
-        let neutral = crate::dcp_profile::DngCameraProfile::builtin(
-            crate::dcp_profile::BuiltinCameraProfile::NeutralLinear,
+        let mut profile = crate::dcp_profile::DngCameraProfile::builtin(
+            crate::dcp_profile::BuiltinCameraProfile::DngStandardDefault,
         );
-        let profiled = crate::dcp_profile::apply_dcp_profile(&lin_rgb, &neutral, 5500.0);
+        if let Some(cam_mat) = camera_rgb_to_linear_srgb_matrix(bytes) {
+            profile.color_matrix1 = cam_mat;
+        }
+        let profiled = crate::dcp_profile::apply_dcp_profile(&lin_rgb, &profile, 5500.0);
         let surface = profiled.converted(PixelDepth::U8, ColorEncoding::SRgb);
         return Ok(DecodedRaster {
             surface,

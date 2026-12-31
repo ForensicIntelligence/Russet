@@ -11,8 +11,25 @@
 //!    weights (e.g. NAFNet-MIT or SwinIR-Apache-2.0) via `russet-ai` without bundling any
 //!    third-party proprietary models.
 
+use std::sync::OnceLock;
+
 use rayon::prelude::*;
 use russet_core::{ColorEncoding, PixelDepth, Surface};
+
+type GpuRawDenoiseHook = fn(&Surface, &RawEnhanceOptions) -> Option<Surface>;
+type GpuRawSuperResHook = fn(&Surface, f32) -> Option<Surface>;
+static GPU_RAW_DENOISE_HOOK: OnceLock<GpuRawDenoiseHook> = OnceLock::new();
+static GPU_RAW_SUPERRES_HOOK: OnceLock<GpuRawSuperResHook> = OnceLock::new();
+
+/// Registers optional GPU compute hooks (e.g. Apple Silicon Metal via `russet-gpu`) for
+/// transparent Linear-RAW Enhance acceleration across all callers.
+pub fn register_gpu_raw_enhance_hooks(
+    denoise: GpuRawDenoiseHook,
+    superres: GpuRawSuperResHook,
+) {
+    let _ = GPU_RAW_DENOISE_HOOK.set(denoise);
+    let _ = GPU_RAW_SUPERRES_HOOK.set(superres);
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RawEnhanceOptions {
@@ -53,8 +70,19 @@ fn ycbcr_to_rgb(y: f32, cb: f32, cr: f32) -> (f32, f32, f32) {
     (r.max(0.0), g.max(0.0), b.max(0.0))
 }
 
-/// Multi-scale à-trous edge-stopping linear-RAW denoiser operating in 32-bit `LinearRgb`.
+/// Multi-scale à-trous edge-stopping linear-RAW denoiser operating in 32-bit `LinearRgb`
+/// (uses Apple Silicon Metal GPU when registered, with transparent `rayon` CPU fallback).
 pub fn enhance_raw_denoise_f32(surface: &Surface, opts: &RawEnhanceOptions) -> Surface {
+    if let Some(hook) = GPU_RAW_DENOISE_HOOK.get() {
+        if let Some(s) = hook(surface, opts) {
+            return s;
+        }
+    }
+    enhance_raw_denoise_f32_cpu(surface, opts)
+}
+
+/// Pure CPU (`rayon`) reference multi-scale à-trous linear-RAW denoiser.
+pub fn enhance_raw_denoise_f32_cpu(surface: &Surface, opts: &RawEnhanceOptions) -> Surface {
     let w = surface.width() as usize;
     let h = surface.height() as usize;
     if w == 0 || h == 0 || (opts.denoise_amount <= 0.1 && opts.color_denoise <= 0.1) {
@@ -172,6 +200,16 @@ pub fn enhance_raw_denoise_f32(surface: &Surface, opts: &RawEnhanceOptions) -> S
 /// Uses local gradient structure-tensor directional interpolation + halo-free micro-contrast
 /// recovery to preserve sharp diagonals and textures without ringing.
 pub fn enhance_raw_super_resolution_2x_f32(surface: &Surface, detail_preservation: f32) -> Surface {
+    if let Some(hook) = GPU_RAW_SUPERRES_HOOK.get() {
+        if let Some(s) = hook(surface, detail_preservation) {
+            return s;
+        }
+    }
+    enhance_raw_super_resolution_2x_f32_cpu(surface, detail_preservation)
+}
+
+/// Pure CPU (`rayon`) reference directional 2x linear-RAW Super Resolution.
+pub fn enhance_raw_super_resolution_2x_f32_cpu(surface: &Surface, detail_preservation: f32) -> Surface {
     let sw = surface.width() as usize;
     let sh = surface.height() as usize;
     if sw == 0 || sh == 0 {

@@ -5,8 +5,19 @@
 //! so downstream DNG Camera Profiles (`.dcp`), Lens Optics (`.lcp`), and Camera Raw tone stages
 //! preserve full 14-to-16-bit sensor headroom identically on macOS, Windows, and Linux.
 
+use std::sync::OnceLock;
+
 use rayon::prelude::*;
 use russet_core::{ColorEncoding, Pixel, PixelDepth, Surface};
+
+type GpuDemosaicHook = fn(&RawSensorPlane) -> Option<Surface>;
+static GPU_DEMOSAIC_HOOK: OnceLock<GpuDemosaicHook> = OnceLock::new();
+
+/// Registers an optional GPU compute backend (e.g. Apple Silicon Metal via `russet-gpu`) for
+/// transparent Bayer RCD demosaicing across all callers (`russet-io`, `russet-ui-core`, CLI).
+pub fn register_gpu_demosaic_hook(hook: GpuDemosaicHook) {
+    let _ = GPU_DEMOSAIC_HOOK.set(hook);
+}
 
 /// Color Filter Array (CFA) layout for a raw sensor mosaic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +182,27 @@ pub fn demosaic_rcd_f32(plane: &RawSensorPlane) -> Surface {
     }
     if matches!(plane.cfa, CfaPattern::XTrans(_)) {
         return demosaic_xtrans_f32(plane);
+    }
+    if let Some(hook) = GPU_DEMOSAIC_HOOK.get() {
+        if let Some(gpu_surf) = hook(plane) {
+            return gpu_surf;
+        }
+    }
+    demosaic_rcd_f32_cpu(plane)
+}
+
+/// Pure CPU (`rayon`) reference Bayer RCD demosaicing in linear 32-bit float.
+pub fn demosaic_rcd_f32_cpu(plane: &RawSensorPlane) -> Surface {
+    let w = plane.width as usize;
+    let h = plane.height as usize;
+    if w == 0 || h == 0 || plane.data.len() < w * h {
+        return Surface::filled_pixel(
+            1,
+            1,
+            PixelDepth::F32,
+            ColorEncoding::LinearRgb,
+            Pixel::new(0.0, 0.0, 0.0, 1.0),
+        );
     }
 
     let (cfa, clipped) = plane.normalize_and_wb();
