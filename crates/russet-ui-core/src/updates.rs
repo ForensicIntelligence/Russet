@@ -4,7 +4,9 @@
 //! Windows 10/11, and Linux) so system TLS certificates and proxy settings are respected.
 
 use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 pub const GITHUB_RELEASES_API: &str =

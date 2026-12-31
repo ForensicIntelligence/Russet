@@ -11,7 +11,6 @@ mod home_and_new;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,8 +20,8 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Adjustment, Align, Box as GtkBox, Button, CheckButton, ColorDialog, ColorDialogButton,
-    CssProvider, DrawingArea, DropDown, GestureClick, Grid, Label, Orientation, PopoverMenu,
-    PopoverMenuBar, Scale, ScrolledWindow, Separator, StringList, Window,
+    CssProvider, DrawingArea, DropDown, EventControllerKey, GestureClick, Grid, Label, Orientation,
+    PopoverMenu, PopoverMenuBar, Scale, ScrolledWindow, Separator, StringList, Window,
 };
 use libadwaita as adw;
 use libadwaita::prelude::*;
