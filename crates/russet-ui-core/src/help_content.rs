@@ -1,5 +1,5 @@
 //! Unified Offline Help Center, Onboarding Welcome Tour, Interactive Workflow Guide,
-//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.0.0-rc4 (aligned 1:1 with Photato).
+//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.0.0 (aligned 1:1 with Photato).
 
 #[derive(Debug, Clone, Copy)]
 pub struct HelpTopic {

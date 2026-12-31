@@ -1906,7 +1906,7 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
         },
         DialogKind::HelpCenter => DialogSpec {
             kind,
-            title: "Russet v1.0.0-rc4 Help Center (Offline)",
+            title: "Russet v1.0.0 Help Center (Offline)",
             ok_label: "Close",
             width: 560.0,
             previewable: false,
@@ -1984,7 +1984,7 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
         },
         DialogKind::WelcomeTour => DialogSpec {
             kind,
-            title: "Welcome to Russet v1.0.0-rc4 - Onboarding Tour",
+            title: "Welcome to Russet v1.0.0 - Onboarding Tour",
             ok_label: "Start Editing",
             width: 540.0,
             previewable: false,

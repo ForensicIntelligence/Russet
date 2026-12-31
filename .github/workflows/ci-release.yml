@@ -125,7 +125,7 @@ jobs:
             cp "$BIN" "$APP/Contents/MacOS/russet-app"
             cp "crates/russet-app/assets/Russet.icns" "$APP/Contents/Resources/Russet.icns"
             chmod +x "$APP/Contents/MacOS/russet-app"
-            sed "s/1.0.0-rc4/${TAG#v}/g" "crates/russet-app/assets/Info.plist" > "$APP/Contents/Info.plist"
+            sed -E "s|<string>1\.0\.0[^<]*</string>|<string>${TAG#v}</string>|g" "crates/russet-app/assets/Info.plist" > "$APP/Contents/Info.plist"
             codesign --force --deep --sign - "$APP"
             ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/Russet-${TAG}-${{ matrix.label }}.app.zip"
             DMG_STAGE="$(mktemp -d)"
@@ -195,7 +195,7 @@ jobs:
           chmod +x dist/Russet.app/Contents/MacOS/russet-app
           lipo -info dist/Russet.app/Contents/MacOS/russet-app
           cp "crates/russet-app/assets/Russet.icns" "dist/Russet.app/Contents/Resources/Russet.icns"
-          sed "s/1.0.0-rc4/${TAG#v}/g" "crates/russet-app/assets/Info.plist" > "dist/Russet.app/Contents/Info.plist"
+          sed -E "s|<string>1\.0\.0[^<]*</string>|<string>${TAG#v}</string>|g" "crates/russet-app/assets/Info.plist" > "dist/Russet.app/Contents/Info.plist"
           codesign --force --deep --sign - "dist/Russet.app"
           codesign --verify --deep --strict "dist/Russet.app"
           ditto -c -k --sequesterRsrc --keepParent "dist/Russet.app" "dist/Russet-${TAG}-macos-universal.app.zip"

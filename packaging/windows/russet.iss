@@ -3,7 +3,7 @@
 ;   iscc /DAppVersion=1.0.0-rc1 /DAppArch=x64 /DBinaryPath=dist\russet-windows-x64.exe packaging\windows\russet.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0-rc1"
+  #define AppVersion "1.0.0"
 #endif
 #ifndef AppArch
   #define AppArch "x64"
