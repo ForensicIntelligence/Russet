@@ -1036,86 +1036,119 @@ impl ComputeEngine {
         NativeRuntimeSupport::probe()
     }
 
-    /// Returns `true` when this engine has the native Apple Silicon Metal single-command-buffer
-    /// batching path available for `op`.
+    /// Returns `true` when this engine has a GPU-resident single-command-buffer batching path
+    /// available for `op` (Apple Silicon Metal UMA on macOS, or VRAM-resident `wgpu` DirectX 12 /
+    /// Vulkan / Metal on Windows, Linux, and macOS).
     pub fn supports_gpu_batch_op(&self, op: &GpuBatchOp) -> bool {
-        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        #[cfg(feature = "wgpu-backend")]
         if let Self::Wgpu(g) = self {
+            #[cfg(target_os = "macos")]
             if g.apple_metal.is_some() {
                 return metal_apple::AppleMetalEngine::supports_batch_op(op);
             }
+            return g.filters.supports_batch_op(op);
         }
         let _ = op;
         false
     }
 
-    /// Executes an ordered batch of GPU operations on `src` inside ONE single Metal command buffer
-    /// (with zero intermediate CPU readbacks). Always waits for full GPU completion; when
-    /// `writeback == true`, returns the resulting `Surface`.
+    /// Executes an ordered batch of GPU operations on `src` inside ONE single GPU command buffer
+    /// (with zero intermediate CPU readbacks):
+    /// - Apple Silicon macOS: native `MTLCommandBuffer` + `StorageModeShared` UMA
+    /// - Windows DX12 / Linux Vulkan / universal `wgpu`: VRAM-resident `wgpu::CommandEncoder` +
+    ///   `Arc::ptr_eq` VRAM source cache + persistent pinned staging ring
+    ///
+    /// Always waits for full GPU completion; when `writeback == true`, returns the resulting `Surface`.
     pub fn execute_batch(
         &self,
         src: &Arc<Surface>,
         ops: &[GpuBatchOp],
         writeback: bool,
     ) -> Option<Surface> {
-        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        #[cfg(feature = "wgpu-backend")]
         if let Self::Wgpu(g) = self {
+            #[cfg(target_os = "macos")]
             if let Some(ref mtl) = g.apple_metal {
                 return mtl.execute_batch(src, ops, writeback);
             }
+            return g
+                .filters
+                .execute_batch(&g.device, &g.queue, src, ops, writeback);
         }
         let _ = (src, ops, writeback);
         None
     }
 
     /// GPU-accelerated Linear 32-bit Float Bayer RCD Demosaicing + Chromatic Highlight Recovery
-    /// on Apple Silicon Metal (`StorageModeShared` UMA), falling back transparently to `rayon` CPU.
+    /// on Apple Silicon Metal (UMA) or Windows DX12 / Linux Vulkan (`wgpu` WGSL), falling back
+    /// transparently to `rayon` CPU.
     pub fn demosaic_raw_f32(
         &self,
         plane: &russet_imaging::raw_demosaic::RawSensorPlane,
     ) -> Surface {
-        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        #[cfg(feature = "wgpu-backend")]
         if let Self::Wgpu(g) = self {
+            #[cfg(target_os = "macos")]
             if let Some(ref mtl) = g.apple_metal {
                 if let Some(s) = mtl.demosaic_rcd_f32(plane) {
                     return s;
                 }
             }
+            if let Some(s) = g.filters.demosaic_rcd_f32(&g.device, &g.queue, plane) {
+                return s;
+            }
         }
         russet_imaging::raw_demosaic::demosaic_rcd_f32(plane)
     }
 
-    /// GPU-accelerated Linear-RAW 3-scale à-trous wavelet Denoise (single `MTLCommandBuffer`
-    /// ping-pong in `StorageModeShared` UMA), falling back transparently to `rayon` CPU.
+    /// GPU-accelerated Linear-RAW 3-scale à-trous wavelet Denoise (single command buffer ping-pong
+    /// on Apple Silicon Metal UMA or Windows DX12 / Linux Vulkan VRAM), falling back transparently
+    /// to `rayon` CPU.
     pub fn enhance_raw_denoise_f32(
         &self,
         surface: &Surface,
         opts: &russet_imaging::raw_enhance::RawEnhanceOptions,
     ) -> Surface {
-        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        #[cfg(feature = "wgpu-backend")]
         if let Self::Wgpu(g) = self {
+            #[cfg(target_os = "macos")]
             if let Some(ref mtl) = g.apple_metal {
                 if let Some(s) = mtl.enhance_raw_denoise_f32(surface, opts) {
                     return s;
                 }
+            }
+            if let Some(s) = g
+                .filters
+                .enhance_raw_denoise_f32(&g.device, &g.queue, surface, opts)
+            {
+                return s;
             }
         }
         russet_imaging::raw_enhance::enhance_raw_denoise_f32(surface, opts)
     }
 
     /// GPU-accelerated Linear-RAW Directional 2x Super Resolution (`2W x 2H`) on Apple Silicon
-    /// Metal, falling back transparently to `rayon` CPU.
+    /// Metal or Windows DX12 / Linux Vulkan (`wgpu` WGSL), falling back transparently to `rayon` CPU.
     pub fn enhance_raw_superres_2x_f32(
         &self,
         surface: &Surface,
         detail_preservation: f32,
     ) -> Surface {
-        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        #[cfg(feature = "wgpu-backend")]
         if let Self::Wgpu(g) = self {
+            #[cfg(target_os = "macos")]
             if let Some(ref mtl) = g.apple_metal {
                 if let Some(s) = mtl.enhance_raw_superres_2x_f32(surface, detail_preservation) {
                     return s;
                 }
+            }
+            if let Some(s) = g.filters.enhance_raw_superres_2x_f32(
+                &g.device,
+                &g.queue,
+                surface,
+                detail_preservation,
+            ) {
+                return s;
             }
         }
         russet_imaging::raw_enhance::enhance_raw_super_resolution_2x_f32(
@@ -1124,15 +1157,20 @@ impl ComputeEngine {
         )
     }
 
-    /// GPU-accelerated Median filter on Apple Silicon (`1 <= r <= 40` via 32 KB threadgroup SRAM),
-    /// falling back transparently to the NEON/Rayon CPU Perreault-Hebert median.
+    /// GPU-accelerated Median filter via on-chip workgroup/threadgroup SRAM (`1 <= r <= 40` on
+    /// Apple Silicon Metal and 32 KB DX12/Vulkan GPUs; `1 <= r <= 24` on 16 KB baseline GPUs),
+    /// falling back transparently to the SIMD/Rayon CPU Perreault-Hebert median.
     pub fn median(&self, surface: &mut Surface, radius: usize) {
-        #[cfg(all(feature = "wgpu-backend", target_os = "macos"))]
+        #[cfg(feature = "wgpu-backend")]
         if let Self::Wgpu(g) = self {
+            #[cfg(target_os = "macos")]
             if let Some(ref mtl) = g.apple_metal {
                 if mtl.run_single_in_place(surface, GpuBatchOp::Median(radius)) {
                     return;
                 }
+            }
+            if g.filters.median(&g.device, &g.queue, surface, radius) {
+                return;
             }
         }
         *surface = russet_imaging::median(surface, radius);
@@ -1752,6 +1790,235 @@ mod tests {
         assert!(
             max_sr_err < 1e-3,
             "GPU Metal Linear-RAW 2x Super-Res must match CPU F32 (<1e-3), got {max_sr_err}"
+        );
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn wgpu_vram_resident_batch_sram_median_and_raw_parity() {
+        use russet_imaging::raw_demosaic::{CfaPattern, RawSensorPlane};
+        use russet_imaging::raw_enhance::RawEnhanceOptions;
+
+        let Some(gpu) = WgpuBackend::try_new_hardware() else {
+            // Headless CI VMs without a hardware GPU skip cleanly.
+            return;
+        };
+
+        let mut base = Surface::new(197, 143);
+        for y in 0..143u32 {
+            for x in 0..197u32 {
+                let r = ((x * 7 + y * 13 + (x ^ y)) % 256) as u8;
+                let g = ((x * 11 + y * 5 + 37) % 256) as u8;
+                let b = ((x * 3 + y * 17 + 113) % 256) as u8;
+                let a = if (x + y) % 9 == 0 { 180 } else { 255 };
+                let idx = ((y * 197 + x) * 4) as usize;
+                let bytes = base.bytes_mut();
+                bytes[idx] = r;
+                bytes[idx + 1] = g;
+                bytes[idx + 2] = b;
+                bytes[idx + 3] = a;
+            }
+        }
+
+        // 1. Cross-platform WGSL Workgroup-SRAM Median (both 16 KB baseline & 32 KB fast path, 0-bit exact!)
+        let max_r = gpu.filters.max_median_radius();
+        for &r in &[1usize, 4, 6, 12, 24, 28] {
+            if r > max_r {
+                continue;
+            }
+            let mut g = base.clone();
+            assert!(
+                gpu.filters.median(&gpu.device, &gpu.queue, &mut g, r),
+                "wgpu SRAM median r={r} should succeed"
+            );
+            let c = russet_imaging::median(&base, r);
+            assert_eq!(g, c, "wgpu WGSL SRAM Median r={r} must be 0-bit exact");
+            if r <= 24 {
+                let mut g16 = base.clone();
+                assert!(
+                    gpu.filters
+                        .median_16k_for_test(&gpu.device, &gpu.queue, &mut g16, r),
+                    "wgpu 16KB SRAM median r={r} should succeed"
+                );
+                assert_eq!(
+                    g16, c,
+                    "wgpu 16KB WGSL SRAM Median r={r} must be 0-bit exact"
+                );
+            }
+        }
+
+        // 2. Full 13-op VRAM-resident batch (ONE wgpu::CommandEncoder submit + Arc::ptr_eq VRAM cache!)
+        let arc_base = Arc::new(base.clone());
+        let (r_l, g_l, b_l) = russet_imaging::levels_luts_rgb8(russet_imaging::LevelsParams {
+            rgb: russet_imaging::LevelsChannel {
+                input_black: 6,
+                input_white: 249,
+                gamma: 1.03,
+                output_black: 0,
+                output_white: 255,
+            },
+            ..Default::default()
+        });
+        let ops = vec![
+            GpuBatchOp::LutRgb8 {
+                r: Box::new(r_l),
+                g: Box::new(g_l),
+                b: Box::new(b_l),
+            },
+            GpuBatchOp::HueSatMaster {
+                hue: 6,
+                sat: 12,
+                light: 2,
+            },
+            GpuBatchOp::Invert,
+            GpuBatchOp::Desaturate,
+            GpuBatchOp::Sharpen3x3,
+            GpuBatchOp::SharpenMore3x3,
+            GpuBatchOp::GaussianBlur(1.5),
+            GpuBatchOp::GaussianBlur(12.0),
+            GpuBatchOp::UnsharpMask {
+                amount: 110.0,
+                radius: 2.5,
+                threshold: 2,
+            },
+            GpuBatchOp::HighPass(4.0),
+            GpuBatchOp::Median(6),
+            GpuBatchOp::MotionBlur {
+                angle: 30.0,
+                distance: 14.0,
+            },
+            GpuBatchOp::MotionBlur {
+                angle: 75.0,
+                distance: 12.0,
+            },
+        ];
+
+        // First call: cache miss -> pinned staging upload into VRAM cache + single CommandEncoder submit
+        let gpu_out_miss = gpu
+            .filters
+            .execute_batch(&gpu.device, &gpu.queue, &arc_base, &ops, true)
+            .expect("wgpu VRAM batch (cache miss) should succeed");
+        // Second call: Arc::ptr_eq VRAM cache hit -> pure VRAM-to-VRAM DMA blit, zero PCIe upload!
+        let gpu_out_hit = gpu
+            .filters
+            .execute_batch(&gpu.device, &gpu.queue, &arc_base, &ops, true)
+            .expect("wgpu VRAM batch (cache hit) should succeed");
+        assert_eq!(
+            gpu_out_miss, gpu_out_hit,
+            "VRAM cache hit must be 0-bit identical to cache miss"
+        );
+        // writeback == false must also complete cleanly without returning a surface
+        assert!(gpu
+            .filters
+            .execute_batch(&gpu.device, &gpu.queue, &arc_base, &ops, false)
+            .is_none());
+
+        let mut cpu_out = russet_imaging::apply_lut_rgb8(&base, &r_l, &g_l, &b_l);
+        let mut hs = russet_imaging::HueSaturationParams::default();
+        hs.master.hue = 6;
+        hs.master.saturation = 12;
+        hs.master.lightness = 2;
+        cpu_out = russet_imaging::hue_saturation(&cpu_out, &hs);
+        russet_imaging::invert_rgba8(&mut cpu_out);
+        cpu_out = russet_imaging::desaturate(&cpu_out);
+        cpu_out = russet_imaging::sharpen_3x3(&cpu_out);
+        cpu_out = russet_imaging::sharpen_more_3x3(&cpu_out);
+        cpu_out = russet_imaging::gaussian_blur(&cpu_out, 1.5);
+        cpu_out = russet_imaging::gaussian_blur(&cpu_out, 12.0);
+        cpu_out = russet_imaging::unsharp_mask(&cpu_out, 110.0, 2.5, 2);
+        cpu_out = russet_imaging::high_pass(&cpu_out, 4.0);
+        cpu_out = russet_imaging::median(&cpu_out, 6);
+        cpu_out = russet_imaging::motion_blur(&cpu_out, 30.0, 14.0);
+        cpu_out = russet_imaging::motion_blur(&cpu_out, 75.0, 12.0);
+
+        let (max_e, pct) = max_abs_diff_and_exact_pct(&gpu_out_hit, &cpu_out);
+        assert!(
+            max_e <= 1 && pct >= 99.8,
+            "13-op wgpu VRAM batch max_err={max_e} exact={pct:.3}%"
+        );
+
+        // 3. Cross-platform WGSL Linear-RAW RCD Demosaic + 3-Scale Denoise + 2x Super-Res
+        let w = 160u32;
+        let h = 120u32;
+        let mut raw = vec![0.0f32; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let ch = CfaPattern::Rggb.color_at(x, y);
+                let base_v = ((x as f32 / w as f32) * 0.7 + (y as f32 / h as f32) * 0.25) * 14000.0;
+                let ch_off = match ch {
+                    0 => 900.0,
+                    1 => 450.0,
+                    _ => 200.0,
+                };
+                raw[y * w as usize + x] =
+                    512.0 + base_v + ch_off + (((x * 17 + y * 31) % 97) as f32);
+            }
+        }
+        let plane = RawSensorPlane {
+            width: w,
+            height: h,
+            cfa: CfaPattern::Rggb,
+            black_level: [512.0; 4],
+            white_level: [16383.0; 4],
+            wb_multipliers: [1.85, 1.0, 1.45],
+            data: raw,
+        };
+        let gpu_dem = gpu
+            .filters
+            .demosaic_rcd_f32(&gpu.device, &gpu.queue, &plane)
+            .expect("wgpu WGSL RAW RCD demosaic should succeed");
+        let cpu_dem = russet_imaging::raw_demosaic::demosaic_rcd_f32_cpu(&plane);
+        let max_dem_err = gpu_dem
+            .f32_slice()
+            .unwrap()
+            .iter()
+            .zip(cpu_dem.f32_slice().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_dem_err < 1e-4,
+            "wgpu WGSL Bayer RCD demosaic must match CPU F32 (<1e-4), got {max_dem_err}"
+        );
+
+        let opts = RawEnhanceOptions {
+            denoise_amount: 55.0,
+            color_denoise: 45.0,
+            super_resolution_2x: false,
+            detail_preservation: 60.0,
+        };
+        let gpu_dn = gpu
+            .filters
+            .enhance_raw_denoise_f32(&gpu.device, &gpu.queue, &gpu_dem, &opts)
+            .expect("wgpu WGSL RAW denoise should succeed");
+        let cpu_dn = russet_imaging::raw_enhance::enhance_raw_denoise_f32_cpu(&cpu_dem, &opts);
+        let max_dn_err = gpu_dn
+            .f32_slice()
+            .unwrap()
+            .iter()
+            .zip(cpu_dn.f32_slice().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_dn_err < 2e-3,
+            "wgpu WGSL Linear-RAW Denoise must match CPU F32 (<2e-3), got {max_dn_err}"
+        );
+
+        let gpu_sr = gpu
+            .filters
+            .enhance_raw_superres_2x_f32(&gpu.device, &gpu.queue, &gpu_dem, 60.0)
+            .expect("wgpu WGSL RAW 2x Super-Res should succeed");
+        let cpu_sr =
+            russet_imaging::raw_enhance::enhance_raw_super_resolution_2x_f32_cpu(&cpu_dem, 60.0);
+        let max_sr_err = gpu_sr
+            .f32_slice()
+            .unwrap()
+            .iter()
+            .zip(cpu_sr.f32_slice().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_sr_err < 1e-3,
+            "wgpu WGSL Linear-RAW 2x Super-Res must match CPU F32 (<1e-3), got {max_sr_err}"
         );
     }
 }
