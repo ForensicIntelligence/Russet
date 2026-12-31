@@ -1,0 +1,967 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Russet · Photato on Rust · Pure Rust Cross-Platform GPU Studio</title>
+  <meta name="description" content="100% pure-Rust cross-platform creative studio (macOS AppKit + Metal, Windows Win32 + DX12, Linux GTK4 + Vulkan). Zero Electron, zero WebView, 420/420 live Photoshop 27.2.0 PSD oracles passing, full clean-room Camera Raw Studio, and 3D CLUT CMYK PDF/X prepress." />
+  <meta property="og:title" content="Russet · Photato on Rust · Pure Rust Cross-Platform GPU Studio" />
+  <meta property="og:description" content="100% pure-Rust cross-platform creative studio (macOS AppKit + Metal, Windows Win32 + DX12, Linux GTK4 + Vulkan). Zero Electron, zero WebView, 420/420 live Photoshop 27.2.0 PSD oracles passing, full clean-room Camera Raw Studio, and 3D CLUT CMYK PDF/X prepress." />
+  <meta property="og:image" content="https://forensicintelligence.github.io/Russet/assets/russet-hero.webp" />
+  <link rel="icon" href="assets/russet-icon.webp" type="image/webp" />
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #080706;
+      --bg-card: #120f0d;
+      --bg-elev: #1b1511;
+      --text: #f4f6f9;
+      --muted: #94a3b8;
+      --dim: #64748b;
+      --border: rgba(255, 255, 255, 0.085);
+      --border-hi: rgba(249, 115, 22, 0.42);
+      --accent: #f97316;
+      --accent2: #fbbf24;
+      --accent-rgb: 249, 115, 22;
+      --accent2-rgb: 251, 191, 36;
+      --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
+      --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; background: var(--bg); color: var(--text); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+    body { background: var(--bg); overflow-x: hidden; line-height: 1.55; }
+    a { color: inherit; text-decoration: none; }
+
+    /* Parallax Atmospheric Field */
+    .bg-field {
+      position: fixed; inset: 0; pointer-events: none; z-index: 0; overflow: hidden;
+    }
+    .bg-grid {
+      position: absolute; inset: -120px;
+      background-image:
+        linear-gradient(rgba(255,255,255,0.032) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255,255,255,0.032) 1px, transparent 1px);
+      background-size: 56px 56px;
+      mask-image: radial-gradient(ellipse 85% 75% at 50% 35%, #000 35%, transparent 100%);
+      will-change: transform;
+    }
+    .orb {
+      position: absolute; border-radius: 50%; filter: blur(110px); opacity: 0.24; will-change: transform;
+    }
+    .orb-1 { width: 680px; height: 680px; top: -180px; left: -120px; background: radial-gradient(circle, rgba(var(--accent-rgb), 0.7), transparent 70%); }
+    .orb-2 { width: 620px; height: 620px; top: 38vh; right: -160px; background: radial-gradient(circle, rgba(var(--accent2-rgb), 0.55), transparent 70%); }
+    .orb-3 { width: 540px; height: 540px; bottom: -140px; left: 28vw; background: radial-gradient(circle, rgba(var(--accent-rgb), 0.45), transparent 70%); }
+
+    /* Scroll Progress Rail */
+    .progress-rail {
+      position: fixed; top: 0; left: 0; height: 2px; width: 0%; z-index: 120;
+      background: linear-gradient(90deg, var(--accent), var(--accent2));
+      box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.8);
+    }
+
+    /* Glass Nav */
+    header.nav {
+      position: fixed; top: 0; left: 0; right: 0; z-index: 100;
+      backdrop-filter: blur(16px) saturate(140%);
+      -webkit-backdrop-filter: blur(16px) saturate(140%);
+      background: rgba(6, 9, 15, 0.72);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      max-width: 1240px; margin: 0 auto; padding: 14px 28px;
+      display: flex; align-items: center; justify-content: space-between; gap: 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; letter-spacing: -0.02em; font-size: 17px; }
+    .brand img { width: 32px; height: 32px; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,0.5); }
+    .brand .tag {
+      font-family: var(--mono); font-size: 10.5px; font-weight: 600; color: var(--accent);
+      border: 1px solid rgba(var(--accent-rgb), 0.35); background: rgba(var(--accent-rgb), 0.08);
+      padding: 2px 7px; border-radius: 999px; letter-spacing: 0.04em;
+    }
+    .nav-links { display: flex; align-items: center; gap: 24px; font-size: 13.5px; color: var(--muted); font-weight: 500; }
+    .nav-links a:hover { color: var(--text); }
+    .nav-actions { display: flex; align-items: center; gap: 10px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600;
+      padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+      background: rgba(255,255,255,0.03); color: var(--text); transition: all 0.2s ease; cursor: pointer;
+    }
+    .btn:hover { border-color: var(--border-hi); background: rgba(var(--accent-rgb), 0.1); transform: translateY(-1px); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      color: #05070b; border: none; font-weight: 700;
+      box-shadow: 0 8px 28px rgba(var(--accent-rgb), 0.28);
+    }
+    .btn-primary:hover { filter: brightness(1.08); transform: translateY(-1px); }
+
+    main { position: relative; z-index: 1; }
+    .container { max-width: 1240px; margin: 0 auto; padding: 0 28px; }
+
+    /* Parallax Hero */
+    .hero {
+      position: relative; min-height: 100vh; display: flex; align-items: center;
+      padding: 128px 0 84px; overflow: hidden;
+    }
+    .hero-grid {
+      display: grid; grid-template-columns: 1.12fr 0.88fr; gap: 52px; align-items: center;
+    }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 10px;
+      font-family: var(--mono); font-size: 11.5px; font-weight: 600; letter-spacing: 0.08em;
+      color: var(--accent); border: 1px solid rgba(var(--accent-rgb), 0.3);
+      background: rgba(var(--accent-rgb), 0.08); padding: 6px 12px; border-radius: 999px;
+      margin-bottom: 24px;
+    }
+    .eyebrow .dot {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+      box-shadow: 0 0 10px var(--accent); animation: pulse 2s infinite;
+    }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    h1 {
+      font-size: clamp(44px, 5.6vw, 74px); font-weight: 900; line-height: 1.01;
+      letter-spacing: -0.04em; margin-bottom: 24px;
+    }
+    h1 .accent {
+      background: linear-gradient(120deg, var(--accent), var(--accent2));
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .hero-desc {
+      font-size: 17px; color: var(--muted); max-width: 580px; margin-bottom: 32px; line-height: 1.65;
+    }
+    .hero-ctas { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 36px; }
+    .hero-ctas .btn { padding: 13px 22px; font-size: 14px; border-radius: 12px; }
+
+    .companion-pill {
+      display: inline-flex; align-items: center; gap: 12px; padding: 10px 16px;
+      border-radius: 14px; border: 1px solid var(--border); background: rgba(255,255,255,0.025);
+      transition: all 0.22s ease;
+    }
+    .companion-pill:hover { border-color: var(--border-hi); background: rgba(var(--accent-rgb), 0.06); }
+    .companion-pill img { width: 32px; height: 32px; border-radius: 8px; }
+    .companion-pill .cp-label { font-size: 11px; font-family: var(--mono); color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em; }
+    .companion-pill .cp-val { font-size: 13.5px; font-weight: 700; color: var(--text); }
+
+    /* Parallax Visual Stage */
+    .hero-stage { position: relative; will-change: transform; }
+    .stage-frame {
+      position: relative; border-radius: 22px; overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.12);
+      background: var(--bg-card);
+      box-shadow: 0 36px 90px rgba(0,0,0,0.68), 0 0 0 1px rgba(var(--accent-rgb), 0.14);
+      transform-style: preserve-3d; transition: transform 0.18s ease-out;
+    }
+    .stage-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 11px 16px; background: rgba(255,255,255,0.03); border-bottom: 1px solid var(--border);
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
+    }
+    .dots { display: flex; gap: 6px; }
+    .dots span { width: 10px; height: 10px; border-radius: 50%; background: rgba(255,255,255,0.16); }
+    .dots span:nth-child(1) { background: #ef4444; }
+    .dots span:nth-child(2) { background: #f59e0b; }
+    .dots span:nth-child(3) { background: #22c55e; }
+    .stage-img-wrap { position: relative; overflow: hidden; aspect-ratio: 16/10; }
+    .stage-img-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; transform: scale(1.04); }
+    .stage-overlay {
+      position: absolute; inset: 0;
+      background: linear-gradient(180deg, transparent 42%, rgba(6,9,15,0.92) 100%);
+      display: flex; align-items: flex-end; justify-content: space-between; padding: 18px 20px;
+    }
+    .stage-badge { display: flex; align-items: center; gap: 12px; }
+    .stage-badge img { width: 46px; height: 46px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.2); }
+    .stage-badge .sb-title { font-weight: 800; font-size: 16px; }
+    .stage-badge .sb-sub { font-family: var(--mono); font-size: 11px; color: var(--accent); }
+
+    .float-chip {
+      position: absolute; z-index: 4; padding: 12px 16px; border-radius: 14px;
+      background: rgba(11, 17, 28, 0.88); backdrop-filter: blur(14px);
+      border: 1px solid rgba(var(--accent-rgb), 0.32);
+      box-shadow: 0 20px 50px rgba(0,0,0,0.55); will-change: transform;
+    }
+    .float-chip .fc-num { font-family: var(--mono); font-size: 20px; font-weight: 800; color: var(--accent); }
+    .float-chip .fc-lbl { font-size: 11px; color: var(--muted); }
+    .chip-tr { top: -44px; right: 14px; }
+    .chip-bl { bottom: -44px; left: 14px; border-color: rgba(var(--accent2-rgb), 0.38); }
+    .chip-bl .fc-num { color: var(--accent2); }
+
+    /* KPI Strip */
+    .kpi-strip {
+      margin-top: 64px; display: grid; grid-template-columns: repeat(4, 1fr);
+      border: 1px solid var(--border); border-radius: 18px; overflow: hidden;
+      background: rgba(255,255,255,0.02);
+    }
+    .kpi {
+      padding: 24px 26px; border-right: 1px solid var(--border);
+      transition: background 0.2s ease;
+    }
+    .kpi:last-child { border-right: none; }
+    .kpi:hover { background: rgba(var(--accent-rgb), 0.045); }
+    .kpi-k { font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--dim); margin-bottom: 8px; }
+    .kpi-v { font-family: var(--mono); font-size: 32px; font-weight: 800; letter-spacing: -0.03em; color: var(--text); margin-bottom: 4px; }
+    .kpi-v .hl { color: var(--accent); }
+    .kpi-s { font-size: 12.5px; color: var(--muted); }
+
+    /* Sections */
+    section.band { padding: 110px 0; position: relative; border-top: 1px solid var(--border); }
+    .sec-eyebrow {
+      font-family: var(--mono); font-size: 11.5px; font-weight: 700; letter-spacing: 0.12em;
+      text-transform: uppercase; color: var(--accent); margin-bottom: 12px;
+    }
+    .sec-head {
+      display: flex; align-items: flex-end; justify-content: space-between; gap: 32px; margin-bottom: 48px; flex-wrap: wrap;
+    }
+    .sec-head h2 {
+      font-size: clamp(32px, 4vw, 50px); font-weight: 900; letter-spacing: -0.035em; line-height: 1.06; max-width: 680px;
+    }
+    .sec-head p { color: var(--muted); max-width: 460px; font-size: 15.5px; }
+
+    /* Accuracy Oracle Tabs */
+    .tab-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
+    .tab-btn {
+      font-family: var(--mono); font-size: 12px; font-weight: 600; padding: 9px 15px;
+      border-radius: 10px; border: 1px solid var(--border); background: rgba(255,255,255,0.025);
+      color: var(--muted); cursor: pointer; transition: all 0.2s ease;
+    }
+    .tab-btn:hover { color: var(--text); border-color: rgba(255,255,255,0.2); }
+    .tab-btn.active {
+      color: #05070b; background: var(--accent); border-color: var(--accent);
+      box-shadow: 0 6px 20px rgba(var(--accent-rgb), 0.28);
+    }
+    .oracle-panel {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px;
+    }
+    .card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 18px;
+      padding: 26px; position: relative; overflow: hidden; transition: border-color 0.25s, transform 0.25s;
+    }
+    .card:hover { border-color: var(--border-hi); transform: translateY(-3px); }
+    .card-kicker { font-family: var(--mono); font-size: 11px; color: var(--accent); letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 10px; }
+    .card-big { font-family: var(--mono); font-size: 38px; font-weight: 800; letter-spacing: -0.03em; margin-bottom: 8px; }
+    .card p { font-size: 14px; color: var(--muted); line-height: 1.6; }
+
+    /* Performance Race */
+    .race-box {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 22px;
+      padding: 32px; margin-bottom: 28px;
+    }
+    .race-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 26px; flex-wrap: wrap;
+    }
+    .race-title { font-size: 18px; font-weight: 800; }
+    .race-sub { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+    .hero-bars { display: grid; gap: 18px; }
+    .hbar-row { display: grid; grid-template-columns: 220px 1fr 130px; gap: 16px; align-items: center; }
+    .hbar-lbl { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 10px; }
+    .hbar-track { height: 32px; background: rgba(255,255,255,0.04); border-radius: 9px; overflow: hidden; border: 1px solid var(--border); }
+    .hbar-fill {
+      height: 100%; border-radius: 8px; width: 0%; transition: width 1.25s cubic-bezier(0.22, 1, 0.36, 1);
+      display: flex; align-items: center; justify-content: flex-end; padding-right: 12px;
+      font-family: var(--mono); font-size: 11.5px; font-weight: 700; color: #05070b;
+    }
+    .fill-ps { background: linear-gradient(90deg, #475569, #64748b); color: #f8fafc; }
+    .fill-ph { background: linear-gradient(90deg, #0284c7, #38bdf8); }
+    .fill-ru { background: linear-gradient(90deg, #ea580c, #fb923c); }
+    .hbar-val { font-family: var(--mono); font-size: 13.5px; font-weight: 700; text-align: right; }
+
+    .bench-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .bench-row {
+      background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+    }
+    .bench-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+    .bench-name { font-size: 13px; font-weight: 700; }
+    .bench-nums { display: flex; gap: 10px; font-family: var(--mono); font-size: 11px; }
+    .t-ps { color: #94a3b8; } .t-ph { color: #38bdf8; } .t-ru { color: #fb923c; }
+    .bench-tracks { display: grid; gap: 5px; }
+    .track { height: 6px; background: rgba(255,255,255,0.05); border-radius: 99px; overflow: hidden; }
+    .bar { height: 100%; border-radius: 99px; width: 0%; transition: width 1.1s cubic-bezier(0.22, 1, 0.36, 1); }
+    .bar-ps { background: #475569; } .bar-ph { background: #38bdf8; } .bar-ru { background: #f97316; }
+
+    /* Comprehensiveness Matrix */
+    .cap-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+    .cap-card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 18px; padding: 24px;
+      display: flex; flex-direction: column; gap: 12px; transition: all 0.25s ease;
+    }
+    .cap-card:hover { border-color: var(--border-hi); transform: translateY(-3px); }
+    .cap-card h3 { font-size: 17px; font-weight: 800; letter-spacing: -0.02em; }
+    .cap-list { list-style: none; display: grid; gap: 7px; font-size: 13.5px; color: var(--muted); }
+    .cap-list li { position: relative; padding-left: 16px; }
+    .cap-list li::before {
+      content: ''; position: absolute; left: 0; top: 8px; width: 6px; height: 6px;
+      border-radius: 2px; background: var(--accent);
+    }
+
+    /* Unique Additions Staggered Parallax */
+    .unique-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+    .unique-card {
+      background: linear-gradient(160deg, var(--bg-elev), var(--bg-card));
+      border: 1px solid var(--border); border-radius: 22px; padding: 30px;
+      position: relative; overflow: hidden; will-change: transform;
+    }
+    .unique-card::after {
+      content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+      background: linear-gradient(90deg, var(--accent), var(--accent2), transparent);
+      opacity: 0.7;
+    }
+    .unique-card h3 { font-size: 22px; font-weight: 800; letter-spacing: -0.025em; margin: 10px 0 12px; }
+    .unique-card p { color: var(--muted); font-size: 14.5px; margin-bottom: 18px; }
+    .code-snip {
+      font-family: var(--mono); font-size: 12px; line-height: 1.6;
+      background: rgba(0,0,0,0.45); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px; color: #cbd5e1; overflow-x: auto;
+    }
+    .code-snip .k { color: var(--accent); } .code-snip .s { color: var(--accent2); }
+
+    /* Download & Footer */
+    .dl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; margin-bottom: 42px; }
+    .dl-card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 20px; padding: 28px;
+    }
+    .dl-kicker { font-family: var(--mono); font-size: 11px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 8px; }
+    .dl-card h3 { font-size: 22px; font-weight: 800; margin-bottom: 8px; }
+    .dl-pkg { font-family: var(--mono); font-size: 13px; color: var(--accent2); margin-bottom: 10px; }
+    .dl-card p { font-size: 14px; color: var(--muted); }
+
+    footer {
+      border-top: 1px solid var(--border); padding: 48px 0 64px; color: var(--dim); font-size: 13px;
+    }
+    .foot-inner { display: flex; justify-content: space-between; align-items: center; gap: 20px; flex-wrap: wrap; }
+    .foot-links { display: flex; gap: 22px; flex-wrap: wrap; }
+    .foot-links a:hover { color: var(--text); }
+
+    /* Scroll Reveal */
+    .reveal { opacity: 0; transform: translateY(24px); transition: opacity 0.7s ease, transform 0.7s cubic-bezier(0.22, 1, 0.36, 1); }
+    .reveal.visible { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 960px) {
+      .hero-grid, .oracle-panel, .cap-grid, .unique-grid, .bench-grid, .dl-grid { grid-template-columns: 1fr; }
+      .kpi-strip { grid-template-columns: 1fr 1fr; }
+      .kpi { border-bottom: 1px solid var(--border); }
+      .hbar-row { grid-template-columns: 1fr; gap: 8px; }
+      .nav-links { display: none; }
+      .float-chip { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="progress-rail" id="progressRail"></div>
+  <div class="bg-field">
+    <div class="bg-grid" data-parallax="0.10"></div>
+    <div class="orb orb-1" data-parallax="0.18"></div>
+    <div class="orb orb-2" data-parallax="-0.14"></div>
+    <div class="orb orb-3" data-parallax="0.12"></div>
+  </div>
+
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="#top">
+        <img src="assets/russet-icon.webp" alt="Russet icon" />
+        <span>Russet</span>
+        <span class="tag">v1.0.0-rc4</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#accuracy">Accuracy</a>
+        <a href="#performance">Performance</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="#beyond">Unique Additions</a>
+        <a href="#download">Download</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="btn" href="https://forensicintelligence.github.io/Photato/">Photato</a>
+        <a class="btn btn-primary" href="https://github.com/ForensicIntelligence/Russet">GitHub Repo</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div data-parallax="-0.04">
+            <div class="eyebrow"><span class="dot"></span>RUSSET v1.0.0-rc4  //  PURE RUST + METAL / DX12 / VULKAN  //  MIT OR APACHE-2.0</div>
+            <h1>Photoshop precision.<br/>Forged in Rust.<br/><span class='accent'>11.85× faster.</span></h1>
+            <p class="hero-desc">100% pure-Rust cross-platform creative studio (macOS AppKit + Metal, Windows Win32 + DX12, Linux GTK4 + Vulkan). Zero Electron, zero WebView, 420/420 live Photoshop 27.2.0 PSD oracles passing, full clean-room Camera Raw Studio, and 3D CLUT CMYK PDF/X prepress.</p>
+            <div class="hero-ctas">
+              <a class="btn btn-primary" href="https://github.com/ForensicIntelligence/Russet/releases/latest">Download Russet v1.0.0-rc4</a>
+              <a class="btn" href="https://github.com/ForensicIntelligence/Russet">Browse Source</a>
+              <a class="btn" href="https://github.com/ForensicIntelligence/Russet/blob/main/DEV_DIARY.md">Developer Diary</a>
+            </div>
+            <a class="companion-pill" href="https://forensicintelligence.github.io/Photato/">
+              <img src="assets/photato-icon.webp" alt="Photato icon" />
+              <div>
+                <div class="cp-label">Version-Unified Sister App (Identical Parity)</div>
+                <div class="cp-val">Photato · Native Swift + Metal · macOS · 8.80× &rarr;</div>
+              </div>
+            </a>
+          </div>
+
+          <div class="hero-stage" data-parallax="0.06">
+            <div class="float-chip chip-tr" data-parallax="-0.12">
+              <div class="fc-num">11.85×</div>
+              <div class="fc-lbl">Faster than PS 27.2.0</div>
+            </div>
+            <div class="stage-frame" id="tiltFrame">
+              <div class="stage-bar">
+                <div class="dots"><span></span><span></span><span></span></div>
+                <span>Russet v1.0.0-rc4</span>
+              </div>
+              <div class="stage-img-wrap">
+                <img src="assets/russet-hero.webp" alt="Russet studio showcase" />
+                <div class="stage-overlay">
+                  <div class="stage-badge">
+                    <img src="assets/russet-icon.webp" alt="Russet" />
+                    <div>
+                      <div class="sb-title">Russet Studio</div>
+                      <div class="sb-sub">100% Pure Rust · Native AppKit / Win32 / GTK4 · Metal / DX12 / Vulkan · Zero Electron</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="float-chip chip-bl" data-parallax="0.10">
+              <div class="fc-num">64.01 dB</div>
+              <div class="fc-lbl">PSNR · 99.44% &le; 1 LSB</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi">
+            <div class="kpi-k">Pixel-Oracle Accuracy</div>
+            <div class="kpi-v"><span class="hl">420 / 420</span></div>
+            <div class="kpi-s">100% live PS 27.2 PSDs · 64.01 dB PSNR</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-k">12.2 MP Benchmark Speed</div>
+            <div class="kpi-v"><span class="hl">11.85×</span></div>
+            <div class="kpi-s">18.456 s vs 218.713 s (155 passes / 5,115 ops)</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-k">Desktop Completeness</div>
+            <div class="kpi-v">65 · <span class="hl">732</span></div>
+            <div class="kpi-s">65/65 Tools · 718/718 Menus · Full Camera Raw &amp; PDF/X</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-k">License &amp; Cost</div>
+            <div class="kpi-v"><span class="hl">$0</span>/mo</div>
+            <div class="kpi-s">MIT OR Apache-2.0 · Auditable Source · Zero Cloud Lock-In</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1. ACCURACY -->
+    <section class="band" id="accuracy">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div>
+            <div class="sec-eyebrow">01 // Mathematical Accuracy</div>
+            <h2>Verified pixel by pixel against live Adobe Photoshop 27.2.0.</h2>
+          </div>
+          <p>Every filter, blend mode, adjustment, layer style, gradient, and Camera Raw stage is audited directly against live Photoshop 27.2.0 outputs on identical inputs, profiles, and bit depths.</p>
+        </div>
+
+        <div class="tab-bar reveal" id="oracleTabs">
+          <button class="tab-btn active" data-tab="waves">Waves 1–13 Oracles (420 PSDs)</button>
+          <button class="tab-btn" data-tab="bench">12.2 MP Torture Benchmark</button>
+          <button class="tab-btn" data-tab="acr">Live Camera Raw (16 Cases)</button>
+          <button class="tab-btn" data-tab="roundtrip">PSD/PSB Round-Trip (7/7)</button>
+        </div>
+
+        <div class="oracle-panel reveal" id="oracleCards"></div>
+      </div>
+    </section>
+
+    <!-- 2. PERFORMANCE -->
+    <section class="band" id="performance">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div>
+            <div class="sec-eyebrow">02 // Native Silicon Performance</div>
+            <h2>GPU-resident compute. Up to 40.4× faster than Photoshop.</h2>
+          </div>
+          <p>Uncontended live ExtendScript execution on Apple M3 Ultra across 12.2 MP (4032 &times; 3024, 155 passes, ~5,115 full-res operations) keeping pipelines resident in GPU RAM until commit.</p>
+        </div>
+
+        <div class="race-box reveal" id="raceBox">
+          <div class="race-head">
+            <div>
+              <div class="race-title">3-Way 12.2 MP Live ExtendScript Wall-Clock Race</div>
+              <div class="race-sub">Lower is faster · Identical ThreeWay_Photoshop_Benchmark.jsx · 64.01 dB PSNR vs Photoshop</div>
+            </div>
+            <button class="btn" id="replayRace">Replay Race Animation</button>
+          </div>
+          <div class="hero-bars">
+            <div class="hbar-row">
+              <div class="hbar-lbl">Adobe Photoshop 27.2.0</div>
+              <div class="hbar-track"><div class="hbar-fill fill-ps" data-target="100">1.00× Baseline</div></div>
+              <div class="hbar-val">218.713 s</div>
+            </div>
+            <div class="hbar-row">
+              <div class="hbar-lbl" style="color:#38bdf8">Photato v1.0.0-rc4 (Swift)</div>
+              <div class="hbar-track"><div class="hbar-fill fill-ph" data-target="11.36">8.80×</div></div>
+              <div class="hbar-val" style="color:#38bdf8">24.852 s</div>
+            </div>
+            <div class="hbar-row">
+              <div class="hbar-lbl" style="color:#fb923c">Russet v1.0.0-rc4 (Rust)</div>
+              <div class="hbar-track"><div class="hbar-fill fill-ru" data-target="8.44">11.85×</div></div>
+              <div class="hbar-val" style="color:#fb923c">18.456 s</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bench-grid reveal" id="benchChapters">
+          
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">01 Orton Gaussian Glow</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 18.947s</span>
+              <span class="t-ph">Photato 2.215s (8.6×)</span>
+              <span class="t-ru">Russet 1.974s (9.6×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="11.69"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="10.42"></div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">02 High-Pass Frequency Detail</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 16.714s</span>
+              <span class="t-ph">Photato 1.152s (14.5×)</span>
+              <span class="t-ru">Russet 1.120s (14.9×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="6.89"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="6.70"></div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">03 Directional Motion Blur</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 31.224s</span>
+              <span class="t-ph">Photato 0.799s (39.1×)</span>
+              <span class="t-ru">Russet 0.773s (40.4×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="2.56"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="2.48"></div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">04 Median Noise Smoothing</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 34.615s</span>
+              <span class="t-ph">Photato 10.609s (3.3×)</span>
+              <span class="t-ru">Russet 7.410s (4.7×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="30.65"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="21.41"></div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">05 Levels & Brightness/Contrast</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 15.526s</span>
+              <span class="t-ph">Photato 0.628s (24.7×)</span>
+              <span class="t-ru">Russet 0.565s (27.5×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="4.04"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="3.64"></div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">06 Hue/Sat & Chroma Smooth</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 19.117s</span>
+              <span class="t-ph">Photato 3.428s (5.6×)</span>
+              <span class="t-ru">Russet 2.352s (8.1×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="17.93"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="12.30"></div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">07 Invert & Desaturate Relief</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 18.482s</span>
+              <span class="t-ph">Photato 1.163s (15.9×)</span>
+              <span class="t-ru">Russet 1.112s (16.6×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="6.29"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="6.02"></div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">08 Multi-Stage Sharpening</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 28.922s</span>
+              <span class="t-ph">Photato 1.222s (23.7×)</span>
+              <span class="t-ru">Russet 1.173s (24.7×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="4.23"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="4.06"></div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">09 Multi-Layer Composite Flatten</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 34.241s</span>
+              <span class="t-ph">Photato 3.077s (11.1×)</span>
+              <span class="t-ru">Russet 1.838s (18.6×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="8.99"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="5.37"></div></div>
+          </div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">11 Save Lossless 12.2 MP PNG</span>
+            <span class="bench-nums">
+              <span class="t-ps">PS 0.584s</span>
+              <span class="t-ph">Photato 0.443s (1.3×)</span>
+              <span class="t-ru">Russet 0.061s (9.6×)</span>
+            </span>
+          </div>
+          <div class="bench-tracks">
+            <div class="track"><div class="bar bar-ps" data-target="100"></div></div>
+            <div class="track"><div class="bar bar-ph" data-target="75.86"></div></div>
+            <div class="track"><div class="bar bar-ru" data-target="10.45"></div></div>
+          </div>
+        </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. COMPREHENSIVENESS -->
+    <section class="band" id="capabilities">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div>
+            <div class="sec-eyebrow">03 // Exhaustive Comprehensiveness</div>
+            <h2>Every professional workflow. Zero feature-starved compromises.</h2>
+          </div>
+          <p>Both Photato and Russet maintain identical functionality from raw sensor mosaics and HarfBuzz/CoreText typography to commercial CMYK PDF/X press plates and legacy `.atn`/`.jsx`/`.8bf` automation.</p>
+        </div>
+
+        <div class="cap-grid">
+          <div class="cap-card reveal">
+            <div class="card-kicker">Camera Raw Studio</div>
+            <h3>Clean-Room Linear RAW &amp; Optics</h3>
+            <ul class="cap-list">
+              <li>32-bit linear Bayer RCD &amp; Fujifilm X-Trans demosaicing + highlight recovery</li>
+              <li>DNG v1.7 <code>.dcp</code> camera profiles &amp; <code>.lcp</code> / Lensfun optics correction</li>
+              <li>Full Adobe <code>.xmp</code> (<code>crs:*</code>) sidecars + non-destructive Local Masking stack</li>
+              <li>Auto Upright geometry, 32f HDR Merge, Panorama Stitch + Edge Fill, Depth Lens Blur</li>
+              <li>On-device Linear-RAW AI Denoise &amp; 2&times; Super Resolution &rarr; 16-bit Linear DNG</li>
+            </ul>
+          </div>
+
+          <div class="cap-card reveal">
+            <div class="card-kicker">Print, Type &amp; Video</div>
+            <h3>Commercial Prepress &amp; OpenType BiDi</h3>
+            <ul class="cap-list">
+              <li>True 3D CLUT CMYK ICC transforms (SWOP v2, FOGRA39, GRACoL 2006) + BPC</li>
+              <li>PDF/X-1a:2001 (<code>/DeviceCMYK</code> + OutputIntent + Trim/Bleed) &amp; PDF/X-4 export</li>
+              <li>Live Soft Proofing, Out-of-Gamut Warning, Overprint Preview &amp; 12/12 <code>.acb</code> Color Books</li>
+              <li>HarfBuzz / CoreText OpenType shaping (20 features) + UAX #9 BiDi RTL + Vertical CJK</li>
+              <li>Video Timelines with Cross Dissolve, Dip, Wipe transitions &amp; multi-track AAC audio</li>
+            </ul>
+          </div>
+
+          <div class="cap-card reveal">
+            <div class="card-kicker">Desktop UX &amp; Precision</div>
+            <h3>Photoshop 27.2 Feel, Not a Clone</h3>
+            <ul class="cap-list">
+              <li>65/65 toolbar tools &amp; 718/718 non-cloud desktop menus (732 dispatched commands)</li>
+              <li>60fps floating windows, one-motion tab tear-off, Dock reopen &amp; cross-doc Move drag</li>
+              <li>Precision gunsight cursors, 4px marching ants &amp; full Photoshop modifier chords</li>
+              <li>27 blend modes, Knockout, Blend If, all 10 <code>lfx2</code> styles, nested Smart Objects</li>
+              <li>300k &times; 300k paged streaming, 8/16/32f HDR, macOS EDR 10-bit/32f display output</li>
+            </ul>
+          </div>
+
+          <div class="cap-card reveal">
+            <div class="card-kicker">Ecosystem &amp; Automation</div>
+            <h3>Actions, ExtendScript, UXP &amp; .8bf</h3>
+            <ul class="cap-list">
+              <li>11/11 PanosFX <code>.atn</code> packs (132 actions, 7,109 steps, 0 unsupported verbs)</li>
+              <li>Live-Photoshop-verified <code>.atn</code> v16 binary action recording &amp; export</li>
+              <li>Full ExtendScript <code>.jsx</code> (<code>#include</code>, <code>File/Folder</code> I/O, native <code>ScriptUI</code>)</li>
+              <li>UXP (<code>batchPlay</code>, <code>photoshop.imaging</code>, <code>uxp.storage</code>)</li>
+              <li>Native &amp; out-of-process Rosetta 2 <code>x86_64</code> Adobe <code>.8bf</code> filters (64/64 exact)</li>
+            </ul>
+          </div>
+
+          <div class="cap-card reveal">
+            <div class="card-kicker">Formats &amp; Interchange</div>
+            <h3>50+ Drag-and-Drop Formats</h3>
+            <ul class="cap-list">
+              <li>Bidirectional PSD v1 &amp; 64-bit PSB v2 (7/7 verified inside live Photoshop 27.2)</li>
+              <li>Bit-exact <code>.photato</code> / <code>.russet</code> native archives shared cleanly across both apps</li>
+              <li>PNG (8/16), JPEG, TIFF (8/16/32 CMYK/RGB), WebP, OpenEXR, JXL, HEIC, AVIF, SVG</li>
+              <li>20 Camera RAW formats, <code>.aco</code>/<code>.ase</code>/<code>.acb</code>, <code>.abr</code>, <code>.grd</code>, <code>.pat</code>, <code>.cube</code>/<code>.3dl</code> LUTs</li>
+              <li>Drag any format, script, action, preset, or plugin straight onto the Desktop or Dock icon</li>
+            </ul>
+          </div>
+
+          <div class="cap-card reveal">
+            <div class="card-kicker">Zero-Bloat Native Shells</div>
+            <h3>No Electron. No WebView.</h3>
+            <ul class="cap-list">
+              <li>Photato: Native Swift 6 + AppKit + Apple Silicon Metal on macOS 14+</li>
+              <li>Russet: Pure Rust + Native AppKit (macOS), Win32 Direct2D (Windows), GTK4 (Linux)</li>
+              <li>Instant cold launch with zero browser runtime tax or 1.5 GB idle RAM tax</li>
+              <li>50.3 MP 16-bit composite in 238.8 ms; 100 MP HDR32 canvas in ~1 MB sparse RAM</li>
+              <li>100% legally clean MIT OR Apache-2.0 source with zero bundled proprietary profiles</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. UNIQUE ADDITIONS -->
+    <section class="band" id="beyond">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div>
+            <div class="sec-eyebrow">04 // Beyond Parity: Unique Additions</div>
+            <h2>Built for modern creators, engineers, and AI workflows.</h2>
+          </div>
+          <p>Parity is only the floor. Photato and Russet ship four major capabilities that Adobe either gates behind enterprise cloud billing or doesn't offer at all.</p>
+        </div>
+
+        <div class="unique-grid">
+          <div class="unique-card reveal" data-parallax="0.03">
+            <div class="card-kicker">Unique Addition 01</div>
+            <h3>Offline Interactive Workflow Guide</h3>
+            <p>A floating assistant that watches your active layer, selection, tool, and controls in real time, suggests the next logical creative tasks, and checks off steps automatically as you work: 100% offline with zero telemetry.</p>
+            <div class="code-snip"><span class="k">LIVE STATE</span>  Layer: <span class="s">"Portrait Copy"</span> · Selection: <span class="s">Active (Subject)</span><br/><span class="k">STEP 2 / 4</span>  Add non-destructive Layer Mask &rarr; <span class="s">&#x2713; Detected automatically</span><br/><span class="k">NEXT STEP</span>   Open Camera Raw Studio (<span class="s">&#x21E7;&#x2318;A</span>) &rarr; Depth Lens Blur</div>
+          </div>
+
+          <div class="unique-card reveal" data-parallax="-0.03">
+            <div class="card-kicker">Unique Addition 02</div>
+            <h3>Dual Local Automation APIs (/v1 + Adobe /v2)</h3>
+            <p>Enable the optional loopback HTTP server to automate your desktop editor from Python, shell scripts, CI pipelines, or AI agents using 348 native <code>/v1</code> commands OR Adobe Photoshop <code>/v2</code> wire-compatible jobs at $0 per call.</p>
+            <div class="code-snip"><span class="k">POST</span> http://127.0.0.1:43120/v1/documents/active/commands<br/>{ <span class="s">"command"</span>: <span class="s">"filter.cameraRaw"</span>,<br/>   <span class="s">"parameters"</span>: { <span class="s">"exposure"</span>: 0.5, <span class="s">"contrast"</span>: 25, <span class="s">"dehaze"</span>: 20 } }</div>
+          </div>
+
+          <div class="unique-card reveal" data-parallax="0.03">
+            <div class="card-kicker">Unique Addition 03</div>
+            <h3>"Your Way" Local &amp; BYOK AI Studio</h3>
+            <p>Zero forced credit packs. Run on-device BiRefNet-Lite + Apple Vision Remove Background and Linear-RAW AI Denoise + 2&times; Super-Res offline, or plug in your own OpenRouter, OpenUncensored, or custom OpenAI-compatible key in OS Keychain.</p>
+            <div class="code-snip"><span class="k">LOCAL TIER</span>  BiRefNet-Lite + Apple Vision Matting · Linear-RAW Denoise/2&times;SR<br/><span class="k">BYOK CLOUD</span>  OpenRouter · OpenUncensored · Custom OpenAI Endpoint<br/><span class="k">SECURITY</span>    Keys sealed in native OS Keychain · Masked layers with 1-step Undo</div>
+          </div>
+
+          <div class="unique-card reveal" data-parallax="-0.03">
+            <div class="card-kicker">Unique Addition 04</div>
+            <h3>Toggle-able Auto-Updater &amp; Twin Native Engines</h3>
+            <p>Opt-in GitHub Releases auto-updater keeps end users current with one click (and can be disabled completely for air-gapped studios). Choose <strong>Photato</strong> (Swift + Metal) or <strong>Russet</strong> (Pure Rust cross-platform): both speak the exact same file format and API.</p>
+            <div class="code-snip"><span class="k">PHOTATO</span>     Swift 6 + Metal · macOS Universal · <span class="s">8.80&times; faster than PS</span><br/><span class="k">RUSSET</span>      Pure Rust + Metal/DX12/Vulkan · Win/Mac/Linux · <span class="s">11.85&times; faster</span><br/><span class="k">UPDATES</span>     Settings &rarr; Updates &rarr; Auto-check GitHub Releases (<span class="s">Toggle-able</span>)</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. DOWNLOAD -->
+    <section class="band" id="download">
+      <div class="container">
+        <div class="sec-head reveal">
+          <div>
+            <div class="sec-eyebrow">05 // Get Russet</div>
+            <h2>Open source. Zero subscriptions. Ready today.</h2>
+          </div>
+          <p>Download prebuilt signed releases directly from GitHub, or build from source in minutes under MIT OR Apache-2.0.</p>
+        </div>
+
+        <div class="dl-grid">
+          
+        <div class="dl-card reveal">
+          <div class="dl-kicker">Apple Silicon + Intel</div>
+          <h3>macOS 14+ Universal</h3>
+          <div class="dl-pkg">Russet-macos-universal.dmg</div>
+          <p>Native AppKit + Apple Silicon Metal compute + EDR 10-bit/32f HDR + auto-updater.</p>
+        </div>
+
+        <div class="dl-card reveal">
+          <div class="dl-kicker">x86_64 & ARM64</div>
+          <h3>Windows 10/11 & Linux</h3>
+          <div class="dl-pkg">.exe / .deb / .AppImage / Flatpak</div>
+          <p>Native Win32 + DX12 and GTK4 + Vulkan shells with zero browser runtime overhead.</p>
+        </div>
+        </div>
+
+        <div style="display:flex; gap:14px; flex-wrap:wrap;" class="reveal">
+          <a class="btn btn-primary" style="padding:14px 26px; font-size:15px;" href="https://github.com/ForensicIntelligence/Russet/releases/latest">Download Latest Release</a>
+          <a class="btn" style="padding:14px 26px; font-size:15px;" href="https://github.com/ForensicIntelligence/Russet">View Russet on GitHub</a>
+          <a class="btn" style="padding:14px 26px; font-size:15px;" href="https://forensicintelligence.github.io/Photato/">Explore Photato &rarr;</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container foot-inner">
+      <div>&copy; 2026 FI Forensic Intelligence, Ltd. &middot; Russet v1.0.0-rc4 &middot; Licensed under MIT OR Apache-2.0. Independent clean-room project, not affiliated with Adobe Inc.</div>
+      <div class="foot-links">
+        <a href="https://github.com/ForensicIntelligence/Russet">GitHub</a>
+        <a href="https://github.com/ForensicIntelligence/Russet/releases/latest">Releases</a>
+        <a href="https://github.com/ForensicIntelligence/Russet/blob/main/DEV_DIARY.md">Developer Diary</a>
+        <a href="https://forensicintelligence.github.io/Photato/">Photato</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    // 1. Multi-layer 60fps Scroll Parallax + Progress Rail
+    const parallaxEls = Array.from(document.querySelectorAll('[data-parallax]'));
+    const rail = document.getElementById('progressRail');
+    let ticking = false;
+
+    function updateParallax() {
+      const y = window.scrollY;
+      const docH = document.documentElement.scrollHeight - window.innerHeight;
+      if (rail && docH > 0) rail.style.width = ((y / docH) * 100).toFixed(2) + '%';
+      for (const el of parallaxEls) {
+        const speed = parseFloat(el.dataset.parallax || '0');
+        const rect = el.getBoundingClientRect();
+        const centerOffset = (rect.top + rect.height * 0.5) - window.innerHeight * 0.5;
+        const shift = Math.max(-90, Math.min(90, centerOffset * speed));
+        el.style.transform = `translate3d(0, ${shift.toFixed(1)}px, 0)`;
+      }
+      ticking = false;
+    }
+    window.addEventListener('scroll', () => {
+      if (!ticking) { requestAnimationFrame(updateParallax); ticking = true; }
+    }, { passive: true });
+    updateParallax();
+
+    // 2. Subtle Pointer Tilt on Hero Stage
+    const tilt = document.getElementById('tiltFrame');
+    if (tilt) {
+      tilt.addEventListener('mousemove', (e) => {
+        const r = tilt.getBoundingClientRect();
+        const x = (e.clientX - r.left) / r.width - 0.5;
+        const y = (e.clientY - r.top) / r.height - 0.5;
+        tilt.style.transform = `perspective(1000px) rotateY(${(x * 7).toFixed(2)}deg) rotateX(${(-y * 5).toFixed(2)}deg)`;
+      });
+      tilt.addEventListener('mouseleave', () => { tilt.style.transform = 'perspective(1000px) rotateY(0deg) rotateX(0deg)'; });
+    }
+
+    // 3. IntersectionObserver Reveal + Benchmark Bar Animation
+    const reveals = document.querySelectorAll('.reveal');
+    const io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('visible');
+          entry.target.querySelectorAll('[data-target]').forEach((bar) => {
+            bar.style.width = bar.dataset.target + '%';
+          });
+        }
+      }
+    }, { threshold: 0.12 });
+    reveals.forEach((el) => io.observe(el));
+
+    const replayBtn = document.getElementById('replayRace');
+    if (replayBtn) {
+      replayBtn.addEventListener('click', () => {
+        const bars = document.querySelectorAll('#raceBox [data-target], #benchChapters [data-target]');
+        bars.forEach((b) => { b.style.transition = 'none'; b.style.width = '0%'; });
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            bars.forEach((b) => { b.style.transition = ''; b.style.width = b.dataset.target + '%'; });
+          });
+        });
+      });
+    }
+
+    // 4. Interactive Pixel-Oracle Data Explorer
+    const ORACLE_DATA = {
+      waves: [
+        { k: 'Deterministic Ceiling (Photato)', v: '99.0%', d: '411 / 415 deterministic live Photoshop 27.2.0 PSD oracles passing (374/417 literal 0-LSB bit-exact, 412/417 within <= 1 LSB).' },
+        { k: 'Full Live PSD Corpus (Russet)', v: '420 / 420', d: '100.0% of unique live Photoshop 27.2.0 PSD oracle checks passing in 1.27 s (375/420 bit-exact, 416/420 <= 1 LSB).' },
+        { k: 'Waves 10–13 Consecutive', v: '144 / 144', d: '100.0% consecutive passing across both engines (141/144 literal bit-exact; Wave 13 36/36 MAXERR = 0).' }
+      ],
+      bench: [
+        { k: 'Final 12.2 MP Image PSNR', v: '64.01 dB', d: 'Measured after 155 chained full-resolution passes (~5,115 ops) against Adobe Photoshop 27.2.0 reference PNG.' },
+        { k: '0-LSB & <= 1 LSB Agreement', v: '99.44%', d: '94.51% literal 0-LSB bit-exact, 99.44% <= 1 LSB, 99.98% <= 2 LSB, 100.00% <= 4 LSB (MAE 0.0218).' },
+        { k: 'Cross-Engine Identity', v: '83 / 83', d: 'Photato (Swift/Metal) and Russet (Rust/Metal) agree to 100% <= 2 LSB across all 83 cross-engine checks (78/83 MAXERR = 0).' }
+      ],
+      acr: [
+        { k: 'Live PS 27.2 ACR Suite', v: '6.62 LSB', d: 'Average MAE across 16 live Photoshop 27.2.0 Camera Raw Filter captures (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Vibrance, Saturation, Dehaze, Clarity, Texture, Vignette).' },
+        { k: 'Combined Creative Look', v: '29.89 dB', d: '5.64 LSB MAE on stacked Exposure + Contrast + Highlights + Shadows + Vibrance, with 181/181 bit-exact +1 EV mid-gray & (71,71,251) blue roll-off.' },
+        { k: 'Linear 32-bit RAW Pipeline', v: 'RCD + X-Trans', d: 'Clean-room 32f Bayer RCD & Fuji X-Trans demosaicing, DNG .dcp profiles, .lcp/Lensfun optics, .xmp sidecars, Local Masks, and Linear DNG export.' }
+      ],
+      roundtrip: [
+        { k: 'Live PS 27.2 Round-Trip', v: '7 / 7 PASS', d: 'Exported PSD & 64-bit PSB files opened, inspected, and verified directly inside live Adobe Photoshop 27.2.0.' },
+        { k: 'Non-Destructive Tags Preserved', v: '100%', d: 'Editable warped TySh/Txt2 text, SoLd/lnk2/FEid Smart Objects, multi-lfx2 styles (incl. Bevel/Emboss), vogk/vmsk shapes, Artboards, and Spot channels.' },
+        { k: 'Adobe Color Books (.acb)', v: '12 / 12', d: 'All 12 live PS 2026 .acb Color Books (5,243 colors) plus royalty-free RAL & Studio spot libraries + macOS EDR 10-bit/32f HDR output.' }
+      ]
+    };
+
+    const cardsEl = document.getElementById('oracleCards');
+    function renderOracle(key) {
+      cardsEl.innerHTML = ORACLE_DATA[key].map((item) => `
+        <div class="card">
+          <div class="card-kicker">${item.k}</div>
+          <div class="card-big">${item.v}</div>
+          <p>${item.d}</p>
+        </div>`).join('');
+    }
+    renderOracle('waves');
+    document.querySelectorAll('#oracleTabs .tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#oracleTabs .tab-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        renderOracle(btn.dataset.tab);
+      });
+    });
+  </script>
+</body>
+</html>
