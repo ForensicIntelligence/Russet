@@ -487,6 +487,33 @@
     }
     .better-pill .bp-d { font-size: 12.8px; color: var(--muted); line-height: 1.52; }
 
+    /* Manifesto Statement Callout */
+    .manifesto-band { padding: 36px 0 18px; }
+    .manifesto-box {
+      position: relative; overflow: hidden; text-align: center;
+      padding: 54px 36px; border-radius: 24px;
+      background:
+        radial-gradient(640px 260px at 50% 0%, rgba(var(--accent-rgb), 0.16), transparent 72%),
+        linear-gradient(160deg, rgba(16, 22, 34, 0.94), rgba(9, 13, 22, 0.96));
+      border: 1px solid rgba(var(--accent-rgb), 0.32);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+    .manifesto-eyebrow {
+      font-family: var(--mono); font-size: 11px; letter-spacing: 0.16em;
+      text-transform: uppercase; color: var(--accent); margin-bottom: 16px;
+    }
+    .manifesto-quote {
+      font-size: clamp(24px, 3.4vw, 40px); font-weight: 850; line-height: 1.18;
+      letter-spacing: -0.025em; color: var(--text); max-width: 860px; margin: 0 auto 14px;
+    }
+    .manifesto-quote .em {
+      background: linear-gradient(95deg, var(--accent), var(--accent2));
+      -webkit-background-clip: text; background-clip: text; color: transparent;
+    }
+    .manifesto-sub {
+      font-size: 14.5px; color: var(--muted); max-width: 640px; margin: 0 auto; line-height: 1.55;
+    }
+
     /* Download & Footer */
     .dl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; margin-bottom: 42px; }
     .dl-card {
@@ -1112,6 +1139,19 @@
             <p>Opt-in GitHub Releases auto-updater keeps end users current with one click (and can be disabled completely for air-gapped studios). Choose <strong>Photato</strong> (Swift + Metal) or <strong>Russet</strong> (Pure Rust cross-platform): both speak the exact same file format and API.</p>
             <div class="code-snip"><span class="k">PHOTATO</span>     Swift 6 + Metal · macOS Universal · <span class="s">8.80&times; faster than PS</span><br/><span class="k">RUSSET</span>      Pure Rust + Metal/DX12/Vulkan · Win/Mac/Linux · <span class="s">11.85&times; faster</span><br/><span class="k">UPDATES</span>     Settings &rarr; Updates &rarr; Auto-check GitHub Releases (<span class="s">Toggle-able</span>)</div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- MANIFESTO -->
+    <section class="manifesto-band" id="manifesto">
+      <div class="container">
+        <div class="manifesto-box reveal" data-parallax="0.02">
+          <div class="manifesto-eyebrow">// Built for Creators, Not Shareholders</div>
+          <blockquote class="manifesto-quote">
+            Software isn&rsquo;t over, <span class="em">but exploitative and unethical software companies are.</span>
+          </blockquote>
+          <p class="manifesto-sub">Built in the open. Owned by the people who use it. Zero rent-seeking, zero lock-in, zero excuses.</p>
         </div>
       </div>
     </section>
