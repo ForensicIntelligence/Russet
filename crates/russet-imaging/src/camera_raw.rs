@@ -279,59 +279,46 @@ pub fn develop_camera_raw(surface: &Surface, s: &CameraRawParams) -> Surface {
                     row[o + 2] as f32 / 255.0,
                 ];
                 if has_light_gains {
-                    // Calibrated Adobe Camera Raw PV5/PV6 ProPhoto-linear Exposure & White Balance
-                    // with smooth filmic highlight shoulder & chromatic desaturation roll-off.
-                    let sr = srgb_to_lin(c[0].clamp(0.0, 1.0));
-                    let sg = srgb_to_lin(c[1].clamp(0.0, 1.0));
-                    let sb = srgb_to_lin(c[2].clamp(0.0, 1.0));
-
-                    // Apply calibrated WB gains in sRGB linear first
-                    let mut lr = sr * wb_gains[0];
-                    let mut lg = sg * wb_gains[1];
-                    let mut lb = sb * wb_gains[2];
-
-                    // Transform to ProPhoto linear for Exposure & filmic shoulder
-                    let mut pro = [
-                        0.529_317 * lr + 0.330_092 * lg + 0.140_588 * lb,
-                        0.098_368 * lr + 0.873_465 * lg + 0.028_169 * lb,
-                        0.016_879 * lr + 0.117_663 * lg + 0.865_457 * lb,
+                    // Calibrated Adobe Camera Raw PV5/PV6 sRGB-linear Exposure & White Balance
+                    // with smooth filmic highlight shoulder & chromatic desaturation roll-off
+                    // (matches live PS 27.2.0: gray 128 -> 181 & pure blue (0,0,255) -> (71,71,251)).
+                    let lin = [
+                        srgb_to_lin(c[0].clamp(0.0, 1.0)) * wb_gains[0],
+                        srgb_to_lin(c[1].clamp(0.0, 1.0)) * wb_gains[1],
+                        srgb_to_lin(c[2].clamp(0.0, 1.0)) * wb_gains[2],
                     ];
-                    if s.exposure != 0.0 {
-                        if s.exposure > 0.0 {
-                            let ev_gain = 2.0f32.powf(s.exposure * 1.10);
-                            for ch in &mut pro {
-                                let v = *ch * ev_gain;
-                                *ch = if v <= 0.48 {
-                                    v
-                                } else {
-                                    0.48 + 0.52 * (1.0 - (-(v - 0.48) / 0.66).exp())
-                                };
-                            }
-                        } else {
-                            let ev_gain = 2.0f32.powf(s.exposure * 1.18);
-                            let toe = 1.0 + (-s.exposure).min(2.0) * 0.06;
-                            for ch in &mut pro {
-                                *ch = (*ch * ev_gain).max(0.0).powf(toe);
-                            }
+                    if s.exposure > 0.0 {
+                        let ev_gain = 2.0f32.powf(s.exposure * 1.10);
+                        let raw = [lin[0] * ev_gain, lin[1] * ev_gain, lin[2] * ev_gain];
+                        let ex_sum = (raw[0] - 1.0).max(0.0)
+                            + (raw[1] - 1.0).max(0.0)
+                            + (raw[2] - 1.0).max(0.0);
+                        let lift = ex_sum * 0.055;
+                        for k in 0..3 {
+                            let v = raw[k];
+                            let rolled = if v <= 0.48 {
+                                v
+                            } else {
+                                0.48 + 0.52 * (1.0 - (-(v - 0.48) / 0.66).exp())
+                            };
+                            c[k] = lin_to_srgb((rolled + lift * (1.0 - rolled)).clamp(0.0, 1.0));
+                        }
+                    } else if s.exposure < 0.0 {
+                        let ev_gain = 2.0f32.powf(s.exposure * 1.18);
+                        let toe = 1.0 + (-s.exposure).min(2.0) * 0.06;
+                        for k in 0..3 {
+                            c[k] = lin_to_srgb((lin[k] * ev_gain).max(0.0).powf(toe).clamp(0.0, 1.0));
                         }
                     } else {
-                        for ch in &mut pro {
-                            if *ch > 0.48 {
-                                *ch = 0.48 + 0.52 * (1.0 - (-(*ch - 0.48) / 0.62).exp());
-                            }
+                        for k in 0..3 {
+                            let v = lin[k];
+                            let rolled = if v <= 0.48 {
+                                v
+                            } else {
+                                0.48 + 0.52 * (1.0 - (-(v - 0.48) / 0.62).exp())
+                            };
+                            c[k] = lin_to_srgb(rolled.clamp(0.0, 1.0));
                         }
-                    }
-
-                    // ProPhoto linear back to sRGB linear + symmetric highlight desaturation lift
-                    lr = 2.034_193 * pro[0] - 0.727_420 * pro[1] - 0.306_766 * pro[2];
-                    lg = -0.228_827 * pro[0] + 1.231_729 * pro[1] - 0.002_922 * pro[2];
-                    lb = -0.008_565 * pro[0] - 0.153_273 * pro[1] + 1.161_839 * pro[2];
-                    let ex_sum = (lr - 1.0).max(0.0) + (lg - 1.0).max(0.0) + (lb - 1.0).max(0.0);
-                    let lift = ex_sum * 0.085;
-                    let lin = [lr, lg, lb];
-                    for k in 0..3 {
-                        let base = lin[k].clamp(0.0, 1.0);
-                        c[k] = lin_to_srgb((base + lift * (1.0 - base)).clamp(0.0, 1.0));
                     }
                 }
                 if has_tone {
