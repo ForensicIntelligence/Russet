@@ -1,0 +1,755 @@
+WEBVTT
+
+00:00:00.296 --> 00:00:03.475
+People love to say you cannot
+rebuild Adobe Photoshop as a
+
+00:00:03.505 --> 00:00:06.913
+tiny team let alone match its
+pixels and beat it on
+
+00:00:06.943 --> 00:00:10.555
+speed So instead of starting with
+slides let's watch all three
+
+00:00:10.585 --> 00:00:15.038
+apps race live on the exact same
+screen Adobe Photoshop 2026
+
+00:00:15.068 --> 00:00:17.898
+on the left our Swift app
+Photato in the middle and
+
+00:00:17.928 --> 00:00:20.867
+our pure Rust app Russet on
+the right Every app is
+
+00:00:20.897 --> 00:00:25.062
+running the exact same
+twelve-chapter ExtendScript benchmark on
+
+00:00:25.092 --> 00:00:29.112
+a lossless 12.2 megapixel
+photo over five thousand
+
+00:00:29.142 --> 00:00:31.133
+full-resolution image operations
+
+00:00:31.996 --> 00:00:35.404
+All three windows are one hundred
+percent live at one point
+
+00:00:35.434 --> 00:00:39.394
+zero x real time on an Apple
+M3 Ultra Watch the
+
+00:00:39.424 --> 00:00:43.469
+pop-up notes as they run Photoshop
+repaints its canvas step by
+
+00:00:43.499 --> 00:00:47.255
+step while Photato and Russet
+batch their Metal GPU filter
+
+00:00:47.285 --> 00:00:50.596
+chains straight in unified
+memory before committing the
+
+00:00:50.626 --> 00:00:55.764
+finished frame Orton glow high-pass
+detail motion blur median
+
+00:00:55.794 --> 00:01:00.524
+smoothing levels hue and saturation
+sharpening and multi-layer
+
+00:01:00.554 --> 00:01:01.247
+compositing
+
+00:01:02.141 --> 00:01:05.549
+There goes Russet Finishing all
+twelve chapters in eighteen
+
+00:01:05.579 --> 00:01:09.900
+point four six seconds uncontended
+nearly twelve times faster
+
+00:01:09.930 --> 00:01:13.818
+than Photoshop And right behind it
+Photato crosses the line in
+
+00:01:13.848 --> 00:01:17.786
+24.85 seconds nearly nine times faster
+
+00:01:18.031 --> 00:01:21.739
+Look over on the left Adobe
+Photoshop is barely getting started
+
+00:01:21.769 --> 00:01:22.678
+on Chapter One
+
+00:01:23.590 --> 00:01:27.095
+Photoshop still has over three full
+minutes left on the clock
+
+00:01:27.364 --> 00:01:30.915
+Because we respect your time let's
+accelerate this exact same
+
+00:01:30.945 --> 00:01:34.521
+continuous recording and watch
+Photoshop finish the remaining
+
+00:01:34.551 --> 00:01:39.016
+chapters Over four minutes later
+on live capture or three
+
+00:01:39.046 --> 00:01:42.598
+minutes and 38.7 seconds unrecorded Adobe
+
+00:01:42.628 --> 00:01:44.907
+Photoshop finally finishes the workload
+
+00:01:45.751 --> 00:01:48.774
+Speed means nothing if the image
+looks wrong So here are
+
+00:01:48.804 --> 00:01:52.862
+all three 12.2 megapixel final
+renders side by side
+
+00:01:53.143 --> 00:01:57.584
+zoomed in eight hundred percent
+alongside a 16x amplified
+
+00:01:57.614 --> 00:02:01.682
+pixel difference map Both Photato
+and Russet match Adobe
+
+00:02:01.712 --> 00:02:05.084
+Photoshop's output at 94.51 percent
+
+00:02:05.114 --> 00:02:08.786
+literal zero-bit exact 99.44 percent
+
+00:02:08.816 --> 00:02:11.899
+within a single color step and 64.01
+
+00:02:11.929 --> 00:02:15.949
+decibels PSNR Indistinguishable
+to the human eye at up to
+
+00:02:15.979 --> 00:02:18.739
+11.85 times the speed
+
+00:02:19.596 --> 00:02:22.427
+Before we dive into the dev
+diary let's look at three
+
+00:02:22.457 --> 00:02:25.960
+things Photato and Russet offer
+that go beyond Photoshop
+
+00:02:25.990 --> 00:02:30.517
+parity First the built-in Workflow
+Guide and interactive helper
+
+00:02:30.762 --> 00:02:34.109
+Instead of burying beginners under
+seven hundred menus both
+
+00:02:34.139 --> 00:02:37.835
+apps include a live floating guide
+and onboarding tour that
+
+00:02:37.865 --> 00:02:41.081
+watches your active document
+suggests contextual steps like
+
+00:02:41.111 --> 00:02:45.744
+masks retouching and color grades
+and updates automatically as
+
+00:02:45.774 --> 00:02:46.383
+you work
+
+00:02:47.241 --> 00:02:51.623
+Second dual local automation APIs
+Keep your legacy Adobe
+
+00:02:51.653 --> 00:02:56.586
+ExtendScript JSX files and ATN
+action packs or drive either
+
+00:02:56.616 --> 00:03:01.707
+app over an authenticated
+localhost HTTP JSON REST API from
+
+00:03:01.737 --> 00:03:07.019
+Python shell scripts CI pipelines
+or AI agents sharing the
+
+00:03:07.049 --> 00:03:11.599
+exact same undo history Add
+drag-and-drop support across fifty
+
+00:03:11.629 --> 00:03:15.974
+file formats right onto the Dock
+icon plus a clean toggle-able
+
+00:03:16.004 --> 00:03:19.267
+GitHub Releases auto-updater you
+can switch off whenever you
+
+00:03:19.297 --> 00:03:19.785
+want
+
+00:03:20.666 --> 00:03:24.770
+Third privacy-first AI with
+zero forced credits or
+
+00:03:24.800 --> 00:03:28.678
+subscriptions One-click Select
+Subject and Remove Background
+
+00:03:28.815 --> 00:03:33.003
+run locally on your own hardware
+using CoreML and ONNX
+
+00:03:33.033 --> 00:03:36.813
+BiRefNet-Lite so private photos
+never leave your machine And
+
+00:03:36.843 --> 00:03:40.479
+when you do want generative fill
+or prompt-to-edit plug in
+
+00:03:40.509 --> 00:03:44.289
+local models Apple Intelligence or
+your own OpenRouter key on
+
+00:03:44.319 --> 00:03:45.181
+your own terms
+
+00:03:46.029 --> 00:03:49.401
+Now here is the brutally honest
+story of how we built
+
+00:03:49.431 --> 00:03:53.331
+Photato and Russet over eleven
+hundred documented builds what
+
+00:03:53.361 --> 00:03:56.794
+worked what broke spectacularly how
+different AI models held up
+
+00:03:56.931 --> 00:03:59.319
+and the exact engineering
+playbook that made it happen
+
+00:04:00.232 --> 00:04:03.411
+First credit where credit is due
+We did not start from
+
+00:04:03.441 --> 00:04:06.969
+an empty file This entire
+journey began by studying the
+
+00:04:06.999 --> 00:04:10.226
+ArtCraft community's pioneering
+efforts and auditing the
+
+00:04:10.256 --> 00:04:14.589
+open-source PhotoCraft repository
+twenty-four Rust crates and
+
+00:04:14.619 --> 00:04:17.858
+two hundred fifty-seven thousand
+lines of code They made all of
+
+00:04:17.888 --> 00:04:18.750
+this possible
+
+00:04:19.584 --> 00:04:23.172
+We started in native Swift and
+AppKit on macOS for fast
+
+00:04:23.202 --> 00:04:27.583
+iteration clean Metal GPU compute
+and zero Electron or WebView
+
+00:04:27.613 --> 00:04:30.984
+bloat Early on we even experimented
+with an optional App Store
+
+00:04:31.014 --> 00:04:34.590
+tip jar By build two hundred
+thirty-seven we ripped it straight
+
+00:04:34.620 --> 00:04:39.267
+out No paywalls no
+subscriptions no cloud handcuffs
+
+00:04:39.380 --> 00:04:43.316
+dual-licensed MIT and Apache
+2.0 with bring-your-own
+
+00:04:43.346 --> 00:04:46.539
+API keys if you ever want
+cloud generative fill
+
+00:04:47.396 --> 00:04:51.152
+Our smartest decision on day one was
+locking the repository to
+
+00:04:51.182 --> 00:04:55.529
+a machine-verified Developer Diary
+Over eleven hundred builds
+
+00:04:55.653 --> 00:04:59.579
+every single commit recorded exact
+test counts commit hashes
+
+00:04:59.632 --> 00:05:03.232
+parity scores and open bugs If you
+don't force an automated
+
+00:05:03.262 --> 00:05:07.691
+ledger in CI software projects
+quietly drift into wishful
+
+00:05:07.721 --> 00:05:08.305
+thinking
+
+00:05:09.163 --> 00:05:13.546
+People constantly ask which AI
+models actually built Photato
+
+00:05:13.586 --> 00:05:17.763
+and Russet Here is the honest
+timeline We started with Claude
+
+00:05:17.793 --> 00:05:21.765
+Opus for the initial scaffolding
+moved to OpenAI Astra for the
+
+00:05:21.795 --> 00:05:24.938
+heavy mid-project buildout and
+finished the hardest work with
+
+00:05:24.968 --> 00:05:28.736
+Gemini 4 Neon We are also
+going to trial Astra six
+
+00:05:28.766 --> 00:05:32.294
+point three now that it is out
+because this space moves
+
+00:05:32.324 --> 00:05:33.522
+every single week
+
+00:05:34.351 --> 00:05:38.095
+Gemini 4 Neon was a massive
+capability leap over the other
+
+00:05:38.125 --> 00:05:42.758
+two honestly unreal at long-horizon
+math reverse-engineering
+
+00:05:42.788 --> 00:05:46.580
+Adobe's integer rounding and
+translating the entire engine into
+
+00:05:46.610 --> 00:05:51.268
+pure Rust But it has one very
+clear weakness a strong
+
+00:05:51.298 --> 00:05:54.645
+urge to bring tasks to a neat
+conclusion by skipping small
+
+00:05:54.675 --> 00:05:59.705
+details Left unsupervised any model
+will smooth over a rough
+
+00:05:59.735 --> 00:06:03.720
+edge and declare victory The cure
+is a ruthless verification
+
+00:06:03.750 --> 00:06:09.767
+harness live pixel oracles
+zero-bit SHA-256 locks
+
+00:06:09.820 --> 00:06:12.183
+and CI gates that refuse hand-waving
+
+00:06:13.063 --> 00:06:16.254
+The single biggest technical
+turning point was abandoning
+
+00:06:16.284 --> 00:06:20.378
+textbook formulas A passing unit
+test only proves your code
+
+00:06:20.443 --> 00:06:24.715
+matches your own guess Instead we
+ran controlled ExtendScript
+
+00:06:24.745 --> 00:06:28.946
+tests directly inside live Adobe
+Photoshop twenty-seven point
+
+00:06:28.976 --> 00:06:33.550
+two saved real PSD reference files
+and graded every filter
+
+00:06:33.580 --> 00:06:37.191
+under a brutal rule strictly
+greater than ninety-nine percent
+
+00:06:37.221 --> 00:06:40.004
+exact channel agreement on both
+the whole image and the
+
+00:06:40.034 --> 00:06:40.979
+affected region
+
+00:06:41.829 --> 00:06:45.586
+Wave by wave the scoreboard climbed
+from forty-eight passing
+
+00:06:45.616 --> 00:06:48.254
+captures to four hundred eleven
+out of four hundred fifteen
+
+00:06:48.284 --> 00:06:51.619
+deterministic oracles in Photato
+and four hundred twenty out
+
+00:06:51.649 --> 00:06:54.384
+of four hundred twenty in Russet
+with one hundred forty-four
+
+00:06:54.414 --> 00:06:58.314
+consecutive passes across Waves ten
+through thirteen Along the
+
+00:06:58.344 --> 00:07:02.412
+way we cracked Photoshop's internal
+fifteen-bit working grid
+
+00:07:02.442 --> 00:07:05.575
+running zero to thirty-two thousand
+seven hundred sixty-eight
+
+00:07:05.820 --> 00:07:09.325
+nailed all twenty-seven blend modes
+at literal zero-bit error
+
+00:07:09.558 --> 00:07:12.184
+and even matched the nineteen
+ninety-four Aldus Filter Gallery
+
+00:07:12.214 --> 00:07:13.123
+bit for bit
+
+00:07:13.996 --> 00:07:18.101
+We even derived Photoshop's Reduce
+Noise algorithm purely by
+
+00:07:18.131 --> 00:07:21.658
+black-box observation and published
+the complete math back to
+
+00:07:21.688 --> 00:07:25.457
+the ArtCraft community And live
+testing uncovered a hilarious
+
+00:07:25.487 --> 00:07:30.673
+surprise on Radial Blur at Good
+quality Adobe Photoshop uses an
+
+00:07:30.703 --> 00:07:35.252
+unseeded random sampler Run
+Photoshop twice on the exact same
+
+00:07:35.282 --> 00:07:39.074
+image and Photoshop only agrees with
+itself fifty-five percent
+
+00:07:39.104 --> 00:07:41.731
+of the time on Spin Knowing where
+the true deterministic
+
+00:07:41.761 --> 00:07:46.288
+ceiling sits saves you from
+chasing randomness forever
+
+00:07:47.129 --> 00:07:51.018
+Once Photato worked on macOS the
+internet immediately asked
+
+00:07:51.048 --> 00:07:52.293
+the obvious question
+
+00:07:52.730 --> 00:07:55.513
+where are the Windows and Linux
+builds So we rebuilt the
+
+00:07:55.543 --> 00:07:58.986
+entire engine from scratch in over
+one hundred forty thousand
+
+00:07:59.016 --> 00:08:03.073
+lines of pure Rust across nine
+crates shipping native binaries
+
+00:08:03.103 --> 00:08:07.160
+for macOS Windows and Linux
+on both ARM64 and x
+
+00:08:07.190 --> 00:08:11.272
+sixty-four Naturally Photato on
+Rust had to be called Russet
+
+00:08:12.154 --> 00:08:15.874
+Here is where honesty matters most
+Early Russet looked like an
+
+00:08:15.904 --> 00:08:19.503
+IRIX workstation from the year two
+thousand and beta testers
+
+00:08:19.533 --> 00:08:23.880
+immediately humbled us Selecting
+tools had no marching ants
+
+00:08:23.992 --> 00:08:27.785
+floating windows vanished mid-drag
+hiding the Background layer
+
+00:08:27.815 --> 00:08:31.162
+wiped out drop shadows and one
+early build popped up an
+
+00:08:31.192 --> 00:08:35.333
+alert claiming Russet could not
+open PNG files Five minutes
+
+00:08:35.363 --> 00:08:39.083
+with real human testers caught UX
+bugs that six thousand
+
+00:08:39.113 --> 00:08:41.176
+automated tests never noticed
+
+00:08:42.029 --> 00:08:44.908
+So we ripped out the generic
+cross-platform chrome and built
+
+00:08:44.938 --> 00:08:48.766
+three genuine OS-native UI shells
+driven by one shared Rust
+
+00:08:48.796 --> 00:08:49.441
+controller
+
+00:08:49.890 --> 00:08:54.079
+AppKit and Metal on macOS
+Win32 and DirectX 12 on
+
+00:08:54.109 --> 00:08:58.394
+Windows and GTK4 and Vulkan on
+Linux Look at Photoshop
+
+00:08:58.424 --> 00:09:02.602
+27.2 Photato and Russet side by side now
+
+00:09:03.051 --> 00:09:07.240
+identical Home and New Document
+flows sixty-five tools seven
+
+00:09:07.270 --> 00:09:11.256
+hundred eighteen desktop menus
+sixty fps tab tear-off
+
+00:09:11.380 --> 00:09:15.978
+bidirectional PSD and PSB
+round-trip eleven PanosFX action
+
+00:09:16.008 --> 00:09:20.882
+packs ExtendScript with native
+ScriptUI UXP and even Rosetta
+
+00:09:20.912 --> 00:09:25.439
+two x86-64 .8bf Photoshop plugins
+
+00:09:26.296 --> 00:09:29.571
+When we ran our brand-new
+12.2 megapixel torture
+
+00:09:29.601 --> 00:09:33.720
+benchmark on Release Candidate
+Three we got a rude awakening
+
+00:09:34.012 --> 00:09:37.506
+Photoshop took 218.7 seconds
+
+00:09:37.799 --> 00:09:41.711
+Photato took 219.4 seconds And
+
+00:09:41.741 --> 00:09:45.847
+Russet was actually slower at two
+hundred forty-nine seconds
+
+00:09:46.104 --> 00:09:50.016
+Why Because our ExtendScript loop
+was ping-ponging twelve
+
+00:09:50.046 --> 00:09:54.043
+megapixel textures back and forth
+across memory on every single
+
+00:09:54.073 --> 00:09:55.102
+filter pass
+
+00:09:55.963 --> 00:10:00.596
+So we engineered directly for
+Apple Silicon from M1 all the
+
+00:10:00.626 --> 00:10:04.286
+way up to future M5-class
+hardware In Rust we added a
+
+00:10:04.316 --> 00:10:09.022
+native Metal backend alongside
+wgpu In both engines we
+
+00:10:09.052 --> 00:10:13.338
+shrunk temporary buffers 4x
+with compact uchar4 and
+
+00:10:13.391 --> 00:10:17.135
+ushort4 sliding-window
+shaders batched multi-pass
+
+00:10:17.165 --> 00:10:21.486
+ExtendScript chains into a single
+GPU command buffer and cached
+
+00:10:21.516 --> 00:10:24.322
+layer copies on the eight hundred
+gigabyte per second hardware
+
+00:10:24.352 --> 00:10:28.084
+blit engine Best of all for heavy
+Median filtering we split
+
+00:10:28.114 --> 00:10:32.700
+the exact same zero-copy Unified
+Memory buffer in two GPU
+
+00:10:32.730 --> 00:10:36.618
+threadgroup SRAM chews the top half
+while thirty-two CPU cores
+
+00:10:36.648 --> 00:10:40.212
+run branchless ARM64 NEON
+prefix sums on the bottom
+
+00:10:40.242 --> 00:10:42.148
+half at the exact same instant
+
+00:10:42.996 --> 00:10:46.932
+The results shattered our own
+expectations Directional Motion
+
+00:10:46.962 --> 00:10:50.863
+Blur dropped from 31.2
+seconds in Photoshop to
+
+00:10:50.893 --> 00:10:54.577
+0.77 seconds in Russet over forty times
+
+00:10:54.607 --> 00:10:58.387
+faster Levels and
+Brightness-Contrast hit twenty-seven point
+
+00:10:58.417 --> 00:11:02.295
+five x Multistage Sharpening hit 24.7x
+
+00:11:02.491 --> 00:11:05.791
+Overall Photato plummeted from two
+hundred nineteen seconds to
+
+00:11:05.821 --> 00:11:08.832
+24.85 seconds and Russet dropped from
+
+00:11:08.862 --> 00:11:11.728
+two hundred forty-nine seconds to 18.46
+
+00:11:11.758 --> 00:11:14.985
+seconds while fixed-point shader
+calibration actually improved
+
+00:11:15.015 --> 00:11:17.788
+PSNR accuracy by thirteen decibels
+
+00:11:18.629 --> 00:11:22.111
+If you want to build serious
+open-source software using AI
+
+00:11:22.211 --> 00:11:25.813
+without drowning in regressions here
+is the five-step playbook
+
+00:11:25.877 --> 00:11:30.883
+that actually worked for us One
+inventory every menu tool and
+
+00:11:30.913 --> 00:11:35.162
+format in machine-readable files
+before coding Two enforce a
+
+00:11:35.192 --> 00:11:39.597
+verified developer diary in CI
+Three build black-box pixel
+
+00:11:39.627 --> 00:11:43.636
+oracles against the real reference
+app. Four benchmark real
+
+00:11:43.666 --> 00:11:48.624
+end-to-end user scripts not toy
+microbenchmarks And five put
+
+00:11:48.654 --> 00:11:51.173
+unforgiving human beta
+testers on your app early
+
+00:11:51.996 --> 00:11:55.728
+Both Photato and Russet Release
+Candidate Four are completely
+
+00:11:55.758 --> 00:11:59.899
+free open source and ready to
+download on GitHub right now
+
+00:11:59.929 --> 00:12:04.827
+for macOS Windows and Linux We
+intentionally skipped Adobe's
+
+00:12:04.857 --> 00:12:08.937
+cloud accounts and subscription
+servers and we kept every pixel
+
+00:12:08.967 --> 00:12:12.832
+engine transparent so anyone can
+audit or extend it Links are
+
+00:12:12.862 --> 00:12:16.329
+in the description Download a
+build try to break it and
+
+00:12:16.359 --> 00:12:18.470
+tell us what you find Thanks for watching

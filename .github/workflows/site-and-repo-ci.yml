@@ -1,0 +1,62 @@
+name: Repo & Parallax Site CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  validate-repo-and-site:
+    name: Validate GitHub README Bento & Parallax Site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify README bento slices, parallax site assets, captions, and links
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          errors = []
+          readme = Path("README.md")
+          docs_index = Path("docs/index.html")
+          nojekyll = Path("docs/.nojekyll")
+          vtt = Path("docs/assets/documentary.vtt")
+          poster = Path("docs/assets/documentary-poster.webp")
+          notices = Path("THIRD_PARTY_NOTICES.md")
+
+          for req in [readme, docs_index, nojekyll, vtt, poster, notices]:
+              if not req.exists():
+                  errors.append(f"Missing required repo/site file: {req}")
+
+          if readme.exists():
+              txt = readme.read_text(encoding="utf-8")
+              for m in re.finditer(r'src="(assets/readme/[^"]+)"', txt):
+                  p = Path(m.group(1))
+                  if not p.exists() or p.stat().st_size == 0:
+                      errors.append(f"Broken README bento asset: {p}")
+
+          if docs_index.exists():
+              html = docs_index.read_text(encoding="utf-8")
+              for token in ["data-parallax", "api.github.com/repos/", "documentary.vtt", "documentary-poster.webp", "<video"]:
+                  if token not in html:
+                      errors.append(f"docs/index.html missing expected feature token: {token}")
+              for m in re.finditer(r'(?:src|href|poster)="(assets/[^"]+)"', html):
+                  p = Path("docs") / m.group(1)
+                  if not p.exists() or p.stat().st_size == 0:
+                      errors.append(f"Broken docs/index.html asset: {p}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("All GitHub repo README bento slices, parallax site assets, captions, and live Releases hooks verified OK.")
+          PY

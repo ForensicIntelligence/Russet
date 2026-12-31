@@ -230,8 +230,9 @@ jobs:
           cd release-assets
           cat SHA256SUMS-*.txt | sort -u > SHA256SUMS.txt
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "Russet $TAG (Photato on Rust)" --generate-notes
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "Russet $TAG (Photato on Rust)" --latest --generate-notes
           fi
           shopt -s nullglob
           gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
             *.dmg *.zip *.tar.gz *.deb *.AppImage russet-macos-* russet-linux-* russet-windows-*.exe Russet-*-setup.exe SHA256SUMS.txt
+          gh release edit "$TAG" --repo "${{ github.repository }}" --latest

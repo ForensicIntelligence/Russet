@@ -205,6 +205,7 @@
     .kpi-s { font-size: 12.5px; color: var(--muted); }
 
     /* Sections */
+    section.band, section.cinema-band { scroll-margin-top: 72px; }
     section.band { padding: 110px 0; position: relative; border-top: 1px solid var(--border); }
     .sec-eyebrow {
       font-family: var(--mono); font-size: 11.5px; font-weight: 700; letter-spacing: 0.12em;
@@ -315,6 +316,74 @@
     }
     .code-snip .k { color: var(--accent); } .code-snip .s { color: var(--accent2); }
 
+    /* Parallax Documentary Cinema Theater */
+    .cinema-band {
+      padding: 104px 0; position: relative; border-top: 1px solid var(--border); overflow: hidden;
+    }
+    .cinema-glow-l, .cinema-glow-r {
+      position: absolute; width: 520px; height: 520px; border-radius: 50%; filter: blur(120px);
+      pointer-events: none; opacity: 0.22; will-change: transform;
+    }
+    .cinema-glow-l { top: 40px; left: -140px; background: radial-gradient(circle, rgba(var(--accent-rgb), 0.75), transparent 70%); }
+    .cinema-glow-r { bottom: -60px; right: -140px; background: radial-gradient(circle, rgba(var(--accent2-rgb), 0.65), transparent 70%); }
+    .cinema-stage {
+      position: relative; z-index: 2; will-change: transform;
+      border-radius: 24px; overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.13);
+      background: #04060a;
+      box-shadow: 0 42px 110px rgba(0,0,0,0.78), 0 0 0 1px rgba(var(--accent-rgb), 0.16);
+    }
+    .cinema-topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+      padding: 13px 20px; background: rgba(255,255,255,0.03); border-bottom: 1px solid var(--border);
+      font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+    }
+    .cinema-video-wrap {
+      position: relative; width: 100%; aspect-ratio: 16/9; background: #000;
+    }
+    .cinema-video-wrap video {
+      width: 100%; height: 100%; display: block; object-fit: contain; background: #000;
+    }
+    .chapter-rail {
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px;
+      padding: 16px 20px 20px; background: rgba(255,255,255,0.02); border-top: 1px solid var(--border);
+    }
+    .chap-btn {
+      text-align: left; padding: 11px 13px; border-radius: 12px;
+      border: 1px solid var(--border); background: rgba(255,255,255,0.025);
+      color: var(--text); cursor: pointer; transition: all 0.2s ease;
+    }
+    .chap-btn:hover, .chap-btn.active {
+      border-color: var(--border-hi); background: rgba(var(--accent-rgb), 0.11); transform: translateY(-2px);
+    }
+    .chap-t { font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--accent); margin-bottom: 3px; }
+    .chap-n { font-size: 12.5px; font-weight: 700; line-height: 1.3; }
+
+    /* Live Release Downloads */
+    .live-release-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+      padding: 16px 22px; border-radius: 16px; border: 1px solid rgba(var(--accent-rgb), 0.3);
+      background: rgba(var(--accent-rgb), 0.06); margin-bottom: 24px;
+    }
+    .live-rel-meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .live-rel-tag {
+      font-family: var(--mono); font-size: 13px; font-weight: 800; color: #05070b;
+      background: linear-gradient(135deg, var(--accent), var(--accent2)); padding: 4px 11px; border-radius: 999px;
+    }
+    .live-assets-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; margin-bottom: 28px;
+    }
+    .asset-dl-card {
+      display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px; padding: 20px;
+      transition: all 0.2s ease;
+    }
+    .asset-dl-card:hover { border-color: var(--border-hi); transform: translateY(-2px); background: var(--bg-elev); }
+    .asset-plat { font-family: var(--mono); font-size: 10.5px; color: var(--accent); letter-spacing: 0.08em; text-transform: uppercase; }
+    .asset-name { font-family: var(--mono); font-size: 13px; font-weight: 700; word-break: break-all; color: var(--text); }
+    .asset-foot { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+    .asset-foot .dl-go { color: var(--accent2); font-weight: 700; }
+
     /* Download & Footer */
     .dl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; margin-bottom: 42px; }
     .dl-card {
@@ -338,6 +407,7 @@
 
     @media (max-width: 960px) {
       .hero-grid, .oracle-panel, .cap-grid, .unique-grid, .bench-grid, .dl-grid { grid-template-columns: 1fr; }
+      .chapter-rail { grid-template-columns: 1fr 1fr; }
       .kpi-strip { grid-template-columns: 1fr 1fr; }
       .kpi { border-bottom: 1px solid var(--border); }
       .hbar-row { grid-template-columns: 1fr; gap: 8px; }
@@ -360,9 +430,10 @@
       <a class="brand" href="#top">
         <img src="assets/russet-icon.webp" alt="Russet icon" />
         <span>Russet</span>
-        <span class="tag">v1.0.0-rc4</span>
+        <span class="tag" data-latest-tag>v1.0.0-rc4</span>
       </a>
       <nav class="nav-links">
+        <a href="#documentary">Documentary</a>
         <a href="#accuracy">Accuracy</a>
         <a href="#performance">Performance</a>
         <a href="#capabilities">Capabilities</a>
@@ -386,9 +457,9 @@
             <h1>Photoshop precision.<br/>Forged in Rust.<br/><span class='accent'>11.85× faster.</span></h1>
             <p class="hero-desc">100% pure-Rust cross-platform creative studio (macOS AppKit + Metal, Windows Win32 + DX12, Linux GTK4 + Vulkan). Zero Electron, zero WebView, 420/420 live Photoshop 27.2.0 PSD oracles passing, full clean-room Camera Raw Studio, and 3D CLUT CMYK PDF/X prepress.</p>
             <div class="hero-ctas">
-              <a class="btn btn-primary" href="https://github.com/ForensicIntelligence/Russet/releases/latest">Download Russet v1.0.0-rc4</a>
+              <a class="btn btn-primary" href="#download">Download Russet <span data-latest-tag>v1.0.0-rc4</span></a>
+              <a class="btn" href="#documentary">Watch 12m Documentary</a>
               <a class="btn" href="https://github.com/ForensicIntelligence/Russet">Browse Source</a>
-              <a class="btn" href="https://github.com/ForensicIntelligence/Russet/blob/main/DEV_DIARY.md">Developer Diary</a>
             </div>
             <a class="companion-pill" href="https://forensicintelligence.github.io/Photato/">
               <img src="assets/photato-icon.webp" alt="Photato icon" />
@@ -449,6 +520,44 @@
             <div class="kpi-k">License &amp; Cost</div>
             <div class="kpi-v"><span class="hl">$0</span>/mo</div>
             <div class="kpi-s">MIT OR Apache-2.0 · Auditable Source · Zero Cloud Lock-In</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 0. PARALLAX DOCUMENTARY CINEMA -->
+    <section class="cinema-band" id="documentary">
+      <div class="cinema-glow-l" data-parallax="0.16"></div>
+      <div class="cinema-glow-r" data-parallax="-0.14"></div>
+      <div class="container">
+        <div class="sec-head">
+          <div>
+            <div class="sec-eyebrow">00 // Live 3-Way Benchmark &amp; Developer Documentary</div>
+            <h2>Watch Photoshop, Photato, and Russet race side by side.</h2>
+          </div>
+          <p>100% honest uncontended Apple M3 Ultra recordings synced at t = 0.00 s, complete with pop-up UI callouts, Beyond Parity demos, closed captions (CC), and the full engineering story.</p>
+        </div>
+
+        <div class="cinema-stage" data-parallax="0.045">
+          <div class="cinema-topbar">
+            <div class="dots"><span></span><span></span><span></span></div>
+            <span>Photato &amp; Russet · 12m 19s HD Documentary · English Closed Captions (CC)</span>
+            <a class="btn" style="padding:5px 11px; font-size:11.5px;" id="docDirectDl" href="https://github.com/ForensicIntelligence/Russet/releases/download/v1.0.0-rc4/Photato_Russet_Benchmark_and_Dev_Documentary_web.mp4">Download HD MP4 &darr;</a>
+          </div>
+          <div class="cinema-video-wrap">
+            <video id="docVideo" controls playsinline preload="metadata" poster="assets/documentary-poster.webp">
+              <source src="https://github.com/ForensicIntelligence/Russet/releases/download/v1.0.0-rc4/Photato_Russet_Benchmark_and_Dev_Documentary_web.mp4" type="video/mp4" />
+              <track kind="subtitles" srclang="en" label="English (CC)" src="assets/documentary.vtt" default />
+              Your browser does not support HTML5 video. <a href="https://github.com/ForensicIntelligence/Russet/releases/download/v1.0.0-rc4/Photato_Russet_Benchmark_and_Dev_Documentary_web.mp4">Download the documentary MP4</a>.
+            </video>
+          </div>
+          <div class="chapter-rail" id="chapterRail">
+            <button class="chap-btn active" data-seek="0"><div class="chap-t">00:00</div><div class="chap-n">Opening &amp; The Challenge</div></button>
+            <button class="chap-btn" data-seek="35"><div class="chap-t">00:35</div><div class="chap-n">Live 3-Way Race (M3 Ultra)</div></button>
+            <button class="chap-btn" data-seek="108"><div class="chap-t">01:48</div><div class="chap-n">12.2 MP 64.01 dB Proof</div></button>
+            <button class="chap-btn" data-seek="145"><div class="chap-t">02:25</div><div class="chap-n">Beyond Parity: APIs &amp; AI</div></button>
+            <button class="chap-btn" data-seek="373"><div class="chap-t">06:13</div><div class="chap-n">Metal &amp; Rust Breakthrough</div></button>
+            <button class="chap-btn" data-seek="538"><div class="chap-t">08:58</div><div class="chap-n">Live 3-Way UX Parity</div></button>
           </div>
         </div>
       </div>
@@ -820,6 +929,17 @@
           <p>Download prebuilt signed releases directly from GitHub, or build from source in minutes under MIT OR Apache-2.0.</p>
         </div>
 
+        <div class="live-release-bar" id="liveReleaseBar">
+          <div class="live-rel-meta">
+            <span class="live-rel-tag" id="liveReleaseTag">v1.0.0-rc4</span>
+            <strong id="liveReleaseTitle">Latest Signed Release Binaries</strong>
+            <span class="race-sub" id="liveReleaseDate">Syncing live with GitHub Releases...</span>
+          </div>
+          <a class="btn" id="liveReleasePageLink" href="https://github.com/ForensicIntelligence/Russet/releases/latest">All Release Notes &amp; Checksums &rarr;</a>
+        </div>
+
+        <div class="live-assets-grid" id="liveAssetsGrid"></div>
+
         <div class="dl-grid">
           
         <div class="dl-card reveal">
@@ -962,6 +1082,111 @@
         renderOracle(btn.dataset.tab);
       });
     });
+    // 5. Documentary Chapter Jump Controls
+    const docVideo = document.getElementById('docVideo');
+    const chapBtns = Array.from(document.querySelectorAll('#chapterRail .chap-btn'));
+    if (docVideo) {
+      chapBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const t = parseFloat(btn.dataset.seek || '0');
+          chapBtns.forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          docVideo.currentTime = t;
+          docVideo.play().catch(() => {});
+        });
+      });
+      docVideo.addEventListener('timeupdate', () => {
+        const t = docVideo.currentTime;
+        let current = chapBtns[0];
+        for (const b of chapBtns) {
+          if (t >= parseFloat(b.dataset.seek || '0')) current = b;
+        }
+        chapBtns.forEach((b) => b.classList.toggle('active', b === current));
+      });
+    }
+
+    // 6. Live GitHub Releases Binary Hydrator (always serves latest release binaries automatically)
+    (async function hydrateLatestRelease() {
+      const repoSlug = "ForensicIntelligence/Russet";
+      const grid = document.getElementById('liveAssetsGrid');
+      const tagEl = document.getElementById('liveReleaseTag');
+      const titleEl = document.getElementById('liveReleaseTitle');
+      const dateEl = document.getElementById('liveReleaseDate');
+      const linkEl = document.getElementById('liveReleasePageLink');
+      const docDl = document.getElementById('docDirectDl');
+
+      function classifyAsset(name) {
+        const n = name.toLowerCase();
+        if (n.includes('sha256')) return 'Checksums (SHA-256)';
+        if (n.endsWith('.dmg')) return 'macOS Installer (.dmg)';
+        if (n.includes('macos') && n.endsWith('.zip')) return 'macOS App Bundle (.app.zip)';
+        if (n.includes('windows') || n.endsWith('.exe')) return 'Windows Installer / Portable';
+        if (n.endsWith('.deb')) return 'Linux Debian / Ubuntu (.deb)';
+        if (n.endsWith('.appimage')) return 'Linux AppImage';
+        if (n.endsWith('.tar.gz')) return 'Linux Tarball (.tar.gz)';
+        return 'Release Binary';
+      }
+      function fmtBytes(b) {
+        if (!b || b <= 0) return '';
+        if (b > 1048576) return (b / 1048576).toFixed(1) + ' MB';
+        return (b / 1024).toFixed(0) + ' KB';
+      }
+
+      try {
+        let res = await fetch(`https://api.github.com/repos/${repoSlug}/releases/latest`);
+        let rel = res.ok ? await res.json() : null;
+        if (!rel || !rel.assets || rel.assets.length === 0) {
+          const listRes = await fetch(`https://api.github.com/repos/${repoSlug}/releases?per_page=1`);
+          if (listRes.ok) {
+            const arr = await listRes.json();
+            if (Array.isArray(arr) && arr.length > 0) rel = arr[0];
+          }
+        }
+        if (!rel) throw new Error('No release payload');
+
+        const tag = rel.tag_name || 'v1.0.0-rc4';
+        if (tagEl) tagEl.textContent = tag;
+        document.querySelectorAll('[data-latest-tag]').forEach((el) => { el.textContent = tag; });
+        if (titleEl) titleEl.textContent = rel.name || (`Russet ` + tag);
+        if (dateEl && rel.published_at) {
+          dateEl.textContent = 'Published ' + new Date(rel.published_at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+        }
+        if (linkEl && rel.html_url) linkEl.href = rel.html_url;
+
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        const docAsset = assets.find((a) => a.name.toLowerCase().endsWith('.mp4'));
+        if (docAsset && docVideo && docDl) {
+          const srcEl = docVideo.querySelector('source');
+          if (srcEl && srcEl.src !== docAsset.browser_download_url) {
+            srcEl.src = docAsset.browser_download_url;
+            docVideo.load();
+          }
+          docDl.href = docAsset.browser_download_url;
+        }
+
+        const binaries = assets.filter((a) => !a.name.toLowerCase().endsWith('.mp4'));
+        if (grid && binaries.length > 0) {
+          grid.innerHTML = binaries.map((a) => `
+            <a class="asset-dl-card" href="${a.browser_download_url}">
+              <div>
+                <div class="asset-plat">${classifyAsset(a.name)}</div>
+                <div class="asset-name">${a.name}</div>
+              </div>
+              <div class="asset-foot">
+                <span>${fmtBytes(a.size)}</span>
+                <span class="dl-go">Direct Download &darr;</span>
+              </div>
+            </a>`).join('');
+        } else if (grid) {
+          grid.innerHTML = `<a class="asset-dl-card" href="https://github.com/ForensicIntelligence/Russet/releases/latest"><div class="asset-plat">GitHub Releases</div><div class="asset-name">Open Latest ${tag} Release Page</div><div class="asset-foot"><span>All Platforms</span><span class="dl-go">Download &rarr;</span></div></a>`;
+        }
+      } catch (_) {
+        if (dateEl) dateEl.textContent = 'Download directly from GitHub Releases';
+        if (grid) {
+          grid.innerHTML = `<a class="asset-dl-card" href="https://github.com/ForensicIntelligence/Russet/releases/latest"><div class="asset-plat">GitHub Releases</div><div class="asset-name">Download Latest Russet Release Binaries</div><div class="asset-foot"><span>Signed Installers + SHA-256</span><span class="dl-go">Open Releases &rarr;</span></div></a>`;
+        }
+      }
+    })();
   </script>
 </body>
 </html>
