@@ -18,6 +18,14 @@ else
 fi
 
 # Debian package version must start with a digit and replace '-' prerelease cleanly with '~'
+if [[ ! "$VERSION" =~ ^[0-9] ]]; then
+  CARGO_VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+  if [[ "$CARGO_VER" =~ ^[0-9] ]]; then
+    VERSION="$CARGO_VER"
+  else
+    VERSION="0.0.0-${VERSION}"
+  fi
+fi
 DEB_VER="${VERSION//-/\~}"
 ICON_SRC="crates/russet-app/assets/russet_icon_256.png"
 
