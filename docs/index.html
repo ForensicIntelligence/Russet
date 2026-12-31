@@ -243,6 +243,92 @@
     .card-big { font-family: var(--mono); font-size: 38px; font-weight: 800; letter-spacing: -0.03em; margin-bottom: 8px; }
     .card p { font-size: 14px; color: var(--muted); line-height: 1.6; }
 
+    /* Metal Compute & GPU-Resident Memory Architecture */
+    .metal-arch {
+      background: linear-gradient(160deg, rgba(var(--accent-rgb), 0.065), var(--bg-card) 44%, rgba(var(--accent2-rgb), 0.05));
+      border: 1px solid rgba(var(--accent-rgb), 0.24);
+      border-radius: 22px; padding: 32px; margin-bottom: 28px;
+      position: relative; overflow: hidden;
+    }
+    .metal-arch::before {
+      content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+      background: linear-gradient(90deg, transparent, var(--accent), var(--accent2), transparent);
+    }
+    .metal-arch-head {
+      display: flex; flex-direction: column; gap: 10px;
+      margin-bottom: 24px;
+    }
+    .metal-arch-head h3 {
+      font-size: clamp(20px, 2.3vw, 27px); font-weight: 850; letter-spacing: -0.025em; margin-top: 4px;
+    }
+    .metal-arch-head p { color: var(--muted); font-size: 14.5px; max-width: 820px; line-height: 1.62; }
+    .pipe-compare {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 22px;
+    }
+    .pipe-row {
+      background: rgba(5, 8, 14, 0.72); border: 1px solid var(--border);
+      border-radius: 15px; padding: 16px 18px;
+    }
+    .pipe-row.ours {
+      border-color: rgba(var(--accent-rgb), 0.36);
+      background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.09), rgba(5, 8, 14, 0.86));
+    }
+    .pipe-lbl {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      font-family: var(--mono); font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; margin-bottom: 12px; color: var(--dim);
+    }
+    .pipe-row.ours .pipe-lbl { color: var(--accent); }
+    .pipe-badge {
+      padding: 3px 8px; border-radius: 999px; font-size: 10.5px;
+      background: rgba(255,255,255,0.05); color: var(--muted);
+    }
+    .pipe-row.ours .pipe-badge {
+      background: rgba(var(--accent-rgb), 0.16); color: var(--accent);
+      border: 1px solid rgba(var(--accent-rgb), 0.32);
+    }
+    .pipe-flow {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
+      font-family: var(--mono); font-size: 11.5px;
+    }
+    .pnode {
+      padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: rgba(255,255,255,0.03); color: var(--muted);
+    }
+    .pnode.bad {
+      border-color: rgba(248, 113, 113, 0.34); background: rgba(248, 113, 113, 0.08); color: #fca5a5;
+    }
+    .pnode.hot {
+      border-color: rgba(var(--accent-rgb), 0.42); background: rgba(var(--accent-rgb), 0.14); color: var(--text); font-weight: 700;
+    }
+    .pnode.warm {
+      border-color: rgba(var(--accent2-rgb), 0.42); background: rgba(var(--accent2-rgb), 0.13); color: var(--accent2); font-weight: 700;
+    }
+    .parr { color: var(--dim); font-weight: 700; }
+    .mem-grid {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px;
+    }
+    .mem-card {
+      background: rgba(8, 12, 21, 0.78); border: 1px solid var(--border);
+      border-radius: 16px; padding: 20px 22px; transition: border-color 0.2s, transform 0.2s;
+    }
+    .mem-card:hover { border-color: rgba(var(--accent-rgb), 0.4); transform: translateY(-2px); }
+    .mem-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap;
+    }
+    .mem-idx { font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--accent); letter-spacing: 0.08em; }
+    .mem-spec {
+      font-family: var(--mono); font-size: 10.5px; color: var(--accent2);
+      padding: 3px 8px; border-radius: 999px;
+      background: rgba(var(--accent2-rgb), 0.1); border: 1px solid rgba(var(--accent2-rgb), 0.24);
+    }
+    .mem-card h4 { font-size: 16px; font-weight: 800; margin-bottom: 7px; letter-spacing: -0.015em; }
+    .mem-card p { font-size: 13.5px; color: var(--muted); line-height: 1.62; }
+    .mem-card code {
+      font-family: var(--mono); font-size: 12px; color: var(--text);
+      background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 5px;
+    }
+
     /* Performance Race */
     .race-box {
       background: var(--bg-card); border: 1px solid var(--border); border-radius: 22px;
@@ -406,7 +492,7 @@
     .reveal.visible { opacity: 1; transform: translateY(0); }
 
     @media (max-width: 960px) {
-      .hero-grid, .oracle-panel, .cap-grid, .unique-grid, .bench-grid, .dl-grid { grid-template-columns: 1fr; }
+      .hero-grid, .oracle-panel, .cap-grid, .unique-grid, .bench-grid, .dl-grid, .pipe-compare, .mem-grid { grid-template-columns: 1fr; }
       .chapter-rail { grid-template-columns: 1fr 1fr; }
       .kpi-strip { grid-template-columns: 1fr 1fr; }
       .kpi { border-bottom: 1px solid var(--border); }
@@ -594,6 +680,82 @@
             <h2>GPU-resident compute. Up to 40.4× faster than Photoshop.</h2>
           </div>
           <p>Uncontended live ExtendScript execution on Apple M3 Ultra across 12.2 MP (4032 &times; 3024, 155 passes, ~5,115 full-res operations) keeping pipelines resident in GPU RAM until commit.</p>
+        </div>
+
+        <div class="metal-arch reveal" id="metalArchitecture">
+          <div class="metal-arch-head">
+            <div>
+              <div class="card-kicker">How We Built It · Apple Silicon Metal Compute &amp; Zero-Copy UMA Memory Management</div>
+              <h3>Why 155 full-resolution passes finish in seconds instead of minutes.</h3>
+            </div>
+            <p>Most image editors treat the GPU like a remote coprocessor, paying upload, staging, synchronization, and CPU readback penalties on every single filter. Photato and Russet keep pixels resident in Apple Silicon Unified Memory from the first pass to final commit.</p>
+          </div>
+
+          <div class="pipe-compare">
+            <div class="pipe-row">
+              <div class="pipe-lbl">
+                <span>Traditional Copy-Per-Op Pipeline</span>
+                <span class="pipe-badge">155× CPU/GPU Round-Trips</span>
+              </div>
+              <div class="pipe-flow">
+                <span class="pnode">CPU Buffer</span><span class="parr">&rarr;</span>
+                <span class="pnode bad">Staging Upload</span><span class="parr">&rarr;</span>
+                <span class="pnode">1 Filter</span><span class="parr">&rarr;</span>
+                <span class="pnode bad">Readback Blit</span><span class="parr">&rarr;</span>
+                <span class="pnode bad">Sync Stall &times; 155</span>
+              </div>
+            </div>
+            <div class="pipe-row ours">
+              <div class="pipe-lbl">
+                <span>Photato &amp; Russet GPU-Resident Metal UMA</span>
+                <span class="pipe-badge">Zero Intermediate Readbacks</span>
+              </div>
+              <div class="pipe-flow">
+                <span class="pnode hot">1&times; Shared UMA</span><span class="parr">&rarr;</span>
+                <span class="pnode hot">Single MTLCommandBuffer</span><span class="parr">&rarr;</span>
+                <span class="pnode warm">img0 &harr; img1 + SLC / 32 KB SRAM</span><span class="parr">&rarr;</span>
+                <span class="pnode hot">1&times; Final Commit</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="mem-grid">
+            <div class="mem-card">
+              <div class="mem-top">
+                <span class="mem-idx">01 // ZERO-COPY UMA POOL</span>
+                <span class="mem-spec">StorageModeShared · 64 KB</span>
+              </div>
+              <h4>Zero Staging Belts, Zero Page-Fault Churn</h4>
+              <p>Both engines allocate persistent 64 KB-aligned <code>StorageModeShared</code> Metal buffers directly in Apple Silicon Unified Memory (pooled up to 1 GB scratch slots). CPU and GPU share identical physical RAM pages with zero <code>wgpu</code> staging belts, zero intermediate <code>copy_buffer_to_buffer</code> blits, and zero <code>map_async</code> polling stalls.</p>
+            </div>
+
+            <div class="mem-card">
+              <div class="mem-top">
+                <span class="mem-idx">02 // SINGLE-BUFFER PING-PONG</span>
+                <span class="mem-spec">800 GB/s On-GPU Blit Cache</span>
+              </div>
+              <h4>Resident GPU RAM Until Final Commit</h4>
+              <p>Chained adjustments, multi-pass blurs, and ExtendScript / Action batches stay locked in GPU-resident ping-pong slots (<code>img0</code> &harr; <code>img1</code> plus reusable <code>workA</code>/<code>workB</code>) inside a single <code>MTLCommandBuffer</code>. A 1-slot hardware blit cache (<code>srcKey</code> / <code>Arc::ptr_eq</code>) reuses unchanged layers purely on-GPU at up to 800 GB/s.</p>
+            </div>
+
+            <div class="mem-card">
+              <div class="mem-top">
+                <span class="mem-idx">03 // 4&times; BANDWIDTH PACKING</span>
+                <span class="mem-spec">uchar4 &rarr; ushort4 · O(1)</span>
+              </div>
+              <h4>Exact Integer Packing Inside System Level Cache</h4>
+              <p>Instead of inflating 8-bit pixels to 16 B/px floats, Gaussian, FIR, Unsharp Mask, High Pass, and Motion Blur stream compact 4 B/px <code>uchar4</code> into exact 8 B/px <code>ushort4</code> accumulators (255 &times; 255 = 65,025 &le; 65,535, compiled with <code>mathMode = .safe</code>). That slashes UMA/SLC traffic by 2.7&times;&ndash;4&times; while chunked <code>O(1)</code> sliding windows keep r=40 blurs near-constant time.</p>
+            </div>
+
+            <div class="mem-card">
+              <div class="mem-top">
+                <span class="mem-idx">04 // ON-CHIP SRAM + NEON</span>
+                <span class="mem-spec">32 KB SRAM + ARM64 NEON</span>
+              </div>
+              <h4>Atomic-Free SRAM Histograms + Concurrent GPU/CPU</h4>
+              <p>Perreault-Hebert Median (1 &le; r &le; 40) keeps histograms entirely inside Apple Silicon&rsquo;s 32 KB on-chip threadgroup SRAM with zero global atomics and 0-bit exact integer parity. On the heaviest spatial passes, disjoint row bands execute concurrently across Metal GPU cores and branchless ARM64 NEON Hillis-Steele CPU threads (plus 22 universal <code>wgpu</code> DX12/Vulkan shaders on Windows and Linux).</p>
+            </div>
+          </div>
         </div>
 
         <div class="race-box reveal" id="raceBox">
