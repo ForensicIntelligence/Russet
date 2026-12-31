@@ -44,6 +44,7 @@ pub struct PendingExportRequest {
     pub quality: u8,
     pub scale_pct: f32,
     pub convert_srgb: bool,
+    pub pdf_x_standard: Option<russet_io::PdfXStandard>,
 }
 
 /// Actions returned to the native OS shell after dispatching a menu command or keyboard shortcut.
@@ -824,6 +825,16 @@ impl RussetSession {
         self.active_tab
     }
 
+    pub fn add_document_tab(&mut self, mut doc: Document) -> usize {
+        doc.engine_mode = self.engine_mode;
+        let mut tab = DocTab::from_document(doc, None);
+        tab.floating = !self.open_as_tabs;
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.show_home_screen = false;
+        self.active_tab
+    }
+
     pub fn new_document(
         &mut self,
         name: impl Into<String>,
@@ -1088,30 +1099,73 @@ impl RussetSession {
     /// Exports the active document to `path`, applying optional Export As `scale_pct` without
     /// altering the active document's file path or dirty state (Photoshop Export As semantics).
     pub fn export_active_to(&mut self, path: &Path, scale_pct: f32) -> Result<(), String> {
+        self.export_active_with_request(
+            path,
+            &PendingExportRequest {
+                format_ext: path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("png")
+                    .to_string(),
+                quality: self.menu_prefs.quick_export_quality,
+                scale_pct,
+                convert_srgb: self.menu_prefs.quick_export_srgb,
+                pdf_x_standard: None,
+            },
+        )
+    }
+
+    pub fn export_active_with_request(
+        &mut self,
+        path: &Path,
+        req: &PendingExportRequest,
+    ) -> Result<(), String> {
         let (w, h) = {
             let tab = self
                 .active_tab_ref()
                 .ok_or_else(|| "No active document".to_string())?;
-            if (scale_pct - 100.0).abs() > 0.5 {
-                let comp = composite_document(&tab.doc).map_err(|e| e.to_string())?;
-                let nw = ((tab.doc.width as f32 * scale_pct / 100.0).round() as u32).max(1);
-                let nh = ((tab.doc.height as f32 * scale_pct / 100.0).round() as u32).max(1);
-                let scaled = russet_imaging::resize(
+            let comp = composite_document(&tab.doc).map_err(|e| e.to_string())?;
+            let scaled = if (req.scale_pct - 100.0).abs() > 0.5 {
+                let nw = ((tab.doc.width as f32 * req.scale_pct / 100.0).round() as u32).max(1);
+                let nh = ((tab.doc.height as f32 * req.scale_pct / 100.0).round() as u32).max(1);
+                russet_imaging::resize(
                     &comp,
                     nw,
                     nh,
                     russet_imaging::ResamplingMethod::Bicubic,
                 )
-                .map_err(|e| e.to_string())?;
-                let mut export_doc = Document::new(&tab.doc.name, nw, nh);
+                .map_err(|e| e.to_string())?
+            } else {
+                comp
+            };
+            let dims = (scaled.width(), scaled.height());
+            if let Some(pdf_x_std) = req.pdf_x_standard {
+                let press = match pdf_x_std {
+                    russet_io::PdfXStandard::PdfX4 => russet_io::PressProfile::Fogra39,
+                    _ => russet_io::PressProfile::SwopV2,
+                };
+                let pdf_bytes = russet_io::encode_pdf_x(
+                    &scaled,
+                    &russet_io::PdfXExportOptions {
+                        standard: pdf_x_std,
+                        press_profile: press,
+                        dpi: tab.doc.dpi,
+                        bleed_mm: 3.0,
+                        title: tab.doc.name.clone(),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| format!("{e}"))?;
+                std::fs::write(path, pdf_bytes).map_err(|e| format!("{e}"))?;
+            } else if (req.scale_pct - 100.0).abs() > 0.5 {
+                let mut export_doc = Document::new(&tab.doc.name, dims.0, dims.1);
                 export_doc.depth = scaled.depth();
                 export_doc.layers[0].content = LayerContent::Raster(Arc::new(scaled));
                 save_document(&export_doc, path).map_err(|e| format!("{e}"))?;
-                (nw, nh)
             } else {
                 save_document(&tab.doc, path).map_err(|e| format!("{e}"))?;
-                (tab.doc.width, tab.doc.height)
             }
+            dims
         };
         self.recent_files.record(path, w, h);
         self.status_message = format!("Exported {}", path.display());
@@ -3297,13 +3351,34 @@ impl RussetSession {
             channels.filter_display_surface(base, &doc_snapshot)
         };
         if proof_on || gamut_on {
-            russet_imaging::apply_soft_proof_and_gamut_warning(
-                out.bytes_mut(),
-                proof_on,
-                proof_mode,
-                gamut_on,
-                [142, 142, 142],
-            );
+            if proof_mode == russet_imaging::ProofSetupMode::WorkingCmyk && proof_on {
+                let src_icc = doc_snapshot
+                    .icc_profile
+                    .as_ref()
+                    .map(|p| p.as_ref().clone())
+                    .unwrap_or_else(|| russet_io::WorkingSpace::SRgb.to_icc_bytes());
+                let proof_icc = russet_io::build_cmyk_clut_icc(russet_io::PressProfile::SwopV2);
+                if let Ok((proofed, _)) = russet_io::soft_proof_surface(
+                    &out,
+                    &src_icc,
+                    &proof_icc,
+                    russet_io::SoftProofOptions {
+                        gamut_warning: gamut_on,
+                        warning_rgb: [142, 142, 142],
+                        ..Default::default()
+                    },
+                ) {
+                    out = proofed;
+                }
+            } else {
+                russet_imaging::apply_soft_proof_and_gamut_warning(
+                    out.bytes_mut(),
+                    proof_on,
+                    proof_mode,
+                    gamut_on,
+                    [142, 142, 142],
+                );
+            }
         }
         Some(Cow::Owned(out))
     }
@@ -4494,11 +4569,17 @@ impl RussetSession {
                 self.menu_prefs.quick_export_quality = quality;
                 self.menu_prefs.quick_export_srgb = convert_srgb;
                 self.menu_prefs.save();
+                let pdf_x_standard = match fmt_idx {
+                    5 => Some(russet_io::PdfXStandard::PdfX1a2001),
+                    6 => Some(russet_io::PdfXStandard::PdfX4),
+                    _ => None,
+                };
                 self.pending_export_request = Some(PendingExportRequest {
                     format_ext: ext.to_string(),
                     quality,
                     scale_pct,
                     convert_srgb,
+                    pdf_x_standard,
                 });
             }
             DialogKind::Settings => {

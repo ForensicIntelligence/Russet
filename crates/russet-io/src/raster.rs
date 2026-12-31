@@ -1325,8 +1325,24 @@ pub fn decode_raw_linear_f32(bytes: &[u8]) -> IoResult<russet_imaging::RawSensor
 }
 
 /// Decodes Camera RAW files (`.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.orf`, `.raf`, `.rw2`, etc.)
-/// via pure-Rust `rawler` with full demosaic, white balance, and sRGB development pipeline.
+/// using Russet's clean-room linear 32-bit float Bayer RCD / Fujifilm X-Trans demosaic + DNG
+/// Neutral Linear profile pipeline first, with automatic fallback to `rawler::RawDevelop` for
+/// non-CFA / LinearRaw containers.
 pub fn decode_camera_raw(bytes: &[u8]) -> IoResult<DecodedRaster> {
+    if let Ok(plane) = decode_raw_linear_f32(bytes) {
+        let lin_rgb = russet_imaging::demosaic_rcd_f32(&plane);
+        let neutral = crate::dcp_profile::DngCameraProfile::builtin(
+            crate::dcp_profile::BuiltinCameraProfile::NeutralLinear,
+        );
+        let profiled = crate::dcp_profile::apply_dcp_profile(&lin_rgb, &neutral, 5500.0);
+        let surface = profiled.converted(PixelDepth::U8, ColorEncoding::SRgb);
+        return Ok(DecodedRaster {
+            surface,
+            dpi: 300.0,
+            icc_profile: None,
+        });
+    }
+
     use rawler::imgop::develop::RawDevelop;
     use rawler::rawsource::RawSource;
 

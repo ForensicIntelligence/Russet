@@ -213,6 +213,7 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
                 quality: session.menu_prefs.quick_export_quality,
                 scale_pct: 100.0,
                 convert_srgb: session.menu_prefs.quick_export_srgb,
+                pdf_x_standard: None,
             });
             return (
                 CommandOutcome::RequestSaveFile { save_as: true },
@@ -222,6 +223,80 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         _ if id.starts_with("ps.file.export.") => return open_dlg(session, DialogKind::ExportAs),
         "ps.file.automate.lens_correction" => return open_dlg(session, DialogKind::CameraRaw),
         "ps.file.automate.fit_image" => return open_dlg(session, DialogKind::ImageSize),
+        "ps.file.automate.merge_to_hdr_pro" => {
+            let mut frames = Vec::new();
+            if let Some(tab) = session.active_tab_ref() {
+                for l in &tab.doc.layers {
+                    if l.visible {
+                        if let Some(s) = l.raster_surface() {
+                            frames.push(s.clone());
+                        }
+                    }
+                }
+            }
+            if frames.len() < 2 {
+                frames.clear();
+                for t in &session.tabs {
+                    if let Ok(c) = russet_imaging::composite_document(&t.doc) {
+                        frames.push(c);
+                    }
+                }
+            }
+            if let Some(hdr) = russet_imaging::merge_hdr_brackets_f32(
+                &frames,
+                &russet_imaging::HdrMergeOptions::default(),
+            ) {
+                let mut doc = russet_core::Document::new_with_format(
+                    "HDR Merge (32-bit)",
+                    hdr.width(),
+                    hdr.height(),
+                    russet_core::ColorMode::Rgb,
+                    russet_core::PixelDepth::F32,
+                    russet_core::ColorEncoding::LinearRgb,
+                );
+                doc.add_background_layer(hdr);
+                session.add_document_tab(doc);
+                session.status_message =
+                    format!("Merged {} brackets into 32-bit Linear HDR document", frames.len());
+                return (CommandOutcome::Handled, UpdateHints::all());
+            }
+            return open_dlg(session, DialogKind::BatchProcessor);
+        }
+        "ps.file.automate.photomerge" => {
+            let mut frames = Vec::new();
+            if let Some(tab) = session.active_tab_ref() {
+                for l in &tab.doc.layers {
+                    if l.visible {
+                        if let Some(s) = l.raster_surface() {
+                            frames.push(s.clone());
+                        }
+                    }
+                }
+            }
+            if frames.len() < 2 {
+                frames.clear();
+                for t in &session.tabs {
+                    if let Ok(c) = russet_imaging::composite_document(&t.doc) {
+                        frames.push(c);
+                    }
+                }
+            }
+            if frames.len() >= 2 {
+                if let Some(pano) = russet_imaging::stitch_panorama(
+                    &frames,
+                    &russet_imaging::PanoramaOptions::default(),
+                ) {
+                    let mut doc =
+                        russet_core::Document::new("Panorama", pano.width(), pano.height());
+                    doc.add_background_layer(pano);
+                    session.add_document_tab(doc);
+                    session.status_message =
+                        format!("Stitched {} frames into Panorama with Edge Fill", frames.len());
+                    return (CommandOutcome::Handled, UpdateHints::all());
+                }
+            }
+            return open_dlg(session, DialogKind::BatchProcessor);
+        }
         _ if id.starts_with("ps.file.automate.") => {
             return open_dlg(session, DialogKind::BatchProcessor);
         }

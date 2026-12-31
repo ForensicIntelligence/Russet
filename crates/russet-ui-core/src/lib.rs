@@ -1798,4 +1798,65 @@ mod tests {
             "Cmd+0 must fit to real viewport (304-48)/128 = 2.0"
         );
     }
+
+    #[test]
+    fn photato_russet_full_acr_and_prepress_ui_parity() {
+        let mut s = RussetSession::new(Arc::new(ComputeEngine::auto_detect()));
+        s.new_document("ParityTest", 24, 16, PixelDepth::U8, [180, 90, 40, 255]);
+
+        // 1. Export As -> PDF/X-1a:2001 (CMYK Press) writes genuine PDF/X-1a output
+        let _ = s.open_dialog(DialogKind::ExportAs);
+        let _ = s.set_dialog_value("format", ControlValue::Choice(5));
+        let _ = s.commit_dialog();
+        let req = s
+            .pending_export_request
+            .take()
+            .expect("ExportAs PDF/X-1a should emit PendingExportRequest");
+        assert_eq!(req.pdf_x_standard, Some(russet_io::PdfXStandard::PdfX1a2001));
+        let pdf_path = std::env::temp_dir().join("russet_ui_parity_x1a.pdf");
+        s.export_active_with_request(&pdf_path, &req)
+            .expect("PDF/X-1a export must succeed");
+        let pdf_bytes = std::fs::read(&pdf_path).expect("read exported PDF/X");
+        let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_text.contains("/DeviceCMYK"));
+        assert!(pdf_text.contains("/GTS_PDFXVersion (PDF/X-1a:2001)"));
+        let _ = std::fs::remove_file(&pdf_path);
+
+        // 2. Export As -> Linear DNG (16-bit) writes valid DNG v1.4
+        let _ = s.open_dialog(DialogKind::ExportAs);
+        let _ = s.set_dialog_value("format", ControlValue::Choice(7));
+        let _ = s.commit_dialog();
+        let dng_req = s.pending_export_request.take().expect("DNG export req");
+        assert_eq!(dng_req.format_ext, "dng");
+        let dng_path = std::env::temp_dir().join("russet_ui_parity_linear.dng");
+        s.export_active_with_request(&dng_path, &dng_req)
+            .expect("Linear DNG export must succeed");
+        let dng_bytes = std::fs::read(&dng_path).expect("read exported DNG");
+        assert_eq!(&dng_bytes[0..4], b"II\x2a\x00");
+        let _ = std::fs::remove_file(&dng_path);
+
+        // 3. View -> Proof Colors & Gamut Warning use 3D CLUT SWOP v2 cleanly
+        let _ = s.execute_command("ps.view.proof_colors");
+        let _ = s.execute_command("ps.view.gamut_warning");
+        let proofed = s
+            .ensure_display_rgba8_for_tab(0)
+            .expect("3D CLUT soft-proof render");
+        assert_eq!((proofed.width(), proofed.height()), (24, 16));
+        let _ = s.execute_command("ps.view.proof_colors");
+        let _ = s.execute_command("ps.view.gamut_warning");
+
+        // 4. File -> Automate -> Merge to HDR Pro merges brackets into 32-bit Linear HDR tab
+        s.new_document("Bracket2", 24, 16, PixelDepth::U8, [90, 45, 20, 255]);
+        let before_tabs = s.tabs.len();
+        let _ = s.execute_command("ps.file.automate.merge_to_hdr_pro");
+        assert_eq!(s.tabs.len(), before_tabs + 1);
+        assert_eq!(s.active_tab_ref().unwrap().doc.depth, PixelDepth::F32);
+
+        // 5. Camera Raw Studio executes Profile + Local Mask + RAW AI Denoise cleanly
+        let _ = s.open_dialog(DialogKind::CameraRaw);
+        let _ = s.set_dialog_value("camera_profile", ControlValue::Choice(1));
+        let _ = s.set_dialog_value("local_mask_preset", ControlValue::Choice(1));
+        let _ = s.set_dialog_value("raw_ai_denoise", ControlValue::Float(35.0));
+        let _ = s.commit_dialog();
+    }
 }

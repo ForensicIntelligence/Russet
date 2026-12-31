@@ -4738,7 +4738,7 @@ impl MacAppState {
                         path.set_extension(chosen_ext);
                     }
                     let res = if let Some(req) = export_req {
-                        self.session.export_active_to(&path, req.scale_pct)
+                        self.session.export_active_with_request(&path, &req)
                     } else {
                         self.session.save_active_to(&path)
                     };

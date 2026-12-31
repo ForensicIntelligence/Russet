@@ -72,6 +72,7 @@ pub use raster::{
 };
 
 /// Opens any supported document or raster file from disk into a `Document`.
+/// Automatically loads and applies an adjacent `.xmp` Camera Raw sidecar when opening RAW files.
 pub fn open_document(path: impl AsRef<Path>) -> IoResult<Document> {
     let path = path.as_ref();
     let bytes = fs::read(path)?;
@@ -79,7 +80,24 @@ pub fn open_document(path: impl AsRef<Path>) -> IoResult<Document> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled");
-    open_document_bytes(&bytes, name, Some(path))
+    let mut doc = open_document_bytes(&bytes, name, Some(path))?;
+    if ImageFormat::detect(&bytes, Some(path)) == Some(ImageFormat::CameraRaw) {
+        let xmp_path = path.with_extension("xmp");
+        if let Ok(xmp_xml) = fs::read_to_string(&xmp_path) {
+            if let Ok(sidecar) = parse_camera_raw_xmp(&xmp_xml) {
+                if let Some(layer) = doc.layers.first_mut() {
+                    if let Some(surf) = layer.raster_surface() {
+                        let developed = russet_imaging::camera_raw::develop_camera_raw(
+                            surf,
+                            &sidecar.params,
+                        );
+                        layer.content = russet_core::LayerContent::Raster(Arc::new(developed));
+                    }
+                }
+            }
+        }
+    }
+    Ok(doc)
 }
 
 /// Opens any supported document or raster format from in-memory bytes into a `Document`.

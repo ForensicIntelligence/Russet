@@ -13,20 +13,21 @@ use crate::interactive_studios::{
 use russet_core::{GradientInterpolationMethod, PixelDepth, Surface};
 use russet_gpu::{ComputeBackend, ComputeEngine};
 use russet_imaging::{
-    apply_calculations, apply_depth_lens_blur, apply_lens_optics, apply_trap,
-    apply_upright_transform, apply_vanishing_point_plane, black_and_white_calibrated, blur_gallery,
-    box_blur, brightness_contrast, build_levels_lut8, channel_mixer, color_balance, color_halftone,
-    crystallize, curves, develop_camera_raw, dust_and_scratches, emboss, enhance_raw_pipeline_f32,
-    estimate_auto_upright, exposure, find_edges, gradient_map, hue_saturation, lens_blur, levels,
-    median, oil_paint, pointillize, polar_coordinates, reduce_noise, render_flame,
-    render_picture_frame, render_tree, ripple, selective_color, shadows_highlights, smart_blur,
-    smart_sharpen, wave, zigzag, BlackWhiteWeights, BlurGalleryParams, CalcChannel,
-    CalculationsParams, CameraRawParams, ColorBalanceParams, ColorBalanceTriplet,
-    DepthLensBlurParams, FlameParams, HueSatRange, HueSatValues, HueSaturationParams,
-    LensBlurParams, LensOpticsParams, LevelsChannel, OilPaintParams, PictureFrameParams, PolarMode,
-    RawEnhanceOptions, ReduceNoiseParams, RippleSize, ShadowsHighlightsParams, SmartBlurMode,
-    SmartBlurQuality, SmartSharpenParams, SphereMode, TreeParams, UprightMode,
-    VanishingPointParams, WaveParams, WaveType, ZigZagStyle,
+    apply_acr_local_masks, apply_calculations, apply_depth_lens_blur, apply_lens_optics,
+    apply_trap, apply_upright_transform, apply_vanishing_point_plane, black_and_white_calibrated,
+    blur_gallery, box_blur, brightness_contrast, build_levels_lut8, channel_mixer, color_balance,
+    color_halftone, crystallize, curves, develop_camera_raw, dust_and_scratches, emboss,
+    enhance_raw_pipeline_f32, estimate_auto_upright, exposure, find_edges, gradient_map,
+    hue_saturation, lens_blur, levels, median, oil_paint, pointillize, polar_coordinates,
+    reduce_noise, render_flame, render_picture_frame, render_tree, ripple, selective_color,
+    shadows_highlights, smart_blur, smart_sharpen, wave, zigzag, AcrLocalAdjustments,
+    AcrLocalMaskLayer, AcrMaskComponent, AcrMaskKind, AcrMaskOp, BlackWhiteWeights,
+    BlurGalleryParams, CalcChannel, CalculationsParams, CameraRawParams, ColorBalanceParams,
+    ColorBalanceTriplet, DepthLensBlurParams, FlameParams, HueSatRange, HueSatValues,
+    HueSaturationParams, LensBlurParams, LensOpticsParams, LevelsChannel, OilPaintParams,
+    PictureFrameParams, PolarMode, RawEnhanceOptions, ReduceNoiseParams, RippleSize,
+    ShadowsHighlightsParams, SmartBlurMode, SmartBlurQuality, SmartSharpenParams, SphereMode,
+    TreeParams, UprightMode, VanishingPointParams, WaveParams, WaveType, ZigZagStyle,
 };
 
 /// All 21 Photoshop 27.2.0 Settings / Preferences categories.
@@ -2462,8 +2463,22 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 ),
                 Separator,
                 InfoText {
-                    text: "Lens Blur & On-Device RAW Enhance",
+                    text: "Local Masking, Lens Blur & On-Device RAW Enhance",
                 },
+                dropdown(
+                    "local_mask_preset",
+                    "Local Mask",
+                    &[
+                        "None",
+                        "Sky Dramatic",
+                        "Subject Pop",
+                        "Top Linear Gradient",
+                        "Center Radial Spotlight",
+                    ],
+                    0,
+                ),
+                slider("local_exposure", "Mask Exposure", -4.0, 4.0, 0.0, "EV", 2),
+                slider("local_dehaze", "Mask Dehaze", -100.0, 100.0, 0.0, "", 0),
                 slider("depth_lens_blur", "Depth Lens Blur", 0.0, 32.0, 0.0, "px", 0),
                 slider("focal_distance", "Focal Distance", 0.0, 100.0, 25.0, "%", 0),
                 slider("raw_ai_denoise", "RAW AI Denoise", 0.0, 100.0, 0.0, "%", 0),
@@ -3498,7 +3513,71 @@ pub fn apply_dialog_surface_op(
             };
             work = develop_camera_raw(&work, &p);
 
-            // 6. Optional Depth-Map Lens Blur
+            // 6. Optional ACR Local Masking Layer
+            let mask_idx = dlg.choice("local_mask_preset", 0);
+            if mask_idx > 0 {
+                let kind = match mask_idx {
+                    1 => AcrMaskKind::Sky,
+                    2 => AcrMaskKind::Subject,
+                    3 => AcrMaskKind::LinearGradient {
+                        zero_x: 0.5,
+                        zero_y: 0.75,
+                        full_x: 0.5,
+                        full_y: 0.15,
+                    },
+                    _ => AcrMaskKind::RadialGradient {
+                        cx: 0.5,
+                        cy: 0.5,
+                        rx: 0.4,
+                        ry: 0.4,
+                        feather: 60.0,
+                    },
+                };
+                let loc_exp = dlg.float("local_exposure", 0.0) as f32;
+                let loc_dhz = dlg.float("local_dehaze", 0.0) as f32;
+                let adj = if loc_exp.abs() > 1e-3 || loc_dhz.abs() > 1e-3 {
+                    AcrLocalAdjustments {
+                        exposure: loc_exp,
+                        dehaze: loc_dhz,
+                        ..Default::default()
+                    }
+                } else {
+                    match mask_idx {
+                        1 => AcrLocalAdjustments {
+                            exposure: -0.45,
+                            dehaze: 25.0,
+                            ..Default::default()
+                        },
+                        2 => AcrLocalAdjustments {
+                            exposure: 0.25,
+                            contrast: 18.0,
+                            ..Default::default()
+                        },
+                        _ => AcrLocalAdjustments {
+                            exposure: -0.35,
+                            ..Default::default()
+                        },
+                    }
+                };
+                work = apply_acr_local_masks(
+                    &work,
+                    &[AcrLocalMaskLayer {
+                        name: "Local Mask 1".into(),
+                        enabled: true,
+                        inverted: false,
+                        amount: 1.0,
+                        components: vec![AcrMaskComponent {
+                            kind,
+                            op: AcrMaskOp::Add,
+                            inverted: false,
+                            weight: 1.0,
+                        }],
+                        adjustments: adj,
+                    }],
+                );
+            }
+
+            // 7. Optional Depth-Map Lens Blur
             let blur_amt = dlg.float("depth_lens_blur", 0.0) as f32;
             if blur_amt > 0.25 {
                 let focal = (dlg.float("focal_distance", 25.0) as f32 / 100.0).clamp(0.0, 1.0);
