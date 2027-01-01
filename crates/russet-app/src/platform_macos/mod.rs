@@ -1353,6 +1353,8 @@ impl MacAppState {
                         || (dlg.spec.kind == DialogKind::WelcomeTour
                             && (existing.tour_route != dlg.choice("tour_route", 0)
                                 || existing.tour_step != dlg.choice("tour_step", 0)))
+                        || (dlg.spec.kind == DialogKind::WorkflowFlowchart
+                            && existing.flowchart_rev != self.session.flowchart_revision)
                 }
             };
             if needs_rebuild {
@@ -1368,6 +1370,7 @@ impl MacAppState {
                 let panel = build_native_dialog_panel(
                     self.mtm,
                     &self.main_window,
+                    &self.session,
                     dlg,
                     &self.target,
                     preserved_origin,

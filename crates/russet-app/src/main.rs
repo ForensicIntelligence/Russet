@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod bench;
 mod launch;
 #[cfg(target_os = "linux")]

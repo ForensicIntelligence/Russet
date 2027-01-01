@@ -225,9 +225,9 @@
 	<key>CFBundleIconFile</key>
 	<string>Russet</string>
 	<key>CFBundleVersion</key>
-	<string>1108</string>
+	<string>1109</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.1</string>
+	<string>1.0.2</string>
 	<key>CFBundleExecutable</key>
 	<string>russet-app</string>
 	<key>CFBundlePackageType</key>

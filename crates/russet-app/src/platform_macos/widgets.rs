@@ -2680,6 +2680,149 @@ define_class!(
             });
         }
 
+        #[unsafe(method(flowchartAddNode:))]
+        fn flowchart_add_node(&self, sender: &NSButton) {
+            let idx = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                if let Some(&kind) = russet_ui_core::FlowNodeKind::ALL.get(idx) {
+                    app.session.flowchart_add_node(kind);
+                    app.apply_hints(UpdateHints {
+                        sync_dialogs: true,
+                        ..Default::default()
+                    });
+                }
+            });
+        }
+
+        #[unsafe(method(flowchartSelectNode:))]
+        fn flowchart_select_node(&self, sender: &NSButton) {
+            let id = sender.tag().max(0) as u64;
+            with_mac_app(|app| {
+                app.session.flowchart_selected_node = Some(id);
+                app.session.flowchart_revision += 1;
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartSelectInPort:))]
+        fn flowchart_select_in_port(&self, sender: &NSButton) {
+            let id = sender.tag().max(0) as u64;
+            with_mac_app(|app| {
+                app.session.flowchart_select_port(russet_ui_core::FlowPortSelection {
+                    node_id: id,
+                    is_output: false,
+                });
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartSelectOutPort:))]
+        fn flowchart_select_out_port(&self, sender: &NSButton) {
+            let id = sender.tag().max(0) as u64;
+            with_mac_app(|app| {
+                app.session.flowchart_select_port(russet_ui_core::FlowPortSelection {
+                    node_id: id,
+                    is_output: true,
+                });
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartApplySuggestion:))]
+        fn flowchart_apply_suggestion(&self, sender: &NSButton) {
+            let idx = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                app.session.flowchart_apply_suggestion(idx);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartToggleSuggestions:))]
+        fn flowchart_toggle_suggestions(&self, sender: &NSButton) {
+            let enabled = sender.state() == NSControlStateValueOn;
+            with_mac_app(|app| {
+                app.session.flowchart_toggle_suggestions(enabled);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartPlayWalkthrough:))]
+        fn flowchart_play_walkthrough(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.session.flowchart_start_walkthrough();
+                app.apply_hints(UpdateHints::all());
+            });
+        }
+
+        #[unsafe(method(flowchartSkipWalkthrough:))]
+        fn flowchart_skip_walkthrough(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.session.flowchart_dismiss_walkthrough_prompt();
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartRunFlow:))]
+        fn flowchart_run_flow(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let _ = app.session.run_flowchart_on_active();
+                app.apply_hints(UpdateHints::all());
+            });
+        }
+
+        #[unsafe(method(flowchartCopyJsx:))]
+        fn flowchart_copy_jsx(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let _ = app.session.flowchart_export_jsx();
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartRemoveNode:))]
+        fn flowchart_remove_node(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.session.flowchart_remove_selected_node();
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartVarSliderChanged:))]
+        fn flowchart_var_slider_changed(&self, sender: &NSSlider) {
+            let id = sender.tag().max(0) as u64;
+            let val = sender.doubleValue();
+            with_mac_app(|app| {
+                app.session.flowchart_set_variable_value(id, val);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
         #[unsafe(method(dialogToggleChanged:))]
         fn dialog_toggle_changed(&self, sender: &NSButton) {
             let idx = sender.tag() as usize;
@@ -2888,6 +3031,9 @@ define_class!(
         fn ants_tick(&self, _timer: &NSTimer) {
             let finished_splash = with_mac_app(|app| {
                 app.tick_ants();
+                if let Some(hints) = app.session.flowchart_tick_walkthrough() {
+                    app.apply_hints(hints);
+                }
                 app.tick_splash_fade()
             })
             .flatten();

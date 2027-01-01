@@ -5,6 +5,7 @@ pub mod canvas_gizmos;
 pub mod commands;
 pub mod diagnostics;
 pub mod dialog_spec;
+pub mod flowchart;
 pub mod help_content;
 pub mod inspector;
 pub mod interactive_studios;
@@ -26,6 +27,10 @@ pub use dialog_spec::{
     apply_dialog_surface_op, build_dialog_spec, settings_controls_for_category, ActiveDialogState,
     ControlValue, DialogControl, DialogKind, DialogSpec, PHOTO_FILTER_PRESETS,
     PHOTO_FILTER_PRESET_NAMES, SETTINGS_CATEGORIES,
+};
+pub use flowchart::{
+    FlowEdge, FlowNode, FlowNodeCategory, FlowNodeKind, FlowPathSuggestion, FlowPortSelection,
+    FlowchartExecutionReport, FlowchartExecutor, FlowchartSuggester, WorkflowFlowchartGraph,
 };
 pub use help_content::{
     search_help_topics, HelpTopic, OnboardingStep, WorkflowLesson, HELP_TOPICS, ONBOARDING_STEPS,

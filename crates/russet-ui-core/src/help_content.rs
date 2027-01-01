@@ -1,5 +1,5 @@
 //! Unified Offline Help Center, Onboarding Welcome Tour, Interactive Workflow Guide,
-//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.0.1 (Build 1108, aligned 1:1 with Photato).
+//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.0.2 (Build 1109, aligned 1:1 with Photato).
 
 #[derive(Debug, Clone, Copy)]
 pub struct HelpTopic {
@@ -87,19 +87,20 @@ pub const ONBOARDING_STEPS: &[OnboardingStep] = &[
     },
     OnboardingStep {
         route: "switching",
-        eyebrow: "BEYOND PHOTOSHOP · MACROS, SMART LAYERS & .PHOTATO-KIT",
-        title: "Automate, sync with Photato & stay protected",
-        body: "Export recorded workflows with one click to .jsx, Python, or curl, edit Non-Destructive RAW & Local AI Smart Layers, and sync presets, brushes, shortcuts, actions, and LUTs with Photato via portable .photato-kit packages.",
+        eyebrow: "BEYOND PHOTOSHOP · FLOWCHART BUILDER, SMART LAYERS & .PHOTATO-KIT",
+        title: "Visual Workflow Flowcharts, Sync & Protection",
+        body: "Open Window > Workflow Flowchart... to build visual actions with connected nodes, live Variables, toggle-able Top-3 Smart Path Suggestions, and a first-time Animated Walkthrough that runs a real workflow right on your image.",
         instructions: &[
-            "Use File > Export > Copy Workflow Script (.jsx / Python / curl) to turn live edits into runnable scripts, store editable RAW & AI Mask Smart Layer recipes without mutating source pixels, and move your workspace seamlessly between Russet and Photato using portable .photato-kit files.",
-            "Signed with Apple Developer ID hardened runtime, paired with a toggle-able (SemVer, Build) GitHub updater, automatic What's New release notes, one-click Help > Copy Diagnostics Bundle (zero pixel data), and automatic Restore Unsaved Documents crash recovery.",
+            "Open Window > Workflow Flowchart... to compose repeatable node-based workflows with live Variables and toggle-able Top-3 Smart Path Suggestions whenever you select an Output or Input flow port. On your first try, Russet offers a quick Animated Walkthrough that builds and runs a real workflow live on your image.",
+            "Export workflows with one click to .jsx, Python, or curl, edit Non-Destructive RAW & Local AI Smart Layers, sync workspaces and brushes with Photato via portable .photato-kit files, and stay protected with Apple Developer ID signing, automatic What's New notes, zero-pixel Diagnostics, and Crash Recovery.",
         ],
         shortcuts: &[
+            ("Window>Flow", "Flowchart"),
             ("File>Export", ".jsx / Py / curl"),
             (".photato-kit", "Cross-App Sync"),
             ("Help", "What's New / Diag"),
         ],
-        help_topic_id: "workflow-macro-export",
+        help_topic_id: "workflow-flowchart",
     },
     OnboardingStep {
         route: "beginner",
@@ -441,9 +442,34 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
             "UX highlights in v1.0.1: double-line Layers drag-reordering, Shift multi-select Move with 3-plane GPU preview cache, 1-click Align To: Canvas, interactive 8-point Crop handles with straighten & aspect presets, translucent cross-doc drag ghosts, and tablet stylus pressure/tilt/barrel rotation.",
         ],
     },
+    HelpTopic {
+        id: "workflow-flowchart",
+        category: "Automation & AI",
+        title: "Visual Workflow Flowchart Builder & Top-3 Smart Path Suggestions",
+        keywords: "flowchart workflow node graph builder smart suggestions top 3 variable animated walkthrough action jsx automation",
+        shortcut: "",
+        menu_path: "Window > Workflow Flowchart…",
+        steps: &[
+            "Choose Window > Workflow Flowchart… to open the interactive visual action builder. Add nodes (+ Variable, + Blur, + Contrast, + Color, + Output) and click an Output port followed by an Input port to draw smooth cubic Bezier flow wires.",
+            "Whenever you select an Output or Input flow port, Russet intelligently suggests the Top 3 most likely downstream or upstream paths with confidence percentages and reasons. Click any suggestion to spawn and auto-wire it, or toggle 'Smart Suggestions (Top 3)' off anytime.",
+            "Wire live editable Variable nodes (such as contrast_boost) into downstream adjustments or filters to drive parameters dynamically. On your first visit, Russet suggests a quick Animated Walkthrough that builds a full workflow with a live variable and runs it directly on your image for a real, undoable pixel edit.",
+            "Click Run Flow to execute the flowchart live on your active layer (single-step Undo with Cmd/Ctrl+Z), or click Copy .jsx to copy runnable ExtendScript to your clipboard.",
+        ],
+    },
 ];
 
 pub const WORKFLOW_LESSONS: &[WorkflowLesson] = &[
+    WorkflowLesson {
+        id: "build-workflow-flowchart",
+        title: "Build a Visual Workflow Flowchart with Live Variables",
+        context: "Automation",
+        goal: "Compose a node-based workflow using Top-3 Smart Path Suggestions and a live Variable, then run it on your image.",
+        steps: &[
+            "Open Window > Workflow Flowchart… and accept Play Animated Walkthrough on your first visit (or click Walkthrough anytime).",
+            "Click any node's OUT or IN port to inspect the Top 3 Smart Path Suggestions (toggleable off anytime in the toolbar), or adjust the live contrast_boost Variable slider.",
+            "Click Run Flow to transform the active canvas in a single undoable step (Cmd/Ctrl+Z), or click Copy .jsx to export ExtendScript.",
+        ],
+    },
     WorkflowLesson {
         id: "first-retouch",
         title: "Non-Destructive Retouch & Color Grade",

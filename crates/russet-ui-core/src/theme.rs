@@ -116,6 +116,12 @@ pub struct MenuBarPrefs {
     /// When `false` (default), What's New appears automatically after fresh install or update.
     #[serde(default)]
     pub suppress_whats_new: bool,
+    /// When `true` (default), Workflow Flowchart suggests the Top 3 most likely next/previous paths.
+    #[serde(default = "default_true")]
+    pub flowchart_smart_suggestions: bool,
+    /// Becomes `true` after the user sees or dismisses the first-time Flowchart walkthrough prompt.
+    #[serde(default)]
+    pub flowchart_walkthrough_seen: bool,
 }
 
 impl Default for MenuBarPrefs {
@@ -136,6 +142,8 @@ impl Default for MenuBarPrefs {
                 window_frame: None,
                 whats_new_last_seen_build: None,
                 suppress_whats_new: false,
+                flowchart_smart_suggestions: true,
+                flowchart_walkthrough_seen: false,
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -154,6 +162,8 @@ impl Default for MenuBarPrefs {
                 window_frame: None,
                 whats_new_last_seen_build: None,
                 suppress_whats_new: false,
+                flowchart_smart_suggestions: true,
+                flowchart_walkthrough_seen: false,
             }
         }
     }

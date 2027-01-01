@@ -651,6 +651,7 @@ pub enum DialogKind {
     HelpCenter,
     WhatsNew,
     WorkflowGuide,
+    WorkflowFlowchart,
     WelcomeTour,
     ScriptConsole,
     PluginManager,
@@ -754,6 +755,7 @@ impl DialogKind {
         Self::HelpCenter,
         Self::WhatsNew,
         Self::WorkflowGuide,
+        Self::WorkflowFlowchart,
         Self::WelcomeTour,
         Self::ScriptConsole,
         Self::PluginManager,
@@ -1984,6 +1986,23 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 },
             ],
         },
+        DialogKind::WorkflowFlowchart => DialogSpec {
+            kind,
+            title: "Workflow Flowchart Builder",
+            ok_label: "Run Flow",
+            width: 1040.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::InfoText {
+                    text: "Build visual actions with connected nodes, live Variables, and Top-3 Smart Path Suggestions.",
+                },
+                DialogControl::Toggle {
+                    key: "smart_suggestions",
+                    label: "Top-3 Smart Path Suggestions",
+                    default: true,
+                },
+            ],
+        },
         DialogKind::WhatsNew => DialogSpec {
             kind,
             title: "What's New in Russet",
@@ -1992,26 +2011,26 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: false,
             controls: vec![
                 DialogControl::InfoText {
-                    text: "LATEST BUILD: Russet v1.0.1 (Build 1108)",
+                    text: "LATEST BUILD: Russet v1.0.2 (Build 1109)",
                 },
                 DialogControl::InfoText {
-                    text: "• What's New dialog automatically shown after fresh install or update (with Previous Build notes and 'Don't show this again').",
+                    text: "• Visual Workflow Flowchart Builder (Window > Workflow Flowchart...): Compose node graphs with live Variables and smooth Bezier wires.",
                 },
                 DialogControl::InfoText {
-                    text: "• Layers panel double horizontal insertion line for drag-reordering, Shift multi-select Move preservation, and 1-click Align To: Canvas pill.",
+                    text: "• Toggle-able Top-3 Smart Path Suggestions: Select any Output/Input port for the 3 most likely next/previous paths with confidence scores.",
                 },
                 DialogControl::InfoText {
-                    text: "• Interactive 8-point Crop Tool handles, drag-to-reposition, straighten rotate, and aspect ratio presets (1:1, 4:5, 16:9, Original).",
+                    text: "• First-Time Animated Walkthrough: Builds a live workflow with Variable `contrast_boost = 42` and executes it on your canvas for a real pixel edit.",
                 },
                 DialogControl::InfoText {
-                    text: "• Cross-document Move drag ghost + drop highlight, stylus pressure/tilt/rotation, Workflow Macro export, RAW/AI Smart Layers, and .photato-kit sync.",
+                    text: "• One-click .jsx export from any flowchart plus hardened GitHub Releases auto-update with verified Apple Developer ID swap.",
                 },
                 DialogControl::Separator,
                 DialogControl::InfoText {
-                    text: "PREVIOUS BUILD: Russet v1.0.0 (Build 1107)",
+                    text: "PREVIOUS BUILD: Russet v1.0.1 (Build 1108)",
                 },
                 DialogControl::InfoText {
-                    text: "• Full-screen launch with frame persistence, Settings zero-jump across categories + auto-save, Crop Shift crosshair + Enter commit.",
+                    text: "• Automatic What's New dialog, double-line Layers drag-reordering, Shift multi-select Move, 1-click Align To: Canvas, and 8-point Crop handles.",
                 },
                 DialogControl::InfoText {
                     text: "• Background floating image canvas click-to-front, Cmd-~ / Cmd-` window rotation, tightened dock zone, and zero-duplicate floating moves.",

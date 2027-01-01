@@ -510,6 +510,16 @@ pub struct RussetSession {
     clone_offset: Option<Vec2>,
     panels_hidden_by_tab: Option<(bool, bool, bool)>,
     opacity_key_buf: Option<(u8, Instant)>,
+    // Interactive Workflow Flowchart Builder state
+    pub flowchart: crate::flowchart::WorkflowFlowchartGraph,
+    pub flowchart_selected_port: Option<crate::flowchart::FlowPortSelection>,
+    pub flowchart_selected_node: Option<u64>,
+    pub flowchart_walkthrough_stage: Option<usize>,
+    pub flowchart_walkthrough_last_tick: Option<Instant>,
+    pub flowchart_caption: Option<String>,
+    pub flowchart_status: String,
+    pub flowchart_completed_nodes: HashSet<u64>,
+    pub flowchart_revision: u64,
 }
 
 /// Crop tool aspect-ratio presets exposed in the Crop options bar.
@@ -830,6 +840,20 @@ impl RussetSession {
             clone_offset: None,
             panels_hidden_by_tab: None,
             opacity_key_buf: None,
+            flowchart: {
+                crate::flowchart::WorkflowFlowchartGraph::starter()
+            },
+            flowchart_selected_port: Some(crate::flowchart::FlowPortSelection {
+                node_id: 1,
+                is_output: true,
+            }),
+            flowchart_selected_node: Some(1),
+            flowchart_walkthrough_stage: None,
+            flowchart_walkthrough_last_tick: None,
+            flowchart_caption: None,
+            flowchart_status: "Select any Output or Input port to see the Top 3 smartest paths, or click Run Flow.".into(),
+            flowchart_completed_nodes: HashSet::new(),
+            flowchart_revision: 1,
         }
     }
 
@@ -2402,5 +2426,303 @@ impl RussetSession {
             _ => {}
         }
         false
+    }
+
+    // --- Interactive Workflow Flowchart Builder Controller ---
+
+    /// Ensures a vivid demo document exists so the Animated Walkthrough or Run Flow always
+    /// demonstrates a real, visible pixel transformation on screen.
+    pub fn ensure_flowchart_demo_document(&mut self) {
+        if !self.tabs.is_empty() {
+            return;
+        }
+        let w = 960u32;
+        let h = 640u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let fy = y as f32 / h as f32;
+            for x in 0..w {
+                let fx = x as f32 / w as f32;
+                // Muted twilight gradient sky -> warm horizon -> deep slate mountain silhouette
+                let mut r = 38.0 + 135.0 * (1.0 - fy).powf(0.8) * (0.4 + 0.6 * fx);
+                let mut g = 48.0 + 92.0 * (1.0 - fy) + 34.0 * (fx * std::f32::consts::PI).sin();
+                let mut b = 82.0 + 96.0 * (1.0 - fy * 0.7);
+                // Soft glowing sun disc near upper-right third
+                let dx = (fx - 0.68) * (w as f32 / h as f32);
+                let dy = fy - 0.34;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < 0.22 {
+                    let glow = ((0.22 - dist) / 0.22).powf(1.5);
+                    r += 110.0 * glow;
+                    g += 88.0 * glow;
+                    b += 45.0 * glow;
+                }
+                // Layered mountain ridges
+                let ridge1 = 0.56 + 0.08 * (fx * 7.5).sin() + 0.04 * (fx * 19.0).cos();
+                let ridge2 = 0.68 + 0.06 * (fx * 5.2 + 1.2).cos() + 0.03 * (fx * 14.0).sin();
+                if fy > ridge2 {
+                    r *= 0.32;
+                    g *= 0.36;
+                    b *= 0.44;
+                } else if fy > ridge1 {
+                    r *= 0.52;
+                    g *= 0.54;
+                    b *= 0.64;
+                }
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx] = r.clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        if let Ok(surf) = Surface::from_rgba8(w, h, rgba) {
+            let mut doc = Document::new("Flowchart Studio Sample", w, h);
+            doc.depth = PixelDepth::U8;
+            doc.engine_mode = self.engine_mode;
+            let lid = doc.add_raster_layer("Background", surf, None);
+            doc.active_layer_id = Some(lid);
+            let mut tab = DocTab::from_document(doc, None);
+            tab.floating = !self.open_as_tabs;
+            self.tabs.push(tab);
+            self.active_tab = self.tabs.len() - 1;
+            self.show_home_screen = false;
+        }
+    }
+
+    pub fn flowchart_current_suggestions(&self) -> Vec<crate::flowchart::FlowPathSuggestion> {
+        if !self.menu_prefs.flowchart_smart_suggestions {
+            return Vec::new();
+        }
+        let Some(port) = self.flowchart_selected_port else {
+            return Vec::new();
+        };
+        crate::flowchart::FlowchartSuggester::top_three(port, &self.flowchart)
+    }
+
+    pub fn flowchart_select_port(&mut self, port: crate::flowchart::FlowPortSelection) {
+        if let Some(prev) = self.flowchart_selected_port {
+            if prev.node_id != port.node_id && prev.is_output != port.is_output {
+                let (from, to) = if prev.is_output {
+                    (prev.node_id, port.node_id)
+                } else {
+                    (port.node_id, prev.node_id)
+                };
+                if self.flowchart.connect(from, to, None) {
+                    self.flowchart_status = "Connected flow wire.".into();
+                    self.flowchart_selected_port = Some(crate::flowchart::FlowPortSelection {
+                        node_id: to,
+                        is_output: true,
+                    });
+                    self.flowchart_selected_node = Some(to);
+                    self.flowchart_revision += 1;
+                    return;
+                }
+            }
+        }
+        self.flowchart_selected_port = Some(port);
+        self.flowchart_selected_node = Some(port.node_id);
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_apply_suggestion(&mut self, idx: usize) {
+        let suggestions = self.flowchart_current_suggestions();
+        let Some(s) = suggestions.get(idx).cloned() else {
+            return;
+        };
+        let Some(anchor) = self.flowchart_selected_port else {
+            return;
+        };
+        if let Some(created_id) = self.flowchart.apply_suggestion(&s, anchor) {
+            self.flowchart_selected_node = Some(created_id);
+            if s.kind.has_output_port() {
+                self.flowchart_selected_port = Some(crate::flowchart::FlowPortSelection {
+                    node_id: created_id,
+                    is_output: true,
+                });
+            } else {
+                self.flowchart_selected_port = None;
+            }
+            self.flowchart_status = format!("Added {} ({}% match).", s.title, s.confidence_pct);
+            self.flowchart_revision += 1;
+        }
+    }
+
+    pub fn flowchart_add_node(&mut self, kind: crate::flowchart::FlowNodeKind) {
+        let count = self.flowchart.nodes.len();
+        let x = 40.0 + ((count as f64 * 160.0) % 520.0);
+        let y = 50.0 + ((count % 3) as f64 * 90.0);
+        let id = self.flowchart.add_node(kind, None, x, y, None, None, None);
+        self.flowchart_selected_node = Some(id);
+        if kind.has_output_port() {
+            self.flowchart_selected_port = Some(crate::flowchart::FlowPortSelection {
+                node_id: id,
+                is_output: true,
+            });
+        }
+        self.flowchart_status = format!("Added {} node.", kind.default_title());
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_remove_selected_node(&mut self) {
+        if let Some(id) = self.flowchart_selected_node {
+            if self
+                .flowchart
+                .node(id)
+                .is_some_and(|n| n.kind != crate::flowchart::FlowNodeKind::ActiveImage)
+            {
+                self.flowchart.remove_node(id);
+                self.flowchart_selected_node = None;
+                self.flowchart_selected_port = None;
+                self.flowchart_status = "Removed selected node.".into();
+                self.flowchart_revision += 1;
+            }
+        }
+    }
+
+    pub fn flowchart_set_variable_value(&mut self, node_id: u64, value: f64) {
+        if let Some(node) = self.flowchart.node_mut(node_id) {
+            if node.kind == crate::flowchart::FlowNodeKind::Variable {
+                node.variable_value = Some(value);
+                self.flowchart_revision += 1;
+            }
+        }
+    }
+
+    pub fn flowchart_toggle_suggestions(&mut self, enabled: bool) {
+        self.menu_prefs.flowchart_smart_suggestions = enabled;
+        #[cfg(not(test))]
+        self.menu_prefs.save();
+        self.flowchart_status = if enabled {
+            "Top-3 Smart Path Suggestions enabled.".into()
+        } else {
+            "Top-3 Smart Path Suggestions turned off.".into()
+        };
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_dismiss_walkthrough_prompt(&mut self) {
+        self.menu_prefs.flowchart_walkthrough_seen = true;
+        #[cfg(not(test))]
+        self.menu_prefs.save();
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_start_walkthrough(&mut self) {
+        self.menu_prefs.flowchart_walkthrough_seen = true;
+        #[cfg(not(test))]
+        self.menu_prefs.save();
+        self.ensure_flowchart_demo_document();
+        self.flowchart_completed_nodes.clear();
+        let (g, caption, port) =
+            crate::flowchart::WorkflowFlowchartGraph::walkthrough_stage_graph(0);
+        self.flowchart = g;
+        self.flowchart_selected_port = port;
+        self.flowchart_selected_node = port.map(|p| p.node_id);
+        self.flowchart_caption = Some(caption.to_string());
+        self.flowchart_status = caption.to_string();
+        self.flowchart_walkthrough_stage = Some(0);
+        self.flowchart_walkthrough_last_tick = Some(Instant::now());
+        self.flowchart_revision += 1;
+    }
+
+    /// Advances the animated walkthrough every ~0.85s and executes the final workflow LIVE on
+    /// the active document at Step 6/6.
+    pub fn flowchart_tick_walkthrough(&mut self) -> Option<UpdateHints> {
+        let stage = self.flowchart_walkthrough_stage?;
+        let last = self.flowchart_walkthrough_last_tick?;
+        if last.elapsed().as_millis() < 850 {
+            return None;
+        }
+        let next = stage + 1;
+        if next <= 5 {
+            let (g, caption, port) =
+                crate::flowchart::WorkflowFlowchartGraph::walkthrough_stage_graph(next);
+            self.flowchart = g;
+            self.flowchart_selected_port = port;
+            self.flowchart_selected_node = port.map(|p| p.node_id);
+            self.flowchart_caption = Some(caption.to_string());
+            self.flowchart_status = caption.to_string();
+            self.flowchart_walkthrough_stage = Some(next);
+            self.flowchart_walkthrough_last_tick = Some(Instant::now());
+            self.flowchart_revision += 1;
+
+            if next == 5 {
+                // Execute the completed flowchart LIVE on the active canvas!
+                match self.run_flowchart_on_active() {
+                    Ok(report) => {
+                        self.flowchart_caption =
+                            Some(format!("Walkthrough complete! {}", report.summary));
+                    }
+                    Err(e) => {
+                        self.flowchart_caption = Some(format!("Walkthrough error: {e}"));
+                    }
+                }
+                self.flowchart_walkthrough_stage = None;
+                self.flowchart_walkthrough_last_tick = None;
+                return Some(UpdateHints::all());
+            }
+            return Some(UpdateHints {
+                sync_dialogs: true,
+                ..Default::default()
+            });
+        }
+        self.flowchart_walkthrough_stage = None;
+        self.flowchart_walkthrough_last_tick = None;
+        None
+    }
+
+    pub fn flowchart_export_jsx(&mut self) -> String {
+        let jsx = self
+            .flowchart
+            .to_macro_recorder()
+            .export_extendscript("Russet");
+        self.pending_text_clipboard = Some(jsx.clone());
+        self.flowchart_status = "Copied runnable ExtendScript (.jsx) to clipboard.".into();
+        self.status_message = self.flowchart_status.clone();
+        self.flowchart_revision += 1;
+        jsx
+    }
+
+    pub fn run_flowchart_on_active(
+        &mut self,
+    ) -> Result<crate::flowchart::FlowchartExecutionReport, String> {
+        self.ensure_flowchart_demo_document();
+        let tab = self
+            .tabs
+            .get_mut(self.active_tab)
+            .ok_or_else(|| "No active document open.".to_string())?;
+        let layer_id = tab
+            .doc
+            .active_layer_id
+            .or_else(|| tab.doc.layers.first().map(|l| l.id))
+            .ok_or_else(|| "Active document has no layers.".to_string())?;
+        let source_surface = {
+            let layer = tab
+                .doc
+                .layer(layer_id)
+                .ok_or_else(|| "Selected layer not found.".to_string())?;
+            match &layer.content {
+                LayerContent::Raster(s) => (**s).clone(),
+                LayerContent::PagedRaster(p) => p
+                    .to_dense()
+                    .map_err(|e| format!("Failed to read paged layer: {e}"))?,
+                _ => return Err("Select a raster layer to run the flowchart.".into()),
+            }
+        };
+
+        let (result_surface, report) =
+            crate::flowchart::FlowchartExecutor::execute(&self.flowchart, &source_surface)?;
+        let label = format!("Workflow Flowchart: {}", self.flowchart.name);
+        if let Some(layer) = tab.doc.layer_mut(layer_id) {
+            layer.content = LayerContent::Raster(Arc::new(result_surface));
+        }
+        tab.commit_state(label);
+
+        self.flowchart_completed_nodes = report.executed_node_ids.iter().copied().collect();
+        self.flowchart_status = report.summary.clone();
+        self.status_message = format!("Flowchart applied: {}", report.summary);
+        self.flowchart_revision += 1;
+        Ok(report)
     }
 }

@@ -118,6 +118,9 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "ps.help.what_s_new" => {
             return open_dlg(session, DialogKind::WhatsNew);
         }
+        "window.workflow_flowchart" => {
+            return open_dlg(session, DialogKind::WorkflowFlowchart);
+        }
         "ps.help.copy_diagnostics" => {
             let bundle = crate::diagnostics::build_diagnostics_bundle(session);
             session.pending_text_clipboard = Some(bundle);

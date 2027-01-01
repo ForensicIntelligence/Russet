@@ -1975,6 +1975,7 @@ pub fn build_full_menu_tree() -> Vec<MenuNode> {
                 ),
                 MenuNode::Separator,
                 MenuNode::item("window.actions", "Actions", ""),
+                MenuNode::item("window.workflow_flowchart", "Workflow Flowchart…", ""),
                 MenuNode::item("window.adjustments", "Adjustments", ""),
                 MenuNode::item("window.brush_settings", "Brush Settings", ""),
                 MenuNode::item("ps.window.brushes", "Brushes", ""),

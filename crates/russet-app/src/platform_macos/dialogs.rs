@@ -8,7 +8,7 @@ use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, AnyThread, DeclaredClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
-    NSBezelStyle, NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSColorWell,
+    NSBezelStyle, NSBezierPath, NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSColorWell,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventType, NSFont, NSImage,
     NSImageScaling, NSImageView, NSPanel, NSPopUpButton, NSScrollView, NSSlider, NSTextAlignment,
     NSTextField, NSView, NSWindow, NSWindowStyleMask,
@@ -17,7 +17,8 @@ use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSStri
 
 use russet_ui_core::{
     build_full_menu_tree, ActiveDialogState, ActiveTool, ControlValue, DialogControl, DialogKind,
-    InteractiveCanvasKind, MenuNode, SpectrumDark, ONBOARDING_STEPS, SETTINGS_CATEGORIES,
+    FlowNodeKind, InteractiveCanvasKind, MenuNode, RussetSession, SpectrumDark, ONBOARDING_STEPS,
+    SETTINGS_CATEGORIES,
 };
 
 use super::canvas_view::draw_rgba8_surface;
@@ -451,7 +452,77 @@ pub struct NativeDialogPanel {
     pub shortcuts_scope: usize,
     pub tour_route: usize,
     pub tour_step: usize,
+    pub flowchart_rev: u64,
 }
+
+pub struct FlowchartCanvasIvars {
+    pub wires: Vec<(f64, f64, f64, f64, bool)>, // (x0, y0, x1, y1, is_variable)
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RussetFlowchartWiresView"]
+    #[ivars = FlowchartCanvasIvars]
+    pub struct RussetFlowchartWiresView;
+
+    impl RussetFlowchartWiresView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let bounds = self.bounds();
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.075, 0.11, 1.0).setFill();
+            NSBezierPath::fillRect(bounds);
+
+            // Subtle dot grid
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.09).setFill();
+            let mut y = 20.0;
+            while y < bounds.size.height {
+                let mut x = 20.0;
+                while x < bounds.size.width {
+                    NSBezierPath::fillRect(NSRect::new(NSPoint::new(x, y), NSSize::new(1.5, 1.5)));
+                    x += 28.0;
+                }
+                y += 28.0;
+            }
+
+            // Smooth cubic Bezier wires
+            for &(x0, y0, x1, y1, is_var) in &self.ivars().wires {
+                let p = NSBezierPath::bezierPath();
+                p.moveToPoint(NSPoint::new(x0, y0));
+                let ctrl = ((x1 - x0).abs() * 0.45).max(52.0);
+                p.curveToPoint_controlPoint1_controlPoint2(
+                    NSPoint::new(x1, y1),
+                    NSPoint::new(x0 + ctrl, y0),
+                    NSPoint::new(x1 - ctrl, y1),
+                );
+                p.setLineWidth(if is_var { 2.4 } else { 2.6 });
+                if is_var {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.74, 0.22, 0.92).setStroke();
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.28, 0.72, 1.0, 0.92).setStroke();
+                }
+                p.stroke();
+
+                // Small arrow dot at destination
+                let dot = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(x1 - 3.5, y1 - 3.5),
+                    NSSize::new(7.0, 7.0),
+                ));
+                if is_var {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.74, 0.22, 1.0).setFill();
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.28, 0.72, 1.0, 1.0).setFill();
+                }
+                dot.fill();
+            }
+        }
+    }
+);
 
 fn make_flipped(mtm: MainThreadMarker, frame: NSRect) -> Retained<RussetFlippedView> {
     let this = mtm.alloc::<RussetFlippedView>().set_ivars(FlippedViewIvars);
@@ -815,6 +886,7 @@ fn build_keyboard_shortcuts_studio(
         shortcuts_scope: scope,
         tour_route: 0,
         tour_step: 0,
+        flowchart_rev: 0,
     }
 }
 
@@ -1234,6 +1306,7 @@ fn build_settings_studio(
         shortcuts_scope: 0,
         tour_route: 0,
         tour_step: 0,
+        flowchart_rev: 0,
     }
 }
 
@@ -2021,6 +2094,7 @@ fn build_welcome_tour_studio(
         shortcuts_scope: 0,
         tour_route,
         tour_step,
+        flowchart_rev: 0,
     }
 }
 
@@ -2171,30 +2245,29 @@ fn build_whats_new_studio(
     };
 
     let current_bullets = [
-        "• What's New dialog automatically opens after fresh install or update, with a Previous Build section and optional 'Don't show this again'.",
-        "• Layers panel double horizontal insertion line for drag-reordering, Shift multi-select Move preservation, and 1-click Align To: Canvas pill.",
-        "• Interactive 8-point Crop Tool handles, drag-to-reposition, straighten rotate, and aspect-ratio presets (1:1, 4:5, 16:9, Original).",
-        "• Cross-document drag ghost + blue drop border, stylus pressure/tilt/rotation, Workflow Macro export, RAW/AI Smart Layers & .photato-kit sync.",
-        "• Apple Developer ID signing + updater (SemVer, Build) detection + Help > Copy Diagnostics Bundle & Crash Recovery banner.",
+        "• Visual Workflow Flowchart Builder (Window > Workflow Flowchart…): Build repeatable node workflows with smooth Bezier wires and live editable Variable nodes.",
+        "• Toggle-able Top-3 Smart Path Suggestions: Selecting any Output or Input port surfaces the 3 most likely next/upstream paths with confidence scores; toggle off anytime.",
+        "• First-Time Animated Walkthrough: Prompts on first open to animate a full workflow with Variable `contrast_boost = 42` and run it live on your image.",
+        "• One-Click Script Export & Hardened Auto-Updater: Export flowcharts directly to .jsx / Python / curl, with verified GitHub Releases self-update.",
     ];
     let prev_bullets = [
-        "• Full-screen launch across ultrawide displays with persisted window geometry, plus zero-jump Settings across categories with auto-save.",
-        "• Background floating image canvas click-to-front, Cmd-~ / Cmd-` floating window rotation, tightened dock zone, and zero-duplicate Move.",
-        "• Crop Tool Shift crosshair cursor + Enter/double-click commit, plus VRAM-resident Metal / DX12 / Vulkan batch acceleration.",
+        "• Automatic What's New dialog, Apple Developer ID signing, double-line Layers drag-reordering, Shift multi-select Move, and 1-click Align To: Canvas.",
+        "• Interactive 8-point Crop Tool handles, straighten rotate, aspect presets (1:1, 4:5, 16:9, Original), and translucent cross-document Move drag ghost.",
+        "• Stylus pressure/tilt/barrel rotation, 3-plane GPU Move cache, Workflow Macro export, RAW/AI Smart Layers, .photato-kit sync, Diagnostics & Crash Recovery.",
     ];
     add_card(
         6.0,
-        232.0,
+        204.0,
         "LATEST BUILD",
-        "Russet v1.0.1 (Build 1108)",
+        "Russet v1.0.2 (Build 1109)",
         &current_bullets,
         true,
     );
     add_card(
-        250.0,
+        222.0,
         162.0,
         "PREVIOUS BUILD",
-        "Russet v1.0.0 (Build 1107)",
+        "Russet v1.0.1 (Build 1108)",
         &prev_bullets,
         false,
     );
@@ -2263,6 +2336,660 @@ fn build_whats_new_studio(
         shortcuts_scope: 0,
         tour_route: 0,
         tour_step: 0,
+        flowchart_rev: 0,
+    }
+}
+
+fn build_workflow_flowchart_studio(
+    mtm: MainThreadMarker,
+    parent: &NSWindow,
+    session: &RussetSession,
+    dlg: &ActiveDialogState,
+    target: &MacActionTarget,
+) -> NativeDialogPanel {
+    let width = 1080.0;
+    let height = 640.0;
+    let (panel, content) =
+        create_base_dialog_panel(mtm, parent, "Workflow Flowchart Builder", width, height);
+    panel.setHidesOnDeactivate(false);
+    // Position Flowchart Builder cleanly to the lower-right of the main workspace so the live
+    // document canvas stays visible alongside the flowchart as edits run!
+    let pf = parent.frame();
+    let fx = (pf.origin.x + pf.size.width - width - 36.0).max(pf.origin.x + 24.0);
+    let fy = (pf.origin.y + 40.0).max(pf.origin.y + (pf.size.height - height) * 0.35);
+    panel.setFrameOrigin(NSPoint::new(fx, fy));
+
+    // ── Top Toolbar (y = height - 48 .. height) ──
+    let tb_bg = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, height - 48.0), NSSize::new(width, 48.0)),
+    );
+    tb_bg.setBoxType(NSBoxType::Custom);
+    tb_bg.setBorderWidth(0.0);
+    tb_bg.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.10, 0.12, 0.165, 1.0,
+    ));
+    content.addSubview(&tb_bg);
+
+    let title_lbl = make_label(
+        mtm,
+        "Workflow Flowchart",
+        NSRect::new(NSPoint::new(14.0, height - 34.0), NSSize::new(150.0, 20.0)),
+        13.5,
+        true,
+    );
+    content.addSubview(&title_lbl);
+
+    // Quick-add node buttons
+    let quick_nodes: &[(&str, isize)] = &[
+        ("+ Variable", 1),
+        ("+ Blur", 3),
+        ("+ Contrast", 4),
+        ("+ Color", 5),
+        ("+ Output", 12),
+    ];
+    let mut bx = 166.0;
+    for &(lbl, tag) in quick_nodes {
+        let bw = 74.0;
+        let btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(bx, height - 37.0), NSSize::new(bw, 26.0)),
+        );
+        btn.setBezelStyle(NSBezelStyle::Push);
+        btn.setTitle(&NSString::from_str(lbl));
+        btn.setTag(tag);
+        unsafe {
+            btn.setTarget(Some(target));
+            btn.setAction(Some(sel!(flowchartAddNode:)));
+        }
+        content.addSubview(&btn);
+        bx += bw + 4.0;
+    }
+
+    // Smart Suggestions toggle
+    let sug_cb = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(560.0, height - 34.0), NSSize::new(204.0, 20.0)),
+    );
+    sug_cb.setButtonType(NSButtonType::Switch);
+    sug_cb.setTitle(&NSString::from_str("Smart Suggestions (Top 3)"));
+    sug_cb.setState(if session.menu_prefs.flowchart_smart_suggestions {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    unsafe {
+        sug_cb.setTarget(Some(target));
+        sug_cb.setAction(Some(sel!(flowchartToggleSuggestions:)));
+    }
+    content.addSubview(&sug_cb);
+
+    // Walkthrough replay button
+    let wt_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(770.0, height - 37.0), NSSize::new(98.0, 26.0)),
+    );
+    wt_btn.setBezelStyle(NSBezelStyle::Push);
+    wt_btn.setTitle(&NSString::from_str("Walkthrough"));
+    unsafe {
+        wt_btn.setTarget(Some(target));
+        wt_btn.setAction(Some(sel!(flowchartPlayWalkthrough:)));
+    }
+    content.addSubview(&wt_btn);
+
+    // Copy .jsx button
+    let jsx_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(874.0, height - 37.0), NSSize::new(88.0, 26.0)),
+    );
+    jsx_btn.setBezelStyle(NSBezelStyle::Push);
+    jsx_btn.setTitle(&NSString::from_str("Copy .jsx"));
+    unsafe {
+        jsx_btn.setTarget(Some(target));
+        jsx_btn.setAction(Some(sel!(flowchartCopyJsx:)));
+    }
+    content.addSubview(&jsx_btn);
+
+    // Primary Run Flow button
+    let run_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(968.0, height - 37.0), NSSize::new(98.0, 26.0)),
+    );
+    run_btn.setBezelStyle(NSBezelStyle::Push);
+    run_btn.setTitle(&NSString::from_str("Run Flow"));
+    run_btn.setKeyEquivalent(&NSString::from_str("\r"));
+    unsafe {
+        run_btn.setTarget(Some(target));
+        run_btn.setAction(Some(sel!(flowchartRunFlow:)));
+    }
+    content.addSubview(&run_btn);
+
+    // ── Optional First-Time Animated Walkthrough Prompt OR Live Caption Banner ──
+    let mut top_body = height - 48.0;
+    if !session.menu_prefs.flowchart_walkthrough_seen {
+        let bh = 54.0;
+        let banner = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, top_body - bh), NSSize::new(width, bh)),
+        );
+        banner.setBoxType(NSBoxType::Custom);
+        banner.setBorderWidth(0.0);
+        banner.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.13, 0.24, 0.42, 1.0,
+        ));
+        content.addSubview(&banner);
+
+        let b_title = make_label(
+            mtm,
+            "New to Workflow Flowchart? Try the Quick Animated Walkthrough",
+            NSRect::new(
+                NSPoint::new(16.0, top_body - 24.0),
+                NSSize::new(660.0, 18.0),
+            ),
+            12.5,
+            true,
+        );
+        content.addSubview(&b_title);
+
+        let b_sub = make_label(
+            mtm,
+            "Watch Russet build a complete action with a live Variable (`contrast_boost`), wire Smart Suggestions, and run it live on your image.",
+            NSRect::new(NSPoint::new(16.0, top_body - 44.0), NSSize::new(720.0, 16.0)),
+            11.0,
+            false,
+        );
+        b_sub.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.84, 0.90, 0.98, 1.0,
+        )));
+        content.addSubview(&b_sub);
+
+        let play_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(width - 266.0, top_body - 40.0),
+                NSSize::new(186.0, 26.0),
+            ),
+        );
+        play_btn.setBezelStyle(NSBezelStyle::Push);
+        play_btn.setTitle(&NSString::from_str("Play Animated Walkthrough"));
+        unsafe {
+            play_btn.setTarget(Some(target));
+            play_btn.setAction(Some(sel!(flowchartPlayWalkthrough:)));
+        }
+        content.addSubview(&play_btn);
+
+        let skip_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(width - 74.0, top_body - 40.0),
+                NSSize::new(60.0, 26.0),
+            ),
+        );
+        skip_btn.setBezelStyle(NSBezelStyle::Push);
+        skip_btn.setTitle(&NSString::from_str("Skip"));
+        unsafe {
+            skip_btn.setTarget(Some(target));
+            skip_btn.setAction(Some(sel!(flowchartSkipWalkthrough:)));
+        }
+        content.addSubview(&skip_btn);
+
+        top_body -= bh;
+    } else if let Some(cap) = session.flowchart_caption.as_deref() {
+        let bh = 32.0;
+        let banner = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, top_body - bh), NSSize::new(width, bh)),
+        );
+        banner.setBoxType(NSBoxType::Custom);
+        banner.setBorderWidth(0.0);
+        banner.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.12, 0.22, 0.36, 1.0,
+        ));
+        content.addSubview(&banner);
+
+        let cap_lbl = make_label(
+            mtm,
+            cap,
+            NSRect::new(
+                NSPoint::new(16.0, top_body - 24.0),
+                NSSize::new(width - 32.0, 18.0),
+            ),
+            11.5,
+            true,
+        );
+        content.addSubview(&cap_lbl);
+        top_body -= bh;
+    }
+
+    // ── Bottom Status Bar (height 30px) ──
+    let status_h = 30.0;
+    let sb = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, status_h)),
+    );
+    sb.setBoxType(NSBoxType::Custom);
+    sb.setBorderWidth(0.0);
+    sb.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.09, 0.105, 0.14, 1.0,
+    ));
+    content.addSubview(&sb);
+
+    let status_lbl = make_label(
+        mtm,
+        &session.flowchart_status,
+        NSRect::new(NSPoint::new(14.0, 6.0), NSSize::new(width - 28.0, 18.0)),
+        11.0,
+        false,
+    );
+    status_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.74, 0.80, 0.88, 1.0,
+    )));
+    content.addSubview(&status_lbl);
+
+    // ── Main Split: Left Graph Canvas (760px) | Right Inspector Sidebar (300px) ──
+    let sidebar_w = 300.0;
+    let canvas_w = width - sidebar_w;
+    let body_h = (top_body - status_h).max(200.0);
+
+    let node_w = 164.0;
+    let node_h = 74.0;
+
+    // Collect wire endpoints in flipped canvas coordinates
+    let mut wires = Vec::new();
+    for e in &session.flowchart.edges {
+        if let (Some(src), Some(dst)) = (
+            session.flowchart.node(e.from_node_id),
+            session.flowchart.node(e.to_node_id),
+        ) {
+            let x0 = src.x + node_w;
+            let y0 = src.y + node_h * 0.5;
+            let x1 = dst.x;
+            let y1 = dst.y + node_h * 0.5;
+            wires.push((x0, y0, x1, y1, src.kind == FlowNodeKind::Variable));
+        }
+    }
+
+    let graph_view: Retained<RussetFlowchartWiresView> = {
+        let this = mtm
+            .alloc::<RussetFlowchartWiresView>()
+            .set_ivars(FlowchartCanvasIvars { wires });
+        unsafe {
+            msg_send![
+                super(this),
+                initWithFrame: NSRect::new(NSPoint::new(0.0, status_h), NSSize::new(canvas_w, body_h))
+            ]
+        }
+    };
+
+    // Place node cards + clickable IN / OUT port buttons inside the flipped graph_view
+    for node in &session.flowchart.nodes {
+        let is_selected = session.flowchart_selected_node == Some(node.id);
+        let is_done = session.flowchart_completed_nodes.contains(&node.id);
+        let (ar, ag, ab) = node.kind.category().accent_rgb();
+
+        let card = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(node.x, node.y), NSSize::new(node_w, node_h)),
+        );
+        card.setBoxType(NSBoxType::Custom);
+        card.setCornerRadius(10.0);
+        card.setBorderWidth(if is_selected { 2.0 } else { 1.0 });
+        card.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.13, 0.16, 0.22, 0.96,
+        ));
+        if is_selected {
+            card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(ar, ag, ab, 1.0));
+        } else {
+            card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                1.0, 1.0, 1.0, 0.16,
+            ));
+        }
+        graph_view.addSubview(&card);
+
+        let stripe = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(node.x + 8.0, node.y + 6.0),
+                NSSize::new(node_w - 16.0, 4.0),
+            ),
+        );
+        stripe.setBoxType(NSBoxType::Custom);
+        stripe.setBorderWidth(0.0);
+        stripe.setCornerRadius(2.0);
+        stripe.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(ar, ag, ab, 1.0));
+        graph_view.addSubview(&stripe);
+
+        let heading = if is_done {
+            format!("✓ {}", node.title)
+        } else {
+            node.title.clone()
+        };
+        let n_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(node.x + 8.0, node.y + 13.0),
+                NSSize::new(node_w - 16.0, 22.0),
+            ),
+        );
+        n_btn.setBordered(false);
+        n_btn.setTitle(&NSString::from_str(&heading));
+        n_btn.setFont(Some(&NSFont::boldSystemFontOfSize(11.5)));
+        n_btn.setTag(node.id as isize);
+        unsafe {
+            n_btn.setTarget(Some(target));
+            n_btn.setAction(Some(sel!(flowchartSelectNode:)));
+        }
+        graph_view.addSubview(&n_btn);
+
+        let summary = if node.kind == FlowNodeKind::Variable {
+            format!(
+                "{} = {:.1}",
+                node.variable_name.as_deref().unwrap_or("var"),
+                node.variable_value.unwrap_or(0.0)
+            )
+        } else {
+            let resolved = session.flowchart.resolved_parameters(node.id);
+            if resolved.is_empty() {
+                node.kind.category().label().to_string()
+            } else {
+                resolved
+                    .iter()
+                    .take(2)
+                    .map(|(k, v)| format!("{k}: {v:.1}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            }
+        };
+        let sub_lbl = make_label(
+            mtm,
+            &summary,
+            NSRect::new(
+                NSPoint::new(node.x + 10.0, node.y + 36.0),
+                NSSize::new(node_w - 20.0, 16.0),
+            ),
+            10.0,
+            false,
+        );
+        sub_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.72, 0.78, 0.88, 1.0,
+        )));
+        graph_view.addSubview(&sub_lbl);
+
+        // Input port button
+        if node.kind.has_input_port() {
+            let in_sel = session
+                .flowchart_selected_port
+                .is_some_and(|p| p.node_id == node.id && !p.is_output);
+            let in_btn = NSButton::initWithFrame(
+                NSButton::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(node.x + 6.0, node.y + 52.0),
+                    NSSize::new(42.0, 18.0),
+                ),
+            );
+            in_btn.setBezelStyle(NSBezelStyle::Push);
+            in_btn.setTitle(&NSString::from_str(if in_sel {
+                "● IN"
+            } else {
+                "○ IN"
+            }));
+            in_btn.setFont(Some(&NSFont::boldSystemFontOfSize(9.0)));
+            in_btn.setTag(node.id as isize);
+            unsafe {
+                in_btn.setTarget(Some(target));
+                in_btn.setAction(Some(sel!(flowchartSelectInPort:)));
+            }
+            graph_view.addSubview(&in_btn);
+        }
+
+        // Output port button
+        if node.kind.has_output_port() {
+            let out_sel = session
+                .flowchart_selected_port
+                .is_some_and(|p| p.node_id == node.id && p.is_output);
+            let out_btn = NSButton::initWithFrame(
+                NSButton::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(node.x + node_w - 54.0, node.y + 52.0),
+                    NSSize::new(48.0, 18.0),
+                ),
+            );
+            out_btn.setBezelStyle(NSBezelStyle::Push);
+            out_btn.setTitle(&NSString::from_str(if out_sel {
+                "OUT ●"
+            } else {
+                "OUT ○"
+            }));
+            out_btn.setFont(Some(&NSFont::boldSystemFontOfSize(9.0)));
+            out_btn.setTag(node.id as isize);
+            unsafe {
+                out_btn.setTarget(Some(target));
+                out_btn.setAction(Some(sel!(flowchartSelectOutPort:)));
+            }
+            graph_view.addSubview(&out_btn);
+        }
+    }
+    content.addSubview(&graph_view);
+
+    // ── Right Sidebar (Smart Top-3 Suggestions + Selected Node Inspector) ──
+    let side = make_flipped(
+        mtm,
+        NSRect::new(
+            NSPoint::new(canvas_w, status_h),
+            NSSize::new(sidebar_w, body_h),
+        ),
+    );
+    let side_bg = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(sidebar_w, body_h)),
+    );
+    side_bg.setBoxType(NSBoxType::Custom);
+    side_bg.setBorderWidth(0.0);
+    side_bg.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.10, 0.12, 0.165, 1.0,
+    ));
+    side.addSubview(&side_bg);
+
+    let mut sy = 12.0;
+    let sug_hdr = make_label(
+        mtm,
+        "SMART PATH SUGGESTIONS (TOP 3)",
+        NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 16.0)),
+        10.5,
+        true,
+    );
+    sug_hdr.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.42, 0.78, 1.0, 1.0,
+    )));
+    side.addSubview(&sug_hdr);
+    sy += 22.0;
+
+    if !session.menu_prefs.flowchart_smart_suggestions {
+        let off_lbl = make_wrapped_label(
+            mtm,
+            "Smart Suggestions are turned off. Toggle 'Smart Suggestions (Top 3)' above to re-enable.",
+            NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 44.0)),
+            11.0,
+            false,
+            (0.75, 0.80, 0.88, 1.0),
+        );
+        side.addSubview(&off_lbl);
+        sy += 52.0;
+    } else {
+        let suggestions = session.flowchart_current_suggestions();
+        if suggestions.is_empty() {
+            let empty_lbl = make_wrapped_label(
+                mtm,
+                "Click any node's IN or OUT port on the canvas to see the 3 most likely connected paths.",
+                NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 44.0)),
+                11.0,
+                false,
+                (0.75, 0.80, 0.88, 1.0),
+            );
+            side.addSubview(&empty_lbl);
+            sy += 52.0;
+        } else {
+            for (idx, sug) in suggestions.iter().enumerate() {
+                let card_h = 68.0;
+                let scard = NSBox::initWithFrame(
+                    NSBox::alloc(mtm),
+                    NSRect::new(
+                        NSPoint::new(12.0, sy),
+                        NSSize::new(sidebar_w - 24.0, card_h),
+                    ),
+                );
+                scard.setBoxType(NSBoxType::Custom);
+                scard.setCornerRadius(8.0);
+                scard.setBorderWidth(1.0);
+                scard.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    1.0, 1.0, 1.0, 0.05,
+                ));
+                scard.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.28, 0.72, 1.0, 0.35,
+                ));
+                side.addSubview(&scard);
+
+                let s_btn = NSButton::initWithFrame(
+                    NSButton::alloc(mtm),
+                    NSRect::new(
+                        NSPoint::new(18.0, sy + 6.0),
+                        NSSize::new(sidebar_w - 36.0, 22.0),
+                    ),
+                );
+                s_btn.setBezelStyle(NSBezelStyle::Push);
+                s_btn.setTitle(&NSString::from_str(&format!(
+                    "+ {} ({}%)",
+                    sug.title, sug.confidence_pct
+                )));
+                s_btn.setTag(idx as isize);
+                unsafe {
+                    s_btn.setTarget(Some(target));
+                    s_btn.setAction(Some(sel!(flowchartApplySuggestion:)));
+                }
+                side.addSubview(&s_btn);
+
+                let r_lbl = make_wrapped_label(
+                    mtm,
+                    &sug.reason,
+                    NSRect::new(
+                        NSPoint::new(20.0, sy + 32.0),
+                        NSSize::new(sidebar_w - 40.0, 32.0),
+                    ),
+                    10.0,
+                    false,
+                    (0.75, 0.80, 0.88, 1.0),
+                );
+                side.addSubview(&r_lbl);
+                sy += card_h + 8.0;
+            }
+        }
+    }
+
+    sy += 8.0;
+    let insp_hdr = make_label(
+        mtm,
+        "SELECTED NODE INSPECTOR",
+        NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 16.0)),
+        10.5,
+        true,
+    );
+    insp_hdr.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.96, 0.74, 0.22, 1.0,
+    )));
+    side.addSubview(&insp_hdr);
+    sy += 22.0;
+
+    if let Some(node) = session
+        .flowchart_selected_node
+        .and_then(|id| session.flowchart.node(id))
+    {
+        let nt = make_label(
+            mtm,
+            &node.title,
+            NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 18.0)),
+            12.5,
+            true,
+        );
+        side.addSubview(&nt);
+        sy += 22.0;
+
+        if node.kind == FlowNodeKind::Variable {
+            let vname = node.variable_name.as_deref().unwrap_or("contrast_boost");
+            let vval = node.variable_value.unwrap_or(42.0);
+            let vl = make_label(
+                mtm,
+                &format!("Live Variable `{vname}` = {vval:.1}"),
+                NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 18.0)),
+                11.0,
+                false,
+            );
+            side.addSubview(&vl);
+            sy += 22.0;
+
+            let slider = NSSlider::initWithFrame(
+                NSSlider::alloc(mtm),
+                NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 22.0)),
+            );
+            slider.setMinValue(-100.0);
+            slider.setMaxValue(100.0);
+            slider.setDoubleValue(vval);
+            slider.setTag(node.id as isize);
+            unsafe {
+                slider.setTarget(Some(target));
+                slider.setAction(Some(sel!(flowchartVarSliderChanged:)));
+            }
+            side.addSubview(&slider);
+            sy += 30.0;
+        } else {
+            let resolved = session.flowchart.resolved_parameters(node.id);
+            for (k, v) in resolved {
+                let pl = make_label(
+                    mtm,
+                    &format!("{k}: {v:.1}"),
+                    NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 16.0)),
+                    11.0,
+                    false,
+                );
+                side.addSubview(&pl);
+                sy += 18.0;
+            }
+        }
+
+        if node.kind != FlowNodeKind::ActiveImage {
+            let rm_btn = NSButton::initWithFrame(
+                NSButton::alloc(mtm),
+                NSRect::new(NSPoint::new(14.0, sy + 6.0), NSSize::new(124.0, 24.0)),
+            );
+            rm_btn.setBezelStyle(NSBezelStyle::Push);
+            rm_btn.setTitle(&NSString::from_str("Remove Node"));
+            unsafe {
+                rm_btn.setTarget(Some(target));
+                rm_btn.setAction(Some(sel!(flowchartRemoveNode:)));
+            }
+            side.addSubview(&rm_btn);
+        }
+    }
+
+    content.addSubview(&side);
+    panel.setContentView(Some(&content));
+    panel.makeKeyAndOrderFront(None);
+
+    NativeDialogPanel {
+        kind: dlg.spec.kind,
+        panel,
+        value_labels: Vec::new(),
+        sliders: Vec::new(),
+        toggles: Vec::new(),
+        dropdowns: Vec::new(),
+        color_wells: Vec::new(),
+        control_keys: Vec::new(),
+        interactive_canvases: Vec::new(),
+        settings_cat: 0,
+        shortcuts_query: String::new(),
+        shortcuts_scope: 0,
+        tour_route: 0,
+        tour_step: 0,
+        flowchart_rev: session.flowchart_revision,
     }
 }
 
@@ -2270,10 +2997,18 @@ fn build_whats_new_studio(
 pub fn build_native_dialog_panel(
     mtm: MainThreadMarker,
     parent: &NSWindow,
+    session: &RussetSession,
     dlg: &ActiveDialogState,
     target: &MacActionTarget,
     preserved_origin: Option<NSPoint>,
 ) -> NativeDialogPanel {
+    if dlg.spec.kind == DialogKind::WorkflowFlowchart {
+        let p = build_workflow_flowchart_studio(mtm, parent, session, dlg, target);
+        if let Some(origin) = preserved_origin {
+            p.panel.setFrameOrigin(origin);
+        }
+        return p;
+    }
     if dlg.spec.kind == DialogKind::KeyboardShortcuts {
         let p = build_keyboard_shortcuts_studio(mtm, parent, dlg, target);
         if let Some(origin) = preserved_origin {
@@ -2806,6 +3541,7 @@ pub fn build_native_dialog_panel(
         shortcuts_scope: 0,
         tour_route: 0,
         tour_step: 0,
+        flowchart_rev: 0,
     }
 }
 
