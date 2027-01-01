@@ -129,7 +129,10 @@ pub struct DocTab {
     >,
     pub ai_mask_smart_recipes: std::collections::HashMap<
         LayerId,
-        (Arc<Surface>, crate::strategic_features::AiMaskSmartParameters),
+        (
+            Arc<Surface>,
+            crate::strategic_features::AiMaskSmartParameters,
+        ),
     >,
 }
 
@@ -2400,5 +2403,4 @@ impl RussetSession {
         }
         false
     }
-
 }

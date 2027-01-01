@@ -1,6 +1,5 @@
 #![allow(unused_imports, dead_code)]
 
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,7 +54,6 @@ use self::home_and_new::{
     build_native_new_doc_panel, create_home_view, probe_macos_clipboard, read_macos_clipboard,
     write_macos_clipboard, NativeNewDocPanel, RussetHomeView,
 };
-
 
 use super::*;
 
@@ -311,7 +309,6 @@ impl MacAppState {
         self.refresh_status_bar();
         self.refresh_dynamic_menus();
     }
-
 
     pub(super) fn layout_tool_rail_items(&self) {
         let dbl = self.session.double_column_rail;
@@ -1013,7 +1010,6 @@ impl MacAppState {
             self.opt_extra_box.addSubview(&sl);
         }
     }
-
 }
 
 pub(super) fn make_bg_box(
@@ -1355,4 +1351,3 @@ pub(super) fn stem_without_ext(name: &str) -> String {
     }
     name.to_string()
 }
-

@@ -36,7 +36,6 @@ use crate::tools::{
     TypeOptions,
 };
 
-
 /// Pending Export As / Quick Export request awaiting native OS save destination picker.
 use super::*;
 
@@ -2590,5 +2589,4 @@ impl RussetSession {
         }
         (outcome, hints)
     }
-
 }

@@ -1,6 +1,5 @@
 #![allow(unused_imports, dead_code)]
 
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,7 +54,6 @@ use self::home_and_new::{
     build_native_new_doc_panel, create_home_view, probe_macos_clipboard, read_macos_clipboard,
     write_macos_clipboard, NativeNewDocPanel, RussetHomeView,
 };
-
 
 use super::*;
 
@@ -814,7 +812,10 @@ define_class!(
     }
 );
 
-pub(super) fn new_flipped_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<RussetFlippedView> {
+pub(super) fn new_flipped_view(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+) -> Retained<RussetFlippedView> {
     let this = mtm.alloc::<RussetFlippedView>().set_ivars(FlippedViewIvars);
     unsafe { msg_send![super(this), initWithFrame: frame] }
 }
@@ -2908,7 +2909,6 @@ define_class!(
     }
 );
 
-
 pub(super) struct SaveFormatTargetIvars {
     panel: Retained<NSSavePanel>,
     popup: Retained<NSPopUpButton>,
@@ -2949,5 +2949,3 @@ impl RussetSaveFormatTarget {
         unsafe { msg_send![super(this), init] }
     }
 }
-
-

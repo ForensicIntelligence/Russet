@@ -128,11 +128,14 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "ps.file.export.workflow_jsx" => {
             let jsx = session.macro_recorder.export_extendscript("Russet");
             session.pending_text_clipboard = Some(jsx);
-            session.status_message = "Workflow ExtendScript (.jsx) copied to clipboard.".to_string();
+            session.status_message =
+                "Workflow ExtendScript (.jsx) copied to clipboard.".to_string();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.file.export.workflow_python" => {
-            let py = session.macro_recorder.export_python("http://127.0.0.1:42891");
+            let py = session
+                .macro_recorder
+                .export_python("http://127.0.0.1:42891");
             session.pending_text_clipboard = Some(py);
             session.status_message = "Workflow Python script copied to clipboard.".to_string();
             return (CommandOutcome::Handled, UpdateHints::all());
@@ -144,9 +147,12 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "ps.file.export.photato_kit" => {
-            if let Ok(json) = crate::strategic_features::PhotatoKitPackage::from_session(session).encode_json() {
+            if let Ok(json) =
+                crate::strategic_features::PhotatoKitPackage::from_session(session).encode_json()
+            {
                 session.pending_text_clipboard = Some(json);
-                session.status_message = "Cross-App .photato-kit package JSON copied to clipboard.".to_string();
+                session.status_message =
+                    "Cross-App .photato-kit package JSON copied to clipboard.".to_string();
             }
             return (CommandOutcome::Handled, UpdateHints::all());
         }

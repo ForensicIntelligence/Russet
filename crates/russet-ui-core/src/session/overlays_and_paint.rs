@@ -36,7 +36,6 @@ use crate::tools::{
     TypeOptions,
 };
 
-
 /// Pending Export As / Quick Export request awaiting native OS save destination picker.
 use super::*;
 
@@ -536,7 +535,6 @@ impl RussetSession {
         frame
     }
 
-
     pub(super) fn paint_line(&mut self, from: Point2, to: Point2) {
         let dist = from.distance(to);
         let step = (self.brush.size * self.brush.spacing).max(1.0);
@@ -631,7 +629,10 @@ impl RussetSession {
             return None;
         }
         let moving_ids: Vec<LayerId> = if self.move_multi_origins.len() > 1 {
-            self.move_multi_origins.iter().map(|&(id, _, _)| id).collect()
+            self.move_multi_origins
+                .iter()
+                .map(|&(id, _, _)| id)
+                .collect()
         } else if let Some(aid) = tab.doc.active_layer_id {
             vec![aid]
         } else {
@@ -706,7 +707,10 @@ impl RussetSession {
         }
         let tab = self.tabs.get(tab_idx)?;
         let layer = tab.doc.layers.iter().find(|l| l.id == anchor_id)?;
-        Some((layer.offset_x - base_offset.0, layer.offset_y - base_offset.1))
+        Some((
+            layer.offset_x - base_offset.0,
+            layer.offset_y - base_offset.1,
+        ))
     }
 
     /// Returns a small RGBA8 thumbnail `(bytes, width, height)` for the source document's active
@@ -731,9 +735,13 @@ impl RussetSession {
         let mut out = vec![0u8; (tw * th * 4) as usize];
         let src = surf.bytes();
         for y in 0..th {
-            let sy = ((y as f32 + 0.5) / scale).floor().clamp(0.0, (sh - 1) as f32) as u32;
+            let sy = ((y as f32 + 0.5) / scale)
+                .floor()
+                .clamp(0.0, (sh - 1) as f32) as u32;
             for x in 0..tw {
-                let sx = ((x as f32 + 0.5) / scale).floor().clamp(0.0, (sw - 1) as f32) as u32;
+                let sx = ((x as f32 + 0.5) / scale)
+                    .floor()
+                    .clamp(0.0, (sw - 1) as f32) as u32;
                 let si = ((sy * sw + sx) * 4) as usize;
                 let di = ((y * tw + x) * 4) as usize;
                 out[di] = src[si];
@@ -1067,7 +1075,6 @@ impl RussetSession {
         let _ = Pixel::WHITE;
     }
 }
-
 
 pub(super) fn shift_selection_mask(src: &SelectionMask, dx: i32, dy: i32) -> SelectionMask {
     let (w, h) = (src.width, src.height);

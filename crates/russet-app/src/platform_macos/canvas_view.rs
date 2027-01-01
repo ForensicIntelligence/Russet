@@ -849,13 +849,15 @@ impl RussetCanvasView {
                 bp.setLineWidth(3.5);
                 bp.stroke();
 
-                if let (Some(dp), Some((rgba, gw, gh))) =
-                    (ov.cross_doc_drop_pos, app.session.cross_doc_drag_ghost_rgba())
-                {
+                if let (Some(dp), Some((rgba, gw, gh))) = (
+                    ov.cross_doc_drop_pos,
+                    app.session.cross_doc_drag_ghost_rgba(),
+                ) {
                     if let Some(ghost_cg) = build_cg_image_from_rgba8(&rgba, gw, gh) {
                         let gx = dp.x as f64 - gw as f64 * 0.5;
                         let gy = dp.y as f64 - gh as f64 * 0.5;
-                        let gr = NSRect::new(NSPoint::new(gx, gy), NSSize::new(gw as f64, gh as f64));
+                        let gr =
+                            NSRect::new(NSPoint::new(gx, gy), NSSize::new(gw as f64, gh as f64));
                         draw_cg_image(&ghost_cg, gr);
                         NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.88).setStroke();
                         let outline = NSBezierPath::bezierPathWithRect(gr);
@@ -863,11 +865,15 @@ impl RussetCanvasView {
                         outline.stroke();
                         // Green `+` copy badge at bottom-right of ghost
                         let br = NSRect::new(
-                            NSPoint::new(gr.origin.x + gr.size.width - 10.0, gr.origin.y + gr.size.height - 10.0),
+                            NSPoint::new(
+                                gr.origin.x + gr.size.width - 10.0,
+                                gr.origin.y + gr.size.height - 10.0,
+                            ),
                             NSSize::new(16.0, 16.0),
                         );
                         let badge = NSBezierPath::bezierPathWithOvalInRect(br);
-                        NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.72, 0.34, 0.96).setFill();
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.72, 0.34, 0.96)
+                            .setFill();
                         badge.fill();
                         NSColor::whiteColor().setStroke();
                         badge.setLineWidth(1.2);

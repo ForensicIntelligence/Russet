@@ -1,6 +1,5 @@
 #![allow(unused_imports, dead_code)]
 
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,7 +54,6 @@ use self::home_and_new::{
     build_native_new_doc_panel, create_home_view, probe_macos_clipboard, read_macos_clipboard,
     write_macos_clipboard, NativeNewDocPanel, RussetHomeView,
 };
-
 
 use super::*;
 

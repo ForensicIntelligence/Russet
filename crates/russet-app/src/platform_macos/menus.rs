@@ -1,6 +1,5 @@
 #![allow(unused_imports, dead_code)]
 
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,7 +54,6 @@ use self::home_and_new::{
     build_native_new_doc_panel, create_home_view, probe_macos_clipboard, read_macos_clipboard,
     write_macos_clipboard, NativeNewDocPanel, RussetHomeView,
 };
-
 
 use super::*;
 
@@ -449,7 +447,6 @@ impl MacAppState {
         self.handle_command_outcome(outcome, hints);
     }
 
-
     pub fn refresh_dynamic_menus(&mut self) {
         let can_undo = self
             .session
@@ -622,7 +619,6 @@ impl MacAppState {
             }
         }
     }
-
 }
 
 pub(super) fn build_full_nsmenu_bar(
@@ -858,7 +854,10 @@ pub(super) fn add_menu_action(
     menu.addItem(&item);
 }
 
-pub(super) fn macos_menu_shortcut_for_command(cmd_id: &str, shortcut: &str) -> (String, NSEventModifierFlags) {
+pub(super) fn macos_menu_shortcut_for_command(
+    cmd_id: &str,
+    shortcut: &str,
+) -> (String, NSEventModifierFlags) {
     let cmd = NSEventModifierFlags::Command;
     let shift = NSEventModifierFlags::Shift;
     let opt = NSEventModifierFlags::Option;
@@ -1008,4 +1007,3 @@ pub(super) fn parse_macos_shortcut(shortcut: &str) -> (String, NSEventModifierFl
         (key, mods)
     }
 }
-

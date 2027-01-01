@@ -1989,8 +1989,18 @@ mod tests {
         let id_a = s.add_raster_layer().unwrap();
         let id_b = s.add_raster_layer().unwrap();
         assert!(s.reorder_layer_relative(id_b, id_a, false));
-        let pos_b = s.tabs[tab_idx].doc.layers.iter().position(|l| l.id == id_b).unwrap();
-        let pos_a = s.tabs[tab_idx].doc.layers.iter().position(|l| l.id == id_a).unwrap();
+        let pos_b = s.tabs[tab_idx]
+            .doc
+            .layers
+            .iter()
+            .position(|l| l.id == id_b)
+            .unwrap();
+        let pos_a = s.tabs[tab_idx]
+            .doc
+            .layers
+            .iter()
+            .position(|l| l.id == id_a)
+            .unwrap();
         assert!(pos_b < pos_a, "Layer B should be placed below Layer A");
 
         // Multi-select A & B and drag with Move tool — both must translate together!
@@ -2010,16 +2020,34 @@ mod tests {
             "3-plane GPU Move preview cache must succeed for contiguous normal layers"
         );
         let _ = s.on_pointer_up(tab_idx, Point2::new(320.0, 210.0), vp, Modifiers::default());
-        let la = s.tabs[tab_idx].doc.layers.iter().find(|l| l.id == id_a).unwrap();
-        let lb = s.tabs[tab_idx].doc.layers.iter().find(|l| l.id == id_b).unwrap();
+        let la = s.tabs[tab_idx]
+            .doc
+            .layers
+            .iter()
+            .find(|l| l.id == id_a)
+            .unwrap();
+        let lb = s.tabs[tab_idx]
+            .doc
+            .layers
+            .iter()
+            .find(|l| l.id == id_b)
+            .unwrap();
         assert_eq!((la.offset_x, la.offset_y), (lb.offset_x, lb.offset_y));
         assert!(la.offset_x != 0 || la.offset_y != 0);
 
         // 2. Align To Canvas centers layers to the document canvas (not just mutual group bounds)
         s.align_to_canvas = true;
         s.align_selected_layers(LayerAlignKind::HorizontalCenters);
-        let la2 = s.tabs[tab_idx].doc.layers.iter().find(|l| l.id == id_a).unwrap();
-        assert_eq!(la2.offset_x, 0, "120px layer centered to 120px canvas has offset_x = 0");
+        let la2 = s.tabs[tab_idx]
+            .doc
+            .layers
+            .iter()
+            .find(|l| l.id == id_a)
+            .unwrap();
+        assert_eq!(
+            la2.offset_x, 0,
+            "120px layer centered to 120px canvas has offset_x = 0"
+        );
 
         // 3. Interactive 8-point Crop overlay exposes 8 handles and aspect presets
         s.select_tool(ActiveTool::Crop);
@@ -2054,6 +2082,9 @@ mod tests {
             }
             _ => 0,
         };
-        assert!(painted > 10, "Stylus brushstroke must paint pixels onto active layer");
+        assert!(
+            painted > 10,
+            "Stylus brushstroke must paint pixels onto active layer"
+        );
     }
 }

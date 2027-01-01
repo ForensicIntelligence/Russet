@@ -36,7 +36,6 @@ use crate::tools::{
     TypeOptions,
 };
 
-
 /// Pending Export As / Quick Export request awaiting native OS save destination picker.
 use super::*;
 
@@ -1744,7 +1743,6 @@ impl RussetSession {
         }
     }
 
-
     /// Clears hover tracking when the pointer exits `tab_idx`'s canvas view.
     pub fn on_pointer_leave(&mut self, tab_idx: usize) -> UpdateHints {
         let uid = self.tabs.get(tab_idx).map(|t| t.uid);
@@ -1882,5 +1880,4 @@ impl RussetSession {
             self.status_message = format!("Layer Opacity: {pct}%");
         }
     }
-
 }

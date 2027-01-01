@@ -223,7 +223,6 @@ fn is_extendscript_path(p: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-
 mod docks;
 mod menus;
 mod options_bar;
@@ -1047,7 +1046,6 @@ impl MacAppState {
         }
         ok
     }
-
 
     pub(super) fn select_tool_group(&mut self, group_idx: usize) {
         self.on_tool_rail_click(group_idx, false, 1);
@@ -1906,7 +1904,6 @@ impl MacAppState {
             self.promote_floating_window_to_front(uid);
         }
     }
-
 }
 
 pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), String> {
@@ -2957,6 +2954,5 @@ fn compute_initial_window_frame(
         screen.size.height,
     )
 }
-
 
 fn _unused_sel(_: Sel, _: DialogKind, _: &NSControl) {}
