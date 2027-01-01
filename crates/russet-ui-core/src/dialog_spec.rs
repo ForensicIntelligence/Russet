@@ -649,6 +649,7 @@ pub enum DialogKind {
     ContentAwareFill,
     RenameLayer,
     HelpCenter,
+    WhatsNew,
     WorkflowGuide,
     WelcomeTour,
     ScriptConsole,
@@ -751,6 +752,7 @@ impl DialogKind {
         Self::ContentAwareFill,
         Self::RenameLayer,
         Self::HelpCenter,
+        Self::WhatsNew,
         Self::WorkflowGuide,
         Self::WelcomeTour,
         Self::ScriptConsole,
@@ -1979,6 +1981,45 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 },
                 DialogControl::InfoText {
                     text: "Step 3: Press \\ for Quick Compare or Save As from 13 formats (.photato, .russet, .psd, .psb, PNG, JPEG, TIFF, WebP, EXR).",
+                },
+            ],
+        },
+        DialogKind::WhatsNew => DialogSpec {
+            kind,
+            title: "What's New in Russet",
+            ok_label: "Continue",
+            width: 600.0,
+            previewable: false,
+            controls: vec![
+                DialogControl::InfoText {
+                    text: "LATEST BUILD: Russet v1.0.1 (Build 1108)",
+                },
+                DialogControl::InfoText {
+                    text: "• What's New dialog automatically shown after fresh install or update (with Previous Build notes and 'Don't show this again').",
+                },
+                DialogControl::InfoText {
+                    text: "• Layers panel double horizontal insertion line for drag-reordering, Shift multi-select Move preservation, and 1-click Align To: Canvas pill.",
+                },
+                DialogControl::InfoText {
+                    text: "• Interactive 8-point Crop Tool handles, drag-to-reposition, straighten rotate, and aspect ratio presets (1:1, 4:5, 16:9, Original).",
+                },
+                DialogControl::InfoText {
+                    text: "• Cross-document Move drag ghost + drop highlight, stylus pressure/tilt/rotation, Workflow Macro export, RAW/AI Smart Layers, and .photato-kit sync.",
+                },
+                DialogControl::Separator,
+                DialogControl::InfoText {
+                    text: "PREVIOUS BUILD: Russet v1.0.0 (Build 1107)",
+                },
+                DialogControl::InfoText {
+                    text: "• Full-screen launch with frame persistence, Settings zero-jump across categories + auto-save, Crop Shift crosshair + Enter commit.",
+                },
+                DialogControl::InfoText {
+                    text: "• Background floating image canvas click-to-front, Cmd-~ / Cmd-` window rotation, tightened dock zone, and zero-duplicate floating moves.",
+                },
+                DialogControl::Toggle {
+                    key: "dont_show_again",
+                    label: "Don't show this again",
+                    default: false,
                 },
             ],
         },

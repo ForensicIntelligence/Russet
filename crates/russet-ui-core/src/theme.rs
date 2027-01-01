@@ -85,7 +85,7 @@ fn default_export_quality() -> u8 {
     92
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuBarPrefs {
     pub show_global_menu: bool,
     pub show_in_app_menu: bool,
@@ -110,6 +110,12 @@ pub struct MenuBarPrefs {
     /// `None` launches maximized to the display's full `visibleFrame`.
     #[serde(default)]
     pub window_frame: Option<[i32; 4]>,
+    /// Last build key (`"1.0.1-1108"`) for which the What's New dialog was shown.
+    #[serde(default)]
+    pub whats_new_last_seen_build: Option<String>,
+    /// When `false` (default), What's New appears automatically after fresh install or update.
+    #[serde(default)]
+    pub suppress_whats_new: bool,
 }
 
 impl Default for MenuBarPrefs {
@@ -128,6 +134,8 @@ impl Default for MenuBarPrefs {
                 auto_install_updates: false,
                 include_prereleases: true,
                 window_frame: None,
+                whats_new_last_seen_build: None,
+                suppress_whats_new: false,
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -144,6 +152,8 @@ impl Default for MenuBarPrefs {
                 auto_install_updates: false,
                 include_prereleases: true,
                 window_frame: None,
+                whats_new_last_seen_build: None,
+                suppress_whats_new: false,
             }
         }
     }
@@ -151,6 +161,17 @@ impl Default for MenuBarPrefs {
 
 impl MenuBarPrefs {
     /// Returns the preferred file extension for `quick_export_format`.
+    /// Returns `true` on fresh install or after an update to a new build, unless the user
+    /// explicitly enabled "Don't show this again" (`suppress_whats_new == true`).
+    pub fn should_show_whats_new(&self, current_build_key: &str) -> bool {
+        !self.suppress_whats_new
+            && self.whats_new_last_seen_build.as_deref() != Some(current_build_key)
+    }
+
+    pub fn mark_whats_new_seen(&mut self, current_build_key: &str) {
+        self.whats_new_last_seen_build = Some(current_build_key.to_string());
+    }
+
     pub fn quick_export_extension(&self) -> &'static str {
         match self.quick_export_format {
             1 => "jpg",

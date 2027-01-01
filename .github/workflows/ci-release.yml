@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: russet-ci-release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -44,6 +48,7 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Workspace unit & E2E tests
@@ -108,6 +113,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Import macOS Developer ID certificate (optional)
+        if: matrix.platform == 'macos' && env.MACOS_SIGN_P12 != ''
+        env:
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/app-signing.keychain-db"
+          security create-keychain -p "ci-temp" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "ci-temp" "$KEYCHAIN"
+          echo "$MACOS_SIGN_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_SIGN_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
       - name: Build release binary (${{ matrix.target }})
         run: cargo build --release --target ${{ matrix.target }} -p russet-app
       - name: Package downloadable release archive
@@ -126,12 +147,17 @@ jobs:
             cp "crates/russet-app/assets/Russet.icns" "$APP/Contents/Resources/Russet.icns"
             chmod +x "$APP/Contents/MacOS/russet-app"
             sed -E "s|<string>1\.0\.0[^<]*</string>|<string>${TAG#v}</string>|g" "crates/russet-app/assets/Info.plist" > "$APP/Contents/Info.plist"
-            codesign --force --deep --sign - "$APP"
+            SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}' || true)
+            if [[ -n "$SIGN_ID" ]]; then
+              codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$APP"
+            else
+              codesign --force --deep --sign - "$APP"
+            fi
             ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/Russet-${TAG}-${{ matrix.label }}.app.zip"
             DMG_STAGE="$(mktemp -d)"
             cp -R "$APP" "$DMG_STAGE/Russet.app"
             ln -s /Applications "$DMG_STAGE/Applications"
-            hdiutil create -volname "Russet ${TAG}" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/Russet-${TAG}-${{ matrix.label }}.dmg"
+            hdiutil create -volname "Russet ${TAG}" -srcfolder "$DMG_STAGE" -ov -format UDZO -fs HFS+ "dist/Russet-${TAG}-${{ matrix.label }}.dmg"
             rm -rf "$DMG_STAGE" "$APP"
             (cd dist && shasum -a 256 "Russet-${TAG}-${{ matrix.label }}.dmg" "Russet-${TAG}-${{ matrix.label }}.app.zip" "russet-${{ matrix.label }}" > "SHA256SUMS-${{ matrix.label }}.txt")
           elif [[ "${{ matrix.platform }}" == "windows" ]]; then
@@ -196,13 +222,18 @@ jobs:
           lipo -info dist/Russet.app/Contents/MacOS/russet-app
           cp "crates/russet-app/assets/Russet.icns" "dist/Russet.app/Contents/Resources/Russet.icns"
           sed -E "s|<string>1\.0\.0[^<]*</string>|<string>${TAG#v}</string>|g" "crates/russet-app/assets/Info.plist" > "dist/Russet.app/Contents/Info.plist"
-          codesign --force --deep --sign - "dist/Russet.app"
+          SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}' || true)
+          if [[ -n "$SIGN_ID" ]]; then
+            codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "dist/Russet.app"
+          else
+            codesign --force --deep --sign - "dist/Russet.app"
+          fi
           codesign --verify --deep --strict "dist/Russet.app"
           ditto -c -k --sequesterRsrc --keepParent "dist/Russet.app" "dist/Russet-${TAG}-macos-universal.app.zip"
           DMG_STAGE="$(mktemp -d)"
           cp -R "dist/Russet.app" "$DMG_STAGE/Russet.app"
           ln -s /Applications "$DMG_STAGE/Applications"
-          hdiutil create -volname "Russet ${TAG}" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/Russet-${TAG}-macos-universal.dmg"
+          hdiutil create -volname "Russet ${TAG}" -srcfolder "$DMG_STAGE" -ov -format UDZO -fs HFS+ "dist/Russet-${TAG}-macos-universal.dmg"
           rm -rf "$DMG_STAGE" "dist/Russet.app"
           (cd dist && shasum -a 256 "Russet-${TAG}-macos-universal.dmg" "Russet-${TAG}-macos-universal.app.zip" > "SHA256SUMS-macos-universal.txt")
       - uses: actions/upload-artifact@v4

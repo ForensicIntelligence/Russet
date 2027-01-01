@@ -17,12 +17,72 @@ pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/ForensicIntelligence/
 pub struct GitHubRelease {
     pub tag_name: String,
     pub version: String,
+    pub build_number: Option<u64>,
     pub title: String,
     pub notes: String,
     pub prerelease: bool,
     pub html_url: String,
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
+}
+
+/// Extracts an optional numeric build identifier from a tag (`+1108`), title (`Build 1107`),
+/// or release notes so same-semver builds are detected reliably.
+pub fn parse_build_number(tag: &str, title: &str, notes: &str) -> Option<u64> {
+    if let Some((_, suffix)) = tag.rsplit_once('+') {
+        let digits: String = suffix.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u64>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    for text in [title, notes] {
+        let lower = text.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let needle = b"build";
+        let mut i = 0;
+        while i + needle.len() < bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let mut j = i + needle.len();
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'#' | b':' | b'-') {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    if let Ok(n) = lower[start..j].parse::<u64>() {
+                        if n > 0 {
+                            return Some(n);
+                        }
+                    }
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Compares `(semver, build_number)` pairs: SemVer wins first, then `build_number` breaks ties.
+pub fn is_newer_release(
+    cand_version: &str,
+    cand_build: Option<u64>,
+    installed_version: &str,
+    installed_build: u64,
+) -> bool {
+    match compare_semver(cand_version, installed_version) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => match cand_build {
+            Some(cb) if installed_build > 0 => cb > installed_build,
+            _ => false,
+        },
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +267,24 @@ pub fn parse_latest_github_release_for(
     target_os: &str,
     target_arch: &str,
 ) -> Result<Option<GitHubRelease>, String> {
+    parse_latest_github_release_with_build(
+        json,
+        installed_version,
+        0,
+        include_prereleases,
+        target_os,
+        target_arch,
+    )
+}
+
+pub fn parse_latest_github_release_with_build(
+    json: &str,
+    installed_version: &str,
+    installed_build: u64,
+    include_prereleases: bool,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<Option<GitHubRelease>, String> {
     let items: Vec<serde_json::Value> =
         serde_json::from_str(json).map_err(|e| format!("Invalid GitHub Releases JSON: {e}"))?;
 
@@ -231,12 +309,28 @@ pub fn parse_latest_github_release_for(
         let Some(html_url) = item.get("html_url").and_then(|v| v.as_str()) else {
             continue;
         };
-        let version = tag
+        let stripped = tag
             .strip_prefix('v')
             .or_else(|| tag.strip_prefix('V'))
+            .unwrap_or(tag);
+        let version = stripped
+            .split_once('+')
+            .map(|(v, _)| v)
+            .unwrap_or(stripped)
+            .to_string();
+        let title = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or(tag)
             .to_string();
-        if compare_semver(&version, installed_version) != Ordering::Greater {
+        let notes = item
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let build_number = parse_build_number(tag, &title, &notes);
+        if !is_newer_release(&version, build_number, installed_version, installed_build) {
             continue;
         }
         let assets = item
@@ -251,24 +345,21 @@ pub fn parse_latest_github_release_for(
         let candidate = GitHubRelease {
             tag_name: tag.to_string(),
             version,
-            title: item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(tag)
-                .to_string(),
-            notes: item
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
+            build_number,
+            title,
+            notes,
             prerelease,
             html_url: html_url.to_string(),
             asset_url,
             asset_name,
         };
         let is_newer = best.as_ref().is_none_or(|cur| {
-            compare_semver(&candidate.version, &cur.version) == Ordering::Greater
+            is_newer_release(
+                &candidate.version,
+                candidate.build_number,
+                &cur.version,
+                cur.build_number.unwrap_or(0),
+            )
         });
         if is_newer {
             best = Some(candidate);
@@ -557,6 +648,42 @@ mod tests {
         let up_to_date =
             parse_latest_github_release_for(json, "1.0.0-rc5", true, "macos", "aarch64").unwrap();
         assert!(up_to_date.is_none());
+
+        // Same SemVer with newer Build number (e.g. Build 1100 -> Build 1107) MUST be detected!
+        let same_semver_json = r#"[
+            {
+                "tag_name": "v1.0.0",
+                "name": "Russet v1.0.0 (Build 1107)",
+                "body": "GA release",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/ForensicIntelligence/Russet/releases/tag/v1.0.0",
+                "assets": [
+                    { "name": "Russet-v1.0.0-macos-universal.app.zip", "browser_download_url": "https://example.com/u.zip" }
+                ]
+            }
+        ]"#;
+        let newer_build = parse_latest_github_release_with_build(
+            same_semver_json,
+            "1.0.0",
+            1100,
+            true,
+            "macos",
+            "aarch64",
+        )
+        .unwrap()
+        .expect("Build 1107 must be detected from installed Build 1100");
+        assert_eq!(newer_build.build_number, Some(1107));
+        let same_build = parse_latest_github_release_with_build(
+            same_semver_json,
+            "1.0.0",
+            1107,
+            true,
+            "macos",
+            "aarch64",
+        )
+        .unwrap();
+        assert!(same_build.is_none());
     }
 
     #[test]

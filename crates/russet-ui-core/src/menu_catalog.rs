@@ -211,6 +211,27 @@ pub fn build_full_menu_tree() -> Vec<MenuNode> {
                             "Color Lookup Tables…",
                             "",
                         ),
+                        MenuNode::Separator,
+                        MenuNode::item(
+                            "ps.file.export.workflow_jsx",
+                            "Copy Workflow Script (.jsx)",
+                            "",
+                        ),
+                        MenuNode::item(
+                            "ps.file.export.workflow_python",
+                            "Copy Workflow Script (Python)",
+                            "",
+                        ),
+                        MenuNode::item(
+                            "ps.file.export.workflow_curl",
+                            "Copy Workflow Script (curl)",
+                            "",
+                        ),
+                        MenuNode::item(
+                            "ps.file.export.photato_kit",
+                            "Copy Cross-App Kit (.photato-kit)",
+                            "",
+                        ),
                         MenuNode::item(
                             "ps.file.export.data_sets_as_files",
                             "Data Sets as Files…",
@@ -2010,6 +2031,7 @@ pub fn build_full_menu_tree() -> Vec<MenuNode> {
                 MenuNode::item("ps.help.hands_on_tutorials", "Hands-on Tutorials…", ""),
                 MenuNode::item("ps.help.what_s_new", "What's New…", ""),
                 MenuNode::item("ps.help.system_info", "System Info…", ""),
+                MenuNode::item("ps.help.copy_diagnostics", "Copy Diagnostics Bundle", ""),
                 MenuNode::item("ps.help.gpu_compatibility", "GPU Compatibility…", ""),
                 MenuNode::item(
                     "ps.help.workspace_feature_map",

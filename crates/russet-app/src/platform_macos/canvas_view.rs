@@ -40,12 +40,24 @@ pub struct CachedCgImage {
     pub image: objc2_core_foundation::CFRetained<CGImage>,
 }
 
+/// GPU-backed 3-plane layer-move cache so large / multi-layer drags composite via CoreGraphics
+/// layers at 60–120 fps without CPU-recompositing the entire document stack on every mouse move.
+pub struct MovePreviewCache {
+    pub doc_uid: u64,
+    pub anchor_layer_id: russet_core::LayerId,
+    pub base_offset: (i32, i32),
+    pub below: Option<objc2_core_foundation::CFRetained<CGImage>>,
+    pub moving: objc2_core_foundation::CFRetained<CGImage>,
+    pub above: Option<objc2_core_foundation::CFRetained<CGImage>>,
+}
+
 pub struct CanvasViewIvars {
     /// `0` means this canvas displays the active docked tab; non-zero is a specific floating `DocTab.uid`.
     pub tab_uid: Cell<u64>,
     pub tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     pub space_held: Cell<bool>,
     pub cached_image: RefCell<Option<CachedCgImage>>,
+    pub move_cache: RefCell<Option<MovePreviewCache>>,
 }
 
 define_class!(
@@ -148,7 +160,12 @@ define_class!(
             let vp = self.viewport_size();
             let mods = self.modifiers_from_event(event);
             let clicks = event.clickCount().clamp(1, 255) as u8;
+            let pressure = event.pressure();
+            let tilt = event.tilt();
+            let rotation = event.rotation();
             with_mac_app(|app| {
+                app.session
+                    .set_stylus_dynamics(pressure, tilt.x as f32, tilt.y as f32, rotation);
                 let tab_idx = app.resolve_tab_index(uid).unwrap_or(usize::MAX);
                 let (outcome, hints) = app.session.on_pointer_down_clicks(
                     tab_idx,
@@ -203,9 +220,40 @@ define_class!(
             let vp = self.viewport_size();
             let mods = self.modifiers_from_event(event);
             let uid = self.ivars().tab_uid.get();
+            let pressure = event.pressure();
+            let tilt = event.tilt();
+            let rotation = event.rotation();
+            let screen_pt = NSEvent::mouseLocation();
             with_mac_app(|app| {
+                app.session
+                    .set_stylus_dynamics(pressure, tilt.x as f32, tilt.y as f32, rotation);
                 if let Some(tab_idx) = app.resolve_tab_index(uid) {
-                    let hints = app.session.on_pointer_move(tab_idx, pos, vp, mods);
+                    let prev_hover = app.session.cross_doc_hover_uid;
+                    let src_uid = app.session.tabs.get(tab_idx).map(|t| t.uid);
+                    if app.session.is_moving_layer() {
+                        if let Some((dst_tab, drop_pt, _)) =
+                            app.hit_test_other_document_canvas(tab_idx, screen_pt)
+                        {
+                            app.session.cross_doc_hover_uid =
+                                app.session.tabs.get(dst_tab).map(|t| t.uid);
+                            app.session.cross_doc_hover_doc_pt = Some(drop_pt);
+                            app.session.cross_doc_drag_source_uid = src_uid;
+                        } else {
+                            app.session.cross_doc_hover_uid = None;
+                            app.session.cross_doc_hover_doc_pt = None;
+                            app.session.cross_doc_drag_source_uid = None;
+                        }
+                    } else {
+                        app.session.cross_doc_hover_uid = None;
+                        app.session.cross_doc_hover_doc_pt = None;
+                        app.session.cross_doc_drag_source_uid = None;
+                    }
+                    let mut hints = app.session.on_pointer_move(tab_idx, pos, vp, mods);
+                    if app.session.cross_doc_hover_uid != prev_hover
+                        || app.session.cross_doc_hover_uid.is_some()
+                    {
+                        hints.redraw_canvas = true;
+                    }
                     app.apply_hints(hints);
                 }
             });
@@ -224,6 +272,9 @@ define_class!(
                     // Photoshop cross-document Move Tool drag-and-drop: if cursor released over
                     // a DIFFERENT open document window/canvas, composite the dragged layer into it.
                     if app.session.is_moving_layer() {
+                        app.session.cross_doc_hover_uid = None;
+                        app.session.cross_doc_hover_doc_pt = None;
+                        app.session.cross_doc_drag_source_uid = None;
                         if let Some((dst_tab, drop_pt, dst_win_uid)) =
                             app.hit_test_other_document_canvas(tab_idx, screen_pt)
                         {
@@ -364,9 +415,20 @@ impl RussetCanvasView {
             tracking_area: RefCell::new(None),
             space_held: Cell::new(false),
             cached_image: RefCell::new(None),
+            move_cache: RefCell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
+        unsafe {
+            let layer: *mut AnyObject = msg_send![&*view, layer];
+            if !layer.is_null() {
+                let sel = objc2::sel!(setDrawsAsynchronously:);
+                let responds: bool = msg_send![layer, respondsToSelector: sel];
+                if responds {
+                    let _: () = msg_send![layer, setDrawsAsynchronously: true];
+                }
+            }
+        }
         // On macOS 14+, NSView.clipsToBounds defaults to false. Enforce clipping so zoomed
         // documents never overflow canvas bounds onto scrollbars, toolbars, or docks.
         unsafe {
@@ -513,7 +575,76 @@ impl RussetCanvasView {
                 .is_some_and(|t| t.doc.depth == russet_core::PixelDepth::F32);
             self.set_edr_enabled(is_hdr32);
 
-            let cache_hit = {
+            let is_active_move =
+                !is_hdr32 && app.session.is_moving_layer() && tab_idx == app.session.active_tab;
+            let mut drew_move_planes = false;
+            if is_active_move {
+                let needs_build = {
+                    let mc = self.ivars().move_cache.borrow();
+                    mc.as_ref().map(|c| c.doc_uid) != Some(doc_uid)
+                };
+                if needs_build {
+                    if let Some((ids, base_off, below_s, moving_s, above_s)) =
+                        app.session.build_move_preview_planes(tab_idx)
+                    {
+                        if let Some(moving_cg) = build_cg_image_from_rgba8(
+                            moving_s.bytes(),
+                            moving_s.width(),
+                            moving_s.height(),
+                        ) {
+                            let below_cg = below_s.and_then(|s| {
+                                build_cg_image_from_rgba8(s.bytes(), s.width(), s.height())
+                            });
+                            let above_cg = above_s.and_then(|s| {
+                                build_cg_image_from_rgba8(s.bytes(), s.width(), s.height())
+                            });
+                            *self.ivars().move_cache.borrow_mut() = Some(MovePreviewCache {
+                                doc_uid,
+                                anchor_layer_id: ids[0],
+                                base_offset: base_off,
+                                below: below_cg,
+                                moving: moving_cg,
+                                above: above_cg,
+                            });
+                        }
+                    }
+                }
+                if let Some(mc) = self.ivars().move_cache.borrow().as_ref() {
+                    if mc.doc_uid == doc_uid {
+                        if let Some((dx, dy)) = app.session.current_move_preview_delta(
+                            tab_idx,
+                            mc.anchor_layer_id,
+                            mc.base_offset,
+                        ) {
+                            let zoom = ov.zoom as f64;
+                            if let Some(ref below) = mc.below {
+                                draw_cg_image(below, dest);
+                            }
+                            let shifted = NSRect::new(
+                                NSPoint::new(
+                                    dest.origin.x + dx as f64 * zoom,
+                                    dest.origin.y + dy as f64 * zoom,
+                                ),
+                                dest.size,
+                            );
+                            draw_cg_image(&mc.moving, shifted);
+                            if let Some(ref above) = mc.above {
+                                draw_cg_image(above, dest);
+                            }
+                            drew_move_planes = true;
+                        }
+                    }
+                }
+            } else {
+                let mut mc = self.ivars().move_cache.borrow_mut();
+                if mc.is_some() {
+                    *mc = None;
+                }
+            }
+
+            let cache_hit = if drew_move_planes {
+                None
+            } else {
                 let guard = self.ivars().cached_image.borrow();
                 guard.as_ref().and_then(|c| {
                     if c.doc_uid == doc_uid && c.revision == doc_rev && c.channel_sig == channel_sig
@@ -524,7 +655,9 @@ impl RussetCanvasView {
                     }
                 })
             };
-            if let Some(img) = cache_hit {
+            if drew_move_planes {
+                // Already composited via GPU-backed 3-plane CoreGraphics layers above.
+            } else if let Some(img) = cache_hit {
                 draw_cg_image(&img, dest);
             } else if is_hdr32 {
                 if let Some(hdr_surf) = app
@@ -620,12 +753,51 @@ impl RussetCanvasView {
                 p.stroke();
             }
 
-            // Live Crop Rule-of-Thirds overlay
+            // Live Crop Rule-of-Thirds overlay with dimmed exterior scrim + 8 interactive Photoshop handles
             if let Some(cr) = ov.crop_rect_screen {
                 let r = NSRect::new(
                     NSPoint::new(cr.x as f64, cr.y as f64),
                     NSSize::new(cr.w as f64, cr.h as f64),
                 );
+                // Dim outside crop region over the document rect (Photoshop crop shield)
+                let dr = NSRect::new(
+                    NSPoint::new(
+                        (ov.canvas_center.x - ov.canvas_size.x * 0.5) as f64,
+                        (ov.canvas_center.y - ov.canvas_size.y * 0.5) as f64,
+                    ),
+                    NSSize::new(ov.canvas_size.x as f64, ov.canvas_size.y as f64),
+                );
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.50).setFill();
+                let top_h = (r.origin.y - dr.origin.y).max(0.0);
+                if top_h > 0.0 {
+                    NSBezierPath::fillRect(NSRect::new(
+                        dr.origin,
+                        NSSize::new(dr.size.width, top_h),
+                    ));
+                }
+                let bot_y = r.origin.y + r.size.height;
+                let bot_h = (dr.origin.y + dr.size.height - bot_y).max(0.0);
+                if bot_h > 0.0 {
+                    NSBezierPath::fillRect(NSRect::new(
+                        NSPoint::new(dr.origin.x, bot_y),
+                        NSSize::new(dr.size.width, bot_h),
+                    ));
+                }
+                let left_w = (r.origin.x - dr.origin.x).max(0.0);
+                if left_w > 0.0 {
+                    NSBezierPath::fillRect(NSRect::new(
+                        NSPoint::new(dr.origin.x, r.origin.y),
+                        NSSize::new(left_w, r.size.height),
+                    ));
+                }
+                let right_x = r.origin.x + r.size.width;
+                let right_w = (dr.origin.x + dr.size.width - right_x).max(0.0);
+                if right_w > 0.0 {
+                    NSBezierPath::fillRect(NSRect::new(
+                        NSPoint::new(right_x, r.origin.y),
+                        NSSize::new(right_w, r.size.height),
+                    ));
+                }
                 NSColor::whiteColor().setStroke();
                 let bp = NSBezierPath::bezierPathWithRect(r);
                 bp.setLineWidth(1.5);
@@ -647,6 +819,68 @@ impl RussetCanvasView {
                 }
                 NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.45).setStroke();
                 grid.stroke();
+                // 8 crisp interactive corner & edge grab handles
+                for (hi, hp) in ov.crop_handles_screen.iter().enumerate() {
+                    let hs = if hi % 2 == 0 { 9.0 } else { 7.0 };
+                    let hr = NSRect::new(
+                        NSPoint::new(hp.x as f64 - hs * 0.5, hp.y as f64 - hs * 0.5),
+                        NSSize::new(hs, hs),
+                    );
+                    NSColor::whiteColor().setFill();
+                    NSBezierPath::fillRect(hr);
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.12, 0.16, 0.95).setStroke();
+                    let hb = NSBezierPath::bezierPathWithRect(hr);
+                    hb.setLineWidth(1.25);
+                    hb.stroke();
+                }
+            }
+
+            // Cross-document Move drag destination highlight border + translucent ghost thumbnail
+            if ov.cross_doc_drop_highlight {
+                let inset = NSRect::new(
+                    NSPoint::new(2.0, 2.0),
+                    NSSize::new(
+                        (bounds.size.width - 4.0).max(4.0),
+                        (bounds.size.height - 4.0).max(4.0),
+                    ),
+                );
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.59, 1.0, 0.95).setStroke();
+                let bp = NSBezierPath::bezierPathWithRect(inset);
+                bp.setLineWidth(3.5);
+                bp.stroke();
+
+                if let (Some(dp), Some((rgba, gw, gh))) =
+                    (ov.cross_doc_drop_pos, app.session.cross_doc_drag_ghost_rgba())
+                {
+                    if let Some(ghost_cg) = build_cg_image_from_rgba8(&rgba, gw, gh) {
+                        let gx = dp.x as f64 - gw as f64 * 0.5;
+                        let gy = dp.y as f64 - gh as f64 * 0.5;
+                        let gr = NSRect::new(NSPoint::new(gx, gy), NSSize::new(gw as f64, gh as f64));
+                        draw_cg_image(&ghost_cg, gr);
+                        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.88).setStroke();
+                        let outline = NSBezierPath::bezierPathWithRect(gr);
+                        outline.setLineWidth(1.5);
+                        outline.stroke();
+                        // Green `+` copy badge at bottom-right of ghost
+                        let br = NSRect::new(
+                            NSPoint::new(gr.origin.x + gr.size.width - 10.0, gr.origin.y + gr.size.height - 10.0),
+                            NSSize::new(16.0, 16.0),
+                        );
+                        let badge = NSBezierPath::bezierPathWithOvalInRect(br);
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.72, 0.34, 0.96).setFill();
+                        badge.fill();
+                        NSColor::whiteColor().setStroke();
+                        badge.setLineWidth(1.2);
+                        badge.stroke();
+                        let plus = NSBezierPath::bezierPath();
+                        plus.setLineWidth(1.8);
+                        plus.moveToPoint(NSPoint::new(br.origin.x + 4.0, br.origin.y + 8.0));
+                        plus.lineToPoint(NSPoint::new(br.origin.x + 12.0, br.origin.y + 8.0));
+                        plus.moveToPoint(NSPoint::new(br.origin.x + 8.0, br.origin.y + 4.0));
+                        plus.lineToPoint(NSPoint::new(br.origin.x + 8.0, br.origin.y + 12.0));
+                        plus.stroke();
+                    }
+                }
             }
 
             // Live Gradient / Ruler drag vector line

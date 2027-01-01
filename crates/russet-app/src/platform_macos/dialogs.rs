@@ -2024,6 +2024,248 @@ fn build_welcome_tour_studio(
     }
 }
 
+fn build_whats_new_studio(
+    mtm: MainThreadMarker,
+    parent: &NSWindow,
+    dlg: &ActiveDialogState,
+    target: &MacActionTarget,
+) -> NativeDialogPanel {
+    let width = 620.0;
+    let height = 520.0;
+    let (panel, content) =
+        create_base_dialog_panel(mtm, parent, "What's New in Russet", width, height);
+    let pf = parent.frame();
+    let cx = pf.origin.x + (pf.size.width - width) * 0.5;
+    let cy = pf.origin.y + (pf.size.height - height) * 0.5;
+    panel.setFrameOrigin(NSPoint::new(cx, cy));
+
+    let hdr = make_label(
+        mtm,
+        "What's New in Russet",
+        NSRect::new(
+            NSPoint::new(20.0, height - 42.0),
+            NSSize::new(width - 40.0, 26.0),
+        ),
+        18.0,
+        true,
+    );
+    content.addSubview(&hdr);
+    let sub = make_label(
+        mtm,
+        "Recent release highlights and previous build changes",
+        NSRect::new(
+            NSPoint::new(20.0, height - 62.0),
+            NSSize::new(width - 40.0, 18.0),
+        ),
+        11.5,
+        false,
+    );
+    sub.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.66, 0.68, 0.72, 1.0,
+    )));
+    content.addSubview(&sub);
+
+    let scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(16.0, 56.0),
+            NSSize::new(width - 32.0, height - 126.0),
+        ),
+    );
+    scroll.setHasVerticalScroller(true);
+    scroll.setDrawsBackground(false);
+
+    let doc_w = width - 48.0;
+    let doc_h = 520.0;
+    let doc = make_flipped(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(doc_w, doc_h)),
+    );
+
+    let add_card = |y: f64, h: f64, badge: &str, title: &str, bullets: &[&str], accent: bool| {
+        let card = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(2.0, y), NSSize::new(doc_w - 4.0, h)),
+        );
+        card.setBoxType(NSBoxType::Custom);
+        card.setCornerRadius(10.0);
+        card.setBorderWidth(1.0);
+        if accent {
+            card.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.91, 0.42, 0.17, 0.12,
+            ));
+            card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.91, 0.42, 0.17, 0.45,
+            ));
+        } else {
+            card.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                1.0, 1.0, 1.0, 0.04,
+            ));
+            card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                1.0, 1.0, 1.0, 0.12,
+            ));
+        }
+        doc.addSubview(&card);
+
+        let badge_box = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(16.0, y + 12.0), NSSize::new(112.0, 20.0)),
+        );
+        badge_box.setBoxType(NSBoxType::Custom);
+        badge_box.setBorderWidth(0.0);
+        badge_box.setCornerRadius(10.0);
+        if accent {
+            badge_box.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.91, 0.42, 0.17, 1.0,
+            ));
+        } else {
+            badge_box.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.32, 0.34, 0.38, 1.0,
+            ));
+        }
+        doc.addSubview(&badge_box);
+
+        let bl = make_label(
+            mtm,
+            badge,
+            NSRect::new(NSPoint::new(16.0, y + 14.0), NSSize::new(112.0, 16.0)),
+            9.5,
+            true,
+        );
+        bl.setAlignment(NSTextAlignment::Center);
+        doc.addSubview(&bl);
+
+        let tl = make_label(
+            mtm,
+            title,
+            NSRect::new(
+                NSPoint::new(138.0, y + 12.0),
+                NSSize::new(doc_w - 154.0, 20.0),
+            ),
+            13.5,
+            true,
+        );
+        doc.addSubview(&tl);
+
+        let mut by = y + 40.0;
+        for b in bullets {
+            let lbl = make_label(
+                mtm,
+                b,
+                NSRect::new(NSPoint::new(18.0, by), NSSize::new(doc_w - 36.0, 36.0)),
+                11.5,
+                false,
+            );
+            lbl.setUsesSingleLineMode(false);
+            lbl.setMaximumNumberOfLines(3);
+            lbl.setPreferredMaxLayoutWidth(doc_w - 36.0);
+            if let Some(cell) = lbl.cell() {
+                unsafe {
+                    let _: () = msg_send![&*cell, setWraps: true];
+                    let _: () = msg_send![&*cell, setLineBreakMode: 0usize];
+                }
+            }
+            doc.addSubview(&lbl);
+            by += 38.0;
+        }
+    };
+
+    let current_bullets = [
+        "• What's New dialog automatically opens after fresh install or update, with a Previous Build section and optional 'Don't show this again'.",
+        "• Layers panel double horizontal insertion line for drag-reordering, Shift multi-select Move preservation, and 1-click Align To: Canvas pill.",
+        "• Interactive 8-point Crop Tool handles, drag-to-reposition, straighten rotate, and aspect-ratio presets (1:1, 4:5, 16:9, Original).",
+        "• Cross-document drag ghost + blue drop border, stylus pressure/tilt/rotation, Workflow Macro export, RAW/AI Smart Layers & .photato-kit sync.",
+        "• Apple Developer ID signing + updater (SemVer, Build) detection + Help > Copy Diagnostics Bundle & Crash Recovery banner.",
+    ];
+    let prev_bullets = [
+        "• Full-screen launch across ultrawide displays with persisted window geometry, plus zero-jump Settings across categories with auto-save.",
+        "• Background floating image canvas click-to-front, Cmd-~ / Cmd-` floating window rotation, tightened dock zone, and zero-duplicate Move.",
+        "• Crop Tool Shift crosshair cursor + Enter/double-click commit, plus VRAM-resident Metal / DX12 / Vulkan batch acceleration.",
+    ];
+    add_card(
+        6.0,
+        232.0,
+        "LATEST BUILD",
+        "Russet v1.0.1 (Build 1108)",
+        &current_bullets,
+        true,
+    );
+    add_card(
+        250.0,
+        162.0,
+        "PREVIOUS BUILD",
+        "Russet v1.0.0 (Build 1107)",
+        &prev_bullets,
+        false,
+    );
+
+    scroll.setDocumentView(Some(&doc));
+    content.addSubview(&scroll);
+
+    let fsep = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 50.0), NSSize::new(width, 1.0)),
+    );
+    fsep.setBoxType(NSBoxType::Separator);
+    content.addSubview(&fsep);
+
+    let mut toggles = Vec::new();
+    let mut control_keys = Vec::new();
+    let dont_show = dlg.bool("dont_show_again", false);
+    control_keys.push("dont_show_again".to_string());
+    let cb = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(20.0, 15.0), NSSize::new(210.0, 20.0)),
+    );
+    cb.setButtonType(NSButtonType::Switch);
+    cb.setTitle(&NSString::from_str("Don't show this again"));
+    cb.setState(if dont_show {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    cb.setTag(0);
+    unsafe {
+        cb.setTarget(Some(target));
+        cb.setAction(Some(sel!(dialogToggleChanged:)));
+    }
+    content.addSubview(&cb);
+    toggles.push(("dont_show_again".to_string(), cb));
+
+    let ok_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(width - 114.0, 11.0), NSSize::new(94.0, 28.0)),
+    );
+    ok_btn.setBezelStyle(NSBezelStyle::Push);
+    ok_btn.setTitle(&NSString::from_str("Continue"));
+    ok_btn.setKeyEquivalent(&NSString::from_str("\r"));
+    unsafe {
+        ok_btn.setTarget(Some(target));
+        ok_btn.setAction(Some(sel!(dialogOkClicked:)));
+    }
+    content.addSubview(&ok_btn);
+
+    panel.setContentView(Some(&content));
+    panel.makeKeyAndOrderFront(None);
+
+    NativeDialogPanel {
+        kind: dlg.spec.kind,
+        panel,
+        value_labels: Vec::new(),
+        sliders: Vec::new(),
+        toggles,
+        dropdowns: Vec::new(),
+        color_wells: Vec::new(),
+        control_keys,
+        interactive_canvases: Vec::new(),
+        settings_cat: 0,
+        shortcuts_query: String::new(),
+        shortcuts_scope: 0,
+        tour_route: 0,
+        tour_step: 0,
+    }
+}
+
 /// Dynamically builds a native macOS `DarkAqua` movable `NSPanel` for ANY of Russet's 80 dialogs.
 pub fn build_native_dialog_panel(
     mtm: MainThreadMarker,
@@ -2048,6 +2290,9 @@ pub fn build_native_dialog_panel(
             p.panel.setFrameOrigin(origin);
         }
         return p;
+    }
+    if dlg.spec.kind == DialogKind::WhatsNew {
+        return build_whats_new_studio(mtm, parent, dlg, target);
     }
 
     let width = dlg.spec.width.max(380.0) as f64;

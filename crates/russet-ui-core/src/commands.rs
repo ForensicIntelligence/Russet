@@ -115,8 +115,42 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         }
 
         // ── 2. Help & Onboarding ────────────────────────────────────────────────────────────
+        "ps.help.what_s_new" => {
+            return open_dlg(session, DialogKind::WhatsNew);
+        }
+        "ps.help.copy_diagnostics" => {
+            let bundle = crate::diagnostics::build_diagnostics_bundle(session);
+            session.pending_text_clipboard = Some(bundle);
+            session.status_message =
+                "Diagnostics bundle copied to clipboard (zero pixel data).".to_string();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.file.export.workflow_jsx" => {
+            let jsx = session.macro_recorder.export_extendscript("Russet");
+            session.pending_text_clipboard = Some(jsx);
+            session.status_message = "Workflow ExtendScript (.jsx) copied to clipboard.".to_string();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.file.export.workflow_python" => {
+            let py = session.macro_recorder.export_python("http://127.0.0.1:42891");
+            session.pending_text_clipboard = Some(py);
+            session.status_message = "Workflow Python script copied to clipboard.".to_string();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.file.export.workflow_curl" => {
+            let sh = session.macro_recorder.export_curl("http://127.0.0.1:42891");
+            session.pending_text_clipboard = Some(sh);
+            session.status_message = "Workflow curl script copied to clipboard.".to_string();
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
+        "ps.file.export.photato_kit" => {
+            if let Ok(json) = crate::strategic_features::PhotatoKitPackage::from_session(session).encode_json() {
+                session.pending_text_clipboard = Some(json);
+                session.status_message = "Cross-App .photato-kit package JSON copied to clipboard.".to_string();
+            }
+            return (CommandOutcome::Handled, UpdateHints::all());
+        }
         "ps.help.photato_help"
-        | "ps.help.what_s_new"
         | "ps.help.open_source_and_credits"
         | "ps.help.workspace_feature_map" => {
             return open_dlg(session, DialogKind::HelpCenter);

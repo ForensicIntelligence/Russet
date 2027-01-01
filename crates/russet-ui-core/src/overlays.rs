@@ -82,6 +82,14 @@ pub struct OverlayFrame {
     pub vector_line: Option<(Point2, Point2)>,
     /// Active Crop rectangle in screen coordinates.
     pub crop_rect_screen: Option<Rect2>,
+    /// 8 interactive Crop handles (NW, N, NE, E, SE, S, SW, W) in screen coordinates.
+    pub crop_handles_screen: Vec<Point2>,
+    /// Optional Crop straighten angle in degrees.
+    pub crop_angle_deg: f32,
+    /// Cross-document Move drag target highlight (`true` when hovered over another open canvas).
+    pub cross_doc_drop_highlight: bool,
+    /// Destination canvas screen position for cross-document Move drag translucent ghost thumbnail.
+    pub cross_doc_drop_pos: Option<Point2>,
     /// Active Free Transform 4 corners + center in screen coordinates.
     pub transform_quad_screen: Option<[Point2; 4]>,
     /// Active guide lines in screen coordinates `(start, end)`.

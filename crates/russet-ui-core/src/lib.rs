@@ -3,6 +3,7 @@
 
 pub mod canvas_gizmos;
 pub mod commands;
+pub mod diagnostics;
 pub mod dialog_spec;
 pub mod help_content;
 pub mod inspector;
@@ -12,6 +13,7 @@ pub mod menu_catalog;
 pub mod new_doc;
 pub mod overlays;
 pub mod session;
+pub mod strategic_features;
 pub mod theme;
 pub mod tools;
 pub mod updates;
@@ -19,6 +21,7 @@ pub mod updates;
 pub use canvas_gizmos::{
     FreeTransformState, LiquifyLiveState, PenDragKind, PenPathState, TransformHandle, TypeEditState,
 };
+pub use diagnostics::{build_diagnostics_bundle, CrashRecoveryManager};
 pub use dialog_spec::{
     apply_dialog_surface_op, build_dialog_spec, settings_controls_for_category, ActiveDialogState,
     ControlValue, DialogControl, DialogKind, DialogSpec, PHOTO_FILTER_PRESETS,
@@ -48,8 +51,14 @@ pub use overlays::{
     sample_averaged_pixel, screen_to_canvas, snap_point_45, OverlayFrame, Point2, Rect2, Vec2,
 };
 pub use session::{
-    ClipboardLayer, CommandOutcome, ContextualTaskBarItem, DocTab, PendingExportRequest,
-    RussetSession, UpdateHints,
+    ClipboardLayer, CommandOutcome, ContextualTaskBarItem, CropAspectPreset, DocTab,
+    PendingExportRequest, RussetSession, UpdateHints,
+};
+pub use strategic_features::{
+    apply_ai_mask_smart_layer_recipe, apply_raw_smart_layer_recipe, develop_raw_smart_surface,
+    refine_ai_mask_surface, AiMaskSmartParameters, PhotatoKitAction, PhotatoKitBrush,
+    PhotatoKitLut, PhotatoKitPackage, PhotatoKitWorkspace, RawSmartParameters,
+    WorkflowMacroRecorder, WorkflowMacroStep,
 };
 pub use theme::{MenuBarPrefs, Rgba8, SpectrumDark};
 pub use tools::{
@@ -1967,5 +1976,84 @@ mod tests {
         assert_ne!(s.active_tab, fb);
         let _ = s.on_key_down(KeyCode::Char('~'), cmd_shift, vp);
         assert_eq!(s.active_tab, fb);
+    }
+
+    #[test]
+    fn section2_ux_polish_and_stylus_dynamics() {
+        let mut s = test_session();
+        s.new_document("Sec2", 120, 80, PixelDepth::U8, [255, 255, 255, 255]);
+        let tab_idx = s.active_tab;
+        let vp = Vec2::new(600.0, 400.0);
+
+        // 1. Add two layers, test reorder_layer_relative + Shift multi-select Move preservation
+        let id_a = s.add_raster_layer().unwrap();
+        let id_b = s.add_raster_layer().unwrap();
+        assert!(s.reorder_layer_relative(id_b, id_a, false));
+        let pos_b = s.tabs[tab_idx].doc.layers.iter().position(|l| l.id == id_b).unwrap();
+        let pos_a = s.tabs[tab_idx].doc.layers.iter().position(|l| l.id == id_a).unwrap();
+        assert!(pos_b < pos_a, "Layer B should be placed below Layer A");
+
+        // Multi-select A & B and drag with Move tool — both must translate together!
+        s.tabs[tab_idx].selected_layers = std::collections::HashSet::from([id_a, id_b]);
+        s.tabs[tab_idx].doc.active_layer_id = Some(id_a);
+        s.select_tool(ActiveTool::Move);
+        let _ = s.on_pointer_down(
+            tab_idx,
+            Point2::new(300.0, 200.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_move(tab_idx, Point2::new(320.0, 210.0), vp, Modifiers::default());
+        assert!(
+            s.build_move_preview_planes(tab_idx).is_some(),
+            "3-plane GPU Move preview cache must succeed for contiguous normal layers"
+        );
+        let _ = s.on_pointer_up(tab_idx, Point2::new(320.0, 210.0), vp, Modifiers::default());
+        let la = s.tabs[tab_idx].doc.layers.iter().find(|l| l.id == id_a).unwrap();
+        let lb = s.tabs[tab_idx].doc.layers.iter().find(|l| l.id == id_b).unwrap();
+        assert_eq!((la.offset_x, la.offset_y), (lb.offset_x, lb.offset_y));
+        assert!(la.offset_x != 0 || la.offset_y != 0);
+
+        // 2. Align To Canvas centers layers to the document canvas (not just mutual group bounds)
+        s.align_to_canvas = true;
+        s.align_selected_layers(LayerAlignKind::HorizontalCenters);
+        let la2 = s.tabs[tab_idx].doc.layers.iter().find(|l| l.id == id_a).unwrap();
+        assert_eq!(la2.offset_x, 0, "120px layer centered to 120px canvas has offset_x = 0");
+
+        // 3. Interactive 8-point Crop overlay exposes 8 handles and aspect presets
+        s.select_tool(ActiveTool::Crop);
+        s.crop_aspect = CropAspectPreset::Square1x1;
+        s.tabs[tab_idx].crop_rect = Some([10, 10, 60, 60]);
+        let ov = s.overlay_frame(tab_idx, vp);
+        assert_eq!(ov.crop_handles_screen.len(), 8);
+
+        // 4. Stylus pressure + tilt + barrel rotation produce non-empty elliptical brushstroke
+        s.select_tool(ActiveTool::Brush);
+        s.fg_color = [220, 40, 40];
+        s.brush.size = 24.0;
+        s.set_stylus_dynamics(0.65, 0.7, 0.0, 35.0);
+        let _ = s.on_pointer_down(
+            tab_idx,
+            Point2::new(300.0, 200.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_up(tab_idx, Point2::new(300.0, 200.0), vp, Modifiers::default());
+        let painted = match &s.tabs[tab_idx]
+            .doc
+            .layers
+            .iter()
+            .find(|l| l.id == id_a)
+            .unwrap()
+            .content
+        {
+            russet_core::LayerContent::Raster(surf) => {
+                surf.bytes().chunks_exact(4).filter(|px| px[3] > 0).count()
+            }
+            _ => 0,
+        };
+        assert!(painted > 10, "Stylus brushstroke must paint pixels onto active layer");
     }
 }

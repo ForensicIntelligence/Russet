@@ -1260,6 +1260,7 @@ impl RussetSession {
     // ── 6. Layer Align & Distribute ─────────────────────────────────────────────────────────────
 
     pub fn align_selected_layers(&mut self, kind: LayerAlignKind) -> bool {
+        let align_to_canvas = self.align_to_canvas;
         let Some(tab) = self.active_tab_mut() else {
             return false;
         };
@@ -1279,8 +1280,11 @@ impl RussetSession {
         if ids.is_empty() {
             return false;
         }
-        // Reference bounds: active selection if present, else union of selected layers (or canvas if 1 layer)
-        let ref_bounds = if let Some(sel) = tab.doc.selection.as_ref() {
+        // Reference bounds: Canvas when align_to_canvas is enabled, else active selection if present,
+        // else union of selected layers (or canvas if 1 layer).
+        let ref_bounds = if align_to_canvas {
+            (0, 0, dw, dh)
+        } else if let Some(sel) = tab.doc.selection.as_ref() {
             selection_bounds(sel).unwrap_or((0, 0, dw, dh))
         } else if ids.len() == 1 {
             (0, 0, dw, dh)
@@ -1322,7 +1326,58 @@ impl RussetSession {
             }
         }
         tab.commit_state(format!("Align {kind:?}"));
-        self.status_message = format!("Aligned {} layer(s) ({kind:?})", ids.len());
+        self.status_message = format!(
+            "Aligned {} layer(s) ({kind:?}{})",
+            ids.len(),
+            if self.align_to_canvas {
+                " to Canvas"
+            } else {
+                ""
+            }
+        );
+        true
+    }
+
+    /// Reorders `src` immediately above (`above == true`) or below (`above == false`) `target`
+    /// in the bottom-to-top layer stack, protecting any locked Background layer at index 0.
+    pub fn reorder_layer_relative(&mut self, src: LayerId, target: LayerId, above: bool) -> bool {
+        if src == target {
+            return false;
+        }
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        let Some(src_idx) = tab.doc.layers.iter().position(|l| l.id == src) else {
+            return false;
+        };
+        if tab.doc.layers[src_idx].is_background || tab.doc.layers[src_idx].locks.lock_all {
+            return false;
+        }
+        let Some(tgt_orig) = tab.doc.layers.iter().position(|l| l.id == target) else {
+            return false;
+        };
+        if !above && tab.doc.layers[tgt_orig].is_background {
+            return false;
+        }
+        let moving = tab.doc.layers.remove(src_idx);
+        let Some(tgt_idx) = tab.doc.layers.iter().position(|l| l.id == target) else {
+            tab.doc
+                .layers
+                .insert(src_idx.min(tab.doc.layers.len()), moving);
+            return false;
+        };
+        let mut insert_idx = if above { tgt_idx + 1 } else { tgt_idx };
+        if tab.doc.layers.first().is_some_and(|l| l.is_background) && insert_idx == 0 {
+            insert_idx = 1;
+        }
+        tab.doc
+            .layers
+            .insert(insert_idx.min(tab.doc.layers.len()), moving);
+        tab.doc.active_layer_id = Some(src);
+        tab.doc.revision += 1;
+        tab.dirty = true;
+        tab.commit_state("Reorder Layer");
+        self.status_message = "Reordered layer".to_string();
         true
     }
 
