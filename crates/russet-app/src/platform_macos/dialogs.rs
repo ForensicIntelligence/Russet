@@ -1748,9 +1748,9 @@ fn build_welcome_tour_studio(
         let tracks = [
             (
                 1isize,
-                "3 STEPS",
+                "4 STEPS",
                 "Coming from Photoshop 27.2",
-                "Jump straight to familiar tools, Adobe modifier keys, 60 fps marching ants, PSD/PSB files, and native .atn Actions.",
+                "Jump straight to familiar tools, 8-point Crop, stylus dynamics, Live Macro export, RAW/AI Smart Layers & .photato-kit sync.",
                 "Start Photoshop Track  →",
                 (0.910, 0.416, 0.173), // Burnished Copper
             ),

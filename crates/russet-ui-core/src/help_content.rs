@@ -1,5 +1,5 @@
 //! Unified Offline Help Center, Onboarding Welcome Tour, Interactive Workflow Guide,
-//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.0.0 (aligned 1:1 with Photato).
+//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.0.1 (Build 1108, aligned 1:1 with Photato).
 
 #[derive(Debug, Clone, Copy)]
 pub struct HelpTopic {
@@ -40,7 +40,7 @@ pub const ONBOARDING_STEPS: &[OnboardingStep] = &[
         body: "Tools sit on the left rail (21 groups, 65 tools; right-click or Option-click any tool to cycle its group). Tool Options span the top, and Layers, Color, Adjustments, and History dock on the right.",
         instructions: &[
             "Tools sit on the left rail (21 groups, 65 tools; right-click or Option-click any tool to cycle its group). Tool Options span the top, and Layers, Color, Adjustments, and History dock on the right.",
-            "Tear off any document tab in one continuous 60 fps drag to float it, drag back onto the blue dock strip to redock, drag a layer with Move (V) straight onto another document window to composite, or toggle Native OS and In-App menu bars under Window > Menu Bars.",
+            "Tear off any document tab in one continuous 60 fps drag to float it, drag back onto the blue dock strip to redock, drag a layer with Move (V) onto another document window with a translucent live drag ghost and blue drop border, reorder layers with the Photoshop double insertion line, or toggle 1-click Align To: Selection / Canvas.",
         ],
         shortcuts: &[
             ("Tab", "Toggle Panels"),
@@ -56,7 +56,7 @@ pub const ONBOARDING_STEPS: &[OnboardingStep] = &[
         title: "Familiar shortcuts, modifiers & marching ants",
         body: "Use V (Move), M (Marquee), L (Lasso), W (Wand), B (Brush), G (Gradient), C (Crop), T (Type), H (Hand), and Z (Zoom). Every tool fires on the first click with live hover cursors and 60 fps marching ants.",
         instructions: &[
-            "Use V (Move), M (Marquee), L (Lasso), W (Wand), B (Brush), G (Gradient), C (Crop), T (Type), H (Hand), and Z (Zoom). Hover cursors update immediately and every tool fires on the very first click.",
+            "Use V (Move), M (Marquee), L (Lasso), W (Wand), B (Brush), G (Gradient), C (Crop with 8 interactive handles, straighten & aspect presets), T (Type), H (Hand), and Z (Zoom). Every tool fires on the first click with full tablet stylus pressure, tilt, and barrel rotation.",
             "Hold Space to pan, Space+Cmd/Ctrl for Scrubby Zoom, Option/Alt while painting for Eyedropper, [ / ] for brush size, Shift+[ / ] for hardness, and Option/Alt+Delete or Cmd/Ctrl+Delete to fill.",
         ],
         shortcuts: &[
@@ -84,6 +84,22 @@ pub const ONBOARDING_STEPS: &[OnboardingStep] = &[
             ("Alt+F9", "Actions"),
         ],
         help_topic_id: "drag-drop-formats",
+    },
+    OnboardingStep {
+        route: "switching",
+        eyebrow: "BEYOND PHOTOSHOP · MACROS, SMART LAYERS & .PHOTATO-KIT",
+        title: "Automate, sync with Photato & stay protected",
+        body: "Export recorded workflows with one click to .jsx, Python, or curl, edit Non-Destructive RAW & Local AI Smart Layers, and sync presets, brushes, shortcuts, actions, and LUTs with Photato via portable .photato-kit packages.",
+        instructions: &[
+            "Use File > Export > Copy Workflow Script (.jsx / Python / curl) to turn live edits into runnable scripts, store editable RAW & AI Mask Smart Layer recipes without mutating source pixels, and move your workspace seamlessly between Russet and Photato using portable .photato-kit files.",
+            "Signed with Apple Developer ID hardened runtime, paired with a toggle-able (SemVer, Build) GitHub updater, automatic What's New release notes, one-click Help > Copy Diagnostics Bundle (zero pixel data), and automatic Restore Unsaved Documents crash recovery.",
+        ],
+        shortcuts: &[
+            ("File>Export", ".jsx / Py / curl"),
+            (".photato-kit", "Cross-App Sync"),
+            ("Help", "What's New / Diag"),
+        ],
+        help_topic_id: "workflow-macro-export",
     },
     OnboardingStep {
         route: "beginner",
@@ -369,7 +385,60 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
         steps: &[
             "The startup splash appears immediately on launch, persists cleanly for 3.0 seconds (no fade), and dismisses instantaneously on any tap, click, keypress, or file drop.",
             "Drag anywhere on the About Russet card (>= 3pt) to move it; click inside, click outside, or press Esc to close it.",
-            "Run russet-app --info from the terminal for full CPU SIMD and Metal/Vulkan/DX12 GPU diagnostics.",
+            "Run russet-app --info from the terminal or choose Help > Copy Diagnostics Bundle for zero-pixel GPU/system diagnostics.",
+        ],
+    },
+    HelpTopic {
+        id: "workflow-macro-export",
+        category: "Automation & Plugins",
+        title: "Live Workflow Recorder: Export to .jsx, Python & curl",
+        keywords: "workflow macro recorder export extendscript jsx python requests curl bash automation script",
+        shortcut: "",
+        menu_path: "File > Export > Copy Workflow Script (.jsx)",
+        steps: &[
+            "Edit normally in Russet; the built-in Workflow Macro Recorder logs commands and parameters automatically.",
+            "Choose File > Export > Copy Workflow Script (.jsx), Copy Workflow Script (Python), or Copy Workflow Script (curl) to generate a runnable automation script.",
+            "Replay the .jsx ExtendScript in Russet, Photato, or Adobe Photoshop, or execute the Python/curl scripts against Russet's local loopback REST API at $0 per call.",
+        ],
+    },
+    HelpTopic {
+        id: "raw-ai-smart-layers",
+        category: "RAW & Color",
+        title: "Non-Destructive RAW & Local AI Smart Layers",
+        keywords: "smart layer raw smart parameters camera raw ai mask birefnet skyseg people non destructive re-edit threshold feather invert",
+        shortcut: "Shift+Cmd/Ctrl+A",
+        menu_path: "Filter > Camera Raw Filter...",
+        steps: &[
+            "Store editable Camera Raw recipes (RawSmartParameters: exposure, contrast, highlights, shadows, temperature, tint, vibrance, saturation, clarity, noise reduction) alongside immutable original source pixels.",
+            "Store editable Local AI mask recipes (AiMaskSmartParameters: BiRefNet, SkySeg, People, threshold, feather, expand, invert, preserve edges) so masks can be re-refined anytime with zero quality loss.",
+            "Re-tune any parameter non-destructively; Russet re-evaluates cleanly from the original source surface.",
+        ],
+    },
+    HelpTopic {
+        id: "photato-kit-sync",
+        category: "Working with Files",
+        title: "Portable .photato-kit Cross-App Sync with Photato",
+        keywords: "photato-kit kit sync export import presets workspace brushes shortcuts actions lut photato cross-app",
+        shortcut: "",
+        menu_path: "File > Export > Copy Cross-App Kit (.photato-kit)",
+        steps: &[
+            "Choose File > Export > Copy Cross-App Kit (.photato-kit) to serialize your workspace layout, shortcuts, brushes, recorded workflow actions, and LUT references into canonical format-v1 JSON.",
+            "Import that exact .photato-kit package into Photato on macOS or Russet on macOS, Windows, or Linux to synchronize your studio settings with zero cloud sign-in.",
+            "Both Russet (Rust) and Photato (Swift) share the identical camelCase .photato-kit schema.",
+        ],
+    },
+    HelpTopic {
+        id: "whats-new-diagnostics-recovery",
+        category: "Getting Started",
+        title: "What's New, Smart Updater, Diagnostics Bundle & Crash Recovery",
+        keywords: "whats new changelog update updater build number developer id signed diagnostics bundle clipboard zero pixel crash recovery restore unsaved crop 8-point stylus tilt rotation",
+        shortcut: "",
+        menu_path: "Help > Copy Diagnostics Bundle",
+        steps: &[
+            "After a fresh install or update, Russet automatically displays What's New with Latest Build and Previous Build in separate sections. Check 'Don't show this again' anytime, or reopen from Help > What's New...",
+            "Choose Help > Copy Diagnostics Bundle to copy version, build, OS/arch, Metal/DX12/Vulkan GPU info, and active document metadata to the clipboard with zero pixel data.",
+            "If Russet ever exits unexpectedly with unsaved work, launch recovery prompts 'Restore Unsaved Documents?' from ~/.config/russet/recovery/. GitHub Releases updates compare both SemVer and Build number and can be toggled in Settings > Updates.",
+            "UX highlights in v1.0.1: double-line Layers drag-reordering, Shift multi-select Move with 3-plane GPU preview cache, 1-click Align To: Canvas, interactive 8-point Crop handles with straighten & aspect presets, translucent cross-doc drag ghosts, and tablet stylus pressure/tilt/barrel rotation.",
         ],
     },
 ];
@@ -400,13 +469,13 @@ pub const WORKFLOW_LESSONS: &[WorkflowLesson] = &[
     },
     WorkflowLesson {
         id: "floating-multi-doc",
-        title: "Multi-Document Floating Workspace & Cross-Doc Comp",
+        title: "Multi-Document Floating Workspace, Drag Ghost & Align To Canvas",
         context: "Workspace",
-        goal: "Float tabs at 60fps and drag layers straight from one document onto another.",
+        goal: "Float tabs at 60fps, drag layers across documents with a live ghost, and align to canvas.",
         steps: &[
-            "Open two images with Cmd/Ctrl+O (or drop both onto the Russet icon).",
-            "Tear off a tab smoothly into a floating window (or click Float Win).",
-            "Select Move (V) and drag a layer directly onto the second document window to composite it there; hold Shift to center.",
+            "Open two images with Cmd/Ctrl+O (or drop both onto the Russet icon) and press Cmd-~ to cycle floating windows.",
+            "Select Move (V) and drag a layer onto the second document window: Russet displays a translucent thumbnail ghost, green + badge, and blue drop border.",
+            "Select multiple layers with Shift, drag smoothly via the 3-plane GPU Move cache, reorder with the double horizontal insertion bar, or toggle Align To: Canvas in the options bar.",
         ],
     },
     WorkflowLesson {
@@ -462,6 +531,50 @@ pub const WORKFLOW_LESSONS: &[WorkflowLesson] = &[
             "Choose Select > Subject or Remove Background to run Hybrid BiRefNet-Lite + Apple Vision masking.",
             "Open Layer > Layer Style (Drop Shadow basic controls sit right at the top) and add a shadow.",
             "Hide the Background layer to verify your alpha-aware shadow renders cleanly over transparency, then Save As PNG or PSD.",
+        ],
+    },
+    WorkflowLesson {
+        id: "export-workflow-macro",
+        title: "Export a Live Workflow to .jsx, Python, or curl",
+        context: "Automation",
+        goal: "Turn recorded session steps into runnable ExtendScript, Python, or curl scripts.",
+        steps: &[
+            "Perform your editing steps normally; Russet's Workflow Macro Recorder captures commands and parameters automatically.",
+            "Choose File > Export > Copy Workflow Script (.jsx), Copy Workflow Script (Python), or Copy Workflow Script (curl).",
+            "Run the .jsx script inside Russet, Photato, or Photoshop, or execute the Python/curl script against the local REST API.",
+        ],
+    },
+    WorkflowLesson {
+        id: "raw-ai-smart-layers",
+        title: "Edit Non-Destructive RAW & Local AI Smart Layers",
+        context: "RAW & AI",
+        goal: "Keep RAW development and AI mask refinement editable from original source pixels.",
+        steps: &[
+            "Open Camera Raw (Shift+Cmd/Ctrl+A) or Select > Subject / Remove Background to attach non-destructive RAW or AI Mask parameters.",
+            "Re-tune exposure, contrast, temperature, or AI mask threshold, feather, and inversion anytime without mutating source pixels.",
+            "Toggle layer visibility or press \\ (Quick Compare) to inspect the re-evaluated Smart Layer cleanly.",
+        ],
+    },
+    WorkflowLesson {
+        id: "sync-photato-kit",
+        title: "Sync Presets & Workspace with .photato-kit",
+        context: "Cross-App Sync",
+        goal: "Move workspace layout, shortcuts, brushes, actions, and LUTs between Russet and Photato.",
+        steps: &[
+            "Choose File > Export > Copy Cross-App Kit (.photato-kit) to export your studio configuration in canonical JSON.",
+            "Import that .photato-kit file into Photato on macOS or Russet on macOS, Windows, or Linux.",
+            "Verify your brushes, rulers, and workspace preferences sync immediately with zero cloud sign-in.",
+        ],
+    },
+    WorkflowLesson {
+        id: "interactive-crop-and-diagnostics",
+        title: "Interactive 8-Point Crop, Stylus Dynamics & Beta Diagnostics",
+        context: "UX & Reliability",
+        goal: "Frame precisely with 8-point Crop handles and capture zero-pixel diagnostics.",
+        steps: &[
+            "Press C for Crop, choose an aspect preset (Free, 1:1, 4:5, 16:9, Original), drag any of the 8 grab handles or drag outside a corner to straighten, then press Return.",
+            "Paint with a pressure/tilt/rotation stylus for live calligraphic nib orientation while keeping mouse strokes bit-exact.",
+            "Choose Help > What's New... for release history or Help > Copy Diagnostics Bundle to copy zero-pixel diagnostics to the clipboard.",
         ],
     },
 ];
