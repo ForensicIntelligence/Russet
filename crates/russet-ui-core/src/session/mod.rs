@@ -2589,6 +2589,29 @@ impl RussetSession {
         }
     }
 
+    pub fn flowchart_set_variable_name(&mut self, node_id: u64, name: String) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(node) = self.flowchart.node_mut(node_id) {
+            if node.kind == crate::flowchart::FlowNodeKind::Variable {
+                node.variable_name = Some(trimmed.to_string());
+                node.title = format!("Variable: {trimmed}");
+                self.flowchart_revision += 1;
+            }
+        }
+    }
+
+    pub fn flowchart_set_param_by_index(&mut self, node_id: u64, param_idx: usize, value: f64) {
+        if let Some(node) = self.flowchart.node_mut(node_id) {
+            if let Some(key) = node.params.keys().nth(param_idx).cloned() {
+                node.params.insert(key, value);
+                self.flowchart_revision += 1;
+            }
+        }
+    }
+
     pub fn flowchart_toggle_suggestions(&mut self, enabled: bool) {
         self.menu_prefs.flowchart_smart_suggestions = enabled;
         #[cfg(not(test))]
@@ -2697,25 +2720,36 @@ impl RussetSession {
             .active_layer_id
             .or_else(|| tab.doc.layers.first().map(|l| l.id))
             .ok_or_else(|| "Active document has no layers.".to_string())?;
-        let source_surface = {
-            let layer = tab
+        let (source_surface, target_layer_id) = {
+            let raster_opt = tab
                 .doc
                 .layer(layer_id)
-                .ok_or_else(|| "Selected layer not found.".to_string())?;
-            match &layer.content {
-                LayerContent::Raster(s) => (**s).clone(),
-                LayerContent::PagedRaster(p) => p
-                    .to_dense()
-                    .map_err(|e| format!("Failed to read paged layer: {e}"))?,
-                _ => return Err("Select a raster layer to run the flowchart.".into()),
+                .and_then(|layer| match &layer.content {
+                    LayerContent::Raster(s) => Some((**s).clone()),
+                    LayerContent::PagedRaster(p) => p.to_dense().ok(),
+                    _ => None,
+                });
+            if let Some(surf) = raster_opt {
+                (surf, Some(layer_id))
+            } else if let Some(comp) = tab.ensure_composite_rgba8().cloned() {
+                (comp, None)
+            } else {
+                return Err("Open a document with visible artwork to run the flowchart.".into());
             }
         };
 
         let (result_surface, report) =
             crate::flowchart::FlowchartExecutor::execute(&self.flowchart, &source_surface)?;
         let label = format!("Workflow Flowchart: {}", self.flowchart.name);
-        if let Some(layer) = tab.doc.layer_mut(layer_id) {
-            layer.content = LayerContent::Raster(Arc::new(result_surface));
+        if let Some(lid) = target_layer_id {
+            if let Some(layer) = tab.doc.layer_mut(lid) {
+                layer.content = LayerContent::Raster(Arc::new(result_surface));
+            }
+        } else {
+            let lid = tab
+                .doc
+                .add_raster_layer("Flowchart Output", result_surface, None);
+            tab.doc.active_layer_id = Some(lid);
         }
         tab.commit_state(label);
 

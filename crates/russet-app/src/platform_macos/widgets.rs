@@ -2694,6 +2694,51 @@ define_class!(
             });
         }
 
+        #[unsafe(method(flowchartAddNodePopup:))]
+        fn flowchart_add_node_popup(&self, sender: &NSPopUpButton) {
+            let sel_idx = sender.indexOfSelectedItem();
+            if sel_idx >= 1 {
+                let idx = sel_idx as usize;
+                with_mac_app(|app| {
+                    if let Some(&kind) = russet_ui_core::FlowNodeKind::ALL.get(idx) {
+                        app.session.flowchart_add_node(kind);
+                        app.apply_hints(UpdateHints {
+                            sync_dialogs: true,
+                            ..Default::default()
+                        });
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(flowchartVarNameChanged:))]
+        fn flowchart_var_name_changed(&self, sender: &NSTextField) {
+            let id = sender.tag().max(0) as u64;
+            let name = sender.stringValue().to_string();
+            with_mac_app(|app| {
+                app.session.flowchart_set_variable_name(id, name);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartParamSliderChanged:))]
+        fn flowchart_param_slider_changed(&self, sender: &NSSlider) {
+            let packed = sender.tag().max(0) as usize;
+            let id = (packed >> 8) as u64;
+            let param_idx = packed & 0xFF;
+            let val = sender.doubleValue();
+            with_mac_app(|app| {
+                app.session.flowchart_set_param_by_index(id, param_idx, val);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
         #[unsafe(method(flowchartSelectNode:))]
         fn flowchart_select_node(&self, sender: &NSButton) {
             let id = sender.tag().max(0) as u64;

@@ -2380,17 +2380,27 @@ fn build_workflow_flowchart_studio(
     );
     content.addSubview(&title_lbl);
 
-    // Quick-add node buttons
-    let quick_nodes: &[(&str, isize)] = &[
-        ("+ Variable", 1),
-        ("+ Blur", 3),
-        ("+ Contrast", 4),
-        ("+ Color", 5),
-        ("+ Output", 12),
-    ];
-    let mut bx = 166.0;
+    // Full "+ Add Node" popup menu covering ALL 13 non-source node types (100% parity with Photato)
+    let add_popup = NSPopUpButton::initWithFrame_pullsDown(
+        NSPopUpButton::alloc(mtm),
+        NSRect::new(NSPoint::new(166.0, height - 37.0), NSSize::new(138.0, 26.0)),
+        true,
+    );
+    add_popup.addItemWithTitle(&NSString::from_str("+ Add Node"));
+    for kind in FlowNodeKind::ALL.iter().skip(1) {
+        add_popup.addItemWithTitle(&NSString::from_str(kind.default_title()));
+    }
+    unsafe {
+        add_popup.setTarget(Some(target));
+        add_popup.setAction(Some(sel!(flowchartAddNodePopup:)));
+    }
+    content.addSubview(&add_popup);
+
+    // Quick-add shortcuts for the most common nodes right beside "+ Add Node"
+    let quick_nodes: &[(&str, isize)] = &[("+ Variable", 1), ("+ Blur", 3), ("+ Contrast", 4)];
+    let mut bx = 310.0;
     for &(lbl, tag) in quick_nodes {
-        let bw = 74.0;
+        let bw = 78.0;
         let btn = NSButton::initWithFrame(
             NSButton::alloc(mtm),
             NSRect::new(NSPoint::new(bx, height - 37.0), NSSize::new(bw, 26.0)),
@@ -2916,15 +2926,30 @@ fn build_workflow_flowchart_studio(
         if node.kind == FlowNodeKind::Variable {
             let vname = node.variable_name.as_deref().unwrap_or("contrast_boost");
             let vval = node.variable_value.unwrap_or(42.0);
+            let name_field = NSTextField::initWithFrame(
+                NSTextField::alloc(mtm),
+                NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 22.0)),
+            );
+            name_field.setStringValue(&NSString::from_str(vname));
+            name_field.setEditable(true);
+            name_field.setBezeled(true);
+            name_field.setTag(node.id as isize);
+            unsafe {
+                name_field.setTarget(Some(target));
+                name_field.setAction(Some(sel!(flowchartVarNameChanged:)));
+            }
+            side.addSubview(&name_field);
+            sy += 26.0;
+
             let vl = make_label(
                 mtm,
-                &format!("Live Variable `{vname}` = {vval:.1}"),
+                &format!("Value: {vval:.1}"),
                 NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 18.0)),
                 11.0,
                 false,
             );
             side.addSubview(&vl);
-            sy += 22.0;
+            sy += 20.0;
 
             let slider = NSSlider::initWithFrame(
                 NSSlider::alloc(mtm),
@@ -2942,16 +2967,38 @@ fn build_workflow_flowchart_studio(
             sy += 30.0;
         } else {
             let resolved = session.flowchart.resolved_parameters(node.id);
-            for (k, v) in resolved {
+            for (pidx, (k, _)) in node.params.iter().enumerate() {
+                let val = resolved.get(k).copied().unwrap_or(0.0);
                 let pl = make_label(
                     mtm,
-                    &format!("{k}: {v:.1}"),
+                    &format!("{k}: {val:.1}"),
                     NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 16.0)),
-                    11.0,
+                    10.5,
                     false,
                 );
                 side.addSubview(&pl);
-                sy += 18.0;
+                sy += 17.0;
+
+                let (min_v, max_v) = match k.as_str() {
+                    "radius" => (0.5, 20.0),
+                    "gamma" => (0.2, 3.0),
+                    "strength" => (0.0, 10.0),
+                    _ => (-100.0, 255.0),
+                };
+                let slider = NSSlider::initWithFrame(
+                    NSSlider::alloc(mtm),
+                    NSRect::new(NSPoint::new(14.0, sy), NSSize::new(sidebar_w - 28.0, 20.0)),
+                );
+                slider.setMinValue(min_v);
+                slider.setMaxValue(max_v);
+                slider.setDoubleValue(val);
+                slider.setTag(((node.id as isize) << 8) | (pidx as isize));
+                unsafe {
+                    slider.setTarget(Some(target));
+                    slider.setAction(Some(sel!(flowchartParamSliderChanged:)));
+                }
+                side.addSubview(&slider);
+                sy += 24.0;
             }
         }
 
