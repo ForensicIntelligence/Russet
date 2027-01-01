@@ -633,10 +633,9 @@ impl RussetSession {
                 .iter()
                 .map(|&(id, _, _)| id)
                 .collect()
-        } else if let Some(aid) = tab.doc.active_layer_id {
-            vec![aid]
         } else {
-            return None;
+            let aid = tab.doc.active_layer_id?;
+            vec![aid]
         };
         let mut indices = Vec::with_capacity(moving_ids.len());
         for (i, l) in tab.doc.layers.iter().enumerate() {
@@ -663,8 +662,8 @@ impl RussetSession {
 
         let below = if min_i > 0 {
             let mut d = tab.doc.clone();
-            for i in min_i..d.layers.len() {
-                d.layers[i].visible = false;
+            for l in d.layers.iter_mut().skip(min_i) {
+                l.visible = false;
             }
             russet_imaging::composite_document(&d).ok()
         } else {
@@ -683,8 +682,8 @@ impl RussetSession {
 
         let above = if max_i + 1 < tab.doc.layers.len() {
             let mut d = tab.doc.clone();
-            for i in 0..=max_i {
-                d.layers[i].visible = false;
+            for l in d.layers.iter_mut().take(max_i + 1) {
+                l.visible = false;
             }
             russet_imaging::composite_document(&d).ok()
         } else {
