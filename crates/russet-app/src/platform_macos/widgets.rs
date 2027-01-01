@@ -2905,6 +2905,15 @@ define_class!(
                     handle_completed_update_check(mtm, manual, result);
                 }
             }
+            let pending_install = PENDING_INSTALL_RESULT
+                .try_lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some((interactive, result)) = pending_install {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    handle_completed_update_install(mtm, interactive, result);
+                }
+            }
         }
     }
 );

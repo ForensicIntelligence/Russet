@@ -74,6 +74,62 @@ static PENDING_UPDATE_RESULT: std::sync::Mutex<Option<(bool, russet_ui_core::Upd
     std::sync::Mutex::new(None);
 static UPDATE_CHECK_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static PENDING_INSTALL_RESULT: std::sync::Mutex<
+    Option<(bool, Result<russet_ui_core::InstallAction, String>)>,
+> = std::sync::Mutex::new(None);
+static UPDATE_INSTALL_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn spawn_github_update_install(rel: russet_ui_core::GitHubRelease, interactive: bool) {
+    use std::sync::atomic::Ordering;
+    if UPDATE_INSTALL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tag = rel.tag_name.clone();
+    with_mac_app(|app| {
+        app.session.status_message = format!("Downloading Russet {tag} from GitHub Releases…");
+        app.refresh_chrome();
+    });
+    std::thread::spawn(move || {
+        let res = russet_ui_core::install_release_update(&rel);
+        if let Ok(mut guard) = PENDING_INSTALL_RESULT.lock() {
+            *guard = Some((interactive, res));
+        }
+        UPDATE_INSTALL_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+}
+
+fn handle_completed_update_install(
+    mtm: MainThreadMarker,
+    interactive: bool,
+    result: Result<russet_ui_core::InstallAction, String>,
+) {
+    match result {
+        Ok(russet_ui_core::InstallAction::Relaunching(tag)) => {
+            with_mac_app(|app| {
+                app.session.status_message = format!("Installing Russet {tag} and relaunching…");
+                app.refresh_chrome();
+            });
+            let ns_app = NSApplication::sharedApplication(mtm);
+            ns_app.terminate(None);
+        }
+        Ok(russet_ui_core::InstallAction::OpenedBrowser(_)) => {}
+        Err(err) => {
+            with_mac_app(|app| {
+                app.session.status_message = format!("Update failed: {err}");
+                app.refresh_chrome();
+            });
+            if interactive {
+                let err_alert = NSAlert::new(mtm);
+                err_alert.setAlertStyle(NSAlertStyle::Warning);
+                err_alert.setMessageText(&NSString::from_str("Update Failed"));
+                err_alert.setInformativeText(&NSString::from_str(&err));
+                err_alert.addButtonWithTitle(&NSString::from_str("OK"));
+                let _ = err_alert.runModal();
+            }
+        }
+    }
+}
 
 fn spawn_github_update_check(manual: bool, include_prereleases: bool) {
     use std::sync::atomic::Ordering;
@@ -117,65 +173,37 @@ fn handle_completed_update_check(
                     .as_deref()
                     .is_some_and(|u| u.to_ascii_lowercase().ends_with(".zip"));
             if !manual && auto_install && can_inplace {
-                match install_release_update(&rel) {
-                    Ok(InstallAction::Relaunching(_)) => {
-                        let ns_app = NSApplication::sharedApplication(mtm);
-                        ns_app.terminate(None);
-                    }
-                    Ok(InstallAction::OpenedBrowser(_)) => {}
-                    Err(err) => {
-                        with_mac_app(|app| {
-                            app.session.status_message = format!("Auto-update failed: {err}");
-                            app.refresh_chrome();
-                        });
-                    }
-                }
+                spawn_github_update_install(rel, false);
                 return;
             }
-            if manual {
-                let alert = NSAlert::new(mtm);
-                alert.setAlertStyle(NSAlertStyle::Informational);
-                alert.setMessageText(&NSString::from_str(&format!(
-                    "Russet {} is Available",
-                    rel.tag_name
-                )));
-                let snippet: String = rel.notes.trim().chars().take(380).collect();
-                let body = if snippet.is_empty() {
-                    "A newer GitHub Release of Russet is ready to install.".to_string()
-                } else {
-                    snippet
-                };
-                alert.setInformativeText(&NSString::from_str(&body));
-                if can_inplace {
-                    alert.addButtonWithTitle(&NSString::from_str("Install & Relaunch"));
-                    alert.addButtonWithTitle(&NSString::from_str("View on GitHub"));
-                    alert.addButtonWithTitle(&NSString::from_str("Later"));
-                    let resp = alert.runModal();
-                    if resp == NSAlertFirstButtonReturn {
-                        match install_release_update(&rel) {
-                            Ok(InstallAction::Relaunching(_)) => {
-                                let ns_app = NSApplication::sharedApplication(mtm);
-                                ns_app.terminate(None);
-                            }
-                            Ok(InstallAction::OpenedBrowser(_)) => {}
-                            Err(err) => {
-                                let err_alert = NSAlert::new(mtm);
-                                err_alert.setAlertStyle(NSAlertStyle::Warning);
-                                err_alert.setMessageText(&NSString::from_str("Update Failed"));
-                                err_alert.setInformativeText(&NSString::from_str(&err));
-                                err_alert.addButtonWithTitle(&NSString::from_str("OK"));
-                                let _ = err_alert.runModal();
-                            }
-                        }
-                    } else if resp == NSAlertSecondButtonReturn {
-                        let _ = open_url_in_browser(&rel.html_url);
-                    }
-                } else {
-                    alert.addButtonWithTitle(&NSString::from_str("Download from GitHub"));
-                    alert.addButtonWithTitle(&NSString::from_str("Later"));
-                    if alert.runModal() == NSAlertFirstButtonReturn {
-                        let _ = open_url_in_browser(&rel.html_url);
-                    }
+            let alert = NSAlert::new(mtm);
+            alert.setAlertStyle(NSAlertStyle::Informational);
+            alert.setMessageText(&NSString::from_str(&format!(
+                "Russet {} is Available",
+                rel.tag_name
+            )));
+            let snippet: String = rel.notes.trim().chars().take(380).collect();
+            let body = if snippet.is_empty() {
+                "A newer GitHub Release of Russet is ready to install.".to_string()
+            } else {
+                snippet
+            };
+            alert.setInformativeText(&NSString::from_str(&body));
+            if can_inplace {
+                alert.addButtonWithTitle(&NSString::from_str("Install & Relaunch"));
+                alert.addButtonWithTitle(&NSString::from_str("View on GitHub"));
+                alert.addButtonWithTitle(&NSString::from_str("Later"));
+                let resp = alert.runModal();
+                if resp == NSAlertFirstButtonReturn {
+                    spawn_github_update_install(rel, true);
+                } else if resp == NSAlertSecondButtonReturn {
+                    let _ = open_url_in_browser(&rel.html_url);
+                }
+            } else {
+                alert.addButtonWithTitle(&NSString::from_str("Download from GitHub"));
+                alert.addButtonWithTitle(&NSString::from_str("Later"));
+                if alert.runModal() == NSAlertFirstButtonReturn {
+                    let _ = open_url_in_browser(&rel.html_url);
                 }
             }
         }

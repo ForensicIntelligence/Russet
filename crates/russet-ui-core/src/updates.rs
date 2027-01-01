@@ -12,6 +12,37 @@ use std::process::Command;
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/ForensicIntelligence/Russet/releases?per_page=15";
 pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/ForensicIntelligence/Russet/releases";
+pub const COMPILED_BUILD_NUMBER: u64 = 1108;
+
+/// Returns the running bundle's numeric `CFBundleVersion` on macOS when packaged,
+/// falling back to `COMPILED_BUILD_NUMBER` so `(semver, build_number)` comparisons always work.
+pub fn installed_build_number() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+            if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
+                let plist_path = contents.join("Info.plist");
+                if let Ok(txt) = std::fs::read_to_string(&plist_path) {
+                    if let Some(idx) = txt.find("<key>CFBundleVersion</key>") {
+                        let tail = &txt[idx..];
+                        if let Some(s0) = tail.find("<string>") {
+                            let rest = &tail[s0 + 8..];
+                            if let Some(s1) = rest.find("</string>") {
+                                if let Ok(n) = rest[..s1].trim().parse::<u64>() {
+                                    if n > 0 {
+                                        return n;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    COMPILED_BUILD_NUMBER
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubRelease {
@@ -398,7 +429,14 @@ pub fn check_github_releases(
         );
     }
     let body = String::from_utf8_lossy(&out.stdout);
-    match parse_latest_github_release(&body, installed_version, include_prereleases) {
+    match parse_latest_github_release_with_build(
+        &body,
+        installed_version,
+        installed_build_number(),
+        include_prereleases,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ) {
         Ok(Some(release)) => UpdateCheckResult::Available(release),
         Ok(None) => UpdateCheckResult::UpToDate {
             installed: installed_version.to_string(),
@@ -545,7 +583,8 @@ pub fn install_release_update(release: &GitHubRelease) -> Result<InstallAction, 
                      while kill -0 \"$PID\" 2>/dev/null; do sleep 0.2; done\n\
                      rm -rf \"$BACKUP\"\n\
                      if mv \"$DEST\" \"$BACKUP\"; then\n\
-                       if /usr/bin/ditto --noextattr --norsrc \"$SRC\" \"$DEST\"; then\n\
+                       if /usr/bin/ditto \"$SRC\" \"$DEST\"; then\n\
+                         /usr/bin/xattr -dr com.apple.quarantine \"$DEST\" >/dev/null 2>&1 || true\n\
                          rm -rf \"$BACKUP\"\n\
                          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$DEST\" >/dev/null 2>&1 || true\n\
                          /usr/bin/open -n \"$DEST\"\n\
@@ -561,9 +600,20 @@ pub fn install_release_update(release: &GitHubRelease) -> Result<InstallAction, 
                 );
                 std::fs::write(&script_path, script)
                     .map_err(|e| format!("Could not write updater script: {e}"))?;
-                Command::new("/bin/sh")
-                    .arg(&script_path)
-                    .spawn()
+                let _ = Command::new("/bin/chmod")
+                    .args(["755", &script_path.to_string_lossy()])
+                    .status();
+                let _ = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "nohup /bin/sh \"$1\" </dev/null >/dev/null 2>&1 &",
+                        "_",
+                        &script_path.to_string_lossy(),
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
                     .map_err(|e| format!("Could not launch updater script: {e}"))?;
                 return Ok(InstallAction::Relaunching(release.tag_name.clone()));
             }
