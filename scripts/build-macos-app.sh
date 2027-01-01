@@ -18,10 +18,10 @@ if [[ -z "$SIGN_ID" ]]; then
 fi
 if [[ -n "$SIGN_ID" ]]; then
   echo "Signing Russet.app with Developer ID: $SIGN_ID"
-  codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$app"
+  codesign --force --deep --options runtime --entitlements crates/russet-app/assets/Russet-Direct.entitlements --timestamp --sign "$SIGN_ID" "$app"
 else
   echo "Signing Russet.app ad-hoc (no Developer ID identity configured)"
-  codesign --force --deep --sign - "$app"
+  codesign --force --deep --entitlements crates/russet-app/assets/Russet-Direct.entitlements --sign - "$app"
 fi
 codesign --verify --deep --strict "$app"
 ditto -c -k --noextattr --norsrc --keepParent "$app" "$PWD/build/Russet.zip"

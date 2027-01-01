@@ -453,6 +453,7 @@ pub struct NativeDialogPanel {
     pub tour_route: usize,
     pub tour_step: usize,
     pub flowchart_rev: u64,
+    pub flowchart_prompt_field: Option<Retained<NSTextField>>,
 }
 
 pub struct FlowchartCanvasIvars {
@@ -887,6 +888,7 @@ fn build_keyboard_shortcuts_studio(
         tour_route: 0,
         tour_step: 0,
         flowchart_rev: 0,
+        flowchart_prompt_field: None,
     }
 }
 
@@ -1307,6 +1309,7 @@ fn build_settings_studio(
         tour_route: 0,
         tour_step: 0,
         flowchart_rev: 0,
+        flowchart_prompt_field: None,
     }
 }
 
@@ -2095,6 +2098,7 @@ fn build_welcome_tour_studio(
         tour_route,
         tour_step,
         flowchart_rev: 0,
+        flowchart_prompt_field: None,
     }
 }
 
@@ -2245,21 +2249,21 @@ fn build_whats_new_studio(
     };
 
     let current_bullets = [
-        "• Visual Workflow Flowchart Builder (Window > Workflow Flowchart…): Build repeatable node workflows with smooth Bezier wires and live editable Variable nodes.",
-        "• Toggle-able Top-3 Smart Path Suggestions: Selecting any Output or Input port surfaces the 3 most likely next/upstream paths with confidence scores; toggle off anytime.",
-        "• First-Time Animated Walkthrough: Prompts on first open to animate a full workflow with Variable `contrast_boost = 42` and run it live on your image.",
-        "• One-Click Script Export & Hardened Auto-Updater: Export flowcharts directly to .jsx / Python / curl, with verified GitHub Releases self-update.",
+        "• Optional AI Workflow Builder (Real-Time Typing + App AI Settings): Type a workflow description in Window > Workflow Flowchart… to construct nodes & live Variables in real time, refine via AI Settings, or toggle off.",
+        "• Hands-Free Voice Microphone (Strict Lazy Permissions): Click Voice for live dictation & commands ('run workflow', 'clear workflow', 'export script'). Permissions are never requested until you click Voice.",
+        "• Visual Workflow Flowchart Builder + Top-3 Smart Suggestions + Animated Walkthrough: All 13 node types, per-parameter sliders, editable Variable names, and non-raster auto-compositing.",
+        "• 100% Per-Commit Parity with Photato v1.1.0: .photato-kit sync, Live Macro export, RAW/AI Smart Layers, 8-point Crop, Stylus Dynamics, Developer ID signing & hardened GitHub auto-updater.",
     ];
     let prev_bullets = [
-        "• Automatic What's New dialog, Apple Developer ID signing, double-line Layers drag-reordering, Shift multi-select Move, and 1-click Align To: Canvas.",
-        "• Interactive 8-point Crop Tool handles, straighten rotate, aspect presets (1:1, 4:5, 16:9, Original), and translucent cross-document Move drag ghost.",
-        "• Stylus pressure/tilt/barrel rotation, 3-plane GPU Move cache, Workflow Macro export, RAW/AI Smart Layers, .photato-kit sync, Diagnostics & Crash Recovery.",
+        "• Visual Workflow Flowchart Builder (Window > Workflow Flowchart…): Draggable node pipelines, Bezier wires, golden Variable bindings, and 1-click .jsx export.",
+        "• Toggle-able Top-3 Smart Path Suggestions & First-Time Animated Walkthrough building and running Variable contrast_boost = +42 live on the canvas.",
+        "• Verified live GitHub Releases (SemVer, Build) background download, Developer ID verification, and atomic bundle swap.",
     ];
     add_card(
         6.0,
         204.0,
         "LATEST BUILD",
-        "Russet v1.0.2 (Build 1109)",
+        "Russet v1.1.0 (Build 1110)",
         &current_bullets,
         true,
     );
@@ -2267,7 +2271,7 @@ fn build_whats_new_studio(
         222.0,
         162.0,
         "PREVIOUS BUILD",
-        "Russet v1.0.1 (Build 1108)",
+        "Russet v1.0.2 (Build 1109)",
         &prev_bullets,
         false,
     );
@@ -2337,6 +2341,7 @@ fn build_whats_new_studio(
         tour_route: 0,
         tour_step: 0,
         flowchart_rev: 0,
+        flowchart_prompt_field: None,
     }
 }
 
@@ -2347,8 +2352,8 @@ fn build_workflow_flowchart_studio(
     dlg: &ActiveDialogState,
     target: &MacActionTarget,
 ) -> NativeDialogPanel {
-    let width = 1080.0;
-    let height = 640.0;
+    let width = 1120.0;
+    let height = 680.0;
     let (panel, content) =
         create_base_dialog_panel(mtm, parent, "Workflow Flowchart Builder", width, height);
     panel.setHidesOnDeactivate(false);
@@ -2397,10 +2402,10 @@ fn build_workflow_flowchart_studio(
     content.addSubview(&add_popup);
 
     // Quick-add shortcuts for the most common nodes right beside "+ Add Node"
-    let quick_nodes: &[(&str, isize)] = &[("+ Variable", 1), ("+ Blur", 3), ("+ Contrast", 4)];
+    let quick_nodes: &[(&str, isize)] = &[("+ Variable", 1), ("+ Blur", 3)];
     let mut bx = 310.0;
     for &(lbl, tag) in quick_nodes {
-        let bw = 78.0;
+        let bw = 76.0;
         let btn = NSButton::initWithFrame(
             NSButton::alloc(mtm),
             NSRect::new(NSPoint::new(bx, height - 37.0), NSSize::new(bw, 26.0)),
@@ -2419,7 +2424,7 @@ fn build_workflow_flowchart_studio(
     // Smart Suggestions toggle
     let sug_cb = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        NSRect::new(NSPoint::new(560.0, height - 34.0), NSSize::new(204.0, 20.0)),
+        NSRect::new(NSPoint::new(474.0, height - 34.0), NSSize::new(196.0, 20.0)),
     );
     sug_cb.setButtonType(NSButtonType::Switch);
     sug_cb.setTitle(&NSString::from_str("Smart Suggestions (Top 3)"));
@@ -2434,10 +2439,28 @@ fn build_workflow_flowchart_studio(
     }
     content.addSubview(&sug_cb);
 
+    // Optional AI Workflow Builder toggle
+    let ai_cb = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(674.0, height - 34.0), NSSize::new(98.0, 20.0)),
+    );
+    ai_cb.setButtonType(NSButtonType::Switch);
+    ai_cb.setTitle(&NSString::from_str("AI Builder"));
+    ai_cb.setState(if session.menu_prefs.flowchart_ai_builder_enabled {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    unsafe {
+        ai_cb.setTarget(Some(target));
+        ai_cb.setAction(Some(sel!(flowchartToggleAiBuilder:)));
+    }
+    content.addSubview(&ai_cb);
+
     // Walkthrough replay button
     let wt_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        NSRect::new(NSPoint::new(770.0, height - 37.0), NSSize::new(98.0, 26.0)),
+        NSRect::new(NSPoint::new(778.0, height - 37.0), NSSize::new(96.0, 26.0)),
     );
     wt_btn.setBezelStyle(NSBezelStyle::Push);
     wt_btn.setTitle(&NSString::from_str("Walkthrough"));
@@ -2450,7 +2473,7 @@ fn build_workflow_flowchart_studio(
     // Copy .jsx button
     let jsx_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        NSRect::new(NSPoint::new(874.0, height - 37.0), NSSize::new(88.0, 26.0)),
+        NSRect::new(NSPoint::new(880.0, height - 37.0), NSSize::new(88.0, 26.0)),
     );
     jsx_btn.setBezelStyle(NSBezelStyle::Push);
     jsx_btn.setTitle(&NSString::from_str("Copy .jsx"));
@@ -2463,7 +2486,7 @@ fn build_workflow_flowchart_studio(
     // Primary Run Flow button
     let run_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        NSRect::new(NSPoint::new(968.0, height - 37.0), NSSize::new(98.0, 26.0)),
+        NSRect::new(NSPoint::new(974.0, height - 37.0), NSSize::new(132.0, 26.0)),
     );
     run_btn.setBezelStyle(NSBezelStyle::Push);
     run_btn.setTitle(&NSString::from_str("Run Flow"));
@@ -2474,8 +2497,119 @@ fn build_workflow_flowchart_studio(
     }
     content.addSubview(&run_btn);
 
-    // ── Optional First-Time Animated Walkthrough Prompt OR Live Caption Banner ──
+    // ── Optional AI Workflow Builder Bar (Real-Time Typing + Lazy Voice Mic + App AI Settings) ──
     let mut top_body = height - 48.0;
+    let mut prompt_field_out: Option<Retained<NSTextField>> = None;
+    if session.menu_prefs.flowchart_ai_builder_enabled {
+        let has_vstatus = session.flowchart_voice_status.is_some();
+        let ah = if has_vstatus { 62.0 } else { 44.0 };
+        let ai_bg = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, top_body - ah), NSSize::new(width, ah)),
+        );
+        ai_bg.setBoxType(NSBoxType::Custom);
+        ai_bg.setBorderWidth(0.0);
+        ai_bg.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.11, 0.145, 0.22, 1.0,
+        ));
+        content.addSubview(&ai_bg);
+
+        let row_y = top_body - 32.0;
+        let ai_lbl = make_label(
+            mtm,
+            "AI Workflow Builder",
+            NSRect::new(NSPoint::new(14.0, row_y + 2.0), NSSize::new(136.0, 18.0)),
+            12.0,
+            true,
+        );
+        ai_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.56, 0.80, 1.0, 1.0,
+        )));
+        content.addSubview(&ai_lbl);
+
+        let field = NSTextField::initWithFrame(
+            NSTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(152.0, row_y), NSSize::new(626.0, 24.0)),
+        );
+        field.setEditable(true);
+        field.setBezeled(true);
+        field.setPlaceholderString(Some(&NSString::from_str(
+            "Describe a workflow (builds live as you type): e.g. 'soft glow blur 2, variable contrast 45, vivid colors'",
+        )));
+        field.setStringValue(&NSString::from_str(&session.flowchart_ai_prompt));
+        unsafe {
+            field.setTarget(Some(target));
+            field.setAction(Some(sel!(flowchartRefineAi:)));
+        }
+        content.addSubview(&field);
+        prompt_field_out = Some(field);
+
+        // Voice Microphone button (requests mic/speech permission ONLY on click!)
+        let mic_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(786.0, row_y - 1.0), NSSize::new(102.0, 26.0)),
+        );
+        mic_btn.setBezelStyle(NSBezelStyle::Push);
+        mic_btn.setTitle(&NSString::from_str(if session.flowchart_voice_listening {
+            "⏹ Listening…"
+        } else {
+            "🎤 Voice"
+        }));
+        unsafe {
+            mic_btn.setTarget(Some(target));
+            mic_btn.setAction(Some(sel!(flowchartToggleVoice:)));
+        }
+        content.addSubview(&mic_btn);
+
+        let refine_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(894.0, row_y - 1.0), NSSize::new(96.0, 26.0)),
+        );
+        refine_btn.setBezelStyle(NSBezelStyle::Push);
+        refine_btn.setTitle(&NSString::from_str(if session.flowchart_ai_refining {
+            "Refining…"
+        } else {
+            "Refine AI"
+        }));
+        unsafe {
+            refine_btn.setTarget(Some(target));
+            refine_btn.setAction(Some(sel!(flowchartRefineAi:)));
+        }
+        content.addSubview(&refine_btn);
+
+        let settings_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(996.0, row_y - 1.0), NSSize::new(110.0, 26.0)),
+        );
+        settings_btn.setBezelStyle(NSBezelStyle::Push);
+        settings_btn.setTitle(&NSString::from_str("AI Settings…"));
+        unsafe {
+            settings_btn.setTarget(Some(target));
+            settings_btn.setAction(Some(sel!(flowchartOpenAiSettings:)));
+        }
+        content.addSubview(&settings_btn);
+
+        if let Some(ref vmsg) = session.flowchart_voice_status {
+            let vlbl = make_label(
+                mtm,
+                vmsg,
+                NSRect::new(
+                    NSPoint::new(152.0, top_body - ah + 6.0),
+                    NSSize::new(width - 170.0, 16.0),
+                ),
+                10.5,
+                false,
+            );
+            vlbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                1.0, 0.78, 0.42, 1.0,
+            )));
+            content.addSubview(&vlbl);
+        }
+
+        top_body -= ah;
+    }
+
+    // ── Optional First-Time Animated Walkthrough Prompt OR Live Caption Banner ──
     if !session.menu_prefs.flowchart_walkthrough_seen {
         let bh = 54.0;
         let banner = NSBox::initWithFrame(
@@ -3037,6 +3171,7 @@ fn build_workflow_flowchart_studio(
         tour_route: 0,
         tour_step: 0,
         flowchart_rev: session.flowchart_revision,
+        flowchart_prompt_field: prompt_field_out,
     }
 }
 
@@ -3589,6 +3724,7 @@ pub fn build_native_dialog_panel(
         tour_route: 0,
         tour_step: 0,
         flowchart_rev: 0,
+        flowchart_prompt_field: None,
     }
 }
 

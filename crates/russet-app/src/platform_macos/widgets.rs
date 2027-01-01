@@ -2806,6 +2806,81 @@ define_class!(
             });
         }
 
+        #[unsafe(method(flowchartToggleAiBuilder:))]
+        fn flowchart_toggle_ai_builder(&self, sender: &NSButton) {
+            let enabled = sender.state() == NSControlStateValueOn;
+            if !enabled {
+                voice_mic::set_voice_listening(false);
+            }
+            with_mac_app(|app| {
+                app.session.flowchart_toggle_ai_builder(enabled);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartToggleVoice:))]
+        fn flowchart_toggle_voice(&self, _sender: &AnyObject) {
+            let start = with_mac_app(|app| {
+                let next = !app.session.flowchart_voice_listening;
+                app.session.flowchart_voice_listening = next;
+                app.session.flowchart_voice_status = if next {
+                    Some("Requesting Speech & Microphone permission…".into())
+                } else {
+                    None
+                };
+                app.session.flowchart_revision += 1;
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+                next
+            })
+            .unwrap_or(false);
+            voice_mic::set_voice_listening(start);
+        }
+
+        #[unsafe(method(flowchartRefineAi:))]
+        fn flowchart_refine_ai(&self, _sender: &AnyObject) {
+            let prompt_opt = with_mac_app(|app| {
+                let live = app
+                    .active_dialog_panel
+                    .as_ref()
+                    .and_then(|p| p.flowchart_prompt_field.as_ref())
+                    .map(|f| f.stringValue().to_string())
+                    .unwrap_or_else(|| app.session.flowchart_ai_prompt.clone());
+                let trimmed = live.trim().to_string();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                app.session.flowchart_apply_ai_prompt_live(trimmed.clone());
+                app.session.flowchart_ai_refining = true;
+                app.session.flowchart_status =
+                    "Refining workflow with configured AI Settings…".into();
+                app.session.flowchart_revision += 1;
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+                Some(trimmed)
+            })
+            .flatten();
+            if let Some(prompt) = prompt_opt {
+                voice_mic::spawn_cloud_ai_workflow_refine(prompt);
+            }
+        }
+
+        #[unsafe(method(flowchartOpenAiSettings:))]
+        fn flowchart_open_ai_settings(&self, _sender: &AnyObject) {
+            voice_mic::set_voice_listening(false);
+            with_mac_app(|app| {
+                app.session.flowchart_voice_listening = false;
+                app.dispatch_command("app.settings_ai");
+            });
+        }
+
         #[unsafe(method(flowchartPlayWalkthrough:))]
         fn flowchart_play_walkthrough(&self, _sender: &AnyObject) {
             with_mac_app(|app| {
@@ -3076,6 +3151,79 @@ define_class!(
         fn ants_tick(&self, _timer: &NSTimer) {
             let finished_splash = with_mac_app(|app| {
                 app.tick_ants();
+                // Real-time AI Workflow Builder typing sync (50 Hz, zero-lag rebuild preserving focus)
+                if let Some(live_prompt) = app
+                    .active_dialog_panel
+                    .as_ref()
+                    .filter(|p| p.kind == DialogKind::WorkflowFlowchart)
+                    .and_then(|p| p.flowchart_prompt_field.as_ref())
+                    .map(|f| f.stringValue().to_string())
+                {
+                    if live_prompt != app.session.flowchart_ai_prompt {
+                        app.session.flowchart_apply_ai_prompt_live(live_prompt);
+                        app.apply_hints(UpdateHints {
+                            sync_dialogs: true,
+                            ..Default::default()
+                        });
+                    }
+                }
+                // Drain live macOS Speech Recognition voice updates
+                if let Some(vu) = voice_mic::take_pending_voice_update() {
+                    app.session.flowchart_voice_listening = vu.is_listening;
+                    app.session.flowchart_voice_status = vu.status;
+                    let mut hints = UpdateHints {
+                        sync_dialogs: true,
+                        ..Default::default()
+                    };
+                    if let Some(spoken) = vu.transcript {
+                        let cmd = russet_ui_core::AiWorkflowPlanner::voice_command(&spoken);
+                        let cleaned =
+                            russet_ui_core::AiWorkflowPlanner::clean_voice_prompt(&spoken);
+                        if !cleaned.is_empty() {
+                            app.session.flowchart_apply_ai_prompt_live(cleaned);
+                        }
+                        if let Some(c) = cmd {
+                            match c {
+                                russet_ui_core::VoiceWorkflowCommand::RunFlow => {
+                                    voice_mic::set_voice_listening(false);
+                                    app.session.flowchart_voice_listening = false;
+                                    let _ = app.session.run_flowchart_on_active();
+                                    hints = UpdateHints::all();
+                                }
+                                russet_ui_core::VoiceWorkflowCommand::ClearFlow => {
+                                    voice_mic::set_voice_listening(false);
+                                    app.session.flowchart_voice_listening = false;
+                                    app.session.flowchart_reset_to_starter();
+                                }
+                                russet_ui_core::VoiceWorkflowCommand::ExportScript => {
+                                    let _ = app.session.flowchart_export_jsx();
+                                }
+                                russet_ui_core::VoiceWorkflowCommand::StopListening => {
+                                    voice_mic::set_voice_listening(false);
+                                    app.session.flowchart_voice_listening = false;
+                                    app.session.flowchart_voice_status = None;
+                                }
+                            }
+                        }
+                    }
+                    app.session.flowchart_revision += 1;
+                    app.apply_hints(hints);
+                }
+                // Drain optional Cloud AI refinement result
+                if let Some(res) = voice_mic::take_pending_cloud_ai_result() {
+                    app.session.flowchart_ai_refining = false;
+                    match res {
+                        Ok(plan) => app.session.flowchart_apply_cloud_plan(plan),
+                        Err(msg) => {
+                            app.session.flowchart_status = msg;
+                            app.session.flowchart_revision += 1;
+                        }
+                    }
+                    app.apply_hints(UpdateHints {
+                        sync_dialogs: true,
+                        ..Default::default()
+                    });
+                }
                 if let Some(hints) = app.session.flowchart_tick_walkthrough() {
                     app.apply_hints(hints);
                 }

@@ -119,6 +119,9 @@ pub struct MenuBarPrefs {
     /// When `true` (default), Workflow Flowchart suggests the Top 3 most likely next/previous paths.
     #[serde(default = "default_true")]
     pub flowchart_smart_suggestions: bool,
+    /// When `true` (default), shows the optional AI Workflow Builder bar (typing + voice mic).
+    #[serde(default = "default_true")]
+    pub flowchart_ai_builder_enabled: bool,
     /// Becomes `true` after the user sees or dismisses the first-time Flowchart walkthrough prompt.
     #[serde(default)]
     pub flowchart_walkthrough_seen: bool,
@@ -143,6 +146,7 @@ impl Default for MenuBarPrefs {
                 whats_new_last_seen_build: None,
                 suppress_whats_new: false,
                 flowchart_smart_suggestions: true,
+                flowchart_ai_builder_enabled: true,
                 flowchart_walkthrough_seen: false,
             }
         }
@@ -163,6 +167,7 @@ impl Default for MenuBarPrefs {
                 whats_new_last_seen_build: None,
                 suppress_whats_new: false,
                 flowchart_smart_suggestions: true,
+                flowchart_ai_builder_enabled: true,
                 flowchart_walkthrough_seen: false,
             }
         }

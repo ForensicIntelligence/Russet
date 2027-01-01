@@ -520,6 +520,10 @@ pub struct RussetSession {
     pub flowchart_status: String,
     pub flowchart_completed_nodes: HashSet<u64>,
     pub flowchart_revision: u64,
+    pub flowchart_ai_prompt: String,
+    pub flowchart_voice_listening: bool,
+    pub flowchart_voice_status: Option<String>,
+    pub flowchart_ai_refining: bool,
 }
 
 /// Crop tool aspect-ratio presets exposed in the Crop options bar.
@@ -851,9 +855,13 @@ impl RussetSession {
             flowchart_walkthrough_stage: None,
             flowchart_walkthrough_last_tick: None,
             flowchart_caption: None,
-            flowchart_status: "Select any Output or Input port to see the Top 3 smartest paths, or click Run Flow.".into(),
+            flowchart_status: "Type or speak a workflow, or click any Output/Input port for Top-3 Smart Suggestions.".into(),
             flowchart_completed_nodes: HashSet::new(),
             flowchart_revision: 1,
+            flowchart_ai_prompt: String::new(),
+            flowchart_voice_listening: false,
+            flowchart_voice_status: None,
+            flowchart_ai_refining: false,
         }
     }
 
@@ -2621,6 +2629,82 @@ impl RussetSession {
         } else {
             "Top-3 Smart Path Suggestions turned off.".into()
         };
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_toggle_ai_builder(&mut self, enabled: bool) {
+        self.menu_prefs.flowchart_ai_builder_enabled = enabled;
+        #[cfg(not(test))]
+        self.menu_prefs.save();
+        if !enabled {
+            self.flowchart_voice_listening = false;
+            self.flowchart_voice_status = None;
+        }
+        self.flowchart_status = if enabled {
+            "AI Workflow Builder enabled (real-time typing + optional voice mic).".into()
+        } else {
+            "AI Workflow Builder turned off.".into()
+        };
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_apply_ai_prompt_live(&mut self, text: String) {
+        self.flowchart_ai_prompt = text.clone();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let plan = crate::flowchart::AiWorkflowPlanner::plan_local(trimmed);
+        self.flowchart = plan.graph;
+        self.flowchart_completed_nodes.clear();
+        if let Some(last_node) = self
+            .flowchart
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| n.kind.has_output_port())
+        {
+            self.flowchart_selected_node = Some(last_node.id);
+            self.flowchart_selected_port = Some(crate::flowchart::FlowPortSelection {
+                node_id: last_node.id,
+                is_output: true,
+            });
+        }
+        self.flowchart_status = plan.explanation;
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_apply_cloud_plan(&mut self, plan: crate::flowchart::AiWorkflowPlanResult) {
+        self.flowchart = plan.graph;
+        self.flowchart_completed_nodes.clear();
+        self.flowchart_ai_refining = false;
+        if let Some(last_node) = self
+            .flowchart
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| n.kind.has_output_port())
+        {
+            self.flowchart_selected_node = Some(last_node.id);
+            self.flowchart_selected_port = Some(crate::flowchart::FlowPortSelection {
+                node_id: last_node.id,
+                is_output: true,
+            });
+        }
+        self.flowchart_status = plan.explanation;
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_reset_to_starter(&mut self) {
+        self.flowchart_ai_prompt.clear();
+        self.flowchart = crate::flowchart::WorkflowFlowchartGraph::starter();
+        self.flowchart_selected_node = Some(1);
+        self.flowchart_selected_port = Some(crate::flowchart::FlowPortSelection {
+            node_id: 1,
+            is_output: true,
+        });
+        self.flowchart_completed_nodes.clear();
+        self.flowchart_status = "Cleared workflow.".into();
         self.flowchart_revision += 1;
     }
 

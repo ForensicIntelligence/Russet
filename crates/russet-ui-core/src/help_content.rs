@@ -1,5 +1,5 @@
 //! Unified Offline Help Center, Onboarding Welcome Tour, Interactive Workflow Guide,
-//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.0.2 (Build 1109, aligned 1:1 with Photato).
+//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.1.0 (Build 1110, aligned 1:1 with Photato).
 
 #[derive(Debug, Clone, Copy)]
 pub struct HelpTopic {
@@ -89,10 +89,10 @@ pub const ONBOARDING_STEPS: &[OnboardingStep] = &[
         route: "switching",
         eyebrow: "BEYOND PHOTOSHOP · FLOWCHART BUILDER, SMART LAYERS & .PHOTATO-KIT",
         title: "Visual Workflow Flowcharts, Sync & Protection",
-        body: "Open Window > Workflow Flowchart... to build visual actions with connected nodes, live Variables, toggle-able Top-3 Smart Path Suggestions, and a first-time Animated Walkthrough that runs a real workflow right on your image.",
+        body: "Open Window > Workflow Flowchart... to build visual actions with connected nodes, live Variables, toggle-able Top-3 Smart Path Suggestions, and the optional AI Workflow Builder with live typing and on-demand Voice Microphone.",
         instructions: &[
-            "Open Window > Workflow Flowchart... to compose repeatable node-based workflows with live Variables and toggle-able Top-3 Smart Path Suggestions whenever you select an Output or Input flow port. On your first try, Russet offers a quick Animated Walkthrough that builds and runs a real workflow live on your image.",
-            "Export workflows with one click to .jsx, Python, or curl, edit Non-Destructive RAW & Local AI Smart Layers, sync workspaces and brushes with Photato via portable .photato-kit files, and stay protected with Apple Developer ID signing, automatic What's New notes, zero-pixel Diagnostics, and Crash Recovery.",
+            "Open Window > Workflow Flowchart... to build repeatable node workflows manually or with the optional AI Workflow Builder (toggleable off). Type a plain-English description to watch nodes and live Variables assemble in real time, click Voice for hands-free dictation & commands (permissions requested ONLY on click), or click Refine AI to use your configured AI Settings.",
+            "Accept the First-Time Animated Walkthrough to see a variable-driven workflow transform your canvas live, export one-click .jsx / Python / curl macros, edit Non-Destructive RAW & Local AI Smart Layers, and sync presets with Photato via portable .photato-kit packages.",
         ],
         shortcuts: &[
             ("Window>Flow", "Flowchart"),
@@ -445,15 +445,15 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
     HelpTopic {
         id: "workflow-flowchart",
         category: "Automation & AI",
-        title: "Visual Workflow Flowchart Builder & Top-3 Smart Path Suggestions",
-        keywords: "flowchart workflow node graph builder smart suggestions top 3 variable animated walkthrough action jsx automation",
+        title: "Visual Workflow Flowchart & AI Workflow Builder (Text + Voice Mic)",
+        keywords: "flowchart workflow node graph builder ai workflow builder voice microphone dictation smart suggestions top 3 variable animated walkthrough action jsx automation",
         shortcut: "",
         menu_path: "Window > Workflow Flowchart…",
         steps: &[
-            "Choose Window > Workflow Flowchart… to open the interactive visual action builder. Add nodes (+ Variable, + Blur, + Contrast, + Color, + Output) and click an Output port followed by an Input port to draw smooth cubic Bezier flow wires.",
-            "Whenever you select an Output or Input flow port, Russet intelligently suggests the Top 3 most likely downstream or upstream paths with confidence percentages and reasons. Click any suggestion to spawn and auto-wire it, or toggle 'Smart Suggestions (Top 3)' off anytime.",
-            "Wire live editable Variable nodes (such as contrast_boost) into downstream adjustments or filters to drive parameters dynamically. On your first visit, Russet suggests a quick Animated Walkthrough that builds a full workflow with a live variable and runs it directly on your image for a real, undoable pixel edit.",
-            "Click Run Flow to execute the flowchart live on your active layer (single-step Undo with Cmd/Ctrl+Z), or click Copy .jsx to copy runnable ExtendScript to your clipboard.",
+            "Choose Window > Workflow Flowchart… to open the interactive visual action builder. Add any of 13 node types via + Add Node and click Output -> Input ports to draw smooth cubic Bezier flow wires.",
+            "Use the optional AI Workflow Builder bar (toggleable off via AI Builder) to type a plain-English workflow description that constructs connected nodes and live Variables in real time as you type, or click Refine AI to use your configured provider in AI Settings (OpenRouter / OpenUncensored / Custom).",
+            "Click the Voice Microphone button for hands-free voice dictation and live voice commands ('run workflow', 'clear workflow', 'export script', 'stop listening'). Microphone and Speech Recognition permissions are never requested until you explicitly click Voice.",
+            "Select any Output or Input port for toggle-able Top-3 Smart Path Suggestions, replay the First-Time Animated Walkthrough anytime, click Run Flow to apply as a single undoable edit (Cmd/Ctrl+Z), or click Copy .jsx to export ExtendScript.",
         ],
     },
 ];
@@ -461,13 +461,13 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
 pub const WORKFLOW_LESSONS: &[WorkflowLesson] = &[
     WorkflowLesson {
         id: "build-workflow-flowchart",
-        title: "Build a Visual Workflow Flowchart with Live Variables",
+        title: "Build a Visual Workflow Flowchart or Dictate One with AI",
         context: "Automation",
-        goal: "Compose a node-based workflow using Top-3 Smart Path Suggestions and a live Variable, then run it on your image.",
+        goal: "Type or speak a plain-English workflow into the optional AI Workflow Builder, tune Variables, and execute it live.",
         steps: &[
-            "Open Window > Workflow Flowchart… and accept Play Animated Walkthrough on your first visit (or click Walkthrough anytime).",
-            "Click any node's OUT or IN port to inspect the Top 3 Smart Path Suggestions (toggleable off anytime in the toolbar), or adjust the live contrast_boost Variable slider.",
-            "Click Run Flow to transform the active canvas in a single undoable step (Cmd/Ctrl+Z), or click Copy .jsx to export ExtendScript.",
+            "Open Window > Workflow Flowchart… and type a workflow description in the optional AI Workflow Builder bar (or click Voice to dictate hands-free; permissions are requested only when clicked).",
+            "Click any node's OUT or IN port for toggle-able Top-3 Smart Path Suggestions, adjust live Variable or node sliders in the inspector, or click Refine AI to use your configured AI Settings.",
+            "Click Run Flow (or say 'run workflow') to transform your active image in one undoable step (Cmd/Ctrl+Z), or click Copy .jsx to export ExtendScript.",
         ],
     },
     WorkflowLesson {

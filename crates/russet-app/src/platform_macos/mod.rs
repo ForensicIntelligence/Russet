@@ -9,6 +9,7 @@ mod canvas_view;
 mod cursors;
 mod dialogs;
 mod home_and_new;
+mod voice_mic;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -1363,6 +1364,27 @@ impl MacAppState {
                     .as_ref()
                     .filter(|old| old.kind == dlg.spec.kind)
                     .map(|old| old.panel.frame().origin);
+                let was_editing_ai_prompt = self
+                    .active_dialog_panel
+                    .as_ref()
+                    .and_then(|old| {
+                        if old.kind == DialogKind::WorkflowFlowchart {
+                            old.panel.firstResponder().map(|fr| {
+                                old.flowchart_prompt_field.as_ref().is_some_and(|f| unsafe {
+                                    let fr_ptr = std::ptr::from_ref(&*fr).cast::<()>();
+                                    let f_ptr = std::ptr::from_ref(&**f).cast::<()>();
+                                    let ed: Option<Retained<AnyObject>> =
+                                        msg_send![&**f, currentEditor];
+                                    ed.is_some_and(|e| {
+                                        std::ptr::from_ref(&*e).cast::<()>() == fr_ptr
+                                    }) || f_ptr == fr_ptr
+                                })
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(false);
                 if let Some(old) = self.active_dialog_panel.take() {
                     old.panel.ivars().is_closing.set(true);
                     old.panel.orderOut(None);
@@ -1375,6 +1397,20 @@ impl MacAppState {
                     &self.target,
                     preserved_origin,
                 );
+                if was_editing_ai_prompt {
+                    if let Some(ref field) = panel.flowchart_prompt_field {
+                        let _ = panel.panel.makeFirstResponder(Some(field));
+                        let utf16_len = field.stringValue().len();
+                        unsafe {
+                            let ed: Option<Retained<AnyObject>> =
+                                msg_send![&**field, currentEditor];
+                            if let Some(ed) = ed {
+                                let range = objc2_foundation::NSRange::new(utf16_len, 0);
+                                let _: () = msg_send![&*ed, setSelectedRange: range];
+                            }
+                        }
+                    }
+                }
                 self.active_dialog_panel = Some(panel);
             } else if let Some(existing) = self.active_dialog_panel.as_ref() {
                 refresh_dialog_canvases(existing);

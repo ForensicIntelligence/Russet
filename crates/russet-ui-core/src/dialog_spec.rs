@@ -2011,26 +2011,26 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: false,
             controls: vec![
                 DialogControl::InfoText {
-                    text: "LATEST BUILD: Russet v1.0.2 (Build 1109)",
+                    text: "LATEST BUILD: Russet v1.1.0 (Build 1110)",
                 },
                 DialogControl::InfoText {
-                    text: "• Visual Workflow Flowchart Builder (Window > Workflow Flowchart...): Compose node graphs with live Variables and smooth Bezier wires.",
+                    text: "• Optional AI Workflow Builder (Real-Time Typing + App AI Settings): Type a workflow description to build connected nodes & Variables live, or toggle AI Builder off.",
                 },
                 DialogControl::InfoText {
-                    text: "• Toggle-able Top-3 Smart Path Suggestions: Select any Output/Input port for the 3 most likely next/previous paths with confidence scores.",
+                    text: "• Hands-Free Voice Microphone (Strict Lazy Permissions): Click Voice to dictate workflows and run commands ('run workflow', 'clear workflow'); permissions asked ONLY on click.",
                 },
                 DialogControl::InfoText {
-                    text: "• First-Time Animated Walkthrough: Builds a live workflow with Variable `contrast_boost = 42` and executes it on your canvas for a real pixel edit.",
+                    text: "• Visual Workflow Flowchart Builder + Top-3 Smart Path Suggestions + First-Time Animated Walkthrough + all 13 node types + per-parameter sliders.",
                 },
                 DialogControl::InfoText {
-                    text: "• One-click .jsx export from any flowchart plus hardened GitHub Releases auto-update with verified Apple Developer ID swap.",
+                    text: "• 100% Per-Commit Parity with Photato v1.1.0 across .photato-kit sync, Live Macros, RAW/AI Smart Layers, 8-point Crop, Stylus Dynamics & Developer ID signing.",
                 },
                 DialogControl::Separator,
                 DialogControl::InfoText {
-                    text: "PREVIOUS BUILD: Russet v1.0.1 (Build 1108)",
+                    text: "PREVIOUS BUILD: Russet v1.0.2 (Build 1109)",
                 },
                 DialogControl::InfoText {
-                    text: "• Automatic What's New dialog, double-line Layers drag-reordering, Shift multi-select Move, 1-click Align To: Canvas, and 8-point Crop handles.",
+                    text: "• Visual Workflow Flowchart Builder, toggle-able Top-3 Smart Path Suggestions, First-Time Animated Walkthrough, and hardened GitHub Releases auto-update.",
                 },
                 DialogControl::InfoText {
                     text: "• Background floating image canvas click-to-front, Cmd-~ / Cmd-` window rotation, tightened dock zone, and zero-duplicate floating moves.",

@@ -29,8 +29,9 @@ pub use dialog_spec::{
     PHOTO_FILTER_PRESET_NAMES, SETTINGS_CATEGORIES,
 };
 pub use flowchart::{
-    FlowEdge, FlowNode, FlowNodeCategory, FlowNodeKind, FlowPathSuggestion, FlowPortSelection,
-    FlowchartExecutionReport, FlowchartExecutor, FlowchartSuggester, WorkflowFlowchartGraph,
+    AiWorkflowPlanResult, AiWorkflowPlanner, FlowEdge, FlowNode, FlowNodeCategory, FlowNodeKind,
+    FlowPathSuggestion, FlowPortSelection, FlowchartExecutionReport, FlowchartExecutor,
+    FlowchartSuggester, VoiceWorkflowCommand, WorkflowFlowchartGraph,
 };
 pub use help_content::{
     search_help_topics, HelpTopic, OnboardingStep, WorkflowLesson, HELP_TOPICS, ONBOARDING_STEPS,
