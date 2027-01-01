@@ -823,6 +823,7 @@ fn build_settings_studio(
     parent: &NSWindow,
     dlg: &ActiveDialogState,
     target: &MacActionTarget,
+    preserved_origin: Option<NSPoint>,
 ) -> NativeDialogPanel {
     let width = 760.0;
     let height = 520.0;
@@ -837,6 +838,15 @@ fn build_settings_studio(
         width,
         height,
     );
+    // Preserve exact user-dragged position across category switches; otherwise center on main window.
+    if let Some(origin) = preserved_origin {
+        panel.setFrameOrigin(origin);
+    } else {
+        let pf = parent.frame();
+        let cx = pf.origin.x + (pf.size.width - width) * 0.5;
+        let cy = pf.origin.y + (pf.size.height - height) * 0.5;
+        panel.setFrameOrigin(NSPoint::new(cx, cy));
+    }
 
     let mut value_labels = Vec::new();
     let mut sliders = Vec::new();
@@ -1155,6 +1165,18 @@ fn build_settings_studio(
         next_btn.setAction(Some(sel!(dialogSettingsCatClicked:)));
     }
     content.addSubview(&next_btn);
+
+    let auto_save_lbl = make_label(
+        mtm,
+        "Changes save automatically",
+        NSRect::new(NSPoint::new(164.0, 15.0), NSSize::new(220.0, 18.0)),
+        11.0,
+        false,
+    );
+    auto_save_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.58, 0.78, 0.62, 1.0,
+    )));
+    content.addSubview(&auto_save_lbl);
 
     let reset_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
@@ -2008,15 +2030,24 @@ pub fn build_native_dialog_panel(
     parent: &NSWindow,
     dlg: &ActiveDialogState,
     target: &MacActionTarget,
+    preserved_origin: Option<NSPoint>,
 ) -> NativeDialogPanel {
     if dlg.spec.kind == DialogKind::KeyboardShortcuts {
-        return build_keyboard_shortcuts_studio(mtm, parent, dlg, target);
+        let p = build_keyboard_shortcuts_studio(mtm, parent, dlg, target);
+        if let Some(origin) = preserved_origin {
+            p.panel.setFrameOrigin(origin);
+        }
+        return p;
     }
     if dlg.spec.kind == DialogKind::Settings {
-        return build_settings_studio(mtm, parent, dlg, target);
+        return build_settings_studio(mtm, parent, dlg, target, preserved_origin);
     }
     if dlg.spec.kind == DialogKind::WelcomeTour {
-        return build_welcome_tour_studio(mtm, parent, dlg, target);
+        let p = build_welcome_tour_studio(mtm, parent, dlg, target);
+        if let Some(origin) = preserved_origin {
+            p.panel.setFrameOrigin(origin);
+        }
+        return p;
     }
 
     let width = dlg.spec.width.max(380.0) as f64;

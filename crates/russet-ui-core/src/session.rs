@@ -3234,10 +3234,26 @@ impl RussetSession {
                 }
             }
         }
+        // Auto-apply and persist Settings immediately as controls change so switching categories
+        // or closing the window never silently discards user changes.
+        let mut settings_menu_changed = false;
+        if key != "category"
+            && self
+                .active_dialog
+                .as_ref()
+                .is_some_and(|d| d.spec.kind == DialogKind::Settings)
+        {
+            if let Some(dlg) = self.active_dialog.clone() {
+                self.apply_settings_dialog_values(&dlg);
+                settings_menu_changed = true;
+            }
+        }
         self.refresh_dialog_preview();
         UpdateHints {
             redraw_canvas: true,
             sync_dialogs: need_sync,
+            sync_menus: settings_menu_changed,
+            sync_panels: settings_menu_changed,
             ..Default::default()
         }
     }
@@ -4589,72 +4605,118 @@ impl RussetSession {
                 });
             }
             DialogKind::Settings => {
-                let mode = if dlg.choice("engine_mode", 0) == 1 {
-                    russet_core::EngineMode::Native
-                } else {
-                    russet_core::EngineMode::Photoshop2026Calibrated
-                };
-                self.set_engine_mode(mode);
-                let g = dlg.bool("show_global_menu", self.menu_prefs.show_global_menu);
-                let a = dlg.bool("show_in_app_menu", self.menu_prefs.show_in_app_menu);
-                self.menu_prefs.show_global_menu = g;
-                self.menu_prefs.show_in_app_menu = a;
-                self.scrubby_zoom = dlg.bool("scrubby_zoom", self.scrubby_zoom);
-                self.open_as_tabs = dlg.bool("open_as_tabs", self.open_as_tabs);
-                self.menu_prefs.open_as_tabs = self.open_as_tabs;
-                self.menu_prefs.quick_export_format = dlg
-                    .choice("quick_export_format", self.menu_prefs.quick_export_format)
-                    .min(3);
-                self.menu_prefs.quick_export_quality = dlg
-                    .int(
-                        "quick_export_quality",
-                        self.menu_prefs.quick_export_quality as i64,
-                    )
-                    .clamp(1, 100) as u8;
-                self.menu_prefs.quick_export_srgb =
-                    dlg.bool("quick_export_srgb", self.menu_prefs.quick_export_srgb);
-                self.menu_prefs.quick_export_metadata = dlg.bool(
-                    "quick_export_metadata",
-                    self.menu_prefs.quick_export_metadata,
-                );
-                self.menu_prefs.auto_check_updates =
-                    dlg.bool("auto_check_updates", self.menu_prefs.auto_check_updates);
-                self.menu_prefs.auto_install_updates =
-                    dlg.bool("auto_install_updates", self.menu_prefs.auto_install_updates);
-                self.menu_prefs.include_prereleases =
-                    dlg.bool("include_prereleases", self.menu_prefs.include_prereleases);
-                self.menu_prefs.enforce_invariant();
-                self.menu_prefs.save();
-                self.show_contextual_task_bar =
-                    dlg.bool("show_contextual_bar", self.show_contextual_task_bar);
-                if dlg.bool("install_birefnet", false) {
-                    self.status_message =
-                        "Installing BiRefNet-Lite (MIT) model in background…".to_string();
-                    std::thread::spawn(|| {
-                        let _ = russet_ai::install_birefnet_model();
-                    });
-                }
-                if dlg.bool("install_lensfun", false) {
-                    self.status_message =
-                        "Downloading Open Lensfun camera & lens optics database in background…"
-                            .to_string();
-                    std::thread::spawn(|| {
-                        let _ = russet_ai::install_lensfun_database();
-                    });
-                }
-                if dlg.bool("install_raw_neural", false) {
-                    self.status_message =
-                        "Installing NAFNet (MIT) + Swin2SR 2x (Apache-2.0) RAW Enhance models in background…".to_string();
-                    std::thread::spawn(|| {
-                        let _ = russet_ai::install_neural_raw_enhance_models();
-                    });
-                }
+                self.apply_settings_dialog_values(&dlg);
             }
             _ => {
                 self.status_message = format!("Applied {}", dlg.spec.title);
             }
         }
         UpdateHints::all()
+    }
+
+    /// Applies and persists all Settings dialog values to live session state and disk.
+    fn apply_settings_dialog_values(&mut self, dlg: &ActiveDialogState) {
+        let mode = if dlg.choice("engine_mode", 0) == 1 {
+            russet_core::EngineMode::Native
+        } else {
+            russet_core::EngineMode::Photoshop2026Calibrated
+        };
+        self.set_engine_mode(mode);
+        let g = dlg.bool("show_global_menu", self.menu_prefs.show_global_menu);
+        let a = dlg.bool("show_in_app_menu", self.menu_prefs.show_in_app_menu);
+        self.menu_prefs.show_global_menu = g;
+        self.menu_prefs.show_in_app_menu = a;
+        self.scrubby_zoom = dlg.bool("scrubby_zoom", self.scrubby_zoom);
+        self.open_as_tabs = dlg.bool("open_as_tabs", self.open_as_tabs);
+        self.menu_prefs.open_as_tabs = self.open_as_tabs;
+        self.menu_prefs.quick_export_format = dlg
+            .choice("quick_export_format", self.menu_prefs.quick_export_format)
+            .min(3);
+        self.menu_prefs.quick_export_quality = dlg
+            .int(
+                "quick_export_quality",
+                self.menu_prefs.quick_export_quality as i64,
+            )
+            .clamp(1, 100) as u8;
+        self.menu_prefs.quick_export_srgb =
+            dlg.bool("quick_export_srgb", self.menu_prefs.quick_export_srgb);
+        self.menu_prefs.quick_export_metadata = dlg.bool(
+            "quick_export_metadata",
+            self.menu_prefs.quick_export_metadata,
+        );
+        self.menu_prefs.auto_check_updates =
+            dlg.bool("auto_check_updates", self.menu_prefs.auto_check_updates);
+        self.menu_prefs.auto_install_updates =
+            dlg.bool("auto_install_updates", self.menu_prefs.auto_install_updates);
+        self.menu_prefs.include_prereleases =
+            dlg.bool("include_prereleases", self.menu_prefs.include_prereleases);
+        self.menu_prefs.enforce_invariant();
+        self.menu_prefs.save();
+        self.show_contextual_task_bar =
+            dlg.bool("show_contextual_bar", self.show_contextual_task_bar);
+        if dlg.bool("install_birefnet", false) {
+            self.status_message = "Installing BiRefNet-Lite (MIT) model in background…".to_string();
+            std::thread::spawn(|| {
+                let _ = russet_ai::install_birefnet_model();
+            });
+        }
+        if dlg.bool("install_lensfun", false) {
+            self.status_message =
+                "Downloading Open Lensfun camera & lens optics database in background…".to_string();
+            std::thread::spawn(|| {
+                let _ = russet_ai::install_lensfun_database();
+            });
+        }
+        if dlg.bool("install_raw_neural", false) {
+            self.status_message =
+                "Installing NAFNet (MIT) + Swin2SR 2x (Apache-2.0) RAW Enhance models in background…"
+                    .to_string();
+            std::thread::spawn(|| {
+                let _ = russet_ai::install_neural_raw_enhance_models();
+            });
+        }
+    }
+
+    /// Commits the active Crop rectangle (or active Selection bounding box for `Image > Crop`)
+    /// using `russet_imaging::crop_document`, recording a single undoable history state.
+    pub fn commit_active_crop(&mut self) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return false;
+        };
+        let bounds = if let Some([cx, cy, cw, ch]) = tab.crop_rect.take() {
+            Some((cx as i32, cy as i32, (cx + cw) as i32, (cy + ch) as i32))
+        } else if let Some(sel) = tab.doc.selection.as_ref() {
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
+            for y in 0..sel.height {
+                let row = (y as usize) * (sel.width as usize);
+                for x in 0..sel.width {
+                    if sel.coverage[row + x as usize] > 0 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x + 1);
+                        max_y = max_y.max(y + 1);
+                    }
+                }
+            }
+            if min_x < max_x && min_y < max_y {
+                Some((min_x as i32, min_y as i32, max_x as i32, max_y as i32))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some((left, top, right, bottom)) = bounds else {
+            self.status_message = "Drag on the canvas with the Crop Tool first".to_string();
+            return false;
+        };
+        russet_imaging::atn_geometry::crop_document(&mut tab.doc, left, top, right, bottom);
+        let (nw, nh) = (tab.doc.width, tab.doc.height);
+        tab.pan = Vec2::ZERO;
+        tab.dirty = true;
+        tab.commit_state("Crop");
+        self.status_message = format!("Cropped image to {nw}×{nh} px");
+        true
     }
 
     pub fn cancel_dialog(&mut self) -> UpdateHints {
@@ -4815,7 +4877,8 @@ impl RussetSession {
                 && self.tabs[tab_idx].crop_rect.is_some()
             {
                 self.pointer_down = false;
-                return self.execute_command("ps.image.crop");
+                self.commit_active_crop();
+                return (CommandOutcome::Handled, UpdateHints::all());
             }
             if self.tool == ActiveTool::PolygonLasso && self.lasso_points.len() >= 3 {
                 let pts = std::mem::take(&mut self.lasso_points);
@@ -5026,7 +5089,10 @@ impl RussetSession {
                 }
                 hints.sync_panels = true;
             }
-            ActiveTool::Gradient | ActiveTool::Crop | ActiveTool::Ruler => {
+            ActiveTool::Gradient
+            | ActiveTool::Crop
+            | ActiveTool::PerspectiveCrop
+            | ActiveTool::Ruler => {
                 self.drag_start_canvas = Some(pt);
                 self.drag_cur_canvas = Some(pt);
             }
@@ -5162,7 +5228,6 @@ impl RussetSession {
                 hints.sync_panels = true;
             }
             ActiveTool::Artboard
-            | ActiveTool::PerspectiveCrop
             | ActiveTool::Slice
             | ActiveTool::SliceSelect
             | ActiveTool::Frame
@@ -5480,7 +5545,7 @@ impl RussetSession {
         // Gradient / Crop / Ruler drag
         if self.drag_start_canvas.is_some() {
             self.drag_cur_canvas = Some(pt);
-            if self.tool == ActiveTool::Crop {
+            if matches!(self.tool, ActiveTool::Crop | ActiveTool::PerspectiveCrop) {
                 if let Some(start) = self.drag_start_canvas {
                     let r = compute_constrained_rect(start, pt, mods.shift, mods.alt);
                     if let Some(tab) = self.tabs.get_mut(tab_idx) {
@@ -5879,7 +5944,7 @@ impl RussetSession {
         // Command chords
         if mods.cmd {
             return match key {
-                KeyCode::Char('`') => {
+                KeyCode::Char('`') | KeyCode::Char('~') => {
                     self.cycle_tab(if mods.shift { -1 } else { 1 });
                     (CommandOutcome::Handled, UpdateHints::all())
                 }
@@ -6056,6 +6121,10 @@ impl RussetSession {
             KeyCode::Enter => {
                 if self.free_transform.is_some() || self.free_transform_active {
                     self.commit_free_transform();
+                    return (CommandOutcome::Handled, UpdateHints::all());
+                }
+                if self.active_tab_ref().is_some_and(|t| t.crop_rect.is_some()) {
+                    self.commit_active_crop();
                     return (CommandOutcome::Handled, UpdateHints::all());
                 }
                 if !self.pen_path.knots.is_empty() {
@@ -6607,7 +6676,13 @@ impl RussetSession {
                         CursorKind::QuickSelectPlus
                     }
                 }
-                ActiveTool::Crop | ActiveTool::PerspectiveCrop => CursorKind::Crop,
+                ActiveTool::Crop | ActiveTool::PerspectiveCrop => {
+                    if mods.shift || mods.caps_lock {
+                        CursorKind::Crosshair
+                    } else {
+                        CursorKind::Crop
+                    }
+                }
                 ActiveTool::Eyedropper => {
                     if mods.shift {
                         CursorKind::ColorSampler

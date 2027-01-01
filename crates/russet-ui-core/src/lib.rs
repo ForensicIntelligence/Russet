@@ -1862,4 +1862,110 @@ mod tests {
         let _ = s.set_dialog_value("raw_ai_denoise", ControlValue::Float(35.0));
         let _ = s.commit_dialog();
     }
+
+    #[test]
+    fn v1_0_1_beta_report_regression_suite() {
+        let mut s = test_session();
+        let vp = Vec2::new(400.0, 400.0);
+
+        // 1. MenuBarPrefs window_frame persists cleanly via JSON (None -> full screen default)
+        let mut prefs = MenuBarPrefs::default();
+        assert_eq!(prefs.window_frame, None);
+        prefs.window_frame = Some([0, 25, 1920, 1055]);
+        let roundtrip: MenuBarPrefs =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(roundtrip.window_frame, Some([0, 25, 1920, 1055]));
+
+        // 2. Settings auto-saves immediately across categories even without clicking OK
+        let _ = s.open_dialog(DialogKind::Settings);
+        let orig_tabs = s.open_as_tabs;
+        let _ = s.set_dialog_value("category", ControlValue::Choice(2)); // Workspace
+        let _ = s.set_dialog_value("open_as_tabs", ControlValue::Bool(!orig_tabs));
+        assert_eq!(
+            s.open_as_tabs, !orig_tabs,
+            "Settings toggle must auto-apply immediately"
+        );
+        // Switching back to General preserves the applied setting
+        let _ = s.set_dialog_value("category", ControlValue::Choice(0));
+        assert_eq!(s.open_as_tabs, !orig_tabs);
+        // Restore original pref so user config isn't polluted by unit test
+        let _ = s.set_dialog_value("open_as_tabs", ControlValue::Bool(orig_tabs));
+        let _ = s.commit_dialog();
+
+        // 3. Crop tool: Shift switches cursor to Crosshair (matching Marquee); Enter & double-click commit!
+        s.new_document("CropTest", 100, 80, PixelDepth::U8, [40, 80, 120, 255]);
+        s.select_tool(ActiveTool::Crop);
+        let tab_idx = s.active_tab;
+        let _ = s.on_modifiers_changed(Modifiers::default());
+        assert_eq!(s.overlay_frame(tab_idx, vp).cursor, CursorKind::Crop);
+        let _ = s.on_modifiers_changed(Modifiers {
+            shift: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            s.overlay_frame(tab_idx, vp).cursor,
+            CursorKind::Crosshair,
+            "Holding Shift with Crop Tool must display Crosshair cursor like Marquee"
+        );
+        let _ = s.on_modifiers_changed(Modifiers::default());
+        // Set crop rect and press Enter
+        s.tabs[tab_idx].crop_rect = Some([10, 10, 50, 40]);
+        let (out, _) = s.on_key_down(KeyCode::Enter, Modifiers::default(), vp);
+        assert!(matches!(out, CommandOutcome::Handled));
+        assert_eq!(s.tabs[tab_idx].doc.width, 50);
+        assert_eq!(s.tabs[tab_idx].doc.height, 40);
+        assert!(s.tabs[tab_idx].crop_rect.is_none());
+        // Double-click also commits crop
+        s.tabs[tab_idx].crop_rect = Some([5, 5, 30, 20]);
+        let (out2, _) = s.on_pointer_down_clicks(
+            tab_idx,
+            Point2::new(200.0, 200.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+            2,
+        );
+        assert!(matches!(out2, CommandOutcome::Handled));
+        assert_eq!(s.tabs[tab_idx].doc.width, 30);
+        assert_eq!(s.tabs[tab_idx].doc.height, 20);
+
+        // 4. Normal Move tool drag never duplicates layers
+        let layer_count_before = s.tabs[tab_idx].doc.layers.len();
+        s.select_tool(ActiveTool::Move);
+        let _ = s.on_pointer_down(
+            tab_idx,
+            Point2::new(200.0, 200.0),
+            vp,
+            PointerButton::Primary,
+            Modifiers::default(),
+        );
+        let _ = s.on_pointer_move(tab_idx, Point2::new(220.0, 215.0), vp, Modifiers::default());
+        let _ = s.on_pointer_up(tab_idx, Point2::new(220.0, 215.0), vp, Modifiers::default());
+        assert_eq!(
+            s.tabs[tab_idx].doc.layers.len(),
+            layer_count_before,
+            "Plain Move drag must never duplicate layers"
+        );
+
+        // 5. Cmd-~ and Cmd-` rotate across floating documents cleanly
+        s.new_document("FloatA", 32, 32, PixelDepth::U8, [200, 50, 50, 255]);
+        let fa = s.active_tab;
+        s.tabs[fa].floating = true;
+        s.new_document("FloatB", 32, 32, PixelDepth::U8, [50, 200, 50, 255]);
+        let fb = s.active_tab;
+        s.tabs[fb].floating = true;
+        let cmd = Modifiers {
+            cmd: true,
+            ..Default::default()
+        };
+        let cmd_shift = Modifiers {
+            cmd: true,
+            shift: true,
+            ..Default::default()
+        };
+        let _ = s.on_key_down(KeyCode::Char('`'), cmd, vp);
+        assert_ne!(s.active_tab, fb);
+        let _ = s.on_key_down(KeyCode::Char('~'), cmd_shift, vp);
+        assert_eq!(s.active_tab, fb);
+    }
 }

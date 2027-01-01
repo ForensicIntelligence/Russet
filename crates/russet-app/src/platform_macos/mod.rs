@@ -29,8 +29,8 @@ use objc2_app_kit::{
     NSPasteboard, NSPopUpButton, NSSavePanel, NSScreen, NSScrollView, NSScroller,
     NSScrollerKnobStyle, NSScrollerPart, NSScrollerStyle, NSSegmentedControl, NSSlider,
     NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowDidDeminiaturizeNotification, NSWindowDidMoveNotification, NSWindowOrderingMode,
-    NSWindowStyleMask,
+    NSWindowDidDeminiaturizeNotification, NSWindowDidMoveNotification,
+    NSWindowDidResizeNotification, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
@@ -764,6 +764,26 @@ define_class!(
             }
             let _: () = unsafe { msg_send![super(self), sendEvent: event] };
         }
+
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let flags = event.modifierFlags();
+            if event.keyCode() == 50
+                && flags.contains(NSEventModifierFlags::Command)
+                && !flags.contains(NSEventModifierFlags::Control)
+                && !flags.contains(NSEventModifierFlags::Option)
+            {
+                let delta = if flags.contains(NSEventModifierFlags::Shift) {
+                    -1
+                } else {
+                    1
+                };
+                with_mac_app(|app| app.cycle_active_document(delta));
+                true
+            } else {
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+        }
     }
 );
 
@@ -803,6 +823,7 @@ define_class!(
             // WindowServer uses its native 60/120fps GPU window-move path instead of the ~12fps
             // child-window move loop. Re-attaches automatically on mouse-up!
             if event.r#type() == NSEventType::LeftMouseDown {
+                let uid = self.ivars().tab_uid;
                 let loc = event.locationInWindow();
                 let content_h = self
                     .contentView()
@@ -812,15 +833,38 @@ define_class!(
                     if let Some(parent) = self.parentWindow() {
                         parent.removeChildWindow(self);
                     }
-                    let uid = self.ivars().tab_uid;
                     with_mac_app(|app| {
                         app.dragging_float_uid = Some(uid);
                     });
+                } else {
+                    // Clicking anywhere inside a background floating window's canvas immediately
+                    // promotes its frame above sibling child windows before delivering the click.
+                    with_mac_app(|app| app.promote_floating_window_to_front(uid));
                 }
             }
             let _: () = unsafe { msg_send![super(self), sendEvent: event] };
             if event.r#type() == NSEventType::LeftMouseUp {
                 with_mac_app(|app| app.finish_floating_drag_if_needed());
+            }
+        }
+
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let flags = event.modifierFlags();
+            if event.keyCode() == 50
+                && flags.contains(NSEventModifierFlags::Command)
+                && !flags.contains(NSEventModifierFlags::Control)
+                && !flags.contains(NSEventModifierFlags::Option)
+            {
+                let delta = if flags.contains(NSEventModifierFlags::Shift) {
+                    -1
+                } else {
+                    1
+                };
+                with_mac_app(|app| app.cycle_active_document(delta));
+                true
+            } else {
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
             }
         }
 
@@ -2787,7 +2831,24 @@ define_class!(
         fn window_did_move_notification(&self, note: &NSNotification) {
             let Some(obj) = note.object() else { return };
             let obj_ptr = Retained::as_ptr(&obj) as usize;
-            with_mac_app(|app| app.on_floating_window_did_move(obj_ptr));
+            with_mac_app(|app| {
+                if obj_ptr == Retained::as_ptr(&app.main_window) as usize {
+                    app.persist_main_window_frame();
+                } else {
+                    app.on_floating_window_did_move(obj_ptr);
+                }
+            });
+        }
+
+        #[unsafe(method(windowDidResizeNotification:))]
+        fn window_did_resize_notification(&self, note: &NSNotification) {
+            let Some(obj) = note.object() else { return };
+            let obj_ptr = Retained::as_ptr(&obj) as usize;
+            with_mac_app(|app| {
+                if obj_ptr == Retained::as_ptr(&app.main_window) as usize {
+                    app.persist_main_window_frame();
+                }
+            });
         }
 
         #[unsafe(method(windowDidDeminiaturizeNotification:))]
@@ -3004,15 +3065,90 @@ impl MacAppState {
         (self.start_time.elapsed().as_secs_f64() * 14.0) % 8.0
     }
 
+    /// Tightened dock hot-zone matching Photato: ONLY the 28px top document tab bar strip
+    /// (with tiny 4px tolerance), preventing accidental tab docking when moving floating windows.
     pub fn master_dock_zone_screen_rect(&self) -> NSRect {
+        let local = self.tab_bar.bounds();
+        if local.size.width > 10.0 && local.size.height > 4.0 {
+            let in_win = self.tab_bar.convertRect_toView(local, None);
+            let mut scr = self.main_window.convertRectToScreen(in_win);
+            scr.origin.y -= 2.0;
+            scr.size.height += 4.0;
+            return scr;
+        }
         let mf = self.main_window.frame();
         let content = self.main_window.contentRectForFrameRect(mf);
-        let zone_h = 92.0;
-        let top_y = content.origin.y + content.size.height - 24.0;
+        let top_offset = if self.session.menu_prefs.show_in_app_menu {
+            24.0
+        } else {
+            0.0
+        } + if self.session.show_options_bar {
+            36.0
+        } else {
+            0.0
+        };
+        let zone_h = 32.0;
+        let top_y = content.origin.y + content.size.height - top_offset;
         NSRect::new(
             NSPoint::new(content.origin.x + 36.0, top_y - zone_h),
-            NSSize::new((content.size.width - 72.0).max(120.0), zone_h + 24.0),
+            NSSize::new((content.size.width - 72.0).max(120.0), zone_h),
         )
+    }
+
+    pub fn persist_main_window_frame(&mut self) {
+        if self.main_window.isMiniaturized() || !self.main_window.isVisible() {
+            return;
+        }
+        let f = self.main_window.frame();
+        if f.size.width < 600.0 || f.size.height < 400.0 {
+            return;
+        }
+        let next = Some([
+            f.origin.x.round() as i32,
+            f.origin.y.round() as i32,
+            f.size.width.round() as i32,
+            f.size.height.round() as i32,
+        ]);
+        if self.session.menu_prefs.window_frame != next {
+            self.session.menu_prefs.window_frame = next;
+            self.session.menu_prefs.save();
+        }
+    }
+
+    /// Promotes floating window `uid` above all sibling child windows of `main_window`
+    /// and makes it key (avoiding macOS child-window z-order pinning).
+    pub fn promote_floating_window_to_front(&self, uid: u64) {
+        let Some(entry) = self.floating_windows.get(&uid) else {
+            return;
+        };
+        if entry.window.isMiniaturized() || self.floating_hidden_with_main.contains(&uid) {
+            return;
+        }
+        if self.dragging_float_uid != Some(uid) {
+            if entry.window.parentWindow().is_some() {
+                self.main_window.removeChildWindow(&entry.window);
+            }
+            unsafe {
+                self.main_window
+                    .addChildWindow_ordered(&entry.window, NSWindowOrderingMode::Above);
+            }
+        }
+        entry.window.makeKeyAndOrderFront(None);
+        let _ = entry.window.makeFirstResponder(Some(&entry.canvas));
+    }
+
+    /// Cycles across ALL open documents (docked tabs AND floating windows) for `Cmd-~` / `Cmd-\``.
+    pub fn cycle_active_document(&mut self, delta: isize) {
+        if self.session.tabs.len() <= 1 {
+            return;
+        }
+        self.session.cycle_tab(delta);
+        self.refresh_chrome();
+        self.invalidate_all_canvases();
+        if let Some(tab) = self.session.active_tab_ref() {
+            let target_uid = if tab.floating { tab.uid } else { 0 };
+            self.focus_document_window(target_uid);
+        }
     }
 
     pub fn float_tab_at_screen_point(
@@ -3374,11 +3510,9 @@ impl MacAppState {
                     if entry.window.isVisible()
                         && !entry.window.isMiniaturized()
                         && !self.floating_hidden_with_main.contains(&tab.uid)
+                        && self.dragging_float_uid != Some(tab.uid)
                     {
-                        entry.window.orderWindow_relativeTo(
-                            NSWindowOrderingMode::Above,
-                            self.main_window.windowNumber(),
-                        );
+                        entry.window.orderFront(None);
                     }
                 }
             }
@@ -4282,12 +4416,22 @@ impl MacAppState {
                 }
             };
             if needs_rebuild {
+                let preserved_origin = self
+                    .active_dialog_panel
+                    .as_ref()
+                    .filter(|old| old.kind == dlg.spec.kind)
+                    .map(|old| old.panel.frame().origin);
                 if let Some(old) = self.active_dialog_panel.take() {
                     old.panel.ivars().is_closing.set(true);
                     old.panel.orderOut(None);
                 }
-                let panel =
-                    build_native_dialog_panel(self.mtm, &self.main_window, dlg, &self.target);
+                let panel = build_native_dialog_panel(
+                    self.mtm,
+                    &self.main_window,
+                    dlg,
+                    &self.target,
+                    preserved_origin,
+                );
                 self.active_dialog_panel = Some(panel);
             } else if let Some(existing) = self.active_dialog_panel.as_ref() {
                 refresh_dialog_canvases(existing);
@@ -4757,10 +4901,31 @@ impl MacAppState {
         src_tab: usize,
         screen_pt: NSPoint,
     ) -> Option<(usize, Point2, u64)> {
+        let src_is_floating = self.session.tabs.get(src_tab).is_some_and(|t| t.floating);
         let src_uid = self.session.tabs.get(src_tab).map(|t| t.uid).unwrap_or(0);
-        // 1. Check floating document windows first (front-most candidates)
+        let src_win_num = if src_is_floating {
+            self.floating_windows
+                .get(&src_uid)
+                .map(|e| e.window.windowNumber())
+                .unwrap_or(-1)
+        } else {
+            self.main_window.windowNumber()
+        };
+        // Query macOS's exact z-ordered frontmost window under `screen_pt`.
+        // If the cursor is still over the source document's own window (even when floating above
+        // `main_window` or another floating image!), this is a normal in-document move — NEVER
+        // misfire a cross-document drop onto a window buried behind it!
+        let top_win_num =
+            NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(screen_pt, 0, self.mtm);
+        if top_win_num == src_win_num {
+            return None;
+        }
+        // 1. Check floating document windows (matching the actual frontmost window under cursor)
         for (&uid, entry) in &self.floating_windows {
             if uid == src_uid || !entry.window.isVisible() || entry.window.isMiniaturized() {
+                continue;
+            }
+            if top_win_num > 0 && entry.window.windowNumber() != top_win_num {
                 continue;
             }
             let Some(dst_tab) = self.resolve_tab_index(uid) else {
@@ -4787,10 +4952,12 @@ impl MacAppState {
                 }
             }
         }
-        // 2. Check the main workspace's docked canvas if a different docked tab is visible
+        // 2. Check the main workspace's docked canvas ONLY if main_window is the frontmost window
+        // under `screen_pt` (not occluded by the source floating window or another floating window).
         if self.main_window.isVisible()
             && !self.main_window.isMiniaturized()
             && !self.session.show_home_screen
+            && (top_win_num <= 0 || self.main_window.windowNumber() == top_win_num)
         {
             if let Some(dst_tab) = self.resolve_tab_index(0) {
                 if dst_tab != src_tab {
@@ -4821,9 +4988,8 @@ impl MacAppState {
         if uid == 0 {
             self.main_window.makeKeyAndOrderFront(None);
             let _ = self.main_window.makeFirstResponder(Some(&self.main_canvas));
-        } else if let Some(entry) = self.floating_windows.get(&uid) {
-            entry.window.makeKeyAndOrderFront(None);
-            let _ = entry.window.makeFirstResponder(Some(&entry.canvas));
+        } else {
+            self.promote_floating_window_to_front(uid);
         }
     }
 
@@ -7644,7 +7810,7 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         build_full_nsmenu_bar(mtm, &target, &mut menu_id_by_tag);
     let minimal_main_menu = build_minimal_nsmenu_bar(mtm, &target, &mut menu_id_by_tag);
 
-    let (wx, wy, ww, wh) = compute_initial_window_frame(mtm, &cfg);
+    let (wx, wy, ww, wh) = compute_initial_window_frame(mtm, &cfg, &session.menu_prefs);
     let rect = NSRect::new(NSPoint::new(wx, wy), NSSize::new(ww, wh));
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -7663,6 +7829,7 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
         }
     };
     let main_window: Retained<NSWindow> = Retained::into_super(main_window_sub);
+    main_window.setFrame_display(rect, true);
     main_window.setTitle(&NSString::from_str("Russet - Photato on Rust"));
     if let Some(dark) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) } {
         main_window.setAppearance(Some(&dark));
@@ -8376,6 +8543,12 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
             Some(NSWindowDidMoveNotification),
             None,
         );
+        nc.addObserver_selector_name_object(
+            &target,
+            sel!(windowDidResizeNotification:),
+            Some(NSWindowDidResizeNotification),
+            None,
+        );
     }
 
     let state = MacAppState {
@@ -8511,27 +8684,55 @@ pub fn run_native_macos(engine: ComputeEngine, cfg: LaunchConfig) -> Result<(), 
     Ok(())
 }
 
-fn compute_initial_window_frame(mtm: MainThreadMarker, cfg: &LaunchConfig) -> (f64, f64, f64, f64) {
+fn compute_initial_window_frame(
+    mtm: MainThreadMarker,
+    cfg: &LaunchConfig,
+    prefs: &MenuBarPrefs,
+) -> (f64, f64, f64, f64) {
     let screen = NSScreen::mainScreen(mtm)
         .map(|s| s.visibleFrame())
         .unwrap_or_else(|| NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0)));
-    let w = cfg
-        .window_size
-        .map(|s| s[0] as f64)
-        .unwrap_or_else(|| (screen.size.width * 0.90).clamp(1120.0, 1680.0));
-    let h = cfg
-        .window_size
-        .map(|s| s[1] as f64)
-        .unwrap_or_else(|| (screen.size.height * 0.90).clamp(720.0, 1080.0));
-    let x = cfg
-        .window_pos
-        .map(|p| p[0] as f64)
-        .unwrap_or_else(|| screen.origin.x + (screen.size.width - w) * 0.5);
-    let y = cfg
-        .window_pos
-        .map(|p| p[1] as f64)
-        .unwrap_or_else(|| screen.origin.y + (screen.size.height - h) * 0.5);
-    (x, y, w, h)
+    if cfg.window_size.is_some() || cfg.window_pos.is_some() {
+        let w = cfg
+            .window_size
+            .map(|s| s[0] as f64)
+            .unwrap_or(screen.size.width);
+        let h = cfg
+            .window_size
+            .map(|s| s[1] as f64)
+            .unwrap_or(screen.size.height);
+        let x = cfg
+            .window_pos
+            .map(|p| p[0] as f64)
+            .unwrap_or_else(|| screen.origin.x + (screen.size.width - w) * 0.5);
+        let y = cfg
+            .window_pos
+            .map(|p| p[1] as f64)
+            .unwrap_or_else(|| screen.origin.y + (screen.size.height - h) * 0.5);
+        return (x, y, w, h);
+    }
+    if let Some([sx, sy, sw, sh]) = prefs.window_frame {
+        if sw >= 640 && sh >= 480 {
+            let w = (sw as f64).min(screen.size.width);
+            let h = (sh as f64).min(screen.size.height);
+            let x = (sx as f64).clamp(
+                screen.origin.x,
+                (screen.origin.x + screen.size.width - w).max(screen.origin.x),
+            );
+            let y = (sy as f64).clamp(
+                screen.origin.y,
+                (screen.origin.y + screen.size.height - h).max(screen.origin.y),
+            );
+            return (x, y, w, h);
+        }
+    }
+    // Launch filling the display's full visible workspace frame (matching Photato).
+    (
+        screen.origin.x,
+        screen.origin.y,
+        screen.size.width,
+        screen.size.height,
+    )
 }
 
 fn build_full_nsmenu_bar(

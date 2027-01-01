@@ -106,6 +106,10 @@ pub struct MenuBarPrefs {
     pub auto_install_updates: bool,
     #[serde(default = "default_true")]
     pub include_prereleases: bool,
+    /// Saved main workspace window frame `[x, y, width, height]` in logical screen points.
+    /// `None` launches maximized to the display's full `visibleFrame`.
+    #[serde(default)]
+    pub window_frame: Option<[i32; 4]>,
 }
 
 impl Default for MenuBarPrefs {
@@ -123,6 +127,7 @@ impl Default for MenuBarPrefs {
                 auto_check_updates: true,
                 auto_install_updates: false,
                 include_prereleases: true,
+                window_frame: None,
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -138,6 +143,7 @@ impl Default for MenuBarPrefs {
                 auto_check_updates: true,
                 auto_install_updates: false,
                 include_prereleases: true,
+                window_frame: None,
             }
         }
     }

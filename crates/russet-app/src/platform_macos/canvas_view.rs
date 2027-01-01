@@ -137,7 +137,10 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            if let Some(win) = self.window() {
+            let uid = self.ivars().tab_uid.get();
+            if uid != 0 {
+                with_mac_app(|app| app.promote_floating_window_to_front(uid));
+            } else if let Some(win) = self.window() {
                 win.makeKeyAndOrderFront(None);
                 let _ = win.makeFirstResponder(Some(self));
             }
@@ -145,7 +148,6 @@ define_class!(
             let vp = self.viewport_size();
             let mods = self.modifiers_from_event(event);
             let clicks = event.clickCount().clamp(1, 255) as u8;
-            let uid = self.ivars().tab_uid.get();
             with_mac_app(|app| {
                 let tab_idx = app.resolve_tab_index(uid).unwrap_or(usize::MAX);
                 let (outcome, hints) = app.session.on_pointer_down_clicks(
@@ -166,12 +168,14 @@ define_class!(
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            if let Some(win) = self.window() {
+            let uid = self.ivars().tab_uid.get();
+            if uid != 0 {
+                with_mac_app(|app| app.promote_floating_window_to_front(uid));
+            } else if let Some(win) = self.window() {
                 win.makeKeyAndOrderFront(None);
                 let _ = win.makeFirstResponder(Some(self));
             }
             let pos = self.local_point(event);
-            let uid = self.ivars().tab_uid.get();
             // Build menu inside `with_mac_app`, then release RefCell borrow BEFORE popping up
             // so clicking any menu item isn't dropped by re-entrant `try_borrow_mut()`.
             let menu = with_mac_app(|app| {
@@ -296,6 +300,13 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let key_code = event.keyCode();
+            let mods_pre = self.modifiers_from_event(event);
+            if mods_pre.cmd && !mods_pre.ctrl && !mods_pre.alt && key_code == 50 {
+                with_mac_app(|app| {
+                    app.cycle_active_document(if mods_pre.shift { -1 } else { 1 });
+                });
+                return;
+            }
             if key_code == 49 {
                 self.ivars().space_held.set(true);
                 let mods = self.modifiers_from_event(event);
@@ -1325,6 +1336,7 @@ pub fn map_nsevent_key(event: &NSEvent) -> Option<KeyCode> {
         27 => return Some(KeyCode::Minus),
         41 => return Some(KeyCode::Semicolon),
         39 => return Some(KeyCode::Quote),
+        50 => return Some(KeyCode::Char('`')),
         _ => {}
     }
     let chars = event.charactersIgnoringModifiers()?;

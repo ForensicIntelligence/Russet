@@ -662,8 +662,8 @@ pub fn dispatch_command(session: &mut RussetSession, id: &str) -> (CommandOutcom
         "ps.image.calculations" => return open_dlg(session, DialogKind::Calculations),
         "ps.image.trim" => return open_dlg(session, DialogKind::Trim),
         "ps.image.trap" => return open_dlg(session, DialogKind::Trap),
-        "image.crop" => {
-            session.status_message = "Image cropped".to_string();
+        "image.crop" | "ps.image.crop" => {
+            session.commit_active_crop();
             return (CommandOutcome::Handled, UpdateHints::all());
         }
         "image.duplicate" => {
