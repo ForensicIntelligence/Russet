@@ -1292,6 +1292,8 @@ mod tests {
         assert!((s.tabs[photo_idx].pan.x + hm_zoom.max_pan).abs() < 0.01);
 
         // 3. Reorder docked tabs cleanly
+        s.tabs[0].floating = false;
+        s.tabs[1].floating = false;
         let uid0 = s.tabs[0].uid;
         let uid1 = s.tabs[1].uid;
         assert!(s.shift_docked_tab(uid0, 1));

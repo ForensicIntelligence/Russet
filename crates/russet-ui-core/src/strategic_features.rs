@@ -528,6 +528,7 @@ impl PhotatoKitPackage {
         if let Some(first_action) = self.actions.first() {
             session.macro_recorder.steps = first_action.steps.clone();
         }
+        #[cfg(not(test))]
         session.menu_prefs.save();
         session.status_message = format!(
             "Imported {} kit ({} brush(es), {} action(s)).",
