@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use russet_core::{PixelDepth, Surface};
 use serde::{Deserialize, Serialize};
 
+use crate::axon::{AxonProgram, AxonVirtualMachine};
 use crate::strategic_features::WorkflowMacroRecorder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,6 +23,7 @@ pub enum FlowNodeCategory {
     Adjust,
     Filter,
     LayerAi,
+    Axon,
     Output,
 }
 
@@ -33,6 +35,7 @@ impl FlowNodeCategory {
             Self::Adjust => "Adjust",
             Self::Filter => "Filter",
             Self::LayerAi => "Layer / AI",
+            Self::Axon => "Axon",
             Self::Output => "Output",
         }
     }
@@ -44,6 +47,7 @@ impl FlowNodeCategory {
             Self::Adjust => (0.62, 0.48, 0.98),
             Self::Filter => (0.22, 0.80, 0.68),
             Self::LayerAi => (0.96, 0.44, 0.58),
+            Self::Axon => (0.88, 0.34, 0.98),
             Self::Output => (0.28, 0.84, 0.46),
         }
     }
@@ -63,6 +67,7 @@ pub enum FlowNodeKind {
     Invert,
     Desaturate,
     RemoveBackground,
+    Axon,
     CommitOutput,
     ExportScript,
 }
@@ -81,6 +86,7 @@ impl FlowNodeKind {
         Self::Invert,
         Self::Desaturate,
         Self::RemoveBackground,
+        Self::Axon,
         Self::CommitOutput,
         Self::ExportScript,
     ];
@@ -96,6 +102,7 @@ impl FlowNodeKind {
             | Self::Desaturate => FlowNodeCategory::Adjust,
             Self::GaussianBlur | Self::UnsharpMask | Self::ReduceNoise => FlowNodeCategory::Filter,
             Self::DuplicateLayer | Self::RemoveBackground => FlowNodeCategory::LayerAi,
+            Self::Axon => FlowNodeCategory::Axon,
             Self::CommitOutput | Self::ExportScript => FlowNodeCategory::Output,
         }
     }
@@ -114,6 +121,7 @@ impl FlowNodeKind {
             Self::Invert => "Invert",
             Self::Desaturate => "Desaturate",
             Self::RemoveBackground => "Remove Background (AI)",
+            Self::Axon => "Axon Compiled Step",
             Self::CommitOutput => "Commit to Canvas",
             Self::ExportScript => "Export Script (.jsx)",
         }
@@ -154,6 +162,9 @@ impl FlowNodeKind {
             Self::ReduceNoise => {
                 m.insert("strength".into(), 5.0);
             }
+            Self::Axon => {
+                m.insert("strength".into(), 1.0);
+            }
             _ => {}
         }
         m
@@ -166,7 +177,7 @@ impl FlowNodeKind {
             Self::HueSaturation => Some("saturation"),
             Self::Levels => Some("gamma"),
             Self::UnsharpMask => Some("amount"),
-            Self::ReduceNoise => Some("strength"),
+            Self::ReduceNoise | Self::Axon => Some("strength"),
             _ => None,
         }
     }
@@ -182,6 +193,8 @@ pub struct FlowNode {
     pub params: BTreeMap<String, f64>,
     pub variable_name: Option<String>,
     pub variable_value: Option<f64>,
+    #[serde(default)]
+    pub axon_program: Option<AxonProgram>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +284,11 @@ impl WorkflowFlowchartGraph {
         } else {
             None
         });
+        let axon_program = if kind == FlowNodeKind::Axon {
+            Some(crate::axon::AxonSynthesizer::derive_local("oil impasto"))
+        } else {
+            None
+        };
         self.nodes.push(FlowNode {
             id,
             kind,
@@ -280,7 +298,103 @@ impl WorkflowFlowchartGraph {
             params: params.unwrap_or_else(|| kind.default_params()),
             variable_name: var_name,
             variable_value: var_val,
+            axon_program,
         });
+        id
+    }
+
+    /// Inserts a compiled `AxonProgram` node into the workflow (supports multiple Axons per workflow!).
+    /// Automatically wires it after the last processing/source/Axon node and before `CommitOutput`.
+    pub fn insert_axon_node(&mut self, program: AxonProgram) -> u64 {
+        let mut params = BTreeMap::new();
+        params.insert("strength".into(), 1.0);
+
+        let anchor_id = self
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| {
+                n.kind != FlowNodeKind::CommitOutput
+                    && n.kind != FlowNodeKind::ExportScript
+                    && n.kind != FlowNodeKind::Variable
+            })
+            .map(|n| n.id);
+
+        let existing_axons = self
+            .nodes
+            .iter()
+            .filter(|n| n.kind == FlowNodeKind::Axon)
+            .count();
+        let (nx, ny) = if let Some(aid) = anchor_id.and_then(|id| self.node(id)) {
+            let candidate_x = aid.x + 190.0;
+            if candidate_x > 600.0 {
+                (28.0 + (existing_axons % 3) as f64 * 190.0, 200.0)
+            } else {
+                (candidate_x, aid.y)
+            }
+        } else {
+            (218.0, 120.0)
+        };
+
+        let id = self.next_id;
+        self.next_id += 1;
+        let title = format!("Axon: {}", program.algorithm_name);
+        self.nodes.push(FlowNode {
+            id,
+            kind: FlowNodeKind::Axon,
+            title,
+            x: nx,
+            y: ny,
+            params,
+            variable_name: None,
+            variable_value: None,
+            axon_program: Some(program),
+        });
+
+        let commit_id = self
+            .nodes
+            .iter()
+            .find(|n| n.kind == FlowNodeKind::CommitOutput)
+            .map(|n| n.id);
+
+        if let Some(aid) = anchor_id {
+            if let Some(cid) = commit_id {
+                self.edges
+                    .retain(|e| !(e.from_node_id == aid && e.to_node_id == cid));
+            }
+            self.connect(aid, id, None);
+        }
+
+        if let Some(cid) = commit_id {
+            let cx = if nx + 190.0 <= 620.0 {
+                nx + 190.0
+            } else {
+                420.0
+            };
+            let cy = if nx + 190.0 <= 620.0 { ny } else { 300.0 };
+            if let Some(cnode) = self.node_mut(cid) {
+                cnode.x = cx;
+                cnode.y = cy;
+            }
+            self.connect(id, cid, None);
+        } else {
+            let cx = if nx + 190.0 <= 620.0 {
+                nx + 190.0
+            } else {
+                218.0
+            };
+            let cy = if nx + 190.0 <= 620.0 { ny } else { 296.0 };
+            let cid = self.add_node(
+                FlowNodeKind::CommitOutput,
+                Some("Commit to Canvas".into()),
+                cx,
+                cy,
+                None,
+                None,
+                None,
+            );
+            self.connect(id, cid, None);
+        }
         id
     }
 
@@ -495,6 +609,14 @@ impl WorkflowFlowchartGraph {
                 }
                 FlowNodeKind::RemoveBackground => {
                     rec.record("ai.remove_background", &node.title, BTreeMap::new());
+                }
+                FlowNodeKind::Axon => {
+                    let mut p = str_params;
+                    if let Some(ref prog) = node.axon_program {
+                        p.insert("algorithm".into(), prog.algorithm_name.clone());
+                        p.insert("hash".into(), prog.algorithm_hash.clone());
+                    }
+                    rec.record("axon.execute", &node.title, p);
                 }
             }
         }
@@ -848,7 +970,8 @@ impl FlowchartSuggester {
             | FlowNodeKind::ReduceNoise
             | FlowNodeKind::Invert
             | FlowNodeKind::Desaturate
-            | FlowNodeKind::RemoveBackground => vec![
+            | FlowNodeKind::RemoveBackground
+            | FlowNodeKind::Axon => vec![
                 Self::mk(
                     FlowNodeKind::CommitOutput,
                     "Commit processed pixels onto the active document",
@@ -1137,6 +1260,13 @@ impl FlowchartExecutor {
                                 p[3] = 0.0;
                             }
                         }
+                    }
+                    executed.push(id);
+                }
+                FlowNodeKind::Axon => {
+                    if let Some(ref prog) = node.axon_program {
+                        let strength = params.get("strength").copied().unwrap_or(1.0);
+                        AxonVirtualMachine::execute_in_place(prog, &mut buf, w, h, Some(strength));
                     }
                     executed.push(id);
                 }
@@ -2233,5 +2363,85 @@ mod tests {
         assert!(cloud.graph.nodes.iter().any(|n| {
             n.kind == FlowNodeKind::Variable && n.variable_name.as_deref() == Some("glow_boost")
         }));
+    }
+
+    #[test]
+    fn axon_compiles_without_storing_prompt_supports_multiple_axons_and_executes() {
+        use crate::axon::{AxonSynthesizer, AxonVirtualMachine};
+
+        assert!(AxonSynthesizer::requires_axon(
+            "Make this look like Van Gogh"
+        ));
+        assert!(AxonSynthesizer::requires_axon(
+            "Make this look like Van Gogh on LSD"
+        ));
+        assert!(AxonSynthesizer::requires_axon(
+            "Change this to look like a combination of Van Gogh and Giger"
+        ));
+        assert!(!AxonSynthesizer::requires_axon("gaussian blur 2.0"));
+
+        let vg_prompt = "Make this look like Van Gogh";
+        let lsd_prompt = "Make this look like Van Gogh on LSD";
+        let hybrid_prompt = "Change this to look like a combination of Van Gogh and Giger";
+
+        let prog_vg = AxonSynthesizer::derive_local(vg_prompt);
+        let prog_lsd = AxonSynthesizer::derive_local(lsd_prompt);
+        let prog_hybrid = AxonSynthesizer::derive_local(hybrid_prompt);
+
+        assert_eq!(prog_vg.ai_compilation_count, 1);
+        assert!(prog_vg.ops.len() >= 4);
+        assert!(!prog_vg.algorithm_source.contains(vg_prompt));
+        assert!(!prog_lsd.algorithm_source.contains(lsd_prompt));
+        assert_ne!(prog_vg.algorithm_hash, prog_lsd.algorithm_hash);
+        assert!(prog_hybrid
+            .ops
+            .iter()
+            .any(|op| matches!(op, crate::axon::AxonOp::BiomechRelief { .. })));
+
+        // JSON serialized AxonProgram NEVER contains the user's prompt string
+        let json = serde_json::to_string(&prog_vg).unwrap();
+        assert!(!json.contains(vg_prompt));
+        assert!(json.contains("flow_field_impasto"));
+
+        // Multiple Axon steps in one workflow graph
+        let mut graph = WorkflowFlowchartGraph::starter();
+        let n1 = graph.insert_axon_node(prog_vg.clone());
+        let n2 = graph.insert_axon_node(prog_lsd.clone());
+        assert_ne!(n1, n2);
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .filter(|n| n.kind == FlowNodeKind::Axon)
+                .count(),
+            2
+        );
+        assert!(graph.topological_order().is_some());
+
+        // Native parallel preview + multi-Axon execution (0 AI calls)
+        let mut rgba = vec![0u8; 48 * 48 * 4];
+        for y in 0..48usize {
+            for x in 0..48usize {
+                let idx = (y * 48 + x) * 4;
+                let dx = x as f64 - 24.0;
+                let dy = y as f64 - 24.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                if (r - 12.0).abs() < 1.5 || (r - 6.0).abs() < 1.2 {
+                    rgba[idx..idx + 4].copy_from_slice(&[30, 36, 60, 255]);
+                } else {
+                    rgba[idx..idx + 4].copy_from_slice(&[235, 230, 214, 255]);
+                }
+            }
+        }
+        let sketch = Surface::from_rgba8(48, 48, rgba).unwrap();
+        let vg_prev = AxonVirtualMachine::render_preview(&prog_vg, &sketch, None, 48).unwrap();
+        let lsd_prev = AxonVirtualMachine::render_preview(&prog_lsd, &sketch, None, 48).unwrap();
+        assert_eq!(vg_prev.width(), 48);
+        assert_eq!(lsd_prev.width(), 48);
+
+        let (multi_out, report) = FlowchartExecutor::execute(&graph, &sketch).unwrap();
+        assert!(report.changed_pixels > 1000);
+        assert!(report.mean_abs_delta > 0.15);
+        assert_eq!(multi_out.width(), 48);
     }
 }

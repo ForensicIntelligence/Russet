@@ -1,5 +1,5 @@
 //! Unified Offline Help Center, Onboarding Welcome Tour, Interactive Workflow Guide,
-//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.1.0 (Build 1110, aligned 1:1 with Photato).
+//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.2.0 (Build 1111, aligned 1:1 with Photato).
 
 #[derive(Debug, Clone, Copy)]
 pub struct HelpTopic {
@@ -87,12 +87,12 @@ pub const ONBOARDING_STEPS: &[OnboardingStep] = &[
     },
     OnboardingStep {
         route: "switching",
-        eyebrow: "BEYOND PHOTOSHOP · FLOWCHART BUILDER, SMART LAYERS & .PHOTATO-KIT",
-        title: "Visual Workflow Flowcharts, Sync & Protection",
-        body: "Open Window > Workflow Flowchart... to build visual actions with connected nodes, live Variables, toggle-able Top-3 Smart Path Suggestions, and the optional AI Workflow Builder with live typing and on-demand Voice Microphone.",
+        eyebrow: "BEYOND PHOTOSHOP · AXON COMPILED STEPS, FLOWCHART BUILDER & .PHOTATO-KIT",
+        title: "Axon Steps, AI Flowcharts, Sync & Protection",
+        body: "Open Window > Workflow Flowchart... to build visual actions with connected nodes, live Variables, toggle-able Top-3 Smart Path Suggestions, the optional AI Workflow Builder (live typing + lazy Voice Mic), and Axon Compiled Algorithmic Steps with live Preview.",
         instructions: &[
-            "Open Window > Workflow Flowchart... to build repeatable node workflows manually or with the optional AI Workflow Builder (toggleable off). Type a plain-English description to watch nodes and live Variables assemble in real time, click Voice for hands-free dictation & commands (permissions requested ONLY on click), or click Refine AI to use your configured AI Settings.",
-            "Accept the First-Time Animated Walkthrough to see a variable-driven workflow transform your canvas live, export one-click .jsx / Python / curl macros, edit Non-Destructive RAW & Local AI Smart Layers, and sync presets with Photato via portable .photato-kit packages.",
+            "Open Window > Workflow Flowchart... to build repeatable node workflows manually or with the optional AI Workflow Builder (toggleable off). Type a plain-English description to build nodes live, or click Voice for hands-free dictation & commands (permissions requested ONLY on click).",
+            "For transformations beyond standard Action steps (such as 'Make this look like Van Gogh' or 'Van Gogh and Giger'), click Create Axon to derive compiled pixel-processing kernel code ONCE with a live Preview (storing ONLY the compiled algorithm, never the prompt, with 0 AI calls on run) and chain multiple Axons per workflow alongside .photato-kit sync.",
         ],
         shortcuts: &[
             ("Window>Flow", "Flowchart"),
@@ -445,14 +445,14 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
     HelpTopic {
         id: "workflow-flowchart",
         category: "Automation & AI",
-        title: "Visual Workflow Flowchart & AI Workflow Builder (Text + Voice Mic)",
-        keywords: "flowchart workflow node graph builder ai workflow builder voice microphone dictation smart suggestions top 3 variable animated walkthrough action jsx automation",
+        title: "Visual Workflow Flowchart, AI Builder & Axon Compiled Steps",
+        keywords: "axon compiled algorithm preview flowchart workflow node graph builder ai workflow builder voice microphone dictation smart suggestions top 3 variable animated walkthrough action jsx automation",
         shortcut: "",
         menu_path: "Window > Workflow Flowchart…",
         steps: &[
-            "Choose Window > Workflow Flowchart… to open the interactive visual action builder. Add any of 13 node types via + Add Node and click Output -> Input ports to draw smooth cubic Bezier flow wires.",
-            "Use the optional AI Workflow Builder bar (toggleable off via AI Builder) to type a plain-English workflow description that constructs connected nodes and live Variables in real time as you type, or click Refine AI to use your configured provider in AI Settings (OpenRouter / OpenUncensored / Custom).",
-            "Click the Voice Microphone button for hands-free voice dictation and live voice commands ('run workflow', 'clear workflow', 'export script', 'stop listening'). Microphone and Speech Recognition permissions are never requested until you explicitly click Voice.",
+            "Choose Window > Workflow Flowchart… to open the interactive visual action builder. Add any of 14 node types via + Add Node and click Output -> Input ports to draw smooth cubic Bezier flow wires.",
+            "Use the optional AI Workflow Builder bar (toggleable off via AI Builder) to type a plain-English workflow description that constructs connected nodes and live Variables in real time, or click Voice for hands-free dictation and commands (permissions are never requested until you click Voice).",
+            "Need an effect beyond standard Action steps (for example 'Make this look like Van Gogh', 'Make this look like Van Gogh on LSD', or 'Van Gogh and Giger')? Click Create Axon to derive compiled pixel-processing kernel code ONCE via your app AI Settings (or Local AI Compiler), inspect the live Preview and compiled Axon code (no prompt is ever stored), click + Add to Workflow, and stack multiple independent Axon steps per workflow with 0 AI calls on run.",
             "Select any Output or Input port for toggle-able Top-3 Smart Path Suggestions, replay the First-Time Animated Walkthrough anytime, click Run Flow to apply as a single undoable edit (Cmd/Ctrl+Z), or click Copy .jsx to export ExtendScript.",
         ],
     },
@@ -461,13 +461,13 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
 pub const WORKFLOW_LESSONS: &[WorkflowLesson] = &[
     WorkflowLesson {
         id: "build-workflow-flowchart",
-        title: "Build a Visual Workflow Flowchart or Dictate One with AI",
+        title: "Build an AI Workflow Flowchart or Compiled Axon Step",
         context: "Automation",
-        goal: "Type or speak a plain-English workflow into the optional AI Workflow Builder, tune Variables, and execute it live.",
+        goal: "Type or speak a workflow, or compile a custom Axon algorithmic step with live Preview and execute it natively with 0 AI calls.",
         steps: &[
             "Open Window > Workflow Flowchart… and type a workflow description in the optional AI Workflow Builder bar (or click Voice to dictate hands-free; permissions are requested only when clicked).",
-            "Click any node's OUT or IN port for toggle-able Top-3 Smart Path Suggestions, adjust live Variable or node sliders in the inspector, or click Refine AI to use your configured AI Settings.",
-            "Click Run Flow (or say 'run workflow') to transform your active image in one undoable step (Cmd/Ctrl+Z), or click Copy .jsx to export ExtendScript.",
+            "For styles beyond standard Action steps (like 'Make this look like Van Gogh'), click Create Axon to derive compiled algorithm code ONCE with a live Preview, then click + Add to Workflow (multiple Axons supported).",
+            "Click Run Flow (or Run This Axon Only) to execute natively with 0 AI calls in one undoable step (Cmd/Ctrl+Z), or click Copy .jsx to export ExtendScript.",
         ],
     },
     WorkflowLesson {

@@ -9,7 +9,9 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use russet_ai::{CloudImageProvider, CredentialStore, DefaultCredentialStore};
-use russet_ui_core::{AiWorkflowPlanResult, AiWorkflowPlanner};
+use russet_ui_core::{
+    AiWorkflowPlanResult, AiWorkflowPlanner, AxonCompiler, AxonProgram, AxonSynthesizer,
+};
 
 type RussetVoiceCallback = extern "C" fn(*const c_char, *const c_char, c_int);
 
@@ -27,6 +29,7 @@ pub struct VoiceUpdate {
 
 static PENDING_VOICE: Mutex<Option<VoiceUpdate>> = Mutex::new(None);
 static PENDING_CLOUD_AI: Mutex<Option<Result<AiWorkflowPlanResult, String>>> = Mutex::new(None);
+static PENDING_AXON_DERIVE: Mutex<Option<AxonProgram>> = Mutex::new(None);
 
 extern "C" fn voice_ffi_callback(
     transcript: *const c_char,
@@ -76,6 +79,106 @@ pub fn take_pending_voice_update() -> Option<VoiceUpdate> {
 
 pub fn take_pending_cloud_ai_result() -> Option<Result<AiWorkflowPlanResult, String>> {
     PENDING_CLOUD_AI.try_lock().ok().and_then(|mut g| g.take())
+}
+
+pub fn take_pending_axon_derive() -> Option<AxonProgram> {
+    PENDING_AXON_DERIVE
+        .try_lock()
+        .ok()
+        .and_then(|mut g| g.take())
+}
+
+/// Derives a compiled `AxonProgram` ONCE using configured AI Settings (or local AI compiler fallback).
+/// Stores ONLY the compiled algorithm (`algorithm_source` + `ops`), NEVER the user prompt.
+pub fn spawn_cloud_ai_axon_derive(request: String) {
+    std::thread::spawn(move || {
+        let store = DefaultCredentialStore::new();
+        let found = CloudImageProvider::ALL.into_iter().find_map(|prov| {
+            let key = store.get_api_key(prov).ok().flatten()?;
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let base = prov.default_base_url();
+            if base.is_empty() {
+                return None;
+            }
+            let model = match prov {
+                CloudImageProvider::OpenRouter => "openai/gpt-4o-mini",
+                _ => "default",
+            };
+            Some((
+                prov.display_name(),
+                base.to_string(),
+                trimmed.to_string(),
+                model.to_string(),
+            ))
+        });
+
+        let program = if let Some((provider_name, base_url, api_key, model)) = found {
+            let payload = serde_json::json!({
+                "model": model,
+                "temperature": 0.25,
+                "messages": [
+                    { "role": "system", "content": AxonSynthesizer::CLOUD_DSL_SYSTEM_PROMPT },
+                    { "role": "user", "content": format!("Derive a compiled Axon pixel algorithm for: {request}") }
+                ]
+            });
+            let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+            let compiled = Command::new("curl")
+                .args([
+                    "-fsS",
+                    "--max-time",
+                    "18",
+                    "-X",
+                    "POST",
+                    &endpoint,
+                    "-H",
+                    "Content-Type: application/json",
+                    "-H",
+                    &format!("Authorization: Bearer {api_key}"),
+                    "-H",
+                    "HTTP-Referer: https://forensicintelligence.github.io/Russet/",
+                    "-H",
+                    "X-Title: Russet Axon Compiler",
+                    "-d",
+                    &payload.to_string(),
+                ])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| {
+                    let body = String::from_utf8_lossy(&out.stdout);
+                    let content = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("choices")?
+                                .as_array()?
+                                .first()?
+                                .get("message")?
+                                .get("content")?
+                                .as_str()
+                                .map(|s| s.to_string())
+                        })?;
+                    let cleaned = content
+                        .replace("```axon", "")
+                        .replace("```c", "")
+                        .replace("```", "");
+                    AxonCompiler::compile(
+                        cleaned.trim(),
+                        "Axon_Cloud_Derived_v1",
+                        &format!("{provider_name} ({model})"),
+                    )
+                });
+            compiled.unwrap_or_else(|| AxonSynthesizer::derive_local(&request))
+        } else {
+            AxonSynthesizer::derive_local(&request)
+        };
+
+        if let Ok(mut g) = PENDING_AXON_DERIVE.lock() {
+            *g = Some(program);
+        }
+    });
 }
 
 /// Refines a workflow prompt asynchronously using the user's configured AI Settings

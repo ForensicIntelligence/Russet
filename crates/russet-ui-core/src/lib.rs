@@ -1,6 +1,7 @@
 //! `russet-ui-core`: UI-agnostic pure-Rust application controller powering Russet's native
 //! macOS (AppKit), Windows (Win32/Direct2D/Mica), and Linux (GTK4/libadwaita) shells.
 
+pub mod axon;
 pub mod canvas_gizmos;
 pub mod commands;
 pub mod diagnostics;
@@ -19,6 +20,9 @@ pub mod theme;
 pub mod tools;
 pub mod updates;
 
+pub use axon::{
+    AxonCompiler, AxonOp, AxonPaletteMode, AxonProgram, AxonSynthesizer, AxonVirtualMachine,
+};
 pub use canvas_gizmos::{
     FreeTransformState, LiquifyLiveState, PenDragKind, PenPathState, TransformHandle, TypeEditState,
 };

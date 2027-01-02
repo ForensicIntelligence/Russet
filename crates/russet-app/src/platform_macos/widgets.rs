@@ -2732,6 +2732,14 @@ define_class!(
             let val = sender.doubleValue();
             with_mac_app(|app| {
                 app.session.flowchart_set_param_by_index(id, param_idx, val);
+                if app
+                    .session
+                    .flowchart
+                    .node(id)
+                    .is_some_and(|n| n.kind == russet_ui_core::FlowNodeKind::Axon)
+                {
+                    app.session.flowchart_refresh_selected_axon_preview();
+                }
                 app.apply_hints(UpdateHints {
                     sync_dialogs: true,
                     ..Default::default()
@@ -2744,7 +2752,7 @@ define_class!(
             let id = sender.tag().max(0) as u64;
             with_mac_app(|app| {
                 app.session.flowchart_selected_node = Some(id);
-                app.session.flowchart_revision += 1;
+                app.session.flowchart_refresh_selected_axon_preview();
                 app.apply_hints(UpdateHints {
                     sync_dialogs: true,
                     ..Default::default()
@@ -2842,6 +2850,66 @@ define_class!(
             voice_mic::set_voice_listening(start);
         }
 
+        #[unsafe(method(flowchartCreateAxon:))]
+        fn flowchart_create_axon(&self, _sender: &AnyObject) {
+            let req_opt = with_mac_app(|app| {
+                let live = app
+                    .active_dialog_panel
+                    .as_ref()
+                    .and_then(|p| p.flowchart_prompt_field.as_ref())
+                    .map(|f| f.stringValue().to_string())
+                    .unwrap_or_else(|| app.session.flowchart_ai_prompt.clone());
+                let trimmed = live.trim().to_string();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                app.session.flowchart_ai_prompt = trimmed.clone();
+                app.session.flowchart_creating_axon = true;
+                app.session.flowchart_status =
+                    "Axon deriving compiled algorithm once via AI Settings…".into();
+                app.session.flowchart_revision += 1;
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+                Some(trimmed)
+            })
+            .flatten();
+            if let Some(req) = req_opt {
+                voice_mic::spawn_cloud_ai_axon_derive(req);
+            }
+        }
+
+        #[unsafe(method(flowchartAddPendingAxon:))]
+        fn flowchart_add_pending_axon(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.session.flowchart_add_pending_axon();
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartDismissPendingAxon:))]
+        fn flowchart_dismiss_pending_axon(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.session.flowchart_dismiss_pending_axon();
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(flowchartRunSelectedAxon:))]
+        fn flowchart_run_selected_axon(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let _ = app.session.run_selected_axon_on_active();
+                app.apply_hints(UpdateHints::all());
+            });
+        }
+
         #[unsafe(method(flowchartRefineAi:))]
         fn flowchart_refine_ai(&self, _sender: &AnyObject) {
             let prompt_opt = with_mac_app(|app| {
@@ -2855,6 +2923,18 @@ define_class!(
                 if trimmed.is_empty() {
                     return None;
                 }
+                if russet_ui_core::AxonSynthesizer::requires_axon(&trimmed) {
+                    app.session.flowchart_ai_prompt = trimmed.clone();
+                    app.session.flowchart_creating_axon = true;
+                    app.session.flowchart_status =
+                        "Axon deriving compiled algorithm once via AI Settings…".into();
+                    app.session.flowchart_revision += 1;
+                    app.apply_hints(UpdateHints {
+                        sync_dialogs: true,
+                        ..Default::default()
+                    });
+                    return Some((true, trimmed));
+                }
                 app.session.flowchart_apply_ai_prompt_live(trimmed.clone());
                 app.session.flowchart_ai_refining = true;
                 app.session.flowchart_status =
@@ -2864,11 +2944,15 @@ define_class!(
                     sync_dialogs: true,
                     ..Default::default()
                 });
-                Some(trimmed)
+                Some((false, trimmed))
             })
             .flatten();
-            if let Some(prompt) = prompt_opt {
-                voice_mic::spawn_cloud_ai_workflow_refine(prompt);
+            if let Some((is_axon, prompt)) = prompt_opt {
+                if is_axon {
+                    voice_mic::spawn_cloud_ai_axon_derive(prompt);
+                } else {
+                    voice_mic::spawn_cloud_ai_workflow_refine(prompt);
+                }
             }
         }
 
@@ -3208,6 +3292,14 @@ define_class!(
                     }
                     app.session.flowchart_revision += 1;
                     app.apply_hints(hints);
+                }
+                // Drain compiled Axon algorithm derivation result
+                if let Some(axon_prog) = voice_mic::take_pending_axon_derive() {
+                    app.session.flowchart_set_pending_axon(axon_prog);
+                    app.apply_hints(UpdateHints {
+                        sync_dialogs: true,
+                        ..Default::default()
+                    });
                 }
                 // Drain optional Cloud AI refinement result
                 if let Some(res) = voice_mic::take_pending_cloud_ai_result() {

@@ -13,6 +13,9 @@ use objc2_app_kit::{
     NSImageScaling, NSImageView, NSPanel, NSPopUpButton, NSScrollView, NSSlider, NSTextAlignment,
     NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
+};
 use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSString};
 
 use russet_ui_core::{
@@ -2249,21 +2252,21 @@ fn build_whats_new_studio(
     };
 
     let current_bullets = [
-        "• Optional AI Workflow Builder (Real-Time Typing + App AI Settings): Type a workflow description in Window > Workflow Flowchart… to construct nodes & live Variables in real time, refine via AI Settings, or toggle off.",
-        "• Hands-Free Voice Microphone (Strict Lazy Permissions): Click Voice for live dictation & commands ('run workflow', 'clear workflow', 'export script'). Permissions are never requested until you click Voice.",
-        "• Visual Workflow Flowchart Builder + Top-3 Smart Suggestions + Animated Walkthrough: All 13 node types, per-parameter sliders, editable Variable names, and non-raster auto-compositing.",
-        "• 100% Per-Commit Parity with Photato v1.1.0: .photato-kit sync, Live Macro export, RAW/AI Smart Layers, 8-point Crop, Stylus Dynamics, Developer ID signing & hardened GitHub auto-updater.",
+        "• Axon Compiled Algorithmic Workflow Steps (Window > Workflow Flowchart…): Click Create Axon for styles beyond standard Action steps (e.g. 'Make this look like Van Gogh' or 'Van Gogh on LSD'), inspect the live Preview & compiled kernel code, and add multiple Axons per workflow.",
+        "• Compiled Algorithm Only (Zero Prompts Stored · 0 AI Calls on Run): AI derives compiled Axon kernel code ONCE per creation/change; every live preview, strength adjustment, and workflow run executes natively across all CPU cores via rayon.",
+        "• Live Preview & Multi-Axon Execution: Chain two or more independent Axon steps alongside standard filters, adjustments, and live Variables, with single-undo execution (Cmd+Z).",
+        "• 100% Per-Commit Parity with Photato v1.2.0: Identical Axon DSL compiler, doubled-angle structure-tensor impasto & spectral interference VM, Developer ID signing & hardened GitHub auto-updater.",
     ];
     let prev_bullets = [
-        "• Visual Workflow Flowchart Builder (Window > Workflow Flowchart…): Draggable node pipelines, Bezier wires, golden Variable bindings, and 1-click .jsx export.",
-        "• Toggle-able Top-3 Smart Path Suggestions & First-Time Animated Walkthrough building and running Variable contrast_boost = +42 live on the canvas.",
-        "• Verified live GitHub Releases (SemVer, Build) background download, Developer ID verification, and atomic bundle swap.",
+        "• Optional AI Workflow Builder (Real-Time Typing + App AI Settings): Type a workflow description to build connected nodes & live Variables in real time, refine via AI Settings, or toggle off.",
+        "• Hands-Free Voice Microphone (Strict Lazy Permissions): Click Voice for live dictation & commands ('run workflow', 'clear workflow', 'export script'); permissions asked ONLY on click.",
+        "• Visual Workflow Flowchart Builder, Top-3 Smart Path Suggestions, First-Time Animated Walkthrough & hardened GitHub Releases auto-updater.",
     ];
     add_card(
         6.0,
         204.0,
         "LATEST BUILD",
-        "Russet v1.1.0 (Build 1110)",
+        "Russet v1.2.0 (Build 1111)",
         &current_bullets,
         true,
     );
@@ -2271,7 +2274,7 @@ fn build_whats_new_studio(
         222.0,
         162.0,
         "PREVIOUS BUILD",
-        "Russet v1.0.2 (Build 1109)",
+        "Russet v1.1.0 (Build 1110)",
         &prev_bullets,
         false,
     );
@@ -2345,6 +2348,273 @@ fn build_whats_new_studio(
     }
 }
 
+fn surface_to_ns_image(surface: &russet_core::Surface) -> Option<Retained<NSImage>> {
+    let w = surface.width();
+    let h = surface.height();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let bytes = surface.to_rgba8_vec();
+    let cs = CGColorSpace::new_device_rgb()?;
+    let data = objc2_core_foundation::CFData::from_bytes(&bytes);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    let bitmap_info = CGBitmapInfo(CGImageAlphaInfo::Last.0);
+    let cg = unsafe {
+        CGImage::new(
+            w as usize,
+            h as usize,
+            8,
+            32,
+            (w as usize) * 4,
+            Some(&cs),
+            bitmap_info,
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }?;
+    Some(NSImage::initWithCGImage_size(
+        NSImage::alloc(),
+        &cg,
+        NSSize::new(w as f64, h as f64),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_axon_preview_card(
+    mtm: MainThreadMarker,
+    side: &NSView,
+    target: &MacActionTarget,
+    sidebar_w: f64,
+    sy: &mut f64,
+    header: &str,
+    program: &russet_ui_core::AxonProgram,
+    preview_surface: Option<&russet_core::Surface>,
+    is_pending: bool,
+    strength_opt: Option<(u64, f64)>,
+) {
+    let has_preview = preview_surface.is_some();
+    let preview_h = if has_preview { 166.0 } else { 22.0 };
+    let slider_h = if strength_opt.is_some() { 38.0 } else { 0.0 };
+    let card_h = 56.0 + preview_h + slider_h + 106.0 + 36.0;
+
+    let card = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(10.0, *sy),
+            NSSize::new(sidebar_w - 20.0, card_h),
+        ),
+    );
+    card.setBoxType(NSBoxType::Custom);
+    card.setCornerRadius(10.0);
+    card.setBorderWidth(1.25);
+    card.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.145, 0.125, 0.215, 0.98,
+    ));
+    card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.86, 0.34, 0.98, 0.60,
+    ));
+    side.addSubview(&card);
+
+    let mut cy = *sy + 8.0;
+    let hdr = make_label(
+        mtm,
+        header,
+        NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 36.0, 14.0)),
+        9.5,
+        true,
+    );
+    hdr.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.94, 0.68, 1.0, 1.0,
+    )));
+    side.addSubview(&hdr);
+    cy += 15.0;
+
+    let name_lbl = make_label(
+        mtm,
+        &program.algorithm_name,
+        NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 36.0, 17.0)),
+        12.0,
+        true,
+    );
+    side.addSubview(&name_lbl);
+    cy += 17.0;
+
+    let short_hash: String = program.algorithm_hash.chars().take(8).collect();
+    let meta = format!(
+        "Compiled once · #{short_hash} · {} ops · 0 AI calls on run",
+        program.ops.len()
+    );
+    let meta_lbl = make_label(
+        mtm,
+        &meta,
+        NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 36.0, 14.0)),
+        9.5,
+        false,
+    );
+    meta_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.72, 0.78, 0.88, 1.0,
+    )));
+    side.addSubview(&meta_lbl);
+    cy += 18.0;
+
+    if let Some(surf) = preview_surface {
+        let pframe = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(18.0, cy),
+                NSSize::new(sidebar_w - 36.0, preview_h - 4.0),
+            ),
+        );
+        pframe.setBoxType(NSBoxType::Custom);
+        pframe.setCornerRadius(8.0);
+        pframe.setBorderWidth(1.5);
+        pframe.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.04, 0.05, 0.08, 1.0,
+        ));
+        pframe.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.84, 0.34, 0.96, 0.70,
+        ));
+        side.addSubview(&pframe);
+
+        if let Some(img) = surface_to_ns_image(surf) {
+            let iv = NSImageView::initWithFrame(
+                NSImageView::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(22.0, cy + 4.0),
+                    NSSize::new(sidebar_w - 44.0, preview_h - 12.0),
+                ),
+            );
+            iv.setImage(Some(&img));
+            iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            side.addSubview(&iv);
+        }
+        cy += preview_h + 2.0;
+    } else {
+        let no_prev = make_label(
+            mtm,
+            "Open an image to see the live Axon Preview.",
+            NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 36.0, 16.0)),
+            10.0,
+            false,
+        );
+        side.addSubview(&no_prev);
+        cy += 22.0;
+    }
+
+    if let Some((node_id, strength)) = strength_opt {
+        let sl_lbl = make_label(
+            mtm,
+            &format!("Strength: {:.0}%", strength * 100.0),
+            NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 36.0, 15.0)),
+            10.5,
+            false,
+        );
+        side.addSubview(&sl_lbl);
+        cy += 16.0;
+        let slider = NSSlider::initWithFrame(
+            NSSlider::alloc(mtm),
+            NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 36.0, 18.0)),
+        );
+        slider.setMinValue(0.0);
+        slider.setMaxValue(1.0);
+        slider.setDoubleValue(strength);
+        slider.setTag((node_id as isize) << 8);
+        unsafe {
+            slider.setTarget(Some(target));
+            slider.setAction(Some(sel!(flowchartParamSliderChanged:)));
+        }
+        side.addSubview(&slider);
+        cy += 22.0;
+    }
+
+    let code_hdr = make_label(
+        mtm,
+        "COMPILED ALGORITHM (NO PROMPT STORED)",
+        NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 36.0, 13.0)),
+        8.8,
+        true,
+    );
+    code_hdr.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.65, 0.72, 0.82, 1.0,
+    )));
+    side.addSubview(&code_hdr);
+    cy += 15.0;
+
+    let code_box = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 36.0, 84.0)),
+    );
+    code_box.setBoxType(NSBoxType::Custom);
+    code_box.setCornerRadius(6.0);
+    code_box.setBorderWidth(1.0);
+    code_box.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.055, 0.07, 0.105, 1.0,
+    ));
+    code_box.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        1.0, 1.0, 1.0, 0.12,
+    ));
+    side.addSubview(&code_box);
+
+    let code_lbl = make_wrapped_label(
+        mtm,
+        &program.algorithm_source,
+        NSRect::new(
+            NSPoint::new(24.0, cy + 4.0),
+            NSSize::new(sidebar_w - 48.0, 76.0),
+        ),
+        8.6,
+        false,
+        (0.76, 0.92, 1.0, 1.0),
+    );
+    if let Some(mono) = NSFont::fontWithName_size(&NSString::from_str("Menlo"), 8.6) {
+        code_lbl.setFont(Some(&mono));
+    }
+    side.addSubview(&code_lbl);
+    cy += 90.0;
+
+    if is_pending {
+        let add_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 116.0, 24.0)),
+        );
+        add_btn.setBezelStyle(NSBezelStyle::Push);
+        add_btn.setTitle(&NSString::from_str("+ Add to Workflow"));
+        unsafe {
+            add_btn.setTarget(Some(target));
+            add_btn.setAction(Some(sel!(flowchartAddPendingAxon:)));
+        }
+        side.addSubview(&add_btn);
+
+        let dis_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(sidebar_w - 92.0, cy), NSSize::new(74.0, 24.0)),
+        );
+        dis_btn.setBezelStyle(NSBezelStyle::Push);
+        dis_btn.setTitle(&NSString::from_str("Dismiss"));
+        unsafe {
+            dis_btn.setTarget(Some(target));
+            dis_btn.setAction(Some(sel!(flowchartDismissPendingAxon:)));
+        }
+        side.addSubview(&dis_btn);
+    } else {
+        let run_one = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(18.0, cy), NSSize::new(sidebar_w - 36.0, 24.0)),
+        );
+        run_one.setBezelStyle(NSBezelStyle::Push);
+        run_one.setTitle(&NSString::from_str("▶ Run This Axon Only"));
+        unsafe {
+            run_one.setTarget(Some(target));
+            run_one.setAction(Some(sel!(flowchartRunSelectedAxon:)));
+        }
+        side.addSubview(&run_one);
+    }
+
+    *sy += card_h + 10.0;
+}
+
 fn build_workflow_flowchart_studio(
     mtm: MainThreadMarker,
     parent: &NSWindow,
@@ -2352,8 +2622,8 @@ fn build_workflow_flowchart_studio(
     dlg: &ActiveDialogState,
     target: &MacActionTarget,
 ) -> NativeDialogPanel {
-    let width = 1120.0;
-    let height = 680.0;
+    let width = 1180.0;
+    let height = 700.0;
     let (panel, content) =
         create_base_dialog_panel(mtm, parent, "Workflow Flowchart Builder", width, height);
     panel.setHidesOnDeactivate(false);
@@ -2460,7 +2730,7 @@ fn build_workflow_flowchart_studio(
     // Walkthrough replay button
     let wt_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        NSRect::new(NSPoint::new(778.0, height - 37.0), NSSize::new(96.0, 26.0)),
+        NSRect::new(NSPoint::new(828.0, height - 37.0), NSSize::new(98.0, 26.0)),
     );
     wt_btn.setBezelStyle(NSBezelStyle::Push);
     wt_btn.setTitle(&NSString::from_str("Walkthrough"));
@@ -2473,7 +2743,7 @@ fn build_workflow_flowchart_studio(
     // Copy .jsx button
     let jsx_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        NSRect::new(NSPoint::new(880.0, height - 37.0), NSSize::new(88.0, 26.0)),
+        NSRect::new(NSPoint::new(932.0, height - 37.0), NSSize::new(88.0, 26.0)),
     );
     jsx_btn.setBezelStyle(NSBezelStyle::Push);
     jsx_btn.setTitle(&NSString::from_str("Copy .jsx"));
@@ -2486,7 +2756,10 @@ fn build_workflow_flowchart_studio(
     // Primary Run Flow button
     let run_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        NSRect::new(NSPoint::new(974.0, height - 37.0), NSSize::new(132.0, 26.0)),
+        NSRect::new(
+            NSPoint::new(1026.0, height - 37.0),
+            NSSize::new(138.0, 26.0),
+        ),
     );
     run_btn.setBezelStyle(NSBezelStyle::Push);
     run_btn.setTitle(&NSString::from_str("Run Flow"));
@@ -2529,12 +2802,12 @@ fn build_workflow_flowchart_studio(
 
         let field = NSTextField::initWithFrame(
             NSTextField::alloc(mtm),
-            NSRect::new(NSPoint::new(152.0, row_y), NSSize::new(626.0, 24.0)),
+            NSRect::new(NSPoint::new(152.0, row_y), NSSize::new(566.0, 24.0)),
         );
         field.setEditable(true);
         field.setBezeled(true);
         field.setPlaceholderString(Some(&NSString::from_str(
-            "Describe a workflow (builds live as you type): e.g. 'soft glow blur 2, variable contrast 45, vivid colors'",
+            "Describe a workflow or Axon style: e.g. 'Make this look like Van Gogh' or 'soft glow blur 2, vivid colors'",
         )));
         field.setStringValue(&NSString::from_str(&session.flowchart_ai_prompt));
         unsafe {
@@ -2544,10 +2817,27 @@ fn build_workflow_flowchart_studio(
         content.addSubview(&field);
         prompt_field_out = Some(field);
 
+        // Axon Compiled Algorithm Creator button
+        let axon_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(724.0, row_y - 1.0), NSSize::new(122.0, 26.0)),
+        );
+        axon_btn.setBezelStyle(NSBezelStyle::Push);
+        axon_btn.setTitle(&NSString::from_str(if session.flowchart_creating_axon {
+            "Compiling…"
+        } else {
+            "⚡ Create Axon"
+        }));
+        unsafe {
+            axon_btn.setTarget(Some(target));
+            axon_btn.setAction(Some(sel!(flowchartCreateAxon:)));
+        }
+        content.addSubview(&axon_btn);
+
         // Voice Microphone button (requests mic/speech permission ONLY on click!)
         let mic_btn = NSButton::initWithFrame(
             NSButton::alloc(mtm),
-            NSRect::new(NSPoint::new(786.0, row_y - 1.0), NSSize::new(102.0, 26.0)),
+            NSRect::new(NSPoint::new(852.0, row_y - 1.0), NSSize::new(98.0, 26.0)),
         );
         mic_btn.setBezelStyle(NSBezelStyle::Push);
         mic_btn.setTitle(&NSString::from_str(if session.flowchart_voice_listening {
@@ -2563,7 +2853,7 @@ fn build_workflow_flowchart_studio(
 
         let refine_btn = NSButton::initWithFrame(
             NSButton::alloc(mtm),
-            NSRect::new(NSPoint::new(894.0, row_y - 1.0), NSSize::new(96.0, 26.0)),
+            NSRect::new(NSPoint::new(956.0, row_y - 1.0), NSSize::new(96.0, 26.0)),
         );
         refine_btn.setBezelStyle(NSBezelStyle::Push);
         refine_btn.setTitle(&NSString::from_str(if session.flowchart_ai_refining {
@@ -2579,7 +2869,7 @@ fn build_workflow_flowchart_studio(
 
         let settings_btn = NSButton::initWithFrame(
             NSButton::alloc(mtm),
-            NSRect::new(NSPoint::new(996.0, row_y - 1.0), NSSize::new(110.0, 26.0)),
+            NSRect::new(NSPoint::new(1058.0, row_y - 1.0), NSSize::new(108.0, 26.0)),
         );
         settings_btn.setBezelStyle(NSBezelStyle::Push);
         settings_btn.setTitle(&NSString::from_str("AI Settings…"));
@@ -2730,8 +3020,8 @@ fn build_workflow_flowchart_studio(
     )));
     content.addSubview(&status_lbl);
 
-    // ── Main Split: Left Graph Canvas (760px) | Right Inspector Sidebar (300px) ──
-    let sidebar_w = 300.0;
+    // ── Main Split: Left Graph Canvas (840px) | Right Inspector Sidebar (340px) ──
+    let sidebar_w = 340.0;
     let canvas_w = width - sidebar_w;
     let body_h = (top_body - status_h).max(200.0);
 
@@ -2825,7 +3115,14 @@ fn build_workflow_flowchart_studio(
         }
         graph_view.addSubview(&n_btn);
 
-        let summary = if node.kind == FlowNodeKind::Variable {
+        let summary = if node.kind == FlowNodeKind::Axon {
+            if let Some(ref prog) = node.axon_program {
+                let sh: String = prog.algorithm_hash.chars().take(6).collect();
+                format!("{} ops · #{sh}", prog.ops.len())
+            } else {
+                "Axon Step".into()
+            }
+        } else if node.kind == FlowNodeKind::Variable {
             format!(
                 "{} = {:.1}",
                 node.variable_name.as_deref().unwrap_or("var"),
@@ -2915,26 +3212,78 @@ fn build_workflow_flowchart_studio(
     }
     content.addSubview(&graph_view);
 
-    // ── Right Sidebar (Smart Top-3 Suggestions + Selected Node Inspector) ──
-    let side = make_flipped(
-        mtm,
+    // ── Right Sidebar (Scrollable Axon Live Preview + Smart Suggestions + Selected Node Inspector) ──
+    let side_scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
         NSRect::new(
             NSPoint::new(canvas_w, status_h),
             NSSize::new(sidebar_w, body_h),
         ),
     );
-    let side_bg = NSBox::initWithFrame(
-        NSBox::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(sidebar_w, body_h)),
-    );
-    side_bg.setBoxType(NSBoxType::Custom);
-    side_bg.setBorderWidth(0.0);
-    side_bg.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+    side_scroll.setHasVerticalScroller(true);
+    side_scroll.setDrawsBackground(true);
+    side_scroll.setBackgroundColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
         0.10, 0.12, 0.165, 1.0,
     ));
-    side.addSubview(&side_bg);
+
+    let side = make_flipped(
+        mtm,
+        NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(sidebar_w, body_h.max(920.0)),
+        ),
+    );
 
     let mut sy = 12.0;
+
+    // 1) Pending Axon Live Preview + Compiled Code Card (shown immediately after Create Axon!)
+    if let Some(ref pending_prog) = session.flowchart_pending_axon {
+        build_axon_preview_card(
+            mtm,
+            &side,
+            target,
+            sidebar_w,
+            &mut sy,
+            "AXON COMPILED STEP (LIVE PREVIEW)",
+            pending_prog,
+            session.flowchart_pending_axon_preview.as_ref(),
+            true,
+            None,
+        );
+    }
+
+    // 2) If an Axon node is selected (and no pending Axon hides it), show Selected Axon Live Preview card near top!
+    let selected_axon_shown = if session.flowchart_pending_axon.is_none() {
+        if let Some(node) = session
+            .flowchart_selected_node
+            .and_then(|id| session.flowchart.node(id))
+            .filter(|n| n.kind == FlowNodeKind::Axon)
+        {
+            if let Some(ref prog) = node.axon_program {
+                let strength = node.params.get("strength").copied().unwrap_or(1.0);
+                build_axon_preview_card(
+                    mtm,
+                    &side,
+                    target,
+                    sidebar_w,
+                    &mut sy,
+                    "SELECTED AXON NODE (LIVE PREVIEW)",
+                    prog,
+                    session.flowchart_selected_axon_preview.as_ref(),
+                    false,
+                    Some((node.id, strength)),
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     let sug_hdr = make_label(
         mtm,
         "SMART PATH SUGGESTIONS (TOP 3)",
@@ -3057,7 +3406,9 @@ fn build_workflow_flowchart_studio(
         side.addSubview(&nt);
         sy += 22.0;
 
-        if node.kind == FlowNodeKind::Variable {
+        if node.kind == FlowNodeKind::Axon && selected_axon_shown {
+            // Already rendered full Axon Live Preview + Strength + Compiled Code card above!
+        } else if node.kind == FlowNodeKind::Variable {
             let vname = node.variable_name.as_deref().unwrap_or("contrast_boost");
             let vval = node.variable_value.unwrap_or(42.0);
             let name_field = NSTextField::initWithFrame(
@@ -3151,7 +3502,10 @@ fn build_workflow_flowchart_studio(
         }
     }
 
-    content.addSubview(&side);
+    let total_side_h = (sy + 48.0).max(body_h);
+    side.setFrameSize(NSSize::new(sidebar_w, total_side_h));
+    side_scroll.setDocumentView(Some(&side));
+    content.addSubview(&side_scroll);
     panel.setContentView(Some(&content));
     panel.makeKeyAndOrderFront(None);
 

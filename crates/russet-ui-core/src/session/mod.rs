@@ -524,6 +524,10 @@ pub struct RussetSession {
     pub flowchart_voice_listening: bool,
     pub flowchart_voice_status: Option<String>,
     pub flowchart_ai_refining: bool,
+    pub flowchart_creating_axon: bool,
+    pub flowchart_pending_axon: Option<crate::axon::AxonProgram>,
+    pub flowchart_pending_axon_preview: Option<Surface>,
+    pub flowchart_selected_axon_preview: Option<Surface>,
 }
 
 /// Crop tool aspect-ratio presets exposed in the Crop options bar.
@@ -862,6 +866,10 @@ impl RussetSession {
             flowchart_voice_listening: false,
             flowchart_voice_status: None,
             flowchart_ai_refining: false,
+            flowchart_creating_axon: false,
+            flowchart_pending_axon: None,
+            flowchart_pending_axon_preview: None,
+            flowchart_selected_axon_preview: None,
         }
     }
 
@@ -2654,6 +2662,26 @@ impl RussetSession {
         if trimmed.is_empty() {
             return;
         }
+        let lower = trimmed.to_ascii_lowercase();
+        let has_existing_axon = self
+            .flowchart
+            .nodes
+            .iter()
+            .any(|n| n.kind == crate::flowchart::FlowNodeKind::Axon);
+        let artistic_prefix = lower.starts_with("make ")
+            || lower.starts_with("turn ")
+            || lower.starts_with("change ")
+            || lower.starts_with("paint ")
+            || lower.starts_with("style ")
+            || lower.starts_with("render ");
+        if crate::axon::AxonSynthesizer::requires_axon(trimmed)
+            || has_existing_axon
+            || artistic_prefix
+        {
+            self.flowchart_status = "Click 'Create Axon' to derive compiled algorithm and live Preview (0 AI calls on run).".into();
+            self.flowchart_revision += 1;
+            return;
+        }
         let plan = crate::flowchart::AiWorkflowPlanner::plan_local(trimmed);
         self.flowchart = plan.graph;
         self.flowchart_completed_nodes.clear();
@@ -2672,6 +2700,182 @@ impl RussetSession {
         }
         self.flowchart_status = plan.explanation;
         self.flowchart_revision += 1;
+    }
+
+    fn active_surface_for_axon_preview(&mut self) -> Option<Surface> {
+        self.ensure_flowchart_demo_document();
+        let tab = self.tabs.get_mut(self.active_tab)?;
+        let layer_id = tab
+            .doc
+            .active_layer_id
+            .or_else(|| tab.doc.layers.first().map(|l| l.id))?;
+        let raster_opt = tab
+            .doc
+            .layer(layer_id)
+            .and_then(|layer| match &layer.content {
+                LayerContent::Raster(s) => Some((**s).clone()),
+                LayerContent::PagedRaster(p) => p.to_dense().ok(),
+                _ => None,
+            });
+        if let Some(s) = raster_opt {
+            Some(s)
+        } else {
+            tab.ensure_composite_rgba8().cloned()
+        }
+    }
+
+    pub fn flowchart_set_pending_axon(&mut self, program: crate::axon::AxonProgram) {
+        self.flowchart_creating_axon = false;
+        let preview = self.active_surface_for_axon_preview().and_then(|src| {
+            crate::axon::AxonVirtualMachine::render_preview(&program, &src, Some(1.0), 320).ok()
+        });
+        let short_hash: String = program.algorithm_hash.chars().take(8).collect();
+        self.flowchart_status = format!(
+            "Axon compiled once: {} ({} ops, #{short_hash}) · Preview ready. Click '+ Add to Workflow'.",
+            program.algorithm_name,
+            program.ops.len()
+        );
+        self.flowchart_pending_axon = Some(program);
+        self.flowchart_pending_axon_preview = preview;
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_add_pending_axon(&mut self) {
+        let Some(prog) = self.flowchart_pending_axon.take() else {
+            return;
+        };
+        let name = prog.algorithm_name.clone();
+        let node_id = self.flowchart.insert_axon_node(prog);
+        self.flowchart_selected_node = Some(node_id);
+        self.flowchart_selected_port = Some(crate::flowchart::FlowPortSelection {
+            node_id,
+            is_output: true,
+        });
+        self.flowchart_selected_axon_preview = self.flowchart_pending_axon_preview.take();
+        self.flowchart_completed_nodes.clear();
+        let count = self
+            .flowchart
+            .nodes
+            .iter()
+            .filter(|n| n.kind == crate::flowchart::FlowNodeKind::Axon)
+            .count();
+        self.flowchart_status = format!(
+            "Added Axon '{name}' to workflow ({count} Axon step{} · 0 AI calls on run).",
+            if count == 1 { "" } else { "s" }
+        );
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_dismiss_pending_axon(&mut self) {
+        self.flowchart_pending_axon = None;
+        self.flowchart_pending_axon_preview = None;
+        self.flowchart_revision += 1;
+    }
+
+    pub fn flowchart_refresh_selected_axon_preview(&mut self) {
+        let (prog_opt, strength) = match self
+            .flowchart_selected_node
+            .and_then(|id| self.flowchart.node(id))
+        {
+            Some(node) if node.kind == crate::flowchart::FlowNodeKind::Axon => {
+                let resolved = self.flowchart.resolved_parameters(node.id);
+                let s = resolved
+                    .get("strength")
+                    .copied()
+                    .or_else(|| node.params.get("strength").copied())
+                    .unwrap_or(1.0);
+                (node.axon_program.clone(), s)
+            }
+            _ => (None, 1.0),
+        };
+        if let Some(prog) = prog_opt {
+            self.flowchart_selected_axon_preview =
+                self.active_surface_for_axon_preview().and_then(|src| {
+                    crate::axon::AxonVirtualMachine::render_preview(
+                        &prog,
+                        &src,
+                        Some(strength),
+                        320,
+                    )
+                    .ok()
+                });
+        } else {
+            self.flowchart_selected_axon_preview = None;
+        }
+        self.flowchart_revision += 1;
+    }
+
+    pub fn run_selected_axon_on_active(&mut self) -> Result<String, String> {
+        let (node_id, prog, strength) = {
+            let node = self
+                .flowchart_selected_node
+                .and_then(|id| self.flowchart.node(id))
+                .ok_or_else(|| "No Axon node selected.".to_string())?;
+            if node.kind != crate::flowchart::FlowNodeKind::Axon {
+                return Err("Selected node is not an Axon step.".into());
+            }
+            let prog = node
+                .axon_program
+                .clone()
+                .ok_or_else(|| "Axon node has no compiled program.".to_string())?;
+            let resolved = self.flowchart.resolved_parameters(node.id);
+            let s = resolved
+                .get("strength")
+                .copied()
+                .or_else(|| node.params.get("strength").copied())
+                .unwrap_or(1.0);
+            (node.id, prog, s)
+        };
+        self.ensure_flowchart_demo_document();
+        let tab = self
+            .tabs
+            .get_mut(self.active_tab)
+            .ok_or_else(|| "No active document open.".to_string())?;
+        let layer_id = tab
+            .doc
+            .active_layer_id
+            .or_else(|| tab.doc.layers.first().map(|l| l.id))
+            .ok_or_else(|| "Active document has no layers.".to_string())?;
+        let (source_surface, target_layer_id) = {
+            let raster_opt = tab
+                .doc
+                .layer(layer_id)
+                .and_then(|layer| match &layer.content {
+                    LayerContent::Raster(s) => Some((**s).clone()),
+                    LayerContent::PagedRaster(p) => p.to_dense().ok(),
+                    _ => None,
+                });
+            if let Some(surf) = raster_opt {
+                (surf, Some(layer_id))
+            } else if let Some(comp) = tab.ensure_composite_rgba8().cloned() {
+                (comp, None)
+            } else {
+                return Err("Open a document with visible artwork to run Axon.".into());
+            }
+        };
+
+        let result_surface =
+            crate::axon::AxonVirtualMachine::execute(&prog, &source_surface, Some(strength))?;
+        let label = format!("Axon: {}", prog.algorithm_name);
+        if let Some(lid) = target_layer_id {
+            if let Some(layer) = tab.doc.layer_mut(lid) {
+                layer.content = LayerContent::Raster(Arc::new(result_surface));
+            }
+        } else {
+            let lid = tab.doc.add_raster_layer(&label, result_surface, None);
+            tab.doc.active_layer_id = Some(lid);
+        }
+        tab.commit_state(label);
+
+        self.flowchart_completed_nodes.insert(node_id);
+        let msg = format!(
+            "Executed compiled Axon '{}' natively (0 AI calls).",
+            prog.algorithm_name
+        );
+        self.flowchart_status = msg.clone();
+        self.status_message = msg.clone();
+        self.flowchart_revision += 1;
+        Ok(msg)
     }
 
     pub fn flowchart_apply_cloud_plan(&mut self, plan: crate::flowchart::AiWorkflowPlanResult) {

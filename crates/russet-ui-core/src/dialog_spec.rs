@@ -2011,29 +2011,26 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: false,
             controls: vec![
                 DialogControl::InfoText {
-                    text: "LATEST BUILD: Russet v1.1.0 (Build 1110)",
+                    text: "LATEST BUILD: Russet v1.2.0 (Build 1111)",
                 },
                 DialogControl::InfoText {
-                    text: "• Optional AI Workflow Builder (Real-Time Typing + App AI Settings): Type a workflow description to build connected nodes & Variables live, or toggle AI Builder off.",
+                    text: "• Axon Compiled Algorithmic Workflow Steps: Click Create Axon for out-of-band artistic/procedural styles (e.g. 'Make this look like Van Gogh' or 'Van Gogh on LSD'), inspect the live Preview & compiled kernel code, and add multiple Axons per workflow.",
                 },
                 DialogControl::InfoText {
-                    text: "• Hands-Free Voice Microphone (Strict Lazy Permissions): Click Voice to dictate workflows and run commands ('run workflow', 'clear workflow'); permissions asked ONLY on click.",
+                    text: "• Compiled Algorithm Only (Zero Prompts Stored · 0 AI Calls on Run): AI derives compiled Axon code ONCE per creation/change; every preview and workflow run executes natively across all CPU cores via rayon.",
                 },
                 DialogControl::InfoText {
-                    text: "• Visual Workflow Flowchart Builder + Top-3 Smart Path Suggestions + First-Time Animated Walkthrough + all 13 node types + per-parameter sliders.",
-                },
-                DialogControl::InfoText {
-                    text: "• 100% Per-Commit Parity with Photato v1.1.0 across .photato-kit sync, Live Macros, RAW/AI Smart Layers, 8-point Crop, Stylus Dynamics & Developer ID signing.",
+                    text: "• 100% Per-Commit Parity with Photato v1.2.0: Identical Axon DSL compiler, doubled-angle structure-tensor impasto & spectral interference VM, live preview studio, and Developer ID signing.",
                 },
                 DialogControl::Separator,
                 DialogControl::InfoText {
-                    text: "PREVIOUS BUILD: Russet v1.0.2 (Build 1109)",
+                    text: "PREVIOUS BUILD: Russet v1.1.0 (Build 1110)",
                 },
                 DialogControl::InfoText {
-                    text: "• Visual Workflow Flowchart Builder, toggle-able Top-3 Smart Path Suggestions, First-Time Animated Walkthrough, and hardened GitHub Releases auto-update.",
+                    text: "• Optional AI Workflow Builder (Real-Time Typing + App AI Settings) & Hands-Free Voice Microphone (strict lazy permissions requested ONLY on click).",
                 },
                 DialogControl::InfoText {
-                    text: "• Background floating image canvas click-to-front, Cmd-~ / Cmd-` window rotation, tightened dock zone, and zero-duplicate floating moves.",
+                    text: "• Visual Workflow Flowchart Builder, Top-3 Smart Path Suggestions, First-Time Animated Walkthrough, and hardened GitHub Releases auto-update.",
                 },
                 DialogControl::Toggle {
                     key: "dont_show_again",

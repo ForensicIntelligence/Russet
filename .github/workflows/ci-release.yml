@@ -261,7 +261,7 @@ jobs:
           cd release-assets
           cat SHA256SUMS-*.txt | sort -u > SHA256SUMS.txt
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "Russet $TAG (Build 1110 - Photato on Rust)" --latest --generate-notes
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "Russet $TAG (Build 1111 - Photato on Rust)" --latest --generate-notes
           fi
           shopt -s nullglob
           gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
