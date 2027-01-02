@@ -652,6 +652,7 @@ pub enum DialogKind {
     WhatsNew,
     WorkflowGuide,
     WorkflowFlowchart,
+    ScriptActionStudio,
     WelcomeTour,
     ScriptConsole,
     PluginManager,
@@ -756,6 +757,7 @@ impl DialogKind {
         Self::WhatsNew,
         Self::WorkflowGuide,
         Self::WorkflowFlowchart,
+        Self::ScriptActionStudio,
         Self::WelcomeTour,
         Self::ScriptConsole,
         Self::PluginManager,
@@ -2003,6 +2005,16 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
                 },
             ],
         },
+        DialogKind::ScriptActionStudio => DialogSpec {
+            kind,
+            title: "Script & Action Runner Studio",
+            ok_label: "Run with GUI Settings",
+            width: 1080.0,
+            previewable: false,
+            controls: vec![DialogControl::InfoText {
+                text: "Run Photoshop Actions (.atn), ExtendScript (.jsx), Axon (.axon), and Flowchart (.flow.json) scripts with an interactive parameter GUI.",
+            }],
+        },
         DialogKind::WhatsNew => DialogSpec {
             kind,
             title: "What's New in Russet",
@@ -2011,26 +2023,26 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: false,
             controls: vec![
                 DialogControl::InfoText {
-                    text: "LATEST BUILD: Russet v1.2.0 (Build 1111)",
+                    text: "LATEST BUILD: Russet v1.3.0 (Build 1112)",
                 },
                 DialogControl::InfoText {
-                    text: "• Axon Compiled Algorithmic Workflow Steps: Click Create Axon for out-of-band artistic/procedural styles (e.g. 'Make this look like Van Gogh' or 'Van Gogh on LSD'), inspect the live Preview & compiled kernel code, and add multiple Axons per workflow.",
+                    text: "• Interactive Script & Action Runner Studio GUI (File > Scripts > Script & Action Studio…): Run Photoshop Actions (.atn), ExtendScript (.jsx), Axon (.axon), and Flowchart (.flow.json) scripts with live auto-generated parameter sliders, toggles, palette pickers, and live Preview.",
                 },
                 DialogControl::InfoText {
-                    text: "• Compiled Algorithm Only (Zero Prompts Stored · 0 AI Calls on Run): AI derives compiled Axon code ONCE per creation/change; every preview and workflow run executes natively across all CPU cores via rayon.",
+                    text: "• Auto-Parameter GUI Engine: Scans // @param directives, top-level JS variables, Axon op parameters, and Flowchart Variables, syncing edits bidirectionally with source code and disk Open/Save.",
                 },
                 DialogControl::InfoText {
-                    text: "• 100% Per-Commit Parity with Photato v1.2.0: Identical Axon DSL compiler, doubled-angle structure-tensor impasto & spectral interference VM, live preview studio, and Developer ID signing.",
+                    text: "• 100% Per-Commit Parity with Photato v1.3.0 across Script & Action Studio GUI, Axon VM, AI Flowchart Builder, and Developer ID signing.",
                 },
                 DialogControl::Separator,
                 DialogControl::InfoText {
-                    text: "PREVIOUS BUILD: Russet v1.1.0 (Build 1110)",
+                    text: "PREVIOUS BUILD: Russet v1.2.0 (Build 1111)",
                 },
                 DialogControl::InfoText {
-                    text: "• Optional AI Workflow Builder (Real-Time Typing + App AI Settings) & Hands-Free Voice Microphone (strict lazy permissions requested ONLY on click).",
+                    text: "• Axon Compiled Algorithmic Workflow Steps (live Preview, zero stored prompts, 0 AI calls on run, multi-Axon workflows) verified on Starry Night (Van Gogh & Van Gogh on LSD).",
                 },
                 DialogControl::InfoText {
-                    text: "• Visual Workflow Flowchart Builder, Top-3 Smart Path Suggestions, First-Time Animated Walkthrough, and hardened GitHub Releases auto-update.",
+                    text: "• Optional AI Workflow Builder (Real-Time Typing + Lazy Voice Mic) + Visual Workflow Flowchart Builder.",
                 },
                 DialogControl::Toggle {
                     key: "dont_show_again",

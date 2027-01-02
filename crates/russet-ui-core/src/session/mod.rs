@@ -528,6 +528,14 @@ pub struct RussetSession {
     pub flowchart_pending_axon: Option<crate::axon::AxonProgram>,
     pub flowchart_pending_axon_preview: Option<Surface>,
     pub flowchart_selected_axon_preview: Option<Surface>,
+    pub script_studio_items: Vec<crate::script_studio::ScriptStudioItem>,
+    pub script_studio_filter: crate::script_studio::ScriptStudioFilter,
+    pub script_studio_selected_id: String,
+    pub script_studio_params: Vec<crate::script_studio::ScriptParameter>,
+    pub script_studio_show_code: bool,
+    pub script_studio_preview: Option<Surface>,
+    pub script_studio_console: String,
+    pub script_studio_revision: u64,
 }
 
 /// Crop tool aspect-ratio presets exposed in the Crop options bar.
@@ -870,6 +878,26 @@ impl RussetSession {
             flowchart_pending_axon: None,
             flowchart_pending_axon_preview: None,
             flowchart_selected_axon_preview: None,
+            script_studio_items: crate::script_studio::ScriptStudioLibrary::built_in_items(),
+            script_studio_filter: crate::script_studio::ScriptStudioFilter::All,
+            script_studio_selected_id: "builtin.jsx.soft_glow".into(),
+            script_studio_params: {
+                let items = crate::script_studio::ScriptStudioLibrary::built_in_items();
+                items
+                    .iter()
+                    .find(|i| i.id == "builtin.jsx.soft_glow")
+                    .map(|i| {
+                        crate::script_studio::ScriptParameterEngine::extract_parameters(
+                            &i.source,
+                            i.kind,
+                        )
+                    })
+                    .unwrap_or_default()
+            },
+            script_studio_show_code: true,
+            script_studio_preview: None,
+            script_studio_console: "Ready. Pick any Action (.atn), ExtendScript (.jsx), Axon (.axon), or Flowchart (.flow.json), tune GUI parameters, and click Run with GUI Settings.".into(),
+            script_studio_revision: 1,
         }
     }
 
@@ -3046,5 +3074,416 @@ impl RussetSession {
         self.status_message = format!("Flowchart applied: {}", report.summary);
         self.flowchart_revision += 1;
         Ok(report)
+    }
+
+    // ── Unified Script & Action Runner Studio (`v1.3.0`, 100% parity with Photato) ───────────
+
+    pub fn script_studio_sync_live_actions(&mut self) {
+        let flat = self.actions_panel.flat_items();
+        for (flat_idx, item) in flat.iter().enumerate() {
+            let id = format!("loaded.action.{}.{}", item.set_idx, item.action_idx);
+            if self.script_studio_items.iter().any(|i| i.id == id) {
+                continue;
+            }
+            self.script_studio_items.insert(
+                0,
+                crate::script_studio::ScriptStudioItem {
+                    id,
+                    name: format!("Action: {}", item.action_name),
+                    kind: crate::script_studio::ScriptStudioKind::PhotoshopAction,
+                    subtitle: format!(
+                        "{} · {} steps (Loaded Photoshop Action)",
+                        item.set_name, item.step_count
+                    ),
+                    source: format!(
+                        "// Loaded Photoshop Action: {}\n// Set: {} · {} steps\n// Click 'Run with GUI Settings' to execute on the active document.",
+                        item.action_name, item.set_name, item.step_count
+                    ),
+                    file_path: None,
+                    action_flat_index: Some(flat_idx),
+                    is_built_in: false,
+                },
+            );
+        }
+        self.script_studio_revision += 1;
+    }
+
+    pub fn script_studio_filtered_items(&self) -> Vec<&crate::script_studio::ScriptStudioItem> {
+        self.script_studio_items
+            .iter()
+            .filter(|i| self.script_studio_filter.matches(i.kind))
+            .collect()
+    }
+
+    pub fn script_studio_selected_item(&self) -> Option<&crate::script_studio::ScriptStudioItem> {
+        self.script_studio_items
+            .iter()
+            .find(|i| i.id == self.script_studio_selected_id)
+    }
+
+    pub fn script_studio_select_by_filtered_index(&mut self, idx: usize) {
+        let target_id = self
+            .script_studio_filtered_items()
+            .get(idx)
+            .map(|i| i.id.clone());
+        if let Some(id) = target_id {
+            self.script_studio_select_by_id(&id);
+        }
+    }
+
+    pub fn script_studio_select_by_id(&mut self, id: &str) {
+        self.script_studio_selected_id = id.to_string();
+        if let Some(item) = self.script_studio_selected_item().cloned() {
+            self.script_studio_params =
+                crate::script_studio::ScriptParameterEngine::extract_parameters(
+                    &item.source,
+                    item.kind,
+                );
+        } else {
+            self.script_studio_params.clear();
+        }
+        self.script_studio_refresh_preview();
+        self.script_studio_revision += 1;
+    }
+
+    pub fn script_studio_set_filter(&mut self, filter: crate::script_studio::ScriptStudioFilter) {
+        self.script_studio_filter = filter;
+        let still_visible = self
+            .script_studio_filtered_items()
+            .iter()
+            .any(|i| i.id == self.script_studio_selected_id);
+        if !still_visible {
+            if let Some(first_id) = self
+                .script_studio_filtered_items()
+                .first()
+                .map(|i| i.id.clone())
+            {
+                self.script_studio_select_by_id(&first_id);
+                return;
+            }
+        }
+        self.script_studio_revision += 1;
+    }
+
+    pub fn script_studio_update_param_slider(&mut self, param_idx: usize, value: f64) {
+        if let Some(p) = self.script_studio_params.get_mut(param_idx) {
+            if let crate::script_studio::ScriptParamControl::Slider {
+                min,
+                max,
+                value: ref mut v,
+                ..
+            } = p.control
+            {
+                *v = value.clamp(min, max);
+            }
+        }
+        self.script_studio_rewrite_selected_source_and_preview();
+    }
+
+    pub fn script_studio_update_param_toggle(&mut self, param_idx: usize, value: bool) {
+        if let Some(p) = self.script_studio_params.get_mut(param_idx) {
+            if let crate::script_studio::ScriptParamControl::Toggle { value: ref mut b } = p.control
+            {
+                *b = value;
+            }
+        }
+        self.script_studio_rewrite_selected_source_and_preview();
+    }
+
+    pub fn script_studio_update_param_choice(&mut self, param_idx: usize, selected: usize) {
+        if let Some(p) = self.script_studio_params.get_mut(param_idx) {
+            if let crate::script_studio::ScriptParamControl::Choice {
+                ref options,
+                selected: ref mut sel,
+            } = p.control
+            {
+                if selected < options.len() {
+                    *sel = selected;
+                }
+            }
+        }
+        self.script_studio_rewrite_selected_source_and_preview();
+    }
+
+    fn script_studio_rewrite_selected_source_and_preview(&mut self) {
+        if let Some(item) = self
+            .script_studio_items
+            .iter_mut()
+            .find(|i| i.id == self.script_studio_selected_id)
+        {
+            item.source = crate::script_studio::ScriptParameterEngine::apply_parameters(
+                &self.script_studio_params,
+                &item.source,
+                item.kind,
+            );
+        }
+        self.script_studio_refresh_preview();
+        self.script_studio_revision += 1;
+    }
+
+    pub fn script_studio_refresh_preview(&mut self) {
+        let Some(item) = self.script_studio_selected_item().cloned() else {
+            self.script_studio_preview = None;
+            return;
+        };
+        let Some(src) = self.active_surface_for_axon_preview() else {
+            self.script_studio_preview = None;
+            return;
+        };
+        let prev = match item.kind {
+            crate::script_studio::ScriptStudioKind::AxonKernel => {
+                crate::axon::AxonCompiler::compile(&item.source, &item.name, "Script Studio GUI")
+                    .and_then(|prog| {
+                        crate::axon::AxonVirtualMachine::render_preview(&prog, &src, None, 300).ok()
+                    })
+            }
+            crate::script_studio::ScriptStudioKind::WorkflowFlow => {
+                serde_json::from_str::<crate::flowchart::WorkflowFlowchartGraph>(&item.source)
+                    .ok()
+                    .and_then(|g| {
+                        let small = Self::downscale_surface_preview(&src, 300).ok()?;
+                        crate::flowchart::FlowchartExecutor::execute(&g, &small)
+                            .ok()
+                            .map(|(s, _)| s)
+                    })
+            }
+            crate::script_studio::ScriptStudioKind::ExtendScript
+            | crate::script_studio::ScriptStudioKind::PhotoshopAction => {
+                Self::downscale_surface_preview(&src, 300).ok()
+            }
+        };
+        self.script_studio_preview = prev;
+    }
+
+    fn downscale_surface_preview(source: &Surface, max_side: usize) -> Result<Surface, String> {
+        let w = source.width() as usize;
+        let h = source.height() as usize;
+        if w == 0 || h == 0 {
+            return Ok(source.clone());
+        }
+        let scale = (max_side as f64 / w.max(h).max(1) as f64).min(1.0);
+        let pw = ((w as f64 * scale).round() as usize).max(16);
+        let ph = ((h as f64 * scale).round() as usize).max(16);
+        if pw == w && ph == h {
+            return Ok(source.clone());
+        }
+        let src = source.to_rgba8_vec();
+        let mut out = vec![0u8; pw * ph * 4];
+        for y in 0..ph {
+            let sy = ((y * h) / ph).min(h - 1);
+            for x in 0..pw {
+                let sx = ((x * w) / pw).min(w - 1);
+                let si = (sy * w + sx) * 4;
+                let di = (y * pw + x) * 4;
+                out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            }
+        }
+        Surface::from_rgba8(pw as u32, ph as u32, out).map_err(|e| e.to_string())
+    }
+
+    pub fn script_studio_open_file(&mut self, path: &std::path::Path) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Script")
+            .to_string();
+        if ext == "atn" {
+            let _ = self.actions_load_atn_file(path);
+            self.script_studio_sync_live_actions();
+            if let Some(first_id) = self.script_studio_items.first().map(|i| i.id.clone()) {
+                self.script_studio_select_by_id(&first_id);
+            }
+            self.script_studio_console = format!("Loaded Photoshop Action file '{fname}'.");
+            self.script_studio_revision += 1;
+            return;
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let kind = if ext == "axon" {
+                    crate::script_studio::ScriptStudioKind::AxonKernel
+                } else if ext == "json" || fname.ends_with(".flow.json") {
+                    crate::script_studio::ScriptStudioKind::WorkflowFlow
+                } else {
+                    crate::script_studio::ScriptStudioKind::ExtendScript
+                };
+                let id = format!("file.{}", path.display());
+                self.script_studio_items.retain(|i| i.id != id);
+                self.script_studio_items.insert(
+                    0,
+                    crate::script_studio::ScriptStudioItem {
+                        id: id.clone(),
+                        name: fname.clone(),
+                        kind,
+                        subtitle: path.display().to_string(),
+                        source: text,
+                        file_path: Some(path.display().to_string()),
+                        action_flat_index: None,
+                        is_built_in: false,
+                    },
+                );
+                self.script_studio_select_by_id(&id);
+                self.script_studio_console = format!(
+                    "Opened '{fname}' ({} GUI parameters detected).",
+                    self.script_studio_params.len()
+                );
+                self.script_studio_revision += 1;
+            }
+            Err(e) => {
+                self.script_studio_console = format!("Could not read '{fname}': {e}");
+                self.script_studio_revision += 1;
+            }
+        }
+    }
+
+    pub fn script_studio_run_selected(&mut self) -> UpdateHints {
+        let Some(item) = self.script_studio_selected_item().cloned() else {
+            return UpdateHints::default();
+        };
+        self.ensure_flowchart_demo_document();
+        let t0 = Instant::now();
+        let final_source = crate::script_studio::ScriptParameterEngine::apply_parameters(
+            &self.script_studio_params,
+            &item.source,
+            item.kind,
+        );
+        if let Some(slot) = self
+            .script_studio_items
+            .iter_mut()
+            .find(|i| i.id == item.id)
+        {
+            slot.source = final_source.clone();
+        }
+
+        match item.kind {
+            crate::script_studio::ScriptStudioKind::PhotoshopAction => {
+                if let Some(flat_idx) = item.action_flat_index {
+                    self.actions_panel.selected_flat_idx = flat_idx;
+                    let hints = self.actions_play_selected();
+                    let ms = t0.elapsed().as_millis();
+                    self.script_studio_console = format!(
+                        "Played Photoshop Action '{}' in {ms} ms ({}).",
+                        item.name, self.status_message
+                    );
+                    self.script_studio_refresh_preview();
+                    self.script_studio_revision += 1;
+                    return hints;
+                }
+                let hints = self.run_extendscript_source(&final_source);
+                let ms = t0.elapsed().as_millis();
+                self.script_studio_console = format!(
+                    "Executed Interactive Action '{}' with {} GUI controls in {ms} ms.",
+                    item.name,
+                    self.script_studio_params.len()
+                );
+                self.script_studio_refresh_preview();
+                self.script_studio_revision += 1;
+                hints
+            }
+            crate::script_studio::ScriptStudioKind::ExtendScript => {
+                let p = item.file_path.as_ref().map(std::path::PathBuf::from);
+                let hints = self.run_extendscript_source_with_path(&final_source, p);
+                let ms = t0.elapsed().as_millis();
+                self.script_studio_console = format!(
+                    "Executed ExtendScript '{}' with {} GUI controls in {ms} ms ({}).",
+                    item.name,
+                    self.script_studio_params.len(),
+                    self.status_message
+                );
+                self.script_studio_refresh_preview();
+                self.script_studio_revision += 1;
+                hints
+            }
+            crate::script_studio::ScriptStudioKind::AxonKernel => {
+                if let Some(prog) = crate::axon::AxonCompiler::compile(
+                    &final_source,
+                    &item.name,
+                    "Script Studio GUI",
+                ) {
+                    if let Some(src) = self.active_surface_for_axon_preview() {
+                        match crate::axon::AxonVirtualMachine::execute(&prog, &src, None) {
+                            Ok(res) => {
+                                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                    let lid = tab
+                                        .doc
+                                        .active_layer_id
+                                        .or_else(|| tab.doc.layers.first().map(|l| l.id));
+                                    if let Some(id) = lid {
+                                        if let Some(layer) = tab.doc.layer_mut(id) {
+                                            layer.content = LayerContent::Raster(Arc::new(res));
+                                        }
+                                    }
+                                    tab.commit_state(format!(
+                                        "Axon Script: {}",
+                                        prog.algorithm_name
+                                    ));
+                                }
+                                let ms = t0.elapsed().as_millis();
+                                self.script_studio_console = format!(
+                                    "Executed compiled Axon '{}' ({} ops, 0 AI calls) in {ms} ms.",
+                                    prog.algorithm_name,
+                                    prog.ops.len()
+                                );
+                                self.status_message = self.script_studio_console.clone();
+                            }
+                            Err(e) => {
+                                self.script_studio_console = format!("Axon error: {e}");
+                            }
+                        }
+                    }
+                } else {
+                    self.script_studio_console =
+                        "Axon syntax error: could not compile kernel ops.".into();
+                }
+                self.script_studio_refresh_preview();
+                self.script_studio_revision += 1;
+                UpdateHints::all()
+            }
+            crate::script_studio::ScriptStudioKind::WorkflowFlow => {
+                match serde_json::from_str::<crate::flowchart::WorkflowFlowchartGraph>(
+                    &final_source,
+                ) {
+                    Ok(g) => {
+                        if let Some(src) = self.active_surface_for_axon_preview() {
+                            match crate::flowchart::FlowchartExecutor::execute(&g, &src) {
+                                Ok((res, report)) => {
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                                        let lid = tab
+                                            .doc
+                                            .active_layer_id
+                                            .or_else(|| tab.doc.layers.first().map(|l| l.id));
+                                        if let Some(id) = lid {
+                                            if let Some(layer) = tab.doc.layer_mut(id) {
+                                                layer.content = LayerContent::Raster(Arc::new(res));
+                                            }
+                                        }
+                                        tab.commit_state(format!("Flowchart Script: {}", g.name));
+                                    }
+                                    let ms = t0.elapsed().as_millis();
+                                    self.script_studio_console = format!(
+                                        "Executed Flowchart '{}': {} ({ms} ms).",
+                                        g.name, report.summary
+                                    );
+                                    self.status_message = self.script_studio_console.clone();
+                                }
+                                Err(e) => {
+                                    self.script_studio_console = format!("Flowchart error: {e}");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.script_studio_console = format!("Flowchart JSON error: {e}");
+                    }
+                }
+                self.script_studio_refresh_preview();
+                self.script_studio_revision += 1;
+                UpdateHints::all()
+            }
+        }
     }
 }

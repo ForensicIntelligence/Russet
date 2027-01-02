@@ -947,7 +947,9 @@ impl RussetSession {
                         }
                     }
                 }
-                DialogKind::WhatsNew | DialogKind::WorkflowFlowchart => {}
+                DialogKind::WhatsNew
+                | DialogKind::WorkflowFlowchart
+                | DialogKind::ScriptActionStudio => {}
                 DialogKind::Liquify
                     if key == "reset_mesh" && matches!(value, ControlValue::Bool(true)) =>
                 {
@@ -2364,6 +2366,9 @@ impl RussetSession {
             DialogKind::WorkflowFlowchart => {
                 let _ = self.run_flowchart_on_active();
             }
+            DialogKind::ScriptActionStudio => {
+                let _ = self.script_studio_run_selected();
+            }
             DialogKind::WhatsNew => {
                 self.menu_prefs.suppress_whats_new =
                     dlg.bool("dont_show_again", self.menu_prefs.suppress_whats_new);
@@ -2378,9 +2383,9 @@ impl RussetSession {
         UpdateHints::all()
     }
 
-    /// Current build key (`"<version>-1111"`) used to auto-show What's New after fresh install or update.
+    /// Current build key (`"<version>-1112"`) used to auto-show What's New after fresh install or update.
     pub fn current_build_key() -> &'static str {
-        concat!(env!("CARGO_PKG_VERSION"), "-1111")
+        concat!(env!("CARGO_PKG_VERSION"), "-1112")
     }
 
     /// Applies and persists all Settings dialog values to live session state and disk.

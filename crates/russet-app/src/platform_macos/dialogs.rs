@@ -20,8 +20,8 @@ use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSStri
 
 use russet_ui_core::{
     build_full_menu_tree, ActiveDialogState, ActiveTool, ControlValue, DialogControl, DialogKind,
-    FlowNodeKind, InteractiveCanvasKind, MenuNode, RussetSession, SpectrumDark, ONBOARDING_STEPS,
-    SETTINGS_CATEGORIES,
+    FlowNodeKind, InteractiveCanvasKind, MenuNode, RussetSession, ScriptParamControl,
+    ScriptStudioFilter, SpectrumDark, ONBOARDING_STEPS, SETTINGS_CATEGORIES,
 };
 
 use super::canvas_view::draw_rgba8_surface;
@@ -2252,21 +2252,21 @@ fn build_whats_new_studio(
     };
 
     let current_bullets = [
-        "• Axon Compiled Algorithmic Workflow Steps (Window > Workflow Flowchart…): Click Create Axon for styles beyond standard Action steps (e.g. 'Make this look like Van Gogh' or 'Van Gogh on LSD'), inspect the live Preview & compiled kernel code, and add multiple Axons per workflow.",
-        "• Compiled Algorithm Only (Zero Prompts Stored · 0 AI Calls on Run): AI derives compiled Axon kernel code ONCE per creation/change; every live preview, strength adjustment, and workflow run executes natively across all CPU cores via rayon.",
-        "• Live Preview & Multi-Axon Execution: Chain two or more independent Axon steps alongside standard filters, adjustments, and live Variables, with single-undo execution (Cmd+Z).",
-        "• 100% Per-Commit Parity with Photato v1.2.0: Identical Axon DSL compiler, doubled-angle structure-tensor impasto & spectral interference VM, Developer ID signing & hardened GitHub auto-updater.",
+        "• Script & Action Runner Studio GUI (File > Scripts > Script & Action Studio…): Run Photoshop Actions (.atn), ExtendScript (.jsx), Axon (.axon), and Flowchart (.flow.json) scripts through one visual studio with live Preview and output logs.",
+        "• Auto-Generated Parameter GUI: Scans // @param annotations, top-level JS vars, Axon Kernel DSL op args, and Flowchart Variables to build live native sliders, toggles, and palette pickers synced with code.",
+        "• Open, Tune, Preview, Save & Run: Load any .jsx, .atn, .axon, or .flow.json from disk, tune values visually, execute in one undoable step (Cmd+Z), or save back to disk.",
+        "• 100% Per-Commit Parity with Photato v1.3.0: Identical Script & Action Runner Studio, Axon VM, AI Flowchart Builder, Developer ID signing & GitHub auto-updater.",
     ];
     let prev_bullets = [
-        "• Optional AI Workflow Builder (Real-Time Typing + App AI Settings): Type a workflow description to build connected nodes & live Variables in real time, refine via AI Settings, or toggle off.",
-        "• Hands-Free Voice Microphone (Strict Lazy Permissions): Click Voice for live dictation & commands ('run workflow', 'clear workflow', 'export script'); permissions asked ONLY on click.",
-        "• Visual Workflow Flowchart Builder, Top-3 Smart Path Suggestions, First-Time Animated Walkthrough & hardened GitHub Releases auto-updater.",
+        "• Axon Compiled Algorithmic Workflow Steps (Window > Workflow Flowchart…): Click Create Axon for out-of-band artistic/procedural styles, inspect live Preview & compiled kernel code, and chain multiple Axons per workflow.",
+        "• Compiled Algorithm Only (Zero Prompts Stored · 0 AI Calls on Run): AI derives compiled Axon kernel code once per change; previews & runs execute natively across all CPU cores via rayon.",
+        "• Verified live on Starry Night (Van Gogh & Van Gogh on LSD) with 100% parity with Photato v1.2.0.",
     ];
     add_card(
         6.0,
         204.0,
         "LATEST BUILD",
-        "Russet v1.2.0 (Build 1111)",
+        "Russet v1.3.0 (Build 1112)",
         &current_bullets,
         true,
     );
@@ -2274,7 +2274,7 @@ fn build_whats_new_studio(
         222.0,
         162.0,
         "PREVIOUS BUILD",
-        "Russet v1.1.0 (Build 1110)",
+        "Russet v1.2.0 (Build 1111)",
         &prev_bullets,
         false,
     );
@@ -2730,7 +2730,7 @@ fn build_workflow_flowchart_studio(
     // Walkthrough replay button
     let wt_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        NSRect::new(NSPoint::new(828.0, height - 37.0), NSSize::new(98.0, 26.0)),
+        NSRect::new(NSPoint::new(762.0, height - 37.0), NSSize::new(92.0, 26.0)),
     );
     wt_btn.setBezelStyle(NSBezelStyle::Push);
     wt_btn.setTitle(&NSString::from_str("Walkthrough"));
@@ -2740,10 +2740,23 @@ fn build_workflow_flowchart_studio(
     }
     content.addSubview(&wt_btn);
 
+    // Script & Action Runner Studio GUI button
+    let sg_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(858.0, height - 37.0), NSSize::new(88.0, 26.0)),
+    );
+    sg_btn.setBezelStyle(NSBezelStyle::Push);
+    sg_btn.setTitle(&NSString::from_str("Script GUI…"));
+    unsafe {
+        sg_btn.setTarget(Some(target));
+        sg_btn.setAction(Some(sel!(flowchartOpenScriptStudio:)));
+    }
+    content.addSubview(&sg_btn);
+
     // Copy .jsx button
     let jsx_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
-        NSRect::new(NSPoint::new(932.0, height - 37.0), NSSize::new(88.0, 26.0)),
+        NSRect::new(NSPoint::new(950.0, height - 37.0), NSSize::new(82.0, 26.0)),
     );
     jsx_btn.setBezelStyle(NSBezelStyle::Push);
     jsx_btn.setTitle(&NSString::from_str("Copy .jsx"));
@@ -2757,8 +2770,8 @@ fn build_workflow_flowchart_studio(
     let run_btn = NSButton::initWithFrame(
         NSButton::alloc(mtm),
         NSRect::new(
-            NSPoint::new(1026.0, height - 37.0),
-            NSSize::new(138.0, 26.0),
+            NSPoint::new(1036.0, height - 37.0),
+            NSSize::new(128.0, 26.0),
         ),
     );
     run_btn.setBezelStyle(NSBezelStyle::Push);
@@ -3529,6 +3542,571 @@ fn build_workflow_flowchart_studio(
     }
 }
 
+fn build_script_action_studio(
+    mtm: MainThreadMarker,
+    parent: &NSWindow,
+    session: &RussetSession,
+    dlg: &ActiveDialogState,
+    target: &MacActionTarget,
+) -> NativeDialogPanel {
+    let width = 1080.0;
+    let height = 660.0;
+    let (panel, content) =
+        create_base_dialog_panel(mtm, parent, "Script & Action Runner Studio", width, height);
+    panel.setHidesOnDeactivate(false);
+    let pf = parent.frame();
+    let fx = (pf.origin.x + pf.size.width - width - 36.0).max(pf.origin.x + 24.0);
+    let fy = (pf.origin.y + 40.0).max(pf.origin.y + (pf.size.height - height) * 0.35);
+    panel.setFrameOrigin(NSPoint::new(fx, fy));
+
+    // Top bar
+    let tb_bg = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, height - 48.0), NSSize::new(width, 48.0)),
+    );
+    tb_bg.setBoxType(NSBoxType::Custom);
+    tb_bg.setBorderWidth(0.0);
+    tb_bg.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.10, 0.12, 0.165, 1.0,
+    ));
+    content.addSubview(&tb_bg);
+
+    let title_lbl = make_label(
+        mtm,
+        "Script & Action Studio",
+        NSRect::new(NSPoint::new(14.0, height - 34.0), NSSize::new(166.0, 20.0)),
+        13.5,
+        true,
+    );
+    content.addSubview(&title_lbl);
+
+    // Filter buttons
+    let mut fx_btn = 186.0;
+    for (idx, &flt) in ScriptStudioFilter::ALL.iter().enumerate() {
+        let bw = match flt {
+            ScriptStudioFilter::All => 46.0,
+            ScriptStudioFilter::Actions => 98.0,
+            ScriptStudioFilter::ExtendScript => 124.0,
+            ScriptStudioFilter::Ours => 152.0,
+        };
+        let active = session.script_studio_filter == flt;
+        let btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(fx_btn, height - 37.0), NSSize::new(bw, 26.0)),
+        );
+        btn.setBezelStyle(NSBezelStyle::Push);
+        btn.setTitle(&NSString::from_str(&if active {
+            format!("● {}", flt.label())
+        } else {
+            flt.label().to_string()
+        }));
+        btn.setTag(idx as isize);
+        unsafe {
+            btn.setTarget(Some(target));
+            btn.setAction(Some(sel!(scriptStudioSetFilter:)));
+        }
+        content.addSubview(&btn);
+        fx_btn += bw + 4.0;
+    }
+
+    let open_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(626.0, height - 37.0), NSSize::new(124.0, 26.0)),
+    );
+    open_btn.setBezelStyle(NSBezelStyle::Push);
+    open_btn.setTitle(&NSString::from_str("Open Script/.atn…"));
+    unsafe {
+        open_btn.setTarget(Some(target));
+        open_btn.setAction(Some(sel!(scriptStudioOpenFile:)));
+    }
+    content.addSubview(&open_btn);
+
+    let save_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(754.0, height - 37.0), NSSize::new(66.0, 26.0)),
+    );
+    save_btn.setBezelStyle(NSBezelStyle::Push);
+    save_btn.setTitle(&NSString::from_str("Save…"));
+    unsafe {
+        save_btn.setTarget(Some(target));
+        save_btn.setAction(Some(sel!(scriptStudioSaveFile:)));
+    }
+    content.addSubview(&save_btn);
+
+    let flow_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(824.0, height - 37.0), NSSize::new(86.0, 26.0)),
+    );
+    flow_btn.setBezelStyle(NSBezelStyle::Push);
+    flow_btn.setTitle(&NSString::from_str("Flowchart"));
+    unsafe {
+        flow_btn.setTarget(Some(target));
+        flow_btn.setAction(Some(sel!(scriptStudioOpenFlowchart:)));
+    }
+    content.addSubview(&flow_btn);
+
+    let run_btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(914.0, height - 37.0), NSSize::new(152.0, 26.0)),
+    );
+    run_btn.setBezelStyle(NSBezelStyle::Push);
+    run_btn.setTitle(&NSString::from_str("▶ Run with GUI Settings"));
+    run_btn.setKeyEquivalent(&NSString::from_str("\r"));
+    unsafe {
+        run_btn.setTarget(Some(target));
+        run_btn.setAction(Some(sel!(scriptStudioRunSelected:)));
+    }
+    content.addSubview(&run_btn);
+
+    // Bottom console bar
+    let console_h = 34.0;
+    let cb = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, console_h)),
+    );
+    cb.setBoxType(NSBoxType::Custom);
+    cb.setBorderWidth(0.0);
+    cb.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.075, 0.095, 0.135, 1.0,
+    ));
+    content.addSubview(&cb);
+
+    let c_lbl = make_label(
+        mtm,
+        &session.script_studio_console,
+        NSRect::new(NSPoint::new(14.0, 8.0), NSSize::new(width - 28.0, 18.0)),
+        10.5,
+        false,
+    );
+    c_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.72, 0.88, 0.82, 1.0,
+    )));
+    if let Some(mono) = NSFont::fontWithName_size(&NSString::from_str("Menlo"), 10.5) {
+        c_lbl.setFont(Some(&mono));
+    }
+    content.addSubview(&c_lbl);
+
+    let body_h = height - 48.0 - console_h;
+
+    // Left Library Scroll List (280px)
+    let list_w = 280.0;
+    let list_scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, console_h), NSSize::new(list_w, body_h)),
+    );
+    list_scroll.setHasVerticalScroller(true);
+    list_scroll.setDrawsBackground(true);
+    list_scroll.setBackgroundColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.085, 0.105, 0.145, 1.0,
+    ));
+    let list_doc = make_flipped(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(list_w, body_h)),
+    );
+    let mut ly = 12.0;
+    let lhdr = make_label(
+        mtm,
+        "SCRIPTS & ACTIONS LIBRARY",
+        NSRect::new(NSPoint::new(12.0, ly), NSSize::new(list_w - 24.0, 14.0)),
+        9.5,
+        true,
+    );
+    lhdr.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.65, 0.72, 0.84, 1.0,
+    )));
+    list_doc.addSubview(&lhdr);
+    ly += 20.0;
+
+    for (idx, item) in session.script_studio_filtered_items().iter().enumerate() {
+        let selected = item.id == session.script_studio_selected_id;
+        let (ar, ag, ab) = item.kind.accent_rgb();
+        let ch = 64.0;
+        let card = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(10.0, ly), NSSize::new(list_w - 20.0, ch)),
+        );
+        card.setBoxType(NSBoxType::Custom);
+        card.setCornerRadius(8.0);
+        card.setBorderWidth(if selected { 1.6 } else { 1.0 });
+        card.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            if selected { 0.17 } else { 0.125 },
+            if selected { 0.22 } else { 0.145 },
+            if selected { 0.34 } else { 0.195 },
+            1.0,
+        ));
+        card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            if selected { ar } else { 1.0 },
+            if selected { ag } else { 1.0 },
+            if selected { ab } else { 1.0 },
+            if selected { 0.95 } else { 0.10 },
+        ));
+        list_doc.addSubview(&card);
+
+        let kind_lbl = make_label(
+            mtm,
+            &item.kind.display_name().to_ascii_uppercase(),
+            NSRect::new(
+                NSPoint::new(18.0, ly + 5.0),
+                NSSize::new(list_w - 36.0, 12.0),
+            ),
+            8.5,
+            true,
+        );
+        kind_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            ar, ag, ab, 1.0,
+        )));
+        list_doc.addSubview(&kind_lbl);
+
+        let sel_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(16.0, ly + 17.0),
+                NSSize::new(list_w - 32.0, 20.0),
+            ),
+        );
+        sel_btn.setBordered(false);
+        sel_btn.setTitle(&NSString::from_str(&item.name));
+        sel_btn.setFont(Some(&NSFont::boldSystemFontOfSize(11.5)));
+        sel_btn.setTag(idx as isize);
+        unsafe {
+            sel_btn.setTarget(Some(target));
+            sel_btn.setAction(Some(sel!(scriptStudioSelectItem:)));
+        }
+        list_doc.addSubview(&sel_btn);
+
+        let sub = make_wrapped_label(
+            mtm,
+            &item.subtitle,
+            NSRect::new(
+                NSPoint::new(18.0, ly + 37.0),
+                NSSize::new(list_w - 36.0, 24.0),
+            ),
+            9.5,
+            false,
+            (0.68, 0.74, 0.84, 1.0),
+        );
+        list_doc.addSubview(&sub);
+        ly += ch + 7.0;
+    }
+    list_doc.setFrameSize(NSSize::new(list_w, (ly + 16.0).max(body_h)));
+    list_scroll.setDocumentView(Some(&list_doc));
+    content.addSubview(&list_scroll);
+
+    // Center: Interactive Auto-Generated Parameter GUI + Live Preview
+    let code_w = if session.script_studio_show_code {
+        350.0
+    } else {
+        0.0
+    };
+    let center_w = width - list_w - code_w;
+    let center_scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(list_w, console_h),
+            NSSize::new(center_w, body_h),
+        ),
+    );
+    center_scroll.setHasVerticalScroller(true);
+    center_scroll.setDrawsBackground(true);
+    center_scroll.setBackgroundColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+        0.095, 0.115, 0.16, 1.0,
+    ));
+    let center_doc = make_flipped(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(center_w, body_h)),
+    );
+
+    let mut cy = 14.0;
+    if let Some(item) = session.script_studio_selected_item() {
+        let (ar, ag, ab) = item.kind.accent_rgb();
+        let name_lbl = make_label(
+            mtm,
+            &item.name,
+            NSRect::new(NSPoint::new(16.0, cy), NSSize::new(center_w - 126.0, 20.0)),
+            14.0,
+            true,
+        );
+        center_doc.addSubview(&name_lbl);
+
+        let code_cb = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            NSRect::new(NSPoint::new(center_w - 104.0, cy), NSSize::new(92.0, 20.0)),
+        );
+        code_cb.setButtonType(NSButtonType::Switch);
+        code_cb.setTitle(&NSString::from_str("Show Code"));
+        code_cb.setState(if session.script_studio_show_code {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        unsafe {
+            code_cb.setTarget(Some(target));
+            code_cb.setAction(Some(sel!(scriptStudioToggleCode:)));
+        }
+        center_doc.addSubview(&code_cb);
+        cy += 22.0;
+
+        let sub_lbl = make_label(
+            mtm,
+            &item.subtitle,
+            NSRect::new(NSPoint::new(16.0, cy), NSSize::new(center_w - 32.0, 16.0)),
+            10.5,
+            false,
+        );
+        sub_lbl.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.70, 0.76, 0.86, 1.0,
+        )));
+        center_doc.addSubview(&sub_lbl);
+        cy += 24.0;
+
+        if let Some(ref surf) = session.script_studio_preview {
+            let phdr = make_label(
+                mtm,
+                "LIVE GUI PREVIEW",
+                NSRect::new(NSPoint::new(16.0, cy), NSSize::new(center_w - 32.0, 14.0)),
+                9.5,
+                true,
+            );
+            phdr.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.48, 0.82, 1.0, 1.0,
+            )));
+            center_doc.addSubview(&phdr);
+            cy += 16.0;
+
+            let ph = 180.0;
+            let pbox = NSBox::initWithFrame(
+                NSBox::alloc(mtm),
+                NSRect::new(NSPoint::new(16.0, cy), NSSize::new(center_w - 32.0, ph)),
+            );
+            pbox.setBoxType(NSBoxType::Custom);
+            pbox.setCornerRadius(8.0);
+            pbox.setBorderWidth(1.2);
+            pbox.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.04, 0.05, 0.08, 1.0,
+            ));
+            pbox.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                ar, ag, ab, 0.65,
+            ));
+            center_doc.addSubview(&pbox);
+
+            if let Some(img) = surface_to_ns_image(surf) {
+                let iv = NSImageView::initWithFrame(
+                    NSImageView::alloc(mtm),
+                    NSRect::new(
+                        NSPoint::new(22.0, cy + 6.0),
+                        NSSize::new(center_w - 44.0, ph - 12.0),
+                    ),
+                );
+                iv.setImage(Some(&img));
+                iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+                center_doc.addSubview(&iv);
+            }
+            cy += ph + 14.0;
+        }
+
+        let ghdr = make_label(
+            mtm,
+            &format!(
+                "INTERACTIVE PARAMETER GUI ({} CONTROLS)",
+                session.script_studio_params.len()
+            ),
+            NSRect::new(NSPoint::new(16.0, cy), NSSize::new(center_w - 32.0, 16.0)),
+            10.5,
+            true,
+        );
+        ghdr.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            ar, ag, ab, 1.0,
+        )));
+        center_doc.addSubview(&ghdr);
+        cy += 22.0;
+
+        if session.script_studio_params.is_empty() {
+            let empty = make_wrapped_label(
+                mtm,
+                "No tunable variables detected in this item. Click 'Run with GUI Settings' to execute directly, or open any .jsx / .axon / .flow.json with parameters.",
+                NSRect::new(NSPoint::new(16.0, cy), NSSize::new(center_w - 32.0, 44.0)),
+                10.5,
+                false,
+                (0.68, 0.74, 0.84, 1.0),
+            );
+            center_doc.addSubview(&empty);
+            cy += 50.0;
+        } else {
+            for (pidx, param) in session.script_studio_params.iter().enumerate() {
+                match &param.control {
+                    ScriptParamControl::Slider {
+                        min,
+                        max,
+                        value,
+                        step,
+                    } => {
+                        let val_str = if *step < 1.0 {
+                            format!("{value:.2}")
+                        } else {
+                            format!("{value:.0}")
+                        };
+                        let pl = make_label(
+                            mtm,
+                            &format!("{}: {val_str}", param.label),
+                            NSRect::new(NSPoint::new(16.0, cy), NSSize::new(center_w - 32.0, 16.0)),
+                            11.0,
+                            false,
+                        );
+                        center_doc.addSubview(&pl);
+                        cy += 18.0;
+
+                        let sl = NSSlider::initWithFrame(
+                            NSSlider::alloc(mtm),
+                            NSRect::new(NSPoint::new(16.0, cy), NSSize::new(center_w - 32.0, 20.0)),
+                        );
+                        sl.setMinValue(*min);
+                        sl.setMaxValue(*max);
+                        sl.setDoubleValue(*value);
+                        sl.setTag(pidx as isize);
+                        unsafe {
+                            sl.setTarget(Some(target));
+                            sl.setAction(Some(sel!(scriptStudioParamSlider:)));
+                        }
+                        center_doc.addSubview(&sl);
+                        cy += 26.0;
+                    }
+                    ScriptParamControl::Toggle { value } => {
+                        let cb = NSButton::initWithFrame(
+                            NSButton::alloc(mtm),
+                            NSRect::new(NSPoint::new(16.0, cy), NSSize::new(center_w - 32.0, 20.0)),
+                        );
+                        cb.setButtonType(NSButtonType::Switch);
+                        cb.setTitle(&NSString::from_str(&param.label));
+                        cb.setState(if *value {
+                            NSControlStateValueOn
+                        } else {
+                            NSControlStateValueOff
+                        });
+                        cb.setTag(pidx as isize);
+                        unsafe {
+                            cb.setTarget(Some(target));
+                            cb.setAction(Some(sel!(scriptStudioParamToggle:)));
+                        }
+                        center_doc.addSubview(&cb);
+                        cy += 26.0;
+                    }
+                    ScriptParamControl::Choice { options, selected } => {
+                        let cl = make_label(
+                            mtm,
+                            &param.label,
+                            NSRect::new(NSPoint::new(16.0, cy + 3.0), NSSize::new(130.0, 16.0)),
+                            11.0,
+                            false,
+                        );
+                        center_doc.addSubview(&cl);
+                        let pop = NSPopUpButton::initWithFrame_pullsDown(
+                            NSPopUpButton::alloc(mtm),
+                            NSRect::new(
+                                NSPoint::new(152.0, cy),
+                                NSSize::new((center_w - 170.0).max(140.0), 24.0),
+                            ),
+                            false,
+                        );
+                        for opt in options {
+                            pop.addItemWithTitle(&NSString::from_str(opt));
+                        }
+                        pop.selectItemAtIndex(
+                            (*selected).min(options.len().saturating_sub(1)) as isize
+                        );
+                        pop.setTag(pidx as isize);
+                        unsafe {
+                            pop.setTarget(Some(target));
+                            pop.setAction(Some(sel!(scriptStudioParamChoice:)));
+                        }
+                        center_doc.addSubview(&pop);
+                        cy += 30.0;
+                    }
+                }
+            }
+        }
+    }
+    center_doc.setFrameSize(NSSize::new(center_w, (cy + 24.0).max(body_h)));
+    center_scroll.setDocumentView(Some(&center_doc));
+    content.addSubview(&center_scroll);
+
+    // Right: Live Script Source viewer synced with GUI controls
+    if session.script_studio_show_code {
+        let code_scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(list_w + center_w, console_h),
+                NSSize::new(code_w, body_h),
+            ),
+        );
+        code_scroll.setHasVerticalScroller(true);
+        code_scroll.setDrawsBackground(true);
+        code_scroll.setBackgroundColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.06, 0.075, 0.11, 1.0,
+        ));
+        let src_text = session
+            .script_studio_selected_item()
+            .map(|i| i.source.as_str())
+            .unwrap_or("");
+        let line_count = src_text.lines().count().max(12) as f64;
+        let doc_h = (line_count * 15.0 + 50.0).max(body_h);
+        let code_doc = make_flipped(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(code_w, doc_h)),
+        );
+        let chdr = make_label(
+            mtm,
+            "LIVE SCRIPT SOURCE (SYNCED WITH GUI)",
+            NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(code_w - 24.0, 14.0)),
+            9.5,
+            true,
+        );
+        chdr.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.62, 0.72, 0.85, 1.0,
+        )));
+        code_doc.addSubview(&chdr);
+
+        let src_lbl = make_wrapped_label(
+            mtm,
+            src_text,
+            NSRect::new(
+                NSPoint::new(12.0, 32.0),
+                NSSize::new(code_w - 24.0, doc_h - 40.0),
+            ),
+            9.8,
+            false,
+            (0.78, 0.92, 1.0, 1.0),
+        );
+        if let Some(mono) = NSFont::fontWithName_size(&NSString::from_str("Menlo"), 9.8) {
+            src_lbl.setFont(Some(&mono));
+        }
+        code_doc.addSubview(&src_lbl);
+        code_scroll.setDocumentView(Some(&code_doc));
+        content.addSubview(&code_scroll);
+    }
+
+    panel.setContentView(Some(&content));
+    panel.makeKeyAndOrderFront(None);
+
+    NativeDialogPanel {
+        kind: dlg.spec.kind,
+        panel,
+        value_labels: Vec::new(),
+        sliders: Vec::new(),
+        toggles: Vec::new(),
+        dropdowns: Vec::new(),
+        color_wells: Vec::new(),
+        control_keys: Vec::new(),
+        interactive_canvases: Vec::new(),
+        settings_cat: 0,
+        shortcuts_query: String::new(),
+        shortcuts_scope: 0,
+        tour_route: 0,
+        tour_step: 0,
+        flowchart_rev: session.script_studio_revision,
+        flowchart_prompt_field: None,
+    }
+}
+
 /// Dynamically builds a native macOS `DarkAqua` movable `NSPanel` for ANY of Russet's 80 dialogs.
 pub fn build_native_dialog_panel(
     mtm: MainThreadMarker,
@@ -3538,6 +4116,13 @@ pub fn build_native_dialog_panel(
     target: &MacActionTarget,
     preserved_origin: Option<NSPoint>,
 ) -> NativeDialogPanel {
+    if dlg.spec.kind == DialogKind::ScriptActionStudio {
+        let p = build_script_action_studio(mtm, parent, session, dlg, target);
+        if let Some(origin) = preserved_origin {
+            p.panel.setFrameOrigin(origin);
+        }
+        return p;
+    }
     if dlg.spec.kind == DialogKind::WorkflowFlowchart {
         let p = build_workflow_flowchart_studio(mtm, parent, session, dlg, target);
         if let Some(origin) = preserved_origin {

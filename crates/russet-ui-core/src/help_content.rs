@@ -1,5 +1,5 @@
 //! Unified Offline Help Center, Onboarding Welcome Tour, Interactive Workflow Guide,
-//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.2.0 (Build 1111, aligned 1:1 with Photato).
+//! and Photoshop 27.2.0 Keyboard Shortcut Reference for Russet v1.3.0 (Build 1112, aligned 1:1 with Photato).
 
 #[derive(Debug, Clone, Copy)]
 pub struct HelpTopic {
@@ -87,12 +87,12 @@ pub const ONBOARDING_STEPS: &[OnboardingStep] = &[
     },
     OnboardingStep {
         route: "switching",
-        eyebrow: "BEYOND PHOTOSHOP · AXON COMPILED STEPS, FLOWCHART BUILDER & .PHOTATO-KIT",
-        title: "Axon Steps, AI Flowcharts, Sync & Protection",
-        body: "Open Window > Workflow Flowchart... to build visual actions with connected nodes, live Variables, toggle-able Top-3 Smart Path Suggestions, the optional AI Workflow Builder (live typing + lazy Voice Mic), and Axon Compiled Algorithmic Steps with live Preview.",
+        eyebrow: "BEYOND PHOTOSHOP · SCRIPT & ACTION GUI, AXON STEPS & FLOWCHART BUILDER",
+        title: "Script & Action Studio GUI, Axon & Flowcharts",
+        body: "Open File > Scripts > Script & Action Studio... to run Photoshop Actions (.atn), ExtendScript (.jsx), Axon Kernel Scripts (.axon), and Flowchart Scripts (.flow.json) with an auto-generated live Parameter GUI and live Preview.",
         instructions: &[
-            "Open Window > Workflow Flowchart... to build repeatable node workflows manually or with the optional AI Workflow Builder (toggleable off). Type a plain-English description to build nodes live, or click Voice for hands-free dictation & commands (permissions requested ONLY on click).",
-            "For transformations beyond standard Action steps (such as 'Make this look like Van Gogh' or 'Van Gogh and Giger'), click Create Axon to derive compiled pixel-processing kernel code ONCE with a live Preview (storing ONLY the compiled algorithm, never the prompt, with 0 AI calls on run) and chain multiple Axons per workflow alongside .photato-kit sync.",
+            "Open File > Scripts > Script & Action Studio... (or click Script GUI... inside Workflow Flowchart) to run Actions (.atn), ExtendScript (.jsx), Axon (.axon), and Flowchart (.flow.json) scripts with live sliders, toggles, palette pickers, and live Preview.",
+            "Open Window > Workflow Flowchart... to build visual node workflows manually or with the optional AI Workflow Builder (live typing + lazy Voice Mic) and Create Axon compiled steps (0 prompts stored, 0 AI calls on run) alongside .photato-kit sync.",
         ],
         shortcuts: &[
             ("Window>Flow", "Flowchart"),
@@ -445,15 +445,15 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
     HelpTopic {
         id: "workflow-flowchart",
         category: "Automation & AI",
-        title: "Visual Workflow Flowchart, AI Builder & Axon Compiled Steps",
-        keywords: "axon compiled algorithm preview flowchart workflow node graph builder ai workflow builder voice microphone dictation smart suggestions top 3 variable animated walkthrough action jsx automation",
+        title: "Workflow Flowchart, AI Builder, Axon Steps & Script/Action Runner GUI",
+        keywords: "script studio action runner gui jsx atn axon flow.json param slider preview flowchart workflow node graph builder ai workflow builder voice microphone dictation smart suggestions top 3 variable animated walkthrough automation",
         shortcut: "",
-        menu_path: "Window > Workflow Flowchart…",
+        menu_path: "File > Scripts > Script & Action Studio…",
         steps: &[
-            "Choose Window > Workflow Flowchart… to open the interactive visual action builder. Add any of 14 node types via + Add Node and click Output -> Input ports to draw smooth cubic Bezier flow wires.",
-            "Use the optional AI Workflow Builder bar (toggleable off via AI Builder) to type a plain-English workflow description that constructs connected nodes and live Variables in real time, or click Voice for hands-free dictation and commands (permissions are never requested until you click Voice).",
-            "Need an effect beyond standard Action steps (for example 'Make this look like Van Gogh', 'Make this look like Van Gogh on LSD', or 'Van Gogh and Giger')? Click Create Axon to derive compiled pixel-processing kernel code ONCE via your app AI Settings (or Local AI Compiler), inspect the live Preview and compiled Axon code (no prompt is ever stored), click + Add to Workflow, and stack multiple independent Axon steps per workflow with 0 AI calls on run.",
-            "Select any Output or Input port for toggle-able Top-3 Smart Path Suggestions, replay the First-Time Animated Walkthrough anytime, click Run Flow to apply as a single undoable edit (Cmd/Ctrl+Z), or click Copy .jsx to export ExtendScript.",
+            "Choose File > Scripts > Script & Action Studio… (or click Script GUI… inside Workflow Flowchart) to run Photoshop Actions (.atn), ExtendScript (.jsx), Axon Kernel scripts (.axon), and Flowchart scripts (.flow.json) with an automatic live Parameter GUI (sliders, toggles, palette dropdowns) and live Preview.",
+            "Choose Window > Workflow Flowchart… to build visual node graphs with Bezier wires, live Variables, toggle-able Top-3 Smart Path Suggestions, and the optional AI Workflow Builder (live typing + lazy Voice Microphone whose permissions are requested ONLY on click).",
+            "Need an effect beyond standard Action steps (for example 'Make this look like Van Gogh', 'Make this look like Van Gogh on LSD', or 'Van Gogh and Giger')? Click Create Axon to derive compiled kernel code ONCE via your app AI Settings (or Local AI Compiler), inspect live Preview & compiled code (no prompt stored), and stack multiple Axons per workflow with 0 AI calls on run.",
+            "Click Run with GUI Settings or Run Flow to apply as a single undoable edit (Cmd/Ctrl+Z), save tuned scripts to disk, or copy runnable ExtendScript (.jsx).",
         ],
     },
 ];
@@ -461,13 +461,13 @@ pub const HELP_TOPICS: &[HelpTopic] = &[
 pub const WORKFLOW_LESSONS: &[WorkflowLesson] = &[
     WorkflowLesson {
         id: "build-workflow-flowchart",
-        title: "Build an AI Workflow Flowchart or Compiled Axon Step",
+        title: "Run Scripts/Actions with a GUI or Build an Axon Flowchart",
         context: "Automation",
-        goal: "Type or speak a workflow, or compile a custom Axon algorithmic step with live Preview and execute it natively with 0 AI calls.",
+        goal: "Run .atn Actions, .jsx ExtendScript, .axon kernels, or .flow.json workflows through an interactive Parameter GUI with live Preview.",
         steps: &[
-            "Open Window > Workflow Flowchart… and type a workflow description in the optional AI Workflow Builder bar (or click Voice to dictate hands-free; permissions are requested only when clicked).",
-            "For styles beyond standard Action steps (like 'Make this look like Van Gogh'), click Create Axon to derive compiled algorithm code ONCE with a live Preview, then click + Add to Workflow (multiple Axons supported).",
-            "Click Run Flow (or Run This Axon Only) to execute natively with 0 AI calls in one undoable step (Cmd/Ctrl+Z), or click Copy .jsx to export ExtendScript.",
+            "Open File > Scripts > Script & Action Studio… to pick or load any Action (.atn), ExtendScript (.jsx), Axon (.axon), or Flowchart (.flow.json) script and tune its auto-generated GUI sliders/toggles.",
+            "Or open Window > Workflow Flowchart… to build visual node graphs, dictate workflows with Voice, or click Create Axon to derive compiled algorithm steps once with live Preview.",
+            "Click Run with GUI Settings (or Run Flow) to execute natively in one undoable step (Cmd/Ctrl+Z).",
         ],
     },
     WorkflowLesson {

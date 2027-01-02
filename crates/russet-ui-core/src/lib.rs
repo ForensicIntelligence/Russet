@@ -14,6 +14,7 @@ pub mod layer_ops;
 pub mod menu_catalog;
 pub mod new_doc;
 pub mod overlays;
+pub mod script_studio;
 pub mod session;
 pub mod strategic_features;
 pub mod theme;
@@ -59,6 +60,10 @@ pub use overlays::{
     apply_anchored_zoom, build_selection_contour, canvas_to_screen, compute_constrained_rect,
     ellipse_polyline, flood_fill_mask, hsv_to_rgb, rasterize_polygon_mask, rgb_to_hsv,
     sample_averaged_pixel, screen_to_canvas, snap_point_45, OverlayFrame, Point2, Rect2, Vec2,
+};
+pub use script_studio::{
+    ScriptParamControl, ScriptParameter, ScriptParameterEngine, ScriptStudioFilter,
+    ScriptStudioItem, ScriptStudioKind, ScriptStudioLibrary,
 };
 pub use session::{
     ClipboardLayer, CommandOutcome, ContextualTaskBarItem, CropAspectPreset, DocTab,

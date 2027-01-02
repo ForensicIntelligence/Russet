@@ -3003,6 +3003,175 @@ define_class!(
             });
         }
 
+        #[unsafe(method(flowchartOpenScriptStudio:))]
+        fn flowchart_open_script_studio(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.dispatch_command("ps.file.scripts.studio");
+            });
+        }
+
+        #[unsafe(method(scriptStudioSetFilter:))]
+        fn script_studio_set_filter(&self, sender: &NSButton) {
+            let idx = sender.tag().max(0) as usize;
+            let flt = russet_ui_core::ScriptStudioFilter::ALL
+                .get(idx)
+                .copied()
+                .unwrap_or(russet_ui_core::ScriptStudioFilter::All);
+            with_mac_app(|app| {
+                app.session.script_studio_set_filter(flt);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(scriptStudioSelectItem:))]
+        fn script_studio_select_item(&self, sender: &NSButton) {
+            let idx = sender.tag().max(0) as usize;
+            with_mac_app(|app| {
+                app.session.script_studio_select_by_filtered_index(idx);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(scriptStudioParamSlider:))]
+        fn script_studio_param_slider(&self, sender: &NSSlider) {
+            let idx = sender.tag().max(0) as usize;
+            let val = sender.doubleValue();
+            with_mac_app(|app| {
+                app.session.script_studio_update_param_slider(idx, val);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(scriptStudioParamToggle:))]
+        fn script_studio_param_toggle(&self, sender: &NSButton) {
+            let idx = sender.tag().max(0) as usize;
+            let val = sender.state() == NSControlStateValueOn;
+            with_mac_app(|app| {
+                app.session.script_studio_update_param_toggle(idx, val);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(scriptStudioParamChoice:))]
+        fn script_studio_param_choice(&self, sender: &NSPopUpButton) {
+            let idx = sender.tag().max(0) as usize;
+            let sel = sender.indexOfSelectedItem().max(0) as usize;
+            with_mac_app(|app| {
+                app.session.script_studio_update_param_choice(idx, sel);
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(scriptStudioToggleCode:))]
+        fn script_studio_toggle_code(&self, sender: &NSButton) {
+            let show = sender.state() == NSControlStateValueOn;
+            with_mac_app(|app| {
+                app.session.script_studio_show_code = show;
+                app.session.script_studio_revision += 1;
+                app.apply_hints(UpdateHints {
+                    sync_dialogs: true,
+                    ..Default::default()
+                });
+            });
+        }
+
+        #[unsafe(method(scriptStudioOpenFile:))]
+        fn script_studio_open_file(&self, _sender: &AnyObject) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseFiles(true);
+            panel.setCanChooseDirectories(false);
+            panel.setAllowsMultipleSelection(false);
+            if panel.runModal() == NSModalResponseOK {
+                if let Some(url) = panel.URL() {
+                    if let Some(path_str) = url.path().map(|p| p.to_string()) {
+                        with_mac_app(|app| {
+                            app.session
+                                .script_studio_open_file(std::path::Path::new(&path_str));
+                            app.apply_hints(UpdateHints {
+                                sync_dialogs: true,
+                                ..Default::default()
+                            });
+                        });
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(scriptStudioSaveFile:))]
+        fn script_studio_save_file(&self, _sender: &AnyObject) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let info = with_mac_app(|app| {
+                app.session
+                    .script_studio_selected_item()
+                    .map(|i| (i.name.clone(), i.kind.file_extension().to_string(), i.source.clone()))
+            })
+            .flatten();
+            let Some((name, ext, src)) = info else {
+                return;
+            };
+            let panel = NSSavePanel::savePanel(mtm);
+            let clean = name.replace([':', ' '], "_");
+            let suggested = if clean.ends_with(&format!(".{ext}")) {
+                clean
+            } else {
+                format!("{clean}.{ext}")
+            };
+            panel.setNameFieldStringValue(&NSString::from_str(&suggested));
+            if panel.runModal() == NSModalResponseOK {
+                if let Some(url) = panel.URL() {
+                    if let Some(path_str) = url.path().map(|p| p.to_string()) {
+                        let res = std::fs::write(&path_str, src);
+                        with_mac_app(|app| {
+                            app.session.script_studio_console = match res {
+                                Ok(()) => format!("Saved script to {path_str}."),
+                                Err(e) => format!("Save failed: {e}"),
+                            };
+                            app.session.script_studio_revision += 1;
+                            app.apply_hints(UpdateHints {
+                                sync_dialogs: true,
+                                ..Default::default()
+                            });
+                        });
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(scriptStudioOpenFlowchart:))]
+        fn script_studio_open_flowchart(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                app.dispatch_command("window.workflow_flowchart");
+            });
+        }
+
+        #[unsafe(method(scriptStudioRunSelected:))]
+        fn script_studio_run_selected(&self, _sender: &AnyObject) {
+            with_mac_app(|app| {
+                let hints = app.session.script_studio_run_selected();
+                app.apply_hints(hints);
+            });
+        }
+
         #[unsafe(method(flowchartRemoveNode:))]
         fn flowchart_remove_node(&self, _sender: &AnyObject) {
             with_mac_app(|app| {

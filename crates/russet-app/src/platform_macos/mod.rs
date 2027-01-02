@@ -1356,6 +1356,8 @@ impl MacAppState {
                                 || existing.tour_step != dlg.choice("tour_step", 0)))
                         || (dlg.spec.kind == DialogKind::WorkflowFlowchart
                             && existing.flowchart_rev != self.session.flowchart_revision)
+                        || (dlg.spec.kind == DialogKind::ScriptActionStudio
+                            && existing.flowchart_rev != self.session.script_studio_revision)
                 }
             };
             if needs_rebuild {

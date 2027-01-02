@@ -292,6 +292,8 @@ pub fn build_full_menu_tree() -> Vec<MenuNode> {
                 MenuNode::submenu(
                     "Scripts",
                     vec![
+                        MenuNode::item("ps.file.scripts.studio", "Script & Action Studio…", ""),
+                        MenuNode::Separator,
                         MenuNode::item("ps.file.scripts.image_processor", "Image Processor…", ""),
                         MenuNode::item(
                             "ps.file.scripts.delete_all_empty_layers",
