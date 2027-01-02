@@ -514,11 +514,13 @@ pub struct RussetSession {
     pub flowchart: crate::flowchart::WorkflowFlowchartGraph,
     pub flowchart_selected_port: Option<crate::flowchart::FlowPortSelection>,
     pub flowchart_selected_node: Option<u64>,
+    pub flowchart_active_node: Option<u64>,
     pub flowchart_walkthrough_stage: Option<usize>,
     pub flowchart_walkthrough_last_tick: Option<Instant>,
     pub flowchart_caption: Option<String>,
     pub flowchart_status: String,
     pub flowchart_completed_nodes: HashSet<u64>,
+    pub flowchart_live_run: Option<ActiveFlowchartRun>,
     pub flowchart_revision: u64,
     pub flowchart_ai_prompt: String,
     pub flowchart_voice_listening: bool,
@@ -536,6 +538,36 @@ pub struct RussetSession {
     pub script_studio_preview: Option<Surface>,
     pub script_studio_console: String,
     pub script_studio_revision: u64,
+}
+
+/// Origin of a live step-by-step workflow run so status/console messaging updates the right UI.
+#[derive(Debug, Clone)]
+pub enum FlowchartRunOrigin {
+    Flowchart,
+    Walkthrough,
+    ScriptStudio { item_name: String },
+}
+
+/// Live step-by-step workflow runner state: executes ONE node per tick and flushes the updated
+/// image immediately to the canvas before advancing to the next step.
+#[derive(Debug, Clone)]
+pub struct ActiveFlowchartRun {
+    pub graph: crate::flowchart::WorkflowFlowchartGraph,
+    pub order: Vec<u64>,
+    pub cursor: usize,
+    pub tab_index: usize,
+    pub target_layer_id: LayerId,
+    pub width: u32,
+    pub height: u32,
+    pub depth: PixelDepth,
+    pub color_encoding: russet_core::ColorEncoding,
+    pub src_rgba: Vec<u8>,
+    pub buf: Vec<[f32; 4]>,
+    pub executed: Vec<u64>,
+    pub resolved_vars: std::collections::BTreeMap<String, f64>,
+    pub next_step_at: Instant,
+    pub started_at: Instant,
+    pub origin: FlowchartRunOrigin,
 }
 
 /// Crop tool aspect-ratio presets exposed in the Crop options bar.
@@ -864,11 +896,13 @@ impl RussetSession {
                 is_output: true,
             }),
             flowchart_selected_node: Some(1),
+            flowchart_active_node: None,
             flowchart_walkthrough_stage: None,
             flowchart_walkthrough_last_tick: None,
             flowchart_caption: None,
             flowchart_status: "Type or speak a workflow, or click any Output/Input port for Top-3 Smart Suggestions.".into(),
             flowchart_completed_nodes: HashSet::new(),
+            flowchart_live_run: None,
             flowchart_revision: 1,
             flowchart_ai_prompt: String::new(),
             flowchart_voice_listening: false,
@@ -2987,19 +3021,17 @@ impl RussetSession {
             self.flowchart_revision += 1;
 
             if next == 5 {
-                // Execute the completed flowchart LIVE on the active canvas!
-                match self.run_flowchart_on_active() {
-                    Ok(report) => {
-                        self.flowchart_caption =
-                            Some(format!("Walkthrough complete! {}", report.summary));
-                    }
-                    Err(e) => {
-                        self.flowchart_caption = Some(format!("Walkthrough error: {e}"));
-                    }
-                }
+                // Start the live step-by-step runner so every step visibly updates the canvas!
                 self.flowchart_walkthrough_stage = None;
                 self.flowchart_walkthrough_last_tick = None;
-                return Some(UpdateHints::all());
+                let g = self.flowchart.clone();
+                match self.start_flowchart_live_run(g, FlowchartRunOrigin::Walkthrough) {
+                    Ok(hints) => return Some(hints),
+                    Err(e) => {
+                        self.flowchart_caption = Some(format!("Walkthrough error: {e}"));
+                        return Some(UpdateHints::all());
+                    }
+                }
             }
             return Some(UpdateHints {
                 sync_dialogs: true,
@@ -3021,6 +3053,235 @@ impl RussetSession {
         self.status_message = self.flowchart_status.clone();
         self.flowchart_revision += 1;
         jsx
+    }
+
+    pub fn is_flowchart_running(&self) -> bool {
+        self.flowchart_live_run.is_some()
+    }
+
+    /// Starts a live step-by-step workflow run that immediately reflects each step's pixel change
+    /// on the active canvas before moving on to the next step, committing ONE undo record at completion.
+    pub fn start_flowchart_live_run(
+        &mut self,
+        graph: crate::flowchart::WorkflowFlowchartGraph,
+        origin: FlowchartRunOrigin,
+    ) -> Result<UpdateHints, String> {
+        if self.flowchart_live_run.is_some() {
+            return Ok(UpdateHints::default());
+        }
+        self.ensure_flowchart_demo_document();
+        let order = graph
+            .topological_order()
+            .ok_or_else(|| "Workflow Flowchart contains a cycle.".to_string())?;
+        if order.is_empty() {
+            return Err("Flowchart has no executable nodes.".into());
+        }
+        let tab_index = self.active_tab;
+        let tab = self
+            .tabs
+            .get_mut(tab_index)
+            .ok_or_else(|| "No active document open.".to_string())?;
+        let layer_id = tab
+            .doc
+            .active_layer_id
+            .or_else(|| tab.doc.layers.first().map(|l| l.id))
+            .ok_or_else(|| "Active document has no layers.".to_string())?;
+        let (source_surface, target_layer_id) = {
+            let raster_opt = tab
+                .doc
+                .layer(layer_id)
+                .and_then(|layer| match &layer.content {
+                    LayerContent::Raster(s) => Some((**s).clone()),
+                    LayerContent::PagedRaster(p) => p.to_dense().ok(),
+                    _ => None,
+                });
+            if let Some(surf) = raster_opt {
+                (surf, layer_id)
+            } else if let Some(comp) = tab.ensure_composite_rgba8().cloned() {
+                let lid = tab
+                    .doc
+                    .add_raster_layer("Flowchart Output", comp.clone(), None);
+                tab.doc.active_layer_id = Some(lid);
+                (comp, lid)
+            } else {
+                return Err("Open a document with visible artwork to run the flowchart.".into());
+            }
+        };
+
+        let (src_rgba, buf) =
+            crate::flowchart::FlowchartExecutor::surface_to_work_buf(&source_surface);
+        let now = Instant::now();
+        self.flowchart_completed_nodes.clear();
+        self.flowchart_active_node = order.first().copied();
+        self.flowchart_live_run = Some(ActiveFlowchartRun {
+            graph,
+            order,
+            cursor: 0,
+            tab_index,
+            target_layer_id,
+            width: source_surface.width(),
+            height: source_surface.height(),
+            depth: source_surface.depth(),
+            color_encoding: source_surface.color_encoding(),
+            src_rgba,
+            buf,
+            executed: Vec::new(),
+            resolved_vars: std::collections::BTreeMap::new(),
+            next_step_at: now,
+            started_at: now,
+            origin,
+        });
+        // Execute step 0 immediately so the user sees immediate feedback!
+        Ok(self
+            .flowchart_tick_live_run()
+            .unwrap_or_else(UpdateHints::all))
+    }
+
+    /// Advances an active live workflow by ONE step once the previous step's visible display beat
+    /// has elapsed, immediately flushing updated pixels to the live canvas before the next step.
+    pub fn flowchart_tick_live_run(&mut self) -> Option<UpdateHints> {
+        let ready = self
+            .flowchart_live_run
+            .as_ref()
+            .is_some_and(|r| Instant::now() >= r.next_step_at);
+        if !ready {
+            return None;
+        }
+
+        let mut run = self.flowchart_live_run.take()?;
+        let total = run.order.len();
+        if run.cursor < total {
+            let id = run.order[run.cursor];
+            let step_num = run.cursor + 1;
+            let node_opt = run.graph.node(id).cloned();
+            if let Some(node) = node_opt {
+                self.flowchart_active_node = Some(id);
+                let did_modify = crate::flowchart::FlowchartExecutor::execute_node_on_buf(
+                    &run.graph,
+                    &node,
+                    &mut run.buf,
+                    run.width as usize,
+                    run.height as usize,
+                    &mut run.resolved_vars,
+                );
+                run.executed.push(id);
+                self.flowchart_completed_nodes.insert(id);
+
+                if did_modify {
+                    if let Ok(step_surf) = crate::flowchart::FlowchartExecutor::work_buf_to_surface(
+                        &run.buf,
+                        run.width,
+                        run.height,
+                        run.depth,
+                        run.color_encoding,
+                    ) {
+                        if let Some(tab) = self.tabs.get_mut(run.tab_index) {
+                            if let Some(layer) = tab.doc.layer_mut(run.target_layer_id) {
+                                layer.content = LayerContent::Raster(Arc::new(step_surf));
+                                tab.doc.revision += 1;
+                                tab.dirty = true;
+                            }
+                        }
+                    }
+                    let msg = format!(
+                        "Step {step_num}/{total}: Applied {} (live on canvas)",
+                        node.title
+                    );
+                    match &run.origin {
+                        FlowchartRunOrigin::Flowchart => {
+                            self.flowchart_status = msg.clone();
+                        }
+                        FlowchartRunOrigin::Walkthrough => {
+                            self.flowchart_status = msg.clone();
+                            self.flowchart_caption = Some(msg.clone());
+                        }
+                        FlowchartRunOrigin::ScriptStudio { .. } => {
+                            self.script_studio_console = msg.clone();
+                            self.script_studio_refresh_preview();
+                            self.script_studio_revision += 1;
+                        }
+                    }
+                    self.status_message = msg;
+                    run.next_step_at = Instant::now() + std::time::Duration::from_millis(450);
+                } else {
+                    let msg = format!("Step {step_num}/{total}: {}", node.title);
+                    match &run.origin {
+                        FlowchartRunOrigin::Flowchart => {
+                            self.flowchart_status = msg.clone();
+                        }
+                        FlowchartRunOrigin::Walkthrough => {
+                            self.flowchart_status = msg.clone();
+                            self.flowchart_caption = Some(msg.clone());
+                        }
+                        FlowchartRunOrigin::ScriptStudio { .. } => {
+                            self.script_studio_console = msg.clone();
+                            self.script_studio_revision += 1;
+                        }
+                    }
+                    run.next_step_at = Instant::now() + std::time::Duration::from_millis(180);
+                }
+            }
+            run.cursor += 1;
+            self.flowchart_revision += 1;
+            self.flowchart_live_run = Some(run);
+            return Some(UpdateHints::all());
+        }
+
+        // All steps completed: commit final surface ONCE as a single clean Cmd+Z undo entry!
+        let report = crate::flowchart::FlowchartExecutor::summarize_report(
+            &run.src_rgba,
+            &run.buf,
+            run.width as usize,
+            run.height as usize,
+            run.executed.clone(),
+            run.resolved_vars.clone(),
+        );
+        if let Ok(final_surface) = crate::flowchart::FlowchartExecutor::work_buf_to_surface(
+            &run.buf,
+            run.width,
+            run.height,
+            run.depth,
+            run.color_encoding,
+        ) {
+            if let Some(tab) = self.tabs.get_mut(run.tab_index) {
+                if let Some(layer) = tab.doc.layer_mut(run.target_layer_id) {
+                    layer.content = LayerContent::Raster(Arc::new(final_surface));
+                }
+                let label = match &run.origin {
+                    FlowchartRunOrigin::ScriptStudio { .. } => {
+                        format!("Flowchart Script: {}", run.graph.name)
+                    }
+                    _ => format!("Workflow Flowchart: {}", run.graph.name),
+                };
+                tab.commit_state(label);
+            }
+        }
+
+        self.flowchart_active_node = None;
+        self.flowchart_completed_nodes = report.executed_node_ids.iter().copied().collect();
+        let elapsed_ms = run.started_at.elapsed().as_millis();
+        match &run.origin {
+            FlowchartRunOrigin::Flowchart => {
+                self.flowchart_status = report.summary.clone();
+                self.status_message = format!("Flowchart applied: {}", report.summary);
+            }
+            FlowchartRunOrigin::Walkthrough => {
+                self.flowchart_status = report.summary.clone();
+                self.flowchart_caption = Some(format!("Walkthrough complete! {}", report.summary));
+                self.status_message = format!("Flowchart applied: {}", report.summary);
+            }
+            FlowchartRunOrigin::ScriptStudio { item_name } => {
+                self.script_studio_console = format!(
+                    "Executed Flowchart '{}': {} ({elapsed_ms} ms).",
+                    item_name, report.summary
+                );
+                self.status_message = self.script_studio_console.clone();
+                self.script_studio_refresh_preview();
+                self.script_studio_revision += 1;
+            }
+        }
+        self.flowchart_revision += 1;
+        Some(UpdateHints::all())
     }
 
     pub fn run_flowchart_on_active(
@@ -3448,31 +3709,13 @@ impl RussetSession {
                     &final_source,
                 ) {
                     Ok(g) => {
-                        if let Some(src) = self.active_surface_for_axon_preview() {
-                            match crate::flowchart::FlowchartExecutor::execute(&g, &src) {
-                                Ok((res, report)) => {
-                                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                                        let lid = tab
-                                            .doc
-                                            .active_layer_id
-                                            .or_else(|| tab.doc.layers.first().map(|l| l.id));
-                                        if let Some(id) = lid {
-                                            if let Some(layer) = tab.doc.layer_mut(id) {
-                                                layer.content = LayerContent::Raster(Arc::new(res));
-                                            }
-                                        }
-                                        tab.commit_state(format!("Flowchart Script: {}", g.name));
-                                    }
-                                    let ms = t0.elapsed().as_millis();
-                                    self.script_studio_console = format!(
-                                        "Executed Flowchart '{}': {} ({ms} ms).",
-                                        g.name, report.summary
-                                    );
-                                    self.status_message = self.script_studio_console.clone();
-                                }
-                                Err(e) => {
-                                    self.script_studio_console = format!("Flowchart error: {e}");
-                                }
+                        let origin = FlowchartRunOrigin::ScriptStudio {
+                            item_name: g.name.clone(),
+                        };
+                        match self.start_flowchart_live_run(g, origin) {
+                            Ok(hints) => return hints,
+                            Err(e) => {
+                                self.script_studio_console = format!("Flowchart error: {e}");
                             }
                         }
                     }

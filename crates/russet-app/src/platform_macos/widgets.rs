@@ -2987,8 +2987,18 @@ define_class!(
         #[unsafe(method(flowchartRunFlow:))]
         fn flowchart_run_flow(&self, _sender: &AnyObject) {
             with_mac_app(|app| {
-                let _ = app.session.run_flowchart_on_active();
-                app.apply_hints(UpdateHints::all());
+                let g = app.session.flowchart.clone();
+                match app.session.start_flowchart_live_run(
+                    g,
+                    russet_ui_core::session::FlowchartRunOrigin::Flowchart,
+                ) {
+                    Ok(hints) => app.apply_hints(hints),
+                    Err(e) => {
+                        app.session.flowchart_status = format!("Flowchart error: {e}");
+                        app.session.flowchart_revision += 1;
+                        app.apply_hints(UpdateHints::all());
+                    }
+                }
             });
         }
 
@@ -3486,6 +3496,9 @@ define_class!(
                     });
                 }
                 if let Some(hints) = app.session.flowchart_tick_walkthrough() {
+                    app.apply_hints(hints);
+                }
+                if let Some(hints) = app.session.flowchart_tick_live_run() {
                     app.apply_hints(hints);
                 }
                 app.tick_splash_fade()

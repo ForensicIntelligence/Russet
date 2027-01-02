@@ -225,9 +225,9 @@
 	<key>CFBundleIconFile</key>
 	<string>Russet</string>
 	<key>CFBundleVersion</key>
-	<string>1112</string>
+	<string>1113</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.0</string>
+	<string>1.3.1</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Russet accesses your microphone only when you click the Voice button in the optional AI Workflow Builder to dictate and control workflows by voice.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

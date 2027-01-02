@@ -1091,17 +1091,11 @@ pub struct FlowchartExecutionReport {
 pub struct FlowchartExecutor;
 
 impl FlowchartExecutor {
-    pub fn execute(
-        graph: &WorkflowFlowchartGraph,
-        source: &Surface,
-    ) -> Result<(Surface, FlowchartExecutionReport), String> {
-        let order = graph
-            .topological_order()
-            .ok_or_else(|| "Workflow Flowchart contains a cycle.".to_string())?;
-        let w = source.width() as usize;
-        let h = source.height() as usize;
+    /// Converts a `Surface` into the linear-normalized `[f32; 4]` working pixel buffer plus
+    /// its raw RGBA8 baseline snapshot.
+    pub fn surface_to_work_buf(source: &Surface) -> (Vec<u8>, Vec<[f32; 4]>) {
         let src_rgba = source.to_rgba8_vec();
-        let mut buf: Vec<[f32; 4]> = src_rgba
+        let buf = src_rgba
             .chunks_exact(4)
             .map(|c| {
                 [
@@ -1112,168 +1106,204 @@ impl FlowchartExecutor {
                 ]
             })
             .collect();
+        (src_rgba, buf)
+    }
 
-        let mut executed = Vec::new();
-        let mut resolved_vars = BTreeMap::new();
+    /// Converts the working `[f32; 4]` pixel buffer back into a `Surface` matching the
+    /// source depth and color encoding so each step can be displayed immediately on canvas.
+    pub fn work_buf_to_surface(
+        buf: &[[f32; 4]],
+        width: u32,
+        height: u32,
+        depth: PixelDepth,
+        color_encoding: russet_core::ColorEncoding,
+    ) -> Result<Surface, String> {
+        let mut out_rgba = Vec::with_capacity(buf.len() * 4);
+        for p in buf {
+            out_rgba.push((p[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+            out_rgba.push((p[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+            out_rgba.push((p[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+            out_rgba.push((p[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+        let out_surface =
+            Surface::from_rgba8(width, height, out_rgba).map_err(|e| e.to_string())?;
+        Ok(match depth {
+            PixelDepth::U8 => out_surface,
+            d => out_surface.converted(d, color_encoding),
+        })
+    }
 
-        for id in order {
-            let Some(node) = graph.node(id) else {
-                continue;
-            };
-            let params = graph.resolved_parameters(id);
-            match node.kind {
-                FlowNodeKind::ActiveImage
-                | FlowNodeKind::DuplicateLayer
-                | FlowNodeKind::CommitOutput
-                | FlowNodeKind::ExportScript => {
-                    executed.push(id);
+    /// Executes a single node on `buf` in place and returns `true` when pixels were modified
+    /// (signaling the UI runner to flush an immediate visible frame before the next step).
+    pub fn execute_node_on_buf(
+        graph: &WorkflowFlowchartGraph,
+        node: &FlowNode,
+        buf: &mut Vec<[f32; 4]>,
+        w: usize,
+        h: usize,
+        resolved_vars: &mut BTreeMap<String, f64>,
+    ) -> bool {
+        let params = graph.resolved_parameters(node.id);
+        match node.kind {
+            FlowNodeKind::ActiveImage
+            | FlowNodeKind::DuplicateLayer
+            | FlowNodeKind::CommitOutput
+            | FlowNodeKind::ExportScript => false,
+            FlowNodeKind::Variable => {
+                if let (Some(name), Some(val)) = (&node.variable_name, node.variable_value) {
+                    resolved_vars.insert(name.clone(), val);
                 }
-                FlowNodeKind::Variable => {
-                    if let (Some(name), Some(val)) = (&node.variable_name, node.variable_value) {
-                        resolved_vars.insert(name.clone(), val);
+                false
+            }
+            FlowNodeKind::GaussianBlur => {
+                let r = params
+                    .get("radius")
+                    .copied()
+                    .unwrap_or(2.5)
+                    .clamp(0.5, 12.0)
+                    .round() as usize;
+                *buf = box_blur_f32(buf, w, h, r.max(1));
+                true
+            }
+            FlowNodeKind::BrightnessContrast => {
+                let br = (params.get("brightness").copied().unwrap_or(14.0) / 255.0) as f32;
+                let ct =
+                    (1.0 + params.get("contrast").copied().unwrap_or(38.0) / 100.0 * 0.85) as f32;
+                for p in buf.iter_mut() {
+                    p[0] = ((p[0] + br - 0.5) * ct + 0.5).clamp(0.0, 1.0);
+                    p[1] = ((p[1] + br - 0.5) * ct + 0.5).clamp(0.0, 1.0);
+                    p[2] = ((p[2] + br - 0.5) * ct + 0.5).clamp(0.0, 1.0);
+                }
+                true
+            }
+            FlowNodeKind::HueSaturation => {
+                let sat = (1.0 + params.get("saturation").copied().unwrap_or(32.0) / 100.0) as f32;
+                let light = (params.get("lightness").copied().unwrap_or(4.0) / 100.0) as f32;
+                let hue_rad = (params.get("hue").copied().unwrap_or(0.0) * std::f64::consts::PI
+                    / 180.0) as f32;
+                let cos_h = hue_rad.cos();
+                let sin_h = hue_rad.sin();
+                for p in buf.iter_mut() {
+                    let lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                    let mut r = lum + (p[0] - lum) * sat + light;
+                    let mut g = lum + (p[1] - lum) * sat + light;
+                    let mut b = lum + (p[2] - lum) * sat + light;
+                    if hue_rad.abs() > 0.001 {
+                        let nr = r * (0.213 + cos_h * 0.787 - sin_h * 0.213)
+                            + g * (0.715 - cos_h * 0.715 - sin_h * 0.715)
+                            + b * (0.072 - cos_h * 0.072 + sin_h * 0.928);
+                        let ng = r * (0.213 - cos_h * 0.213 + sin_h * 0.143)
+                            + g * (0.715 + cos_h * 0.285 + sin_h * 0.140)
+                            + b * (0.072 - cos_h * 0.072 - sin_h * 0.283);
+                        let nb = r * (0.213 - cos_h * 0.213 - sin_h * 0.787)
+                            + g * (0.715 - cos_h * 0.715 + sin_h * 0.715)
+                            + b * (0.072 + cos_h * 0.928 + sin_h * 0.072);
+                        r = nr;
+                        g = ng;
+                        b = nb;
                     }
-                    executed.push(id);
+                    p[0] = r.clamp(0.0, 1.0);
+                    p[1] = g.clamp(0.0, 1.0);
+                    p[2] = b.clamp(0.0, 1.0);
                 }
-                FlowNodeKind::GaussianBlur => {
-                    let r = params
-                        .get("radius")
-                        .copied()
-                        .unwrap_or(2.5)
-                        .clamp(0.5, 12.0)
-                        .round() as usize;
-                    buf = box_blur_f32(&buf, w, h, r.max(1));
-                    executed.push(id);
+                true
+            }
+            FlowNodeKind::Levels => {
+                let lo = (params.get("black").copied().unwrap_or(12.0) / 255.0) as f32;
+                let hi = (params
+                    .get("white")
+                    .copied()
+                    .unwrap_or(240.0)
+                    .max((lo * 255.0) as f64 + 1.0)
+                    / 255.0) as f32;
+                let inv_gamma =
+                    (1.0 / params.get("gamma").copied().unwrap_or(1.12).max(0.1)) as f32;
+                let span = (hi - lo).max(1e-4);
+                for p in buf.iter_mut() {
+                    p[0] = ((p[0] - lo) / span).clamp(0.0, 1.0).powf(inv_gamma);
+                    p[1] = ((p[1] - lo) / span).clamp(0.0, 1.0).powf(inv_gamma);
+                    p[2] = ((p[2] - lo) / span).clamp(0.0, 1.0).powf(inv_gamma);
                 }
-                FlowNodeKind::BrightnessContrast => {
-                    let br = (params.get("brightness").copied().unwrap_or(14.0) / 255.0) as f32;
-                    let ct = (1.0 + params.get("contrast").copied().unwrap_or(38.0) / 100.0 * 0.85)
-                        as f32;
-                    for p in &mut buf {
-                        p[0] = ((p[0] + br - 0.5) * ct + 0.5).clamp(0.0, 1.0);
-                        p[1] = ((p[1] + br - 0.5) * ct + 0.5).clamp(0.0, 1.0);
-                        p[2] = ((p[2] + br - 0.5) * ct + 0.5).clamp(0.0, 1.0);
-                    }
-                    executed.push(id);
+                true
+            }
+            FlowNodeKind::UnsharpMask => {
+                let amount = (params.get("amount").copied().unwrap_or(85.0) / 100.0) as f32;
+                let r = params
+                    .get("radius")
+                    .copied()
+                    .unwrap_or(1.6)
+                    .clamp(1.0, 8.0)
+                    .round() as usize;
+                let blurred = box_blur_f32(buf, w, h, r.max(1));
+                for (p, q) in buf.iter_mut().zip(blurred.iter()) {
+                    p[0] = (p[0] + (p[0] - q[0]) * amount).clamp(0.0, 1.0);
+                    p[1] = (p[1] + (p[1] - q[1]) * amount).clamp(0.0, 1.0);
+                    p[2] = (p[2] + (p[2] - q[2]) * amount).clamp(0.0, 1.0);
                 }
-                FlowNodeKind::HueSaturation => {
-                    let sat =
-                        (1.0 + params.get("saturation").copied().unwrap_or(32.0) / 100.0) as f32;
-                    let light = (params.get("lightness").copied().unwrap_or(4.0) / 100.0) as f32;
-                    let hue_rad = (params.get("hue").copied().unwrap_or(0.0) * std::f64::consts::PI
-                        / 180.0) as f32;
-                    let cos_h = hue_rad.cos();
-                    let sin_h = hue_rad.sin();
-                    for p in &mut buf {
-                        let lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-                        let mut r = lum + (p[0] - lum) * sat + light;
-                        let mut g = lum + (p[1] - lum) * sat + light;
-                        let mut b = lum + (p[2] - lum) * sat + light;
-                        if hue_rad.abs() > 0.001 {
-                            let nr = r * (0.213 + cos_h * 0.787 - sin_h * 0.213)
-                                + g * (0.715 - cos_h * 0.715 - sin_h * 0.715)
-                                + b * (0.072 - cos_h * 0.072 + sin_h * 0.928);
-                            let ng = r * (0.213 - cos_h * 0.213 + sin_h * 0.143)
-                                + g * (0.715 + cos_h * 0.285 + sin_h * 0.140)
-                                + b * (0.072 - cos_h * 0.072 - sin_h * 0.283);
-                            let nb = r * (0.213 - cos_h * 0.213 - sin_h * 0.787)
-                                + g * (0.715 - cos_h * 0.715 + sin_h * 0.715)
-                                + b * (0.072 + cos_h * 0.928 + sin_h * 0.072);
-                            r = nr;
-                            g = ng;
-                            b = nb;
+                true
+            }
+            FlowNodeKind::ReduceNoise => {
+                let s =
+                    (params.get("strength").copied().unwrap_or(5.0) / 10.0).clamp(0.0, 1.0) as f32;
+                let smooth = box_blur_f32(buf, w, h, 1);
+                for (p, q) in buf.iter_mut().zip(smooth.iter()) {
+                    p[0] = p[0] * (1.0 - s) + q[0] * s;
+                    p[1] = p[1] * (1.0 - s) + q[1] * s;
+                    p[2] = p[2] * (1.0 - s) + q[2] * s;
+                }
+                true
+            }
+            FlowNodeKind::Invert => {
+                for p in buf.iter_mut() {
+                    p[0] = 1.0 - p[0];
+                    p[1] = 1.0 - p[1];
+                    p[2] = 1.0 - p[2];
+                }
+                true
+            }
+            FlowNodeKind::Desaturate => {
+                for p in buf.iter_mut() {
+                    let l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                    p[0] = l;
+                    p[1] = l;
+                    p[2] = l;
+                }
+                true
+            }
+            FlowNodeKind::RemoveBackground => {
+                if let Some(&corner) = buf.first() {
+                    for p in buf.iter_mut() {
+                        let dist = (p[0] - corner[0]).abs()
+                            + (p[1] - corner[1]).abs()
+                            + (p[2] - corner[2]).abs();
+                        if dist < 0.12 {
+                            p[3] = 0.0;
                         }
-                        p[0] = r.clamp(0.0, 1.0);
-                        p[1] = g.clamp(0.0, 1.0);
-                        p[2] = b.clamp(0.0, 1.0);
                     }
-                    executed.push(id);
                 }
-                FlowNodeKind::Levels => {
-                    let lo = (params.get("black").copied().unwrap_or(12.0) / 255.0) as f32;
-                    let hi = (params
-                        .get("white")
-                        .copied()
-                        .unwrap_or(240.0)
-                        .max((lo * 255.0) as f64 + 1.0)
-                        / 255.0) as f32;
-                    let inv_gamma =
-                        (1.0 / params.get("gamma").copied().unwrap_or(1.12).max(0.1)) as f32;
-                    let span = (hi - lo).max(1e-4);
-                    for p in &mut buf {
-                        p[0] = ((p[0] - lo) / span).clamp(0.0, 1.0).powf(inv_gamma);
-                        p[1] = ((p[1] - lo) / span).clamp(0.0, 1.0).powf(inv_gamma);
-                        p[2] = ((p[2] - lo) / span).clamp(0.0, 1.0).powf(inv_gamma);
-                    }
-                    executed.push(id);
-                }
-                FlowNodeKind::UnsharpMask => {
-                    let amount = (params.get("amount").copied().unwrap_or(85.0) / 100.0) as f32;
-                    let r = params
-                        .get("radius")
-                        .copied()
-                        .unwrap_or(1.6)
-                        .clamp(1.0, 8.0)
-                        .round() as usize;
-                    let blurred = box_blur_f32(&buf, w, h, r.max(1));
-                    for (p, q) in buf.iter_mut().zip(blurred.iter()) {
-                        p[0] = (p[0] + (p[0] - q[0]) * amount).clamp(0.0, 1.0);
-                        p[1] = (p[1] + (p[1] - q[1]) * amount).clamp(0.0, 1.0);
-                        p[2] = (p[2] + (p[2] - q[2]) * amount).clamp(0.0, 1.0);
-                    }
-                    executed.push(id);
-                }
-                FlowNodeKind::ReduceNoise => {
-                    let s = (params.get("strength").copied().unwrap_or(5.0) / 10.0).clamp(0.0, 1.0)
-                        as f32;
-                    let smooth = box_blur_f32(&buf, w, h, 1);
-                    for (p, q) in buf.iter_mut().zip(smooth.iter()) {
-                        p[0] = p[0] * (1.0 - s) + q[0] * s;
-                        p[1] = p[1] * (1.0 - s) + q[1] * s;
-                        p[2] = p[2] * (1.0 - s) + q[2] * s;
-                    }
-                    executed.push(id);
-                }
-                FlowNodeKind::Invert => {
-                    for p in &mut buf {
-                        p[0] = 1.0 - p[0];
-                        p[1] = 1.0 - p[1];
-                        p[2] = 1.0 - p[2];
-                    }
-                    executed.push(id);
-                }
-                FlowNodeKind::Desaturate => {
-                    for p in &mut buf {
-                        let l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-                        p[0] = l;
-                        p[1] = l;
-                        p[2] = l;
-                    }
-                    executed.push(id);
-                }
-                FlowNodeKind::RemoveBackground => {
-                    if let Some(&corner) = buf.first() {
-                        for p in &mut buf {
-                            let dist = (p[0] - corner[0]).abs()
-                                + (p[1] - corner[1]).abs()
-                                + (p[2] - corner[2]).abs();
-                            if dist < 0.12 {
-                                p[3] = 0.0;
-                            }
-                        }
-                    }
-                    executed.push(id);
-                }
-                FlowNodeKind::Axon => {
-                    if let Some(ref prog) = node.axon_program {
-                        let strength = params.get("strength").copied().unwrap_or(1.0);
-                        AxonVirtualMachine::execute_in_place(prog, &mut buf, w, h, Some(strength));
-                    }
-                    executed.push(id);
+                true
+            }
+            FlowNodeKind::Axon => {
+                if let Some(ref prog) = node.axon_program {
+                    let strength = params.get("strength").copied().unwrap_or(1.0);
+                    AxonVirtualMachine::execute_in_place(prog, buf, w, h, Some(strength));
+                    true
+                } else {
+                    false
                 }
             }
         }
+    }
 
-        let mut out_rgba = Vec::with_capacity(src_rgba.len());
+    /// Computes pixel delta metrics and a human-readable execution report comparing `buf` against `src_rgba`.
+    pub fn summarize_report(
+        src_rgba: &[u8],
+        buf: &[[f32; 4]],
+        w: usize,
+        h: usize,
+        executed: Vec<u64>,
+        resolved_vars: BTreeMap<String, f64>,
+    ) -> FlowchartExecutionReport {
         let mut changed = 0usize;
         let mut sum_delta = 0.0f64;
         for (idx, p) in buf.iter().enumerate() {
@@ -1281,8 +1311,6 @@ impl FlowchartExecutor {
             let g = (p[1].clamp(0.0, 1.0) * 255.0).round() as u8;
             let b = (p[2].clamp(0.0, 1.0) * 255.0).round() as u8;
             let a = (p[3].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out_rgba.extend_from_slice(&[r, g, b, a]);
-
             let base = idx * 4;
             let d = ((r as i32 - src_rgba[base] as i32).abs()
                 + (g as i32 - src_rgba[base + 1] as i32).abs()
@@ -1296,23 +1324,48 @@ impl FlowchartExecutor {
         }
         let total = (w * h).max(1) as f64;
         let mean_delta = sum_delta / total;
-        let out_surface = Surface::from_rgba8(source.width(), source.height(), out_rgba)
-            .map_err(|e| e.to_string())?;
-        let final_surface = match source.depth() {
-            PixelDepth::U8 => out_surface,
-            d => out_surface.converted(d, source.color_encoding()),
-        };
-        let report = FlowchartExecutionReport {
-            executed_node_ids: executed.clone(),
-            changed_pixels: changed,
-            mean_abs_delta: mean_delta,
-            resolved_variables: resolved_vars,
+        FlowchartExecutionReport {
             summary: format!(
                 "Executed {} nodes ({changed} pixels updated, mean delta {:.1}%).",
                 executed.len(),
                 mean_delta * 100.0
             ),
-        };
+            executed_node_ids: executed,
+            changed_pixels: changed,
+            mean_abs_delta: mean_delta,
+            resolved_variables: resolved_vars,
+        }
+    }
+
+    pub fn execute(
+        graph: &WorkflowFlowchartGraph,
+        source: &Surface,
+    ) -> Result<(Surface, FlowchartExecutionReport), String> {
+        let order = graph
+            .topological_order()
+            .ok_or_else(|| "Workflow Flowchart contains a cycle.".to_string())?;
+        let w = source.width() as usize;
+        let h = source.height() as usize;
+        let (src_rgba, mut buf) = Self::surface_to_work_buf(source);
+        let mut executed = Vec::new();
+        let mut resolved_vars = BTreeMap::new();
+
+        for id in order {
+            let Some(node) = graph.node(id) else {
+                continue;
+            };
+            let _ = Self::execute_node_on_buf(graph, node, &mut buf, w, h, &mut resolved_vars);
+            executed.push(id);
+        }
+
+        let final_surface = Self::work_buf_to_surface(
+            &buf,
+            source.width(),
+            source.height(),
+            source.depth(),
+            source.color_encoding(),
+        )?;
+        let report = Self::summarize_report(&src_rgba, &buf, w, h, executed, resolved_vars);
         Ok((final_surface, report))
     }
 }
@@ -2443,5 +2496,66 @@ mod tests {
         assert!(report.changed_pixels > 1000);
         assert!(report.mean_abs_delta > 0.15);
         assert_eq!(multi_out.width(), 48);
+    }
+
+    #[test]
+    fn flowchart_step_by_step_visible_execution_matches_batch() {
+        let (graph, _, _) = WorkflowFlowchartGraph::walkthrough_stage_graph(5);
+        let order = graph.topological_order().unwrap();
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let idx = (y * 32 + x) * 4;
+                let checker = if ((x / 4) + (y / 4)) % 2 == 0 {
+                    184
+                } else {
+                    72
+                };
+                rgba[idx..idx + 4].copy_from_slice(&[checker, (x * 8) as u8, (y * 8) as u8, 255]);
+            }
+        }
+        let src = Surface::from_rgba8(32, 32, rgba).unwrap();
+        let (src_rgba, mut buf) = FlowchartExecutor::surface_to_work_buf(&src);
+        let mut vars = BTreeMap::new();
+        let mut executed = Vec::new();
+        let mut visible_steps = 0usize;
+
+        for id in order {
+            let node = graph.node(id).unwrap();
+            let prev = buf.clone();
+            let did_modify =
+                FlowchartExecutor::execute_node_on_buf(&graph, node, &mut buf, 32, 32, &mut vars);
+            if did_modify {
+                visible_steps += 1;
+                assert_ne!(buf, prev, "step {} should visibly alter pixels", node.title);
+                let intermediate = FlowchartExecutor::work_buf_to_surface(
+                    &buf,
+                    32,
+                    32,
+                    src.depth(),
+                    src.color_encoding(),
+                )
+                .unwrap();
+                assert_eq!(intermediate.width(), 32);
+            }
+            executed.push(id);
+        }
+
+        // Walkthrough has 3 pixel-modifying steps: Soft Glow Blur -> Brightness/Contrast -> Vivid Color Grade
+        assert_eq!(visible_steps, 3);
+        assert_eq!(vars.get("contrast_boost"), Some(&42.0));
+
+        let stepped_surface =
+            FlowchartExecutor::work_buf_to_surface(&buf, 32, 32, src.depth(), src.color_encoding())
+                .unwrap();
+        let stepped_report =
+            FlowchartExecutor::summarize_report(&src_rgba, &buf, 32, 32, executed, vars);
+        let (batch_surface, batch_report) = FlowchartExecutor::execute(&graph, &src).unwrap();
+        assert_eq!(stepped_surface.to_rgba8_vec(), batch_surface.to_rgba8_vec());
+        assert_eq!(stepped_report.changed_pixels, batch_report.changed_pixels);
+        assert_eq!(
+            stepped_report.executed_node_ids,
+            batch_report.executed_node_ids
+        );
     }
 }

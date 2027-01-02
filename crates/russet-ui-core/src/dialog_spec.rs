@@ -2023,26 +2023,26 @@ pub fn build_dialog_spec(kind: DialogKind) -> DialogSpec {
             previewable: false,
             controls: vec![
                 DialogControl::InfoText {
-                    text: "LATEST BUILD: Russet v1.3.0 (Build 1112)",
+                    text: "LATEST BUILD: Russet v1.3.1 (Build 1113)",
                 },
                 DialogControl::InfoText {
-                    text: "• Interactive Script & Action Runner Studio GUI (File > Scripts > Script & Action Studio…): Run Photoshop Actions (.atn), ExtendScript (.jsx), Axon (.axon), and Flowchart (.flow.json) scripts with live auto-generated parameter sliders, toggles, palette pickers, and live Preview.",
+                    text: "• Live Step-by-Step Visible Workflow Execution: As any workflow steps through its nodes (Flowchart Builder, Animated Walkthrough, and Script Studio .flow.json), each step immediately renders onto the live canvas before advancing to the next step.",
                 },
                 DialogControl::InfoText {
-                    text: "• Auto-Parameter GUI Engine: Scans // @param directives, top-level JS variables, Axon op parameters, and Flowchart Variables, syncing edits bidirectionally with source code and disk Open/Save.",
+                    text: "• Active Step Highlighting & Single Clean Undo: Watch each node highlight live with progress ('Step X/Y: Applied ...') while keeping History clean so one Cmd+Z cleanly undoes the full workflow.",
                 },
                 DialogControl::InfoText {
-                    text: "• 100% Per-Commit Parity with Photato v1.3.0 across Script & Action Studio GUI, Axon VM, AI Flowchart Builder, and Developer ID signing.",
+                    text: "• 100% Per-Commit Parity with Photato v1.3.1 across live step-by-step execution, Script & Action Studio GUI, Axon VM, and Developer ID signing.",
                 },
                 DialogControl::Separator,
                 DialogControl::InfoText {
-                    text: "PREVIOUS BUILD: Russet v1.2.0 (Build 1111)",
+                    text: "PREVIOUS BUILD: Russet v1.3.0 (Build 1112)",
                 },
                 DialogControl::InfoText {
-                    text: "• Axon Compiled Algorithmic Workflow Steps (live Preview, zero stored prompts, 0 AI calls on run, multi-Axon workflows) verified on Starry Night (Van Gogh & Van Gogh on LSD).",
+                    text: "• Interactive Script & Action Runner Studio GUI (.atn, .jsx, .axon, .flow.json) with auto-generated live sliders, toggles, palette pickers, and live Preview.",
                 },
                 DialogControl::InfoText {
-                    text: "• Optional AI Workflow Builder (Real-Time Typing + Lazy Voice Mic) + Visual Workflow Flowchart Builder.",
+                    text: "• Axon Compiled Algorithmic Workflow Steps (live Preview, zero stored prompts, 0 AI calls on run, multi-Axon workflows) + AI Workflow Builder.",
                 },
                 DialogControl::Toggle {
                     key: "dont_show_again",

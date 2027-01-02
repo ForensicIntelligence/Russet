@@ -2383,9 +2383,9 @@ impl RussetSession {
         UpdateHints::all()
     }
 
-    /// Current build key (`"<version>-1112"`) used to auto-show What's New after fresh install or update.
+    /// Current build key (`"<version>-1113"`) used to auto-show What's New after fresh install or update.
     pub fn current_build_key() -> &'static str {
-        concat!(env!("CARGO_PKG_VERSION"), "-1112")
+        concat!(env!("CARGO_PKG_VERSION"), "-1113")
     }
 
     /// Applies and persists all Settings dialog values to live session state and disk.

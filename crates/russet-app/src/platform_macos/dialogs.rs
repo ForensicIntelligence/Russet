@@ -2775,7 +2775,12 @@ fn build_workflow_flowchart_studio(
         ),
     );
     run_btn.setBezelStyle(NSBezelStyle::Push);
-    run_btn.setTitle(&NSString::from_str("Run Flow"));
+    run_btn.setTitle(&NSString::from_str(if session.is_flowchart_running() {
+        "Running…"
+    } else {
+        "Run Flow"
+    }));
+    run_btn.setEnabled(!session.is_flowchart_running());
     run_btn.setKeyEquivalent(&NSString::from_str("\r"));
     unsafe {
         run_btn.setTarget(Some(target));
@@ -3071,6 +3076,7 @@ fn build_workflow_flowchart_studio(
     // Place node cards + clickable IN / OUT port buttons inside the flipped graph_view
     for node in &session.flowchart.nodes {
         let is_selected = session.flowchart_selected_node == Some(node.id);
+        let is_running = session.flowchart_active_node == Some(node.id);
         let is_done = session.flowchart_completed_nodes.contains(&node.id);
         let (ar, ag, ab) = node.kind.category().accent_rgb();
 
@@ -3080,11 +3086,24 @@ fn build_workflow_flowchart_studio(
         );
         card.setBoxType(NSBoxType::Custom);
         card.setCornerRadius(10.0);
-        card.setBorderWidth(if is_selected { 2.0 } else { 1.0 });
+        card.setBorderWidth(if is_running {
+            3.0
+        } else if is_selected {
+            2.0
+        } else {
+            1.0
+        });
         card.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.13, 0.16, 0.22, 0.96,
+            if is_running { 0.18 } else { 0.13 },
+            if is_running { 0.21 } else { 0.16 },
+            if is_running { 0.28 } else { 0.22 },
+            0.98,
         ));
-        if is_selected {
+        if is_running {
+            card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                1.0, 0.78, 0.22, 1.0,
+            ));
+        } else if is_selected {
             card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(ar, ag, ab, 1.0));
         } else {
             card.setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
@@ -3106,7 +3125,9 @@ fn build_workflow_flowchart_studio(
         stripe.setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(ar, ag, ab, 1.0));
         graph_view.addSubview(&stripe);
 
-        let heading = if is_done {
+        let heading = if is_running {
+            format!("▶ {}", node.title)
+        } else if is_done {
             format!("✓ {}", node.title)
         } else {
             node.title.clone()

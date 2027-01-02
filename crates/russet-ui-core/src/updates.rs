@@ -12,7 +12,7 @@ use std::process::Command;
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/ForensicIntelligence/Russet/releases?per_page=15";
 pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/ForensicIntelligence/Russet/releases";
-pub const COMPILED_BUILD_NUMBER: u64 = 1112;
+pub const COMPILED_BUILD_NUMBER: u64 = 1113;
 
 /// Returns the running bundle's numeric `CFBundleVersion` on macOS when packaged,
 /// falling back to `COMPILED_BUILD_NUMBER` so `(semver, build_number)` comparisons always work.
